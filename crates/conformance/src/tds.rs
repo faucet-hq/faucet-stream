@@ -41,6 +41,9 @@ pub enum TdsType {
     },
     /// `DATE`, for a `Date` value.
     Date,
+    /// `MONEY` (nullable `MONEYN`, 8 bytes), for a `Decimal` value that is the
+    /// amount in ten-thousandths.
+    Money,
 }
 
 /// One cell of a result row.
@@ -389,6 +392,7 @@ fn type_info(t: TdsType) -> Vec<u8> {
         TdsType::Decimal { scale } => vec![0x6C, 17, 38, scale],
         TdsType::NVarChar => vec![0xE7, 0x40, 0x1F, 0x09, 0x04, 0xD0, 0x00, 0x34],
         TdsType::Date => vec![0x28],
+        TdsType::Money => vec![0x6E, 8],
     }
 }
 
@@ -426,6 +430,13 @@ fn cell(t: TdsType, v: &TdsValue) -> Vec<u8> {
         (TdsType::Decimal { .. }, TdsValue::Decimal(d)) => {
             let mut out = vec![17, u8::from(*d >= 0)];
             out.extend_from_slice(&d.unsigned_abs().to_le_bytes());
+            out
+        }
+        (TdsType::Money, TdsValue::Decimal(d)) => {
+            let scaled = *d as i64;
+            let mut out = vec![8];
+            out.extend_from_slice(&((scaled >> 32) as i32).to_le_bytes());
+            out.extend_from_slice(&(scaled as u32).to_le_bytes());
             out
         }
         (TdsType::Date, TdsValue::Date(days)) => {
@@ -523,6 +534,12 @@ mod tests {
         assert_eq!(type_info(TdsType::Int), vec![0x26, 4]);
         assert_eq!(type_info(TdsType::Date), vec![0x28]);
         assert_eq!(cell(TdsType::Date, &TdsValue::Date(1)), vec![3, 1, 0, 0]);
+        assert_eq!(type_info(TdsType::Money), vec![0x6E, 8]);
+        assert_eq!(
+            cell(TdsType::Money, &TdsValue::Decimal(-5)),
+            vec![8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(cell(TdsType::Money, &TdsValue::Null), vec![0]);
         assert_eq!(type_info(TdsType::Bit), vec![0x68, 1]);
         assert_eq!(type_info(TdsType::Float), vec![0x6D, 8]);
         assert_eq!(type_info(TdsType::Real), vec![0x6D, 4]);

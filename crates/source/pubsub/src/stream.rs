@@ -129,6 +129,45 @@ async fn ack_messages(
     }
 }
 
+/// When a pulled message is settled (R36).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Settle {
+    /// With the page its record joins: acked once that page is durable.
+    WithPage,
+    /// With the pull that received it: it carries no record (an undecodable
+    /// message under `on_decode_error: skip`), so nothing has to become
+    /// durable first and a redelivery would only be skipped again.
+    Now,
+}
+
+pub(crate) fn settle_class(record: &Option<Value>) -> Settle {
+    if record.is_some() {
+        Settle::WithPage
+    } else {
+        Settle::Now
+    }
+}
+
+/// File one decoded message: a record's message waits with its page, a
+/// skipped one is collected to be acked at the end of its pull. Without this
+/// a stream of skipped messages holds (and keeps leasing) every one of them
+/// until a later page or the end of the run.
+fn route_message<T>(
+    record: Option<Value>,
+    message: T,
+    buffer: &mut Vec<Value>,
+    page_msgs: &mut Vec<T>,
+    skipped: &mut Vec<T>,
+) {
+    match settle_class(&record) {
+        Settle::WithPage => {
+            buffer.extend(record);
+            page_msgs.push(message);
+        }
+        Settle::Now => skipped.push(message),
+    }
+}
+
 /// A held message's payload: all a lease, an ack and a renewal never read.
 trait HeldPayload: Clone {
     fn payload(&mut self) -> (&mut Vec<u8>, &mut std::collections::HashMap<String, String>);
@@ -345,6 +384,7 @@ impl faucet_core::Source for PubsubSource {
                     hold(&pulled, &pending);
                 }
 
+                let mut skipped: Vec<ReceivedMessage> = Vec::new();
                 let mut messages = messages.into_iter();
                 while let Some(mut m) = messages.next() {
                     let record = record_with_policy(
@@ -360,11 +400,8 @@ impl faucet_core::Source for PubsubSource {
                         on_decode_error,
                     )?;
                     cumulative.advance(&m.message.message_id);
-                    if let Some(record) = record {
-                        buffer.push(record);
-                    }
                     strip_payload(&mut m);
-                    page_msgs.push(m);
+                    route_message(record, m, &mut buffer, &mut page_msgs, &mut skipped);
                     total += 1;
 
                     if buffer.len() >= chunk {
@@ -389,8 +426,19 @@ impl faucet_core::Source for PubsubSource {
                         if !rest.is_empty() {
                             nack_messages(&acks, rest).await;
                         }
+                        if !skipped.is_empty() {
+                            ack_messages(&acks, &subscription, &skipped).await;
+                            skipped.clear();
+                        }
                         break 'consume;
                     }
+                }
+                // Skipped messages carry no record: ack them with the pull
+                // that received them and stop holding their leases.
+                if !skipped.is_empty() {
+                    ack_messages(&acks, &subscription, &skipped).await;
+                    skipped.clear();
+                    hold(&page_msgs, &pending);
                 }
             }
 
@@ -403,8 +451,6 @@ impl faucet_core::Source for PubsubSource {
                     bookmark: Some(cumulative.to_value()),
                 };
             }
-            // Skipped (undecodable) messages after the last page carry no
-            // record, so nothing has to be durable before they are acked.
             pending.append(&mut page_msgs);
 
             // Every remaining page has now resumed past its `yield`, so it is
@@ -529,6 +575,45 @@ mod tests {
         assert_eq!(handle.ack_id, "a-1");
         assert!(handle.data.is_empty());
         assert!(handle.attributes.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_message_is_acked_with_its_pull_and_a_record_waits_for_its_page() {
+        use crate::config::{OnDecodeError, ValueFormat};
+        use crate::convert::{MessageParts, record_with_policy};
+        let no_attributes = std::collections::HashMap::new();
+        let parts = |data: &'static [u8]| MessageParts {
+            data,
+            attributes: &no_attributes,
+            message_id: "id",
+            ordering_key: "",
+            publish_time_millis: None,
+        };
+        let mut buffer = Vec::new();
+        let mut page_msgs = Vec::new();
+        let mut skipped = Vec::new();
+        for (i, data) in [&b"{\"a\":1}"[..], b"not json", b"{\"a\":2}", b"also bad"]
+            .into_iter()
+            .enumerate()
+        {
+            let record = record_with_policy(
+                &parts(data),
+                ValueFormat::Json,
+                "__attributes",
+                OnDecodeError::Skip,
+            )
+            .unwrap();
+            route_message(record, i, &mut buffer, &mut page_msgs, &mut skipped);
+        }
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(
+            page_msgs,
+            vec![0, 2],
+            "valid records are held for their page"
+        );
+        assert_eq!(skipped, vec![1, 3], "skipped messages are acked now");
+        assert_eq!(settle_class(&None), Settle::Now);
+        assert_eq!(settle_class(&Some(Value::Null)), Settle::WithPage);
     }
 
     #[test]

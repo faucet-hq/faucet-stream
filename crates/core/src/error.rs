@@ -188,6 +188,36 @@ pub enum FaucetError {
         operation: String,
     },
 
+    /// The consumer at the far end of a sink closed (a shell pipeline whose
+    /// reader exited: `BrokenPipe`). The page in flight was not delivered in
+    /// full, so the run must stop before it is checkpointed (#1168 R251).
+    ///
+    /// Not retriable and never turned into dead-letter rows: it is exempt
+    /// from `on_batch_error: dlq_all` like [`FaucetError::BudgetExceeded`].
+    /// `faucet run` treats a run whose only failures are this one as a quiet
+    /// stop (exit 0).
+    #[error("{sink} consumer closed the pipe; stopping before this page is checkpointed")]
+    ConsumerClosed {
+        /// The sink whose consumer went away, e.g. `"stdout"`.
+        sink: String,
+    },
+
+    /// A write whose outcome cannot be known and that must not be resent
+    /// inside the run (#1168 N2): the request may have been applied. Raised
+    /// where partial per-row failure is not safe (an ordered FIFO queue), so
+    /// the page fails whole, nothing is dead-lettered and the bookmark does
+    /// not advance; the next run resends the page and destination-side
+    /// de-duplication collapses a copy that already landed.
+    ///
+    /// Not retriable; exempt from `on_batch_error: dlq_all`.
+    #[error("{operation}: outcome unknown, not resent: {message}")]
+    OutcomeUnknown {
+        /// What was being done, e.g. `"sqs send"`.
+        operation: String,
+        /// The underlying failure.
+        message: String,
+    },
+
     /// A custom error from a third-party connector.
     ///
     /// Use this to wrap your own error types without losing the error chain:
@@ -328,6 +358,24 @@ mod tests {
             body: "Too Many Requests".into(),
         };
         assert!(err.is_retriable());
+    }
+
+    #[test]
+    fn consumer_closed_and_outcome_unknown_are_not_retriable() {
+        let closed = FaucetError::ConsumerClosed {
+            sink: "stdout".into(),
+        };
+        assert!(!closed.is_retriable());
+        assert!(closed.to_string().contains("stdout consumer closed"));
+        let unknown = FaucetError::OutcomeUnknown {
+            operation: "sqs send".into(),
+            message: "timed out".into(),
+        };
+        assert!(!unknown.is_retriable());
+        assert_eq!(
+            unknown.to_string(),
+            "sqs send: outcome unknown, not resent: timed out"
+        );
     }
 
     #[test]

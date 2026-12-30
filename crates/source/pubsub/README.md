@@ -27,7 +27,7 @@ source:
 
 `on_decode_error` handles a payload that does not decode under `value_format`:
 `fail` stops the run (the message stays unacked, so the next run fails at it
-again), `skip` acks it with its page and emits nothing, `raw` emits it with the
+again), `skip` acks it as soon as the pull that received it is processed (it carries no record, so nothing has to become durable first, and a redelivery would only be skipped again) and emits nothing, `raw` emits it with the
 payload base64-encoded under `data` and the error under `decode_error`.
 
 At least one of `idle_termination_secs` / `max_messages` **must** be set so a

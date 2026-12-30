@@ -104,6 +104,13 @@ fn compile_tables(
             "mirror.snapshot.concurrency must be at least 1".into(),
         ));
     }
+    if tables.stalled_send_secs == 0 {
+        return Err(CliError::Config(
+            "mirror.tables.stalled_send_secs must be at least 1 (it is the no-progress window \
+             after which a table whose feed is full is dropped from the stream cycle)"
+                .into(),
+        ));
+    }
     if tables.destination.is_none()
         && crate::replication::tables::default_destination(&sink.kind).is_none()
     {
@@ -165,6 +172,16 @@ impl CompiledReplication {
             )));
         }
         crate::registry::source_schema(&snap.kind)?; // typed UnknownConnector if absent
+        if crate::registry::source_resumes_from_bookmark(&snap.kind, &snap.config) {
+            // Every new snapshot starts from a fresh state key, so an
+            // incremental read reads the whole table; its bookmark only
+            // resumes a snapshot that was interrupted (R219).
+            tracing::warn!(
+                snapshot_source = %snap.kind,
+                "mirror.snapshot.source reads incrementally: its bookmark only resumes an \
+                 interrupted snapshot; every new snapshot reads the whole table"
+            );
+        }
         // A destination sink is required.
         let sink = cfg.pipeline.sink.as_ref().ok_or_else(|| {
             CliError::Config("mirror requires `pipeline.sink` (the destination)".into())
@@ -588,5 +605,32 @@ mirror:
         let r = CompiledReplication::compile(c.replication.as_ref().unwrap(), &c)
             .expect("non-upsert sink should still compile (warn, not fail)");
         assert_eq!(r.snapshot_source.kind, "postgres");
+    }
+
+    /// R219: an incremental snapshot source is accepted (it only resumes an
+    /// interrupted snapshot, with a warning) and so is a DynamoDB scan.
+    #[test]
+    fn an_incremental_snapshot_source_is_accepted_with_a_warning() {
+        let incremental = GOOD.replace(
+            "config: { connection_url: \"postgres://x\", query: \"SELECT * FROM t\" } }\n",
+            "config: { connection_url: \"postgres://x\", query: \"SELECT * FROM t WHERE id > ${bookmark}\", replication: { type: incremental, column: id, initial_value: 0 } } }\n",
+        );
+        let c = cfg(&incremental);
+        assert!(CompiledReplication::compile(c.replication.as_ref().unwrap(), &c).is_ok());
+    }
+
+    /// R173: the stall window must be at least a second.
+    #[test]
+    fn a_zero_stall_window_is_refused() {
+        let tables = format!("{GOOD}  tables:\n    include: [\"*\"]\n    stalled_send_secs: 0\n");
+        let c = cfg(&tables);
+        let err = CompiledReplication::compile(c.replication.as_ref().unwrap(), &c)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stalled_send_secs"), "{err}");
+        let ok = format!("{GOOD}  tables:\n    include: [\"*\"]\n    stalled_send_secs: 5\n");
+        let c = cfg(&ok);
+        let compiled = CompiledReplication::compile(c.replication.as_ref().unwrap(), &c).unwrap();
+        assert_eq!(compiled.tables.unwrap().spec.stalled_send_secs, 5);
     }
 }

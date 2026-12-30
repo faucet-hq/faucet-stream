@@ -54,6 +54,8 @@ struct Script {
     records: Vec<ResponseTemplate>,
     iterator_calls: AtomicUsize,
     record_calls: AtomicUsize,
+    /// The body of every `GetShardIterator` request, in order.
+    iterator_bodies: std::sync::Mutex<Vec<String>>,
 }
 
 impl Script {
@@ -63,6 +65,7 @@ impl Script {
             records,
             iterator_calls: AtomicUsize::new(0),
             record_calls: AtomicUsize::new(0),
+            iterator_bodies: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -88,7 +91,13 @@ impl Respond for Shared {
                 "HashKeyRange": {"StartingHashKey": "0", "EndingHashKey": "340282366920938463463374607431768211455"},
                 "SequenceNumberRange": {"StartingSequenceNumber": "1"}
             }]})),
-            "GetShardIterator" => Script::next(&s.iterators, &s.iterator_calls),
+            "GetShardIterator" => {
+                s.iterator_bodies
+                    .lock()
+                    .expect("bodies")
+                    .push(String::from_utf8_lossy(&req.body).into_owned());
+                Script::next(&s.iterators, &s.iterator_calls)
+            }
             "GetRecords" => Script::next(&s.records, &s.record_calls),
             other => error(&format!("Unexpected{other}")),
         }
@@ -230,4 +239,68 @@ async fn a_spent_call_context_ends_every_wait() {
         assert!(ran_out(&err), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+}
+
+/// R37: a `latest` iterator that expires before the first record reopens at
+/// the worker's start (`AT_TIMESTAMP`), not at a newer tip.
+#[tokio::test]
+async fn an_expired_latest_iterator_reopens_at_the_workers_start() {
+    let script = Script::new(
+        vec![
+            ok(json!({"ShardIterator": "it-0"})),
+            ok(json!({"ShardIterator": "it-1"})),
+        ],
+        vec![error("ExpiredIteratorException"), one_record_closing()],
+    );
+    let server = serve(&script).await;
+    let src = source_with(&server, 1, |cfg| cfg.start_position = StartPosition::Latest).await;
+    assert_eq!(drain(&src).await.expect("drains").len(), 1);
+    let bodies = script.iterator_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[0].contains("\"LATEST\""), "{}", bodies[0]);
+    assert!(bodies[1].contains("AT_TIMESTAMP"), "{}", bodies[1]);
+    assert!(bodies[1].contains("Timestamp"), "{}", bodies[1]);
+}
+
+/// R38: dropping the stream stops the shard workers; a worker that already
+/// holds a sequence and sees only empty responses would otherwise poll
+/// forever against the per-shard read budget.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test waits real time for orphaned workers to show
+async fn dropping_the_stream_stops_the_shard_workers() {
+    let script = Script::new(
+        vec![ok(json!({"ShardIterator": "it-0"}))],
+        vec![
+            ok(json!({
+                "Records": [{
+                    "SequenceNumber": "1",
+                    "Data": "eyJpIjoxfQ==",
+                    "PartitionKey": "p",
+                    "ApproximateArrivalTimestamp": 1_700_000_000.0
+                }],
+                "NextShardIterator": "it-1",
+                "MillisBehindLatest": 0
+            })),
+            caught_up(),
+        ],
+    );
+    let server = serve(&script).await;
+    let src = source_with(&server, 20, |cfg| {
+        cfg.batch_size = 1;
+        cfg.idle_termination_secs = Some(60);
+    })
+    .await;
+    let ctx = HashMap::new();
+    let mut pages = src.stream_pages(&ctx, 1);
+    let first = pages.next().await.expect("a page").expect("ok");
+    assert_eq!(first.records.len(), 1);
+    drop(pages);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let settled = script.record_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let later = script.record_calls.load(Ordering::SeqCst);
+    assert!(
+        later <= settled + 1,
+        "workers kept polling after the stream was dropped: {settled} -> {later}"
+    );
 }

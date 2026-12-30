@@ -323,12 +323,39 @@ pub async fn connect(params: &ReplicationParams<'_>) -> Result<Client, FaucetErr
 /// `pg_create_logical_replication_slot`.  If `create_if_missing` is `false`
 /// and the slot is absent, an error is returned.
 pub async fn ensure_slot(
+    client: &Client,
+    connection_url: &str,
+    slot_name: &str,
+    create_if_missing: bool,
+    slot_type: crate::config::SlotType,
+    tls: &crate::config::CdcTls,
+) -> Result<(), FaucetError> {
+    ensure_slot_resuming(
+        client,
+        connection_url,
+        slot_name,
+        create_if_missing,
+        slot_type,
+        tls,
+        None,
+    )
+    .await
+}
+
+/// [`ensure_slot`] for a run that may be resuming from a durable bookmark.
+///
+/// `resume` is `Some(policy)` when the run resumes from a durable bookmark
+/// (not a `start_lsn` override): a missing slot is then a mismatch handled by
+/// `policy` (`fail` raises, `warn` keeps the create path). `None` keeps the
+/// plain behaviour; `faucet mirror`'s capture never passes `Some`.
+pub async fn ensure_slot_resuming(
     _client: &Client,
     connection_url: &str,
     slot_name: &str,
     create_if_missing: bool,
     slot_type: crate::config::SlotType,
     tls: &crate::config::CdcTls,
+    resume: Option<crate::config::OnSlotMismatch>,
 ) -> Result<(), FaucetError> {
     use crate::config::SlotType;
     // Use sqlx for the control-plane query (not a replication connection).
@@ -352,6 +379,18 @@ pub async fn ensure_slot(
     if row.is_some() {
         debug!("postgres-cdc: replication slot '{slot_name}' already exists");
         return Ok(());
+    }
+
+    match slot_resume_verdict(missing_slot_policy(resume, slot_type), None, None) {
+        SlotVerdict::Refuse(why) => {
+            return Err(FaucetError::Source(slot_mismatch_error(slot_name, &why)));
+        }
+        SlotVerdict::Warn(why) => tracing::warn!(
+            slot = slot_name,
+            "postgres-cdc: {}",
+            slot_mismatch_error(slot_name, &why)
+        ),
+        SlotVerdict::Proceed => {}
     }
 
     if !create_if_missing {
@@ -516,6 +555,20 @@ pub async fn advance_slot(
     lsn: u64,
     tls: &crate::config::CdcTls,
 ) -> Result<(), FaucetError> {
+    advance_slot_resuming(connection_url, slot_name, lsn, tls, None).await
+}
+
+/// [`advance_slot`] for a run that may be resuming from a durable bookmark:
+/// `resume` is `Some(policy)` when it is, and a slot already ahead of the
+/// bookmark is then a mismatch handled by `policy` (see
+/// [`ensure_slot_resuming`]).
+pub async fn advance_slot_resuming(
+    connection_url: &str,
+    slot_name: &str,
+    lsn: u64,
+    tls: &crate::config::CdcTls,
+    resume: Option<crate::config::OnSlotMismatch>,
+) -> Result<(), FaucetError> {
     if lsn == 0 {
         return Ok(());
     }
@@ -543,6 +596,9 @@ pub async fn advance_slot(
         AdvanceDecision::Advance => {}
         AdvanceDecision::AtSlot => return Ok(()),
         AdvanceDecision::BehindSlot(at) => {
+            if let SlotVerdict::Refuse(why) = slot_resume_verdict(resume, Some(at), Some(lsn)) {
+                return Err(FaucetError::Source(slot_mismatch_error(slot_name, &why)));
+            }
             tracing::warn!(
                 slot = slot_name,
                 resume = %crate::state::format_lsn(lsn),
@@ -617,6 +673,71 @@ enum AdvanceDecision {
     Advance,
     AtSlot,
     BehindSlot(u64),
+}
+
+/// What a resume decides about the slot it found.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotVerdict {
+    Proceed,
+    Warn(String),
+    Refuse(String),
+}
+
+/// The policy applied when the slot is missing at connect time. A temporary
+/// slot is always created fresh at the current WAL position, so it is never
+/// refused here: `advance_slot_resuming` then compares the bookmark with the
+/// new slot's position and refuses only when the resume really would skip
+/// changes (bookmark behind the new slot). A bookmark at or past it has no gap.
+fn missing_slot_policy(
+    resume: Option<crate::config::OnSlotMismatch>,
+    slot_type: crate::config::SlotType,
+) -> Option<crate::config::OnSlotMismatch> {
+    match slot_type {
+        crate::config::SlotType::Temporary => None,
+        crate::config::SlotType::Permanent => resume,
+    }
+}
+
+/// The policy for a slot that does not match a durable bookmark. `resume` is
+/// `Some(policy)` only for a run resuming from a durable bookmark; `slot` is
+/// the slot's `confirmed_flush_lsn` (`None` when the slot is missing) and
+/// `bookmark` the resume position. A slot at or behind the bookmark, and any
+/// run that is not resuming, proceed.
+fn slot_resume_verdict(
+    resume: Option<crate::config::OnSlotMismatch>,
+    slot: Option<u64>,
+    bookmark: Option<u64>,
+) -> SlotVerdict {
+    use crate::config::OnSlotMismatch;
+    let Some(policy) = resume else {
+        return SlotVerdict::Proceed;
+    };
+    let why = match (slot, bookmark) {
+        (None, _) => "does not exist".to_string(),
+        (Some(slot), Some(bm)) if slot > bm => format!(
+            "is at {}, ahead of the bookmark {}",
+            crate::state::format_lsn(slot),
+            crate::state::format_lsn(bm)
+        ),
+        _ => return SlotVerdict::Proceed,
+    };
+    match policy {
+        OnSlotMismatch::Fail => SlotVerdict::Refuse(why),
+        OnSlotMismatch::Warn => SlotVerdict::Warn(why),
+    }
+}
+
+/// The error (or warning) text for a slot that does not match the bookmark.
+fn slot_mismatch_error(slot_name: &str, why: &str) -> String {
+    format!(
+        "the replication slot '{slot_name}' {why}; changes between them cannot be replayed \
+         from this slot. If the slot was dropped or replaced, re-snapshot the destination. If \
+         you restored the state store from a backup while the destination and slot are intact, \
+         set `on_slot_mismatch: warn` to continue from the slot. A `slot_type: temporary` slot \
+         is dropped when each run ends and recreated at the current position, so it cannot \
+         resume an older bookmark: use `slot_type: permanent`, or `on_slot_mismatch: warn` to \
+         accept the gap"
+    )
 }
 
 fn advance_decision(lsn: u64, confirmed: Option<u64>) -> AdvanceDecision {

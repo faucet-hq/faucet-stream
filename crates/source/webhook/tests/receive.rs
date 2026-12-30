@@ -605,3 +605,170 @@ async fn a_resend_of_a_pending_signed_request_retries_then_is_acknowledged() {
     assert_eq!(resend, 200, "a committed resend is acknowledged");
     assert!(rest.is_none(), "the resend was not stored");
 }
+
+/// R93: a cancel closes admission even while full pages are ready on every
+/// poll, so a late sender is refused and the backlog still drains.
+#[tokio::test]
+async fn cancel_closes_admission_and_drains_backlog_with_acks_after_flush() {
+    let addr = free_addr();
+    let source = WebhookSource::new(on_commit(&addr).with_batch_size(1));
+    let cancel = faucet_core::CancellationToken::new();
+    assert!(source.set_cancel(cancel.clone()));
+    let url = format!("http://{addr}/webhook");
+    let client = reqwest::Client::new();
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1000);
+    let posts: Vec<_> = (0..3)
+        .map(|i| {
+            let (client, url) = (client.clone(), url.clone());
+            tokio::spawn(async move {
+                post_until_up(&client, &url, || client.post(&url).json(&json!({"id": i}))).await
+            })
+        })
+        .collect();
+    let first = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(first.records.len(), 1);
+    // Let the other two arrive and be held.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.cancel();
+    // The next poll sees the cancel before taking its page: admission is closed.
+    let second = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(second.records.len(), 1);
+    let late = client
+        .post(&url)
+        .json(&json!({"id": 99}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 503, "admission is closed after the cancel");
+    let third = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(third.records.len(), 1);
+    assert!(next_page(&mut pages).await.is_none());
+    for p in posts {
+        assert_eq!(
+            p.await.unwrap().status(),
+            200,
+            "every held request is acknowledged"
+        );
+    }
+}
+
+/// R93: the window end closes admission although pages are ready.
+#[tokio::test]
+async fn expired_window_closes_admission_while_full_pages_are_ready() {
+    let addr = free_addr();
+    let source = WebhookSource::new(
+        WebhookSourceConfig::new()
+            .listen_addr(addr.clone())
+            .timeout_secs(1)
+            .max_hold_secs(1)
+            .with_batch_size(1),
+    );
+    let url = format!("http://{addr}/webhook");
+    let client = reqwest::Client::new();
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1000);
+    let posts: Vec<_> = (0..3)
+        .map(|i| {
+            let (client, url) = (client.clone(), url.clone());
+            tokio::spawn(async move {
+                post_until_up(&client, &url, || client.post(&url).json(&json!({"id": i}))).await
+            })
+        })
+        .collect();
+    let first = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(first.records.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let second = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(second.records.len(), 1);
+    let late = client
+        .post(&url)
+        .json(&json!({"id": 99}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 503, "the window has ended");
+    let third = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(third.records.len(), 1);
+    assert!(next_page(&mut pages).await.is_none());
+    for p in posts {
+        assert_eq!(p.await.unwrap().status(), 200);
+    }
+}
+
+/// R93: the payload that reaches `max_payloads` closes the window at once.
+#[tokio::test]
+async fn max_payloads_closes_admission_immediately() {
+    let addr = free_addr();
+    let source = WebhookSource::new(on_commit(&addr).with_batch_size(1).max_payloads(2));
+    let url = format!("http://{addr}/webhook");
+    let client = reqwest::Client::new();
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1000);
+    let posts: Vec<_> = (0..2)
+        .map(|i| {
+            let (client, url) = (client.clone(), url.clone());
+            tokio::spawn(async move {
+                post_until_up(&client, &url, || client.post(&url).json(&json!({"id": i}))).await
+            })
+        })
+        .collect();
+    let first = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(first.records.len(), 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let late = client
+        .post(&url)
+        .json(&json!({"id": 9}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 503);
+    let second = next_page(&mut pages).await.unwrap().unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert!(next_page(&mut pages).await.is_none());
+    for p in posts {
+        assert_eq!(p.await.unwrap().status(), 200);
+    }
+}
+
+/// R93: concurrent senders at `max_payloads` are accepted exactly `max` times.
+#[tokio::test]
+async fn concurrent_posts_at_max_payloads_accept_exactly_max_and_refuse_the_rest() {
+    let addr = free_addr();
+    let source = WebhookSource::new(
+        WebhookSourceConfig::new()
+            .listen_addr(addr.clone())
+            .timeout_secs(20)
+            .max_payloads(3),
+    );
+    let run = tokio::spawn(async move { source.fetch_all().await });
+    let url = format!("http://{addr}/webhook");
+    let client = reqwest::Client::new();
+    // Wait for the server with a request that is refused before storing.
+    for _ in 0..100 {
+        if client.get(&url).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let (client, url, barrier) = (client.clone(), url.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                client.post(&url).json(&json!({"id": i})).send().await
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for t in tasks {
+        if let Ok(resp) = t.await.unwrap()
+            && resp.status() == 200
+        {
+            ok += 1;
+        }
+    }
+    assert_eq!(ok, 3, "exactly max_payloads are acknowledged");
+    assert_eq!(run.await.unwrap().unwrap().len(), 3);
+}

@@ -47,7 +47,7 @@ flattened in alongside these fields:
 | `value_format`         | `json`/`string`/`bytes` | `json`  | body encoding (`string` needs string records, `bytes` base64 strings) |
 | `persistent`           | `bool`                  | `true`  | delivery mode 2 (persisted on durable queues) |
 | `mandatory`            | `bool`                  | `true`  | return unroutable messages as row errors (takes effect with `confirm`; ignored without it) |
-| `publish_timeout_secs` | `u64`                   | `60`    | bound on one publish batch and its confirms — a broker resource alarm blocks publishers indefinitely; on a timeout the rows not yet confirmed fail with a `timeout`-class row error — a `resilience.poison` policy resubmits them, otherwise they go to the DLQ — and rows the broker already confirmed, in this batch or an earlier one, keep their outcome |
+| `publish_timeout_secs` | `u64`                   | `60`    | absolute bound on one publish batch: enqueueing its messages and awaiting their confirms — a broker resource alarm blocks publishers indefinitely. On expiry the rows not yet confirmed fail with a typed `timeout` error (a `resilience.poison` policy resubmits them, otherwise they go to the DLQ) and rows the broker already confirmed, in this batch or an earlier one, keep their outcome. Rows are decided as their confirms arrive; one failed confirm never stops the rest of the batch from being read. **An expired row is an unknown outcome**: the broker may still confirm it later, so a DLQ replay can duplicate it. |
 | `confirm`              | `bool`                  | `true`  | wait for publisher confirms |
 | `batch_size`           | `usize`                 | `1000`  | messages published before awaiting their confirms (`0` = whole batch) |
 
@@ -108,7 +108,7 @@ Declares `write_mode: append` only; no idempotent writes. `faucet list --json` p
 
 ## Timeouts, cancellation and retries
 
-The connect and each publish group run through the pipeline's `CallContext` (#880): the run's deadline ends them promptly, `publish_timeout_secs` still bounds each group, and the rows of a group cut short fail per row (DLQ-routable). Each counts as one round trip (`connect`, `publish`) in `faucet_sink_roundtrips_total`. The sink never re-publishes itself.
+Opening the channel has its own bound: after `connect_timeout_secs` for the TCP/TLS/AMQP connect, `create_channel`, `confirm_select` and the exchange declare get one more `connect_timeout_secs` window together, so setup takes at most twice `connect_timeout_secs` and never hangs. The connect and each publish group run through the pipeline's `CallContext` (#880): the run's deadline ends them promptly, `publish_timeout_secs` still bounds each group, and the rows of a group cut short fail per row (DLQ-routable). Each counts as one round trip (`connect`, `publish`) in `faucet_sink_roundtrips_total`. The sink never re-publishes itself.
 
 ## How it is built
 

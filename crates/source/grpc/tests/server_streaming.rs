@@ -4,6 +4,8 @@
 //! drives the source through both the `fetch_all` and `stream_pages`
 //! surfaces.
 
+#![allow(clippy::disallowed_methods)] // tests drive time directly
+
 mod common;
 
 use std::sync::atomic::Ordering;
@@ -723,4 +725,400 @@ async fn dataset_uri_names_the_endpoint_service_and_method_without_credentials()
     let uri = stream.dataset_uri();
     assert!(!uri.contains("s3cret") && !uri.contains("user:"), "{uri}");
     assert!(uri.ends_with("/faucet.test.echo.EchoService/List"), "{uri}");
+}
+
+// ── Batch 5 (#1168): cancellation, cardinality, tail flush, replay, floats ──
+
+async fn collect_until_end(
+    mut pages: faucet_core::driver::PageStream<'_>,
+) -> (Vec<serde_json::Value>, Option<String>) {
+    let mut records = Vec::new();
+    let mut error = None;
+    while let Some(page) = tokio::time::timeout(std::time::Duration::from_secs(20), pages.next())
+        .await
+        .expect("the read ends")
+    {
+        match page {
+            Ok(p) => records.extend(p.records),
+            Err(e) => {
+                error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    (records, error)
+}
+
+/// R94: a cancel on a live feed delivers the buffered partial page and ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_flushes_a_partial_page_and_reports_cancelled() {
+    let server = common::start_server().await;
+    let config = tail(&server, json!({ "count": 3, "hold_open": true })).with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let token = faucet_core::CancellationToken::new();
+    assert!(stream.set_cancel(token.clone()));
+    let ctx = std::collections::HashMap::new();
+    let pages = stream.stream_pages(&ctx, 10);
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        token.cancel();
+    });
+    let (records, error) = collect_until_end(pages).await;
+    canceller.await.unwrap();
+    assert_eq!(records.len(), 3, "the buffered tail is delivered");
+    assert!(error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unary_set_cancel_returns_false() {
+    let server = common::start_server().await;
+    let config = GrpcStreamConfig::new(
+        &server.endpoint,
+        "faucet.test.echo.EchoService",
+        "List",
+        common::descriptor_set_path(),
+    );
+    assert!(
+        !GrpcStream::new(config)
+            .unwrap()
+            .set_cancel(faucet_core::CancellationToken::new())
+    );
+}
+
+/// R94: a cancel during the reconnect backoff ends the read without waiting
+/// it out, after the already-decoded records were delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_reconnect_backoff_ends_without_hanging() {
+    let server = common::start_server().await;
+    let config = tail(&server, json!({ "count": 5, "fail_after": 2 }))
+        .reconnect_initial_backoff(std::time::Duration::from_secs(60))
+        .reconnect_max_backoff(std::time::Duration::from_secs(60))
+        .with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let token = faucet_core::CancellationToken::new();
+    assert!(stream.set_cancel(token.clone()));
+    let ctx = std::collections::HashMap::new();
+    let pages = stream.stream_pages(&ctx, 10);
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        token.cancel();
+    });
+    let (records, error) = collect_until_end(pages).await;
+    canceller.await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// R94: the same for the idle reconnect wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_idle_reconnect_wait_ends_without_hanging() {
+    let server = common::start_server().await;
+    let config = tail(&server, json!({ "count": 1, "hold_open": true }))
+        .reconnect_initial_backoff(std::time::Duration::from_secs(60))
+        .reconnect_max_backoff(std::time::Duration::from_secs(60))
+        .idle_timeout(Some(std::time::Duration::from_millis(200)))
+        .with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let token = faucet_core::CancellationToken::new();
+    assert!(stream.set_cancel(token.clone()));
+    let ctx = std::collections::HashMap::new();
+    let pages = stream.stream_pages(&ctx, 10);
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        token.cancel();
+    });
+    let (records, error) = collect_until_end(pages).await;
+    canceller.await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// R94: a cancel while the server is unreachable ends promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_while_the_server_is_unreachable_ends_promptly() {
+    let server = common::start_server().await;
+    let endpoint = server.endpoint.clone();
+    drop(server);
+    let config = GrpcStreamConfig::new(
+        &endpoint,
+        "faucet.test.echo.EchoService",
+        "Tail",
+        common::descriptor_set_path(),
+    )
+    .rpc_kind(RpcKind::ServerStreaming)
+    .reconnect_initial_backoff(std::time::Duration::from_secs(60))
+    .reconnect_max_backoff(std::time::Duration::from_secs(60));
+    let stream = GrpcStream::new(config).unwrap();
+    let token = faucet_core::CancellationToken::new();
+    assert!(stream.set_cancel(token.clone()));
+    let ctx = std::collections::HashMap::new();
+    let pages = stream.stream_pages(&ctx, 10);
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        token.cancel();
+    });
+    let (records, error) = collect_until_end(pages).await;
+    canceller.await.unwrap();
+    assert!(records.is_empty());
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// A provider whose `invalidate` never answers.
+#[derive(Debug)]
+struct HangOnInvalidate;
+
+#[async_trait::async_trait]
+impl faucet_core::AuthProvider for HangOnInvalidate {
+    async fn credential(&self) -> Result<faucet_core::Credential, faucet_core::FaucetError> {
+        Ok(faucet_core::Credential::Bearer("stale".into()))
+    }
+    async fn invalidate(
+        &self,
+        _stale: &faucet_core::Credential,
+    ) -> Result<faucet_core::Credential, faucet_core::FaucetError> {
+        std::future::pending().await
+    }
+    fn provider_name(&self) -> &'static str {
+        "hang-on-invalidate"
+    }
+}
+
+/// R512: a hung `invalidate` after UNAUTHENTICATED is ended by the run's
+/// deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_invalidate_on_unauthenticated_is_bounded() {
+    let server = common::start_server().await;
+    let stream = GrpcStream::new(tail(&server, json!({ "count": 3 })))
+        .unwrap()
+        .with_auth_provider(std::sync::Arc::new(HangOnInvalidate));
+    stream.set_call_context(
+        faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(800)),
+    );
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), stream.fetch_all())
+        .await
+        .expect("bounded by the deadline")
+        .unwrap_err();
+    assert!(
+        matches!(err, faucet_core::FaucetError::Timeout { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_a_hung_invalidate_ends_without_hanging() {
+    let server = common::start_server().await;
+    let stream = GrpcStream::new(tail(&server, json!({ "count": 3 })))
+        .unwrap()
+        .with_auth_provider(std::sync::Arc::new(HangOnInvalidate));
+    let token = faucet_core::CancellationToken::new();
+    assert!(stream.set_cancel(token.clone()));
+    let ctx = std::collections::HashMap::new();
+    let pages = stream.stream_pages(&ctx, 10);
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        token.cancel();
+    });
+    let (records, error) = collect_until_end(pages).await;
+    canceller.await.unwrap();
+    assert!(records.is_empty());
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// R513: method cardinality must match `rpc_kind`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unary_mode_against_a_server_streaming_method_is_refused_at_construction() {
+    let config = GrpcStreamConfig::new(
+        "http://127.0.0.1:1",
+        "faucet.test.echo.EchoService",
+        "Tail",
+        common::descriptor_set_path(),
+    );
+    let err = GrpcStream::new(config).err().expect("refused").to_string();
+    assert!(
+        err.contains("server-streaming") && err.contains("server_streaming"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_streaming_mode_against_a_unary_method_is_refused() {
+    let config = GrpcStreamConfig::new(
+        "http://127.0.0.1:1",
+        "faucet.test.echo.EchoService",
+        "List",
+        common::descriptor_set_path(),
+    )
+    .rpc_kind(RpcKind::ServerStreaming);
+    let err = GrpcStream::new(config).err().expect("refused").to_string();
+    assert!(err.contains("is unary"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_streaming_method_is_refused() {
+    for kind in [RpcKind::Unary, RpcKind::ServerStreaming] {
+        let config = GrpcStreamConfig::new(
+            "http://127.0.0.1:1",
+            "faucet.test.echo.EchoService",
+            "Upload",
+            common::descriptor_set_path(),
+        )
+        .rpc_kind(kind);
+        let err = GrpcStream::new(config).err().expect("refused").to_string();
+        assert!(err.contains("streams from the client"), "{err}");
+    }
+}
+
+/// A matrix-token method name is checked when it is resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_method_name_is_checked_when_resolved() {
+    let server = common::start_server().await;
+    let config = GrpcStreamConfig::new(
+        &server.endpoint,
+        "faucet.test.echo.EchoService",
+        "{m}",
+        common::descriptor_set_path(),
+    );
+    let stream = GrpcStream::new(config).expect("a token name is not checked at construction");
+    let ctx = std::collections::HashMap::from([("m".to_string(), json!("Tail"))]);
+    let err = stream
+        .fetch_with_context(&ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("server-streaming"), "{err}");
+}
+
+/// R514: a permanent status after a partial page still delivers the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permanent_status_after_a_partial_page_still_delivers_the_page() {
+    let server = common::start_server().await;
+    let config = tail(
+        &server,
+        json!({ "count": 5, "fail_after": 2, "fail_code": 7 }),
+    )
+    .with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let (records, error) = collect_until_end(stream.stream_pages(&ctx, 10)).await;
+    assert_eq!(
+        records.len(),
+        2,
+        "the decoded tail arrives before the error"
+    );
+    assert!(error.is_some());
+}
+
+/// R515: a replay that ends before the delivered prefix is an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shorter_replay_is_an_error_not_a_clean_end() {
+    let server = common::start_server().await;
+    let config = tail(
+        &server,
+        json!({ "count": 8, "fail_after": 5, "retry_count": 2 }),
+    )
+    .reconnect_replay_from_start(true)
+    .with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let (records, error) = collect_until_end(stream.stream_pages(&ctx, 10)).await;
+    assert_eq!(records.len(), 5);
+    let error = error.expect("the short replay fails the read");
+    assert!(error.contains("replay ended after 2 message(s)"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_equal_length_replay_ends_cleanly() {
+    let server = common::start_server().await;
+    let config = tail(
+        &server,
+        json!({ "count": 8, "fail_after": 5, "retry_count": 5 }),
+    )
+    .reconnect_replay_from_start(true)
+    .with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let (records, error) = collect_until_end(stream.stream_pages(&ctx, 10)).await;
+    assert_eq!(records.len(), 5);
+    assert!(error.is_none(), "{error:?}");
+}
+
+fn measure(server: &common::ServerHandle, finite: bool) -> GrpcStream {
+    GrpcStream::new(
+        GrpcStreamConfig::new(
+            &server.endpoint,
+            "faucet.test.echo.EchoService",
+            "Measure",
+            common::descriptor_set_path(),
+        )
+        .request(json!({ "count": u32::from(finite) })),
+    )
+    .unwrap()
+}
+
+/// R516: non-finite floats arrive as counted nulls; real strings are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_finite_floats_become_counted_nulls() {
+    let server = common::start_server().await;
+    let counter = faucet_core::fidelity::NonFiniteCounter::new();
+    let records = counter
+        .scope(async { measure(&server, false).fetch_all().await.unwrap() })
+        .await;
+    let r = &records[0];
+    assert_eq!(r["f"], serde_json::Value::Null);
+    assert_eq!(r["d"], serde_json::Value::Null);
+    assert_eq!(r["ds"], json!([1.5, null, null]));
+    assert_eq!(r["inner"]["v"], serde_json::Value::Null);
+    assert_eq!(r["byName"]["a"], serde_json::Value::Null);
+    assert_eq!(r["label"], "NaN", "a string field holding NaN is kept");
+    assert_eq!(counter.count(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finite_values_unchanged() {
+    let server = common::start_server().await;
+    let counter = faucet_core::fidelity::NonFiniteCounter::new();
+    let records = counter
+        .scope(async { measure(&server, true).fetch_all().await.unwrap() })
+        .await;
+    assert_eq!(records[0]["f"], 1.5);
+    assert_eq!(records[0]["ds"], json!([0.5, 1.5]));
+    assert_eq!(counter.count(), 0);
+}
+
+/// R517: a steady trickle still flushes by the age of the oldest record.
+/// (Paused time is not available across the real socket, so the feed is a
+/// quiet one: one record is flushed by age, not held for more silence.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steady_trickle_flushes_by_record_age() {
+    let server = common::start_server().await;
+    let config = tail(&server, json!({ "count": 1, "hold_open": true })).with_batch_size(10);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let mut pages = stream.stream_pages(&ctx, 10);
+    let started = std::time::Instant::now();
+    let page = tokio::time::timeout(std::time::Duration::from_secs(15), pages.next())
+        .await
+        .expect("flushed by age")
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+}
+
+/// R514: a decode failure (a message over the client's size limit) after good
+/// messages still delivers the good ones, then errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decode_failure_after_good_messages_delivers_them_then_errors() {
+    let server = common::start_server().await;
+    let mut config = tail(&server, json!({ "count": 3, "big_last": true })).with_batch_size(10);
+    config.max_decoding_message_size = Some(1024);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let (records, error) = collect_until_end(stream.stream_pages(&ctx, 10)).await;
+    assert!(
+        records.len() >= 3,
+        "the good messages arrive first: {records:?}"
+    );
+    assert!(error.is_some());
 }

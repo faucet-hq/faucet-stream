@@ -143,6 +143,13 @@ A Singer tap written in Python spells these as bare `NaN`, `Infinity` and
 `-Infinity`, which is not JSON. The Singer source reads them as counted `null`s
 rather than skipping the record.
 
+The gRPC source reads protobuf's JSON spelling (the strings `"NaN"`,
+`"Infinity"`, `"-Infinity"`) the same way, but only for fields the descriptor
+declares as `float` or `double` (singular, repeated, map values, nested messages
+and the `FloatValue` / `DoubleValue` wrappers), so a `string` field holding the
+text `NaN` is kept. Fields inside a `google.protobuf.Any` are not descriptor-walked
+and keep the string form.
+
 ## How sinks read the renderings
 
 - A string bound into an exact-decimal column is parsed by the server, never

@@ -4,12 +4,15 @@
 //! (fixed, or per-record from `subject_field`). Core NATS flushes the client
 //! after every `batch_size` records; JetStream mode awaits each publish's
 //! acknowledgement and reports a per-row outcome. Every batch is bounded by
-//! `publish_timeout_secs`.
+//! `publish_timeout_secs`, which the driver enforces itself so that rows whose
+//! acknowledgement already arrived keep their outcome when it elapses.
 
 use crate::config::NatsSinkConfig;
 use async_trait::async_trait;
 use bytes::Bytes;
-use faucet_core::driver::{DriverSink, MessageDriver, MessageSinkDriver, OutboundMessage};
+use faucet_core::driver::{
+    DriverSink, MessageDriver, MessageSinkDriver, OutboundMessage, RowOutcomes,
+};
 use faucet_core::{CallSlot, FaucetError, Sink};
 use serde_json::Value;
 use std::time::Duration;
@@ -32,6 +35,8 @@ pub struct NatsSink {
 pub(crate) struct NatsDriver {
     config: NatsSinkConfig,
     client: OnceCell<async_nats::Client>,
+    /// Whether the core-NATS "publish is not acknowledged" warning was logged.
+    warned_unacknowledged: std::sync::atomic::AtomicBool,
 }
 
 impl NatsSink {
@@ -43,6 +48,7 @@ impl NatsSink {
             inner: DriverSink::new(MessageSinkDriver::new(NatsDriver {
                 config,
                 client: OnceCell::new(),
+                warned_unacknowledged: std::sync::atomic::AtomicBool::new(false),
             })),
         })
     }
@@ -128,9 +134,17 @@ impl MessageDriver for NatsDriver {
         self.config.batch_size
     }
 
-    /// Every group is bounded by `publish_timeout_secs` (#789 MSG-59).
+    /// The driver bounds each group by `publish_timeout_secs` itself
+    /// ([`NatsDriver::publish_timeout`]), so the adapter's bound, which would
+    /// drop the publish future and every acknowledgement already observed in
+    /// it, is not used (#1168 R132).
     fn group_timeout(&self) -> Option<Duration> {
-        Some(Duration::from_secs(self.config.publish_timeout_secs))
+        None
+    }
+
+    /// `publish` runs its own `publish` call and timeout.
+    fn publish_is_one_call(&self) -> bool {
+        false
     }
 
     async fn connect(&self, calls: &CallSlot) -> Result<(), FaucetError> {
@@ -138,63 +152,182 @@ impl MessageDriver for NatsDriver {
     }
 
     /// Core NATS: the group's publishes then a flush. JetStream: the group's
-    /// publishes, then each acknowledgement (#789 MSG-31).
+    /// publishes, then each acknowledgement as it arrives (#789 MSG-31).
+    ///
+    /// The per-row outcomes live outside the timed future, so when
+    /// `publish_timeout_secs` elapses (or the run's deadline or a cancel ends
+    /// the call) the rows already acknowledged keep their `Ok` and only the rest
+    /// fail, with a typed [`FaucetError::Timeout`] (the stream may still hold
+    /// them: an unknown outcome).
     async fn publish(
         &self,
         calls: &CallSlot,
         group: Vec<OutboundMessage>,
     ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
+        let n = group.len();
         let client = self.client(calls).await?;
-        let mut outcomes: Vec<faucet_core::RowOutcome> = group.iter().map(|_| Ok(())).collect();
-        if self.config.jetstream {
+        let limit = self.publish_timeout();
+        let mut outcomes = RowOutcomes::new();
+        let ended = if self.config.jetstream {
             let js = async_nats::jetstream::new(client);
-            let mut acks = Vec::new();
-            for (i, m) in group.into_iter().enumerate() {
-                match js.publish(m.destination, Bytes::from(m.payload)).await {
-                    Ok(ack) => acks.push((i, ack)),
-                    Err(e) => {
-                        outcomes[i] = Err(FaucetError::Sink(format!("nats jetstream publish: {e}")))
-                    }
-                }
-            }
-            for (i, ack) in acks {
-                if let Err(e) = ack.await {
-                    outcomes[i] = Err(FaucetError::Sink(format!(
-                        "nats jetstream publish not acknowledged: {e}"
-                    )));
-                }
-            }
-        } else {
-            // A message the server would refuse fails alone; the rest still go out.
-            let max_payload = client.server_info().max_payload;
-            for (i, m) in group.into_iter().enumerate() {
-                if m.payload.len() > max_payload {
-                    outcomes[i] = Err(FaucetError::Sink(format!(
-                        "nats publish: message of {} bytes exceeds the server's max_payload of \
-                         {max_payload} bytes",
-                        m.payload.len()
-                    )));
-                    continue;
-                }
-                if let Err(e) = client.publish(m.destination, Bytes::from(m.payload)).await {
-                    outcomes[i] = Err(FaucetError::Sink(format!("nats publish: {e}")));
-                }
-            }
-            client
-                .flush()
+            calls
+                .call_once("publish", async {
+                    Ok(tokio::time::timeout(limit, js_group(&js, group, &mut outcomes)).await)
+                })
                 .await
-                .map_err(|e| FaucetError::Sink(format!("nats flush: {e}")))?;
+        } else {
+            if !self
+                .warned_unacknowledged
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "core NATS publish is not acknowledged by the server; a disconnect before \
+                     the server processes the buffer can lose rows reported written. Use \
+                     jetstream: true for confirmed delivery"
+                );
+            }
+            calls
+                .call_once("publish", async {
+                    Ok(
+                        tokio::time::timeout(limit, core_group(&client, group, &mut outcomes))
+                            .await,
+                    )
+                })
+                .await
+        };
+        match ended {
+            Ok(Ok(Ok(()))) => {}
+            // The flush failed as a whole.
+            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Err(_elapsed)) => outcomes.fail_undecided(
+                0..n,
+                &FaucetError::Timeout {
+                    operation: "nats publish".into(),
+                    after: limit,
+                },
+                "nats",
+            ),
+            Err(cause) => outcomes.fail_undecided(0..n, &cause, "nats"),
         }
-        Ok(outcomes)
+        Ok(outcomes.into_rows(n, "nats"))
     }
 
     async fn flush(&self, calls: &CallSlot) -> Result<(), FaucetError> {
-        self.client(calls)
-            .await?
-            .flush()
+        let client = self.client(calls).await?;
+        let limit = self.publish_timeout();
+        calls
+            .call_once("flush", async {
+                tokio::time::timeout(limit, client.flush())
+                    .await
+                    .map_err(|_| FaucetError::Timeout {
+                        operation: "nats flush".into(),
+                        after: limit,
+                    })?
+                    .map_err(|e| FaucetError::Sink(format!("nats flush: {e}")))
+            })
             .await
-            .map_err(|e| FaucetError::Sink(format!("nats flush: {e}")))
     }
+}
+
+impl NatsDriver {
+    /// The bound on one group: `publish_timeout_secs`.
+    pub(crate) fn publish_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.publish_timeout_secs)
+    }
+}
+
+/// Publish a group to JetStream and decide each row as its acknowledgement
+/// arrives. A publish that fails is its row's failure; acknowledgements that
+/// are already ready when a later publish stalls are not lost.
+async fn js_group(
+    js: &async_nats::jetstream::Context,
+    group: Vec<OutboundMessage>,
+    outcomes: &mut RowOutcomes,
+) -> Result<(), FaucetError> {
+    use futures::stream::FuturesUnordered;
+    let mut acks = FuturesUnordered::new();
+    for (i, m) in group.into_iter().enumerate() {
+        match js.publish(m.destination, Bytes::from(m.payload)).await {
+            Ok(ack) => acks.push(async move {
+                (
+                    i,
+                    ack.await.map(|_| ()).map_err(|e| {
+                        FaucetError::Sink(format!("nats jetstream publish not acknowledged: {e}"))
+                    }),
+                )
+            }),
+            Err(e) => outcomes.fail(i, FaucetError::Sink(format!("nats jetstream publish: {e}"))),
+        }
+        decide_ready_acks(&mut acks, outcomes);
+    }
+    drain_acks(&mut acks, outcomes).await;
+    Ok(())
+}
+
+/// Decide every acknowledgement that is already available, without waiting.
+fn decide_ready_acks<F>(acks: &mut futures::stream::FuturesUnordered<F>, outcomes: &mut RowOutcomes)
+where
+    F: std::future::Future<Output = (usize, Result<(), FaucetError>)>,
+{
+    use futures::{FutureExt, StreamExt};
+    while let Some(Some((row, result))) = acks.next().now_or_never() {
+        match result {
+            Ok(()) => outcomes.confirm(row),
+            Err(e) => outcomes.fail(row, e),
+        }
+    }
+}
+
+/// Wait for the remaining acknowledgements, deciding each row as its own
+/// arrives. Dropped part-way (a timeout), the rows already decided stay decided.
+async fn drain_acks<F>(acks: &mut futures::stream::FuturesUnordered<F>, outcomes: &mut RowOutcomes)
+where
+    F: std::future::Future<Output = (usize, Result<(), FaucetError>)>,
+{
+    use futures::StreamExt;
+    while let Some((row, result)) = acks.next().await {
+        match result {
+            Ok(()) => outcomes.confirm(row),
+            Err(e) => outcomes.fail(row, e),
+        }
+    }
+}
+
+/// Publish a group to core NATS, then flush. A message the server would refuse
+/// fails alone; the rest go out. Rows are confirmed once the flush succeeded.
+async fn core_group(
+    client: &async_nats::Client,
+    group: Vec<OutboundMessage>,
+    outcomes: &mut RowOutcomes,
+) -> Result<(), FaucetError> {
+    let n = group.len();
+    let max_payload = client.server_info().max_payload;
+    for (i, m) in group.into_iter().enumerate() {
+        if m.payload.len() > max_payload {
+            outcomes.fail(
+                i,
+                FaucetError::Sink(format!(
+                    "nats publish: message of {} bytes exceeds the server's max_payload of \
+                     {max_payload} bytes",
+                    m.payload.len()
+                )),
+            );
+            continue;
+        }
+        if let Err(e) = client.publish(m.destination, Bytes::from(m.payload)).await {
+            outcomes.fail(i, FaucetError::Sink(format!("nats publish: {e}")));
+        }
+    }
+    client
+        .flush()
+        .await
+        .map_err(|e| FaucetError::Sink(format!("nats flush: {e}")))?;
+    for i in 0..n {
+        if !outcomes.is_decided(i) {
+            outcomes.confirm(i);
+        }
+    }
+    Ok(())
 }
 
 /// The message body for `record`: its JSON text.
@@ -221,7 +354,11 @@ mod tests {
 
     use serde_json::json;
 
-    /// Grouping and the publish bound reach the messaging driver.
+    /// Grouping reaches the messaging driver; the publish bound now lives in the
+    /// driver (`publish_timeout`), not in the adapter's `group_timeout`, so an
+    /// acknowledgement already observed survives the bound (#1168 R132). The
+    /// old `group_timeout() == Some(3s)` assertion pinned the adapter seam being
+    /// moved, not a defect.
     #[tokio::test]
     async fn the_driver_publishes_in_batch_size_groups_bounded_by_the_timeout() {
         let mut cfg = NatsSinkConfig::new("events.out");
@@ -230,7 +367,9 @@ mod tests {
         let sink = NatsSink::new(cfg).await.unwrap();
         let driver = sink.inner.driver().driver();
         assert_eq!(driver.group_size(), 7);
-        assert_eq!(driver.group_timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(driver.publish_timeout(), Duration::from_secs(3));
+        assert_eq!(driver.group_timeout(), None);
+        assert!(!driver.publish_is_one_call());
         let m = driver.encode(&json!({"id": 1})).unwrap();
         assert_eq!(m.destination, "events.out");
         assert_eq!(m.payload, br#"{"id":1}"#.to_vec());
@@ -316,5 +455,84 @@ mod tests {
         let sink = NatsSink::new(cfg).await.unwrap();
         let err = sink.write_batch(&[json!({"id": 1})]).await.unwrap_err();
         assert!(matches!(err, FaucetError::Custom(_)));
+    }
+
+    type Ack = std::pin::Pin<
+        Box<dyn std::future::Future<Output = (usize, Result<(), FaucetError>)> + Send>,
+    >;
+
+    fn ready(row: usize, ok: bool) -> Ack {
+        Box::pin(async move {
+            (
+                row,
+                if ok {
+                    Ok(())
+                } else {
+                    Err(FaucetError::Sink("nack".into()))
+                },
+            )
+        })
+    }
+
+    fn stalled(row: usize) -> Ack {
+        Box::pin(async move {
+            std::future::pending::<()>().await;
+            (row, Ok(()))
+        })
+    }
+
+    #[tokio::test]
+    async fn an_observed_ack_survives_a_stalled_neighbour() {
+        let mut acks = futures::stream::FuturesUnordered::new();
+        acks.push(stalled(0));
+        acks.push(ready(1, true));
+        acks.push(ready(2, false));
+        let mut outcomes = RowOutcomes::new();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(100),
+            drain_acks(&mut acks, &mut outcomes),
+        )
+        .await;
+        assert!(timed_out.is_err(), "the stalled ack keeps the drain open");
+        // The ready acks were decided as they arrived, in spite of the stall.
+        assert!(matches!(outcomes.get(1), Some(Ok(()))));
+        assert!(matches!(outcomes.get(2), Some(Err(_))));
+        assert!(!outcomes.is_decided(0));
+    }
+
+    #[tokio::test]
+    async fn all_stalled_rows_get_a_typed_timeout() {
+        let mut acks = futures::stream::FuturesUnordered::new();
+        for row in 0..3 {
+            acks.push(stalled(row));
+        }
+        let mut outcomes = RowOutcomes::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(50),
+            drain_acks(&mut acks, &mut outcomes),
+        )
+        .await;
+        outcomes.fail_undecided(
+            0..3,
+            &FaucetError::Timeout {
+                operation: "nats publish".into(),
+                after: Duration::from_secs(1),
+            },
+            "nats",
+        );
+        for row in outcomes.into_rows(3, "nats") {
+            assert!(matches!(row, Err(FaucetError::Timeout { .. })), "{row:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_acks_are_decided_without_waiting() {
+        let mut acks = futures::stream::FuturesUnordered::new();
+        acks.push(ready(0, true));
+        acks.push(stalled(1));
+        let mut outcomes = RowOutcomes::new();
+        decide_ready_acks(&mut acks, &mut outcomes);
+        assert!(matches!(outcomes.get(0), Some(Ok(()))));
+        assert!(!outcomes.is_decided(1));
     }
 }

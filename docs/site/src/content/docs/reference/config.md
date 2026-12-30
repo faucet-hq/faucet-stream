@@ -1626,14 +1626,15 @@ table) and `snapshot.source` the discovery connection.
 | `tables.on_table_error` | `pause` / `fail` | `pause` | A table whose pipeline keeps failing is paused (the rest continue) or fails the mirror. |
 | `tables.max_table_failures` | int | `3` | Consecutive failed cycles before a table is paused. |
 | `tables.retry_paused_secs` | int | `300` | Seconds before a paused table is re-snapshotted (`0` = stay paused until restart). Every start of `faucet mirror` — including each one-shot (`continuous: false`) run — retries paused tables. |
-| `tables.lag_warning_secs` | int | `300` | Flag an active table as lagging past this many seconds without a confirmed position. |
+| `tables.lag_warning_secs` | int | `300` | Flag an active table as lagging when the stream offered it a position it has not confirmed for this many seconds. |
+| `tables.stalled_send_secs` | int | `30` | No-progress window: a table whose feed is full and whose pipeline confirmed no page for this long is dropped from the stream cycle, retried from its committed position after a backoff (30 s doubling to 10 min) and never counted toward `max_table_failures`. Must be at least 1; keep it below the source's keepalive limit. |
 | `per_table.<table>.key` | list | discovered PK | Upsert key. |
 | `per_table.<table>.write_mode` | string | template's, else `upsert` | Destination write mode. |
 | `per_table.<table>.sink` | mapping | — | Extra sink-config patch (after `destination`). |
 | `per_table.<table>.snapshot` | mapping | — | Snapshot-source config patch (after the discovered selection). |
 | `per_table.<table>.schema_drift` | `schema:` block | top-level `schema:` | Drift policy for this table. |
 | `snapshot.concurrency` | int | `4` | Tables snapshotted in parallel. |
-| `snapshot.shards` | int | `0` | Primary-key ranges per table snapshot (single-column integer key, a source with `shard:` support). |
+| `snapshot.shards` | int | `0` | Primary-key ranges per table snapshot (single-column integer key, a source with `shard:` support). On a sink that replaces its destination atomically it applies only while the destination does not exist yet: a destination already served or populated is snapshotted as one atomic overwrite. |
 
 Requirements: a CDC source that routes records to tables (`postgres-cdc`,
 `mysql-cdc`, `mongodb-cdc` with a database scope, `mssql-cdc`, `oracle-cdc`,

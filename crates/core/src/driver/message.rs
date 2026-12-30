@@ -319,12 +319,7 @@ impl<D: MessageDriver> MessageSinkDriver<D> {
 /// The error a row gets when its group's call was cut short by `cause` (a
 /// cancel, or the call itself failing).
 fn cut(connector: &str, cause: &FaucetError) -> FaucetError {
-    match cause {
-        FaucetError::Cancelled { operation } => FaucetError::Cancelled {
-            operation: operation.clone(),
-        },
-        other => FaucetError::Sink(format!("{connector} publish: {other}")),
-    }
+    copy_cause(connector, cause)
 }
 
 /// Fail every row of `outcomes` not already decided.
@@ -454,6 +449,13 @@ pub fn row_failure(
             operation: operation.clone(),
             after: *after,
         },
+        // An unknown outcome and a closed consumer keep their type: flattened
+        // to a plain sink error they would be dead-lettered or resent.
+        FaucetError::OutcomeUnknown { operation, message } => FaucetError::OutcomeUnknown {
+            operation: operation.clone(),
+            message: message.clone(),
+        },
+        FaucetError::ConsumerClosed { sink } => FaucetError::ConsumerClosed { sink: sink.clone() },
         e => other(e),
     }
 }
@@ -807,6 +809,38 @@ impl<C: MessageConsumer> MessageSourceDriver<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_keeps_the_type_of_the_failure_that_ended_its_request() {
+        let flat = |e: &FaucetError| FaucetError::Sink(format!("flat: {e}"));
+        let unknown = FaucetError::OutcomeUnknown {
+            operation: "put".into(),
+            message: "reset".into(),
+        };
+        assert!(matches!(
+            row_failure(&unknown, flat),
+            FaucetError::OutcomeUnknown { operation, message }
+                if operation == "put" && message == "reset"
+        ));
+        let closed = FaucetError::ConsumerClosed {
+            sink: "stdout".into(),
+        };
+        assert!(matches!(
+            row_failure(&closed, flat),
+            FaucetError::ConsumerClosed { sink } if sink == "stdout"
+        ));
+        assert!(matches!(
+            row_failure(
+                &FaucetError::Cancelled {
+                    operation: "x".into()
+                },
+                flat
+            ),
+            FaucetError::Cancelled { .. }
+        ));
+        let plain = row_failure(&FaucetError::Config("bad".into()), flat);
+        assert!(plain.to_string().contains("flat:"), "{plain}");
+    }
 
     #[test]
     fn a_cut_short_group_keeps_a_cancel_and_words_anything_else() {

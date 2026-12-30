@@ -90,7 +90,9 @@ pub enum OffsetPaginationKind {
 /// into the query string and parameterize only the offset with `${…}`.
 ///
 /// The offset starts at `0`, is sent as a JSON number in the `variables` map on
-/// every request, and advances by `page_size` after each page.
+/// every request, and advances by the rows each page returned. A page
+/// identical to the previous one fails the run unless `allow_repeated_pages`
+/// is set.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphqlOffsetPagination {
@@ -107,8 +109,9 @@ pub struct GraphqlOffsetPagination {
     /// request — bake the limit into your query (`LIMIT 250 OFFSET ${q_offset}`).
     pub page_size: usize,
     /// Terminate when a page yields fewer than `page_size` records (default
-    /// `false`: pagination continues until a fully empty page, an identical
-    /// repeated page, or `max_pages`). A server that caps the page below
+    /// `false`: pagination continues until a fully empty page or `max_pages`;
+    /// a page identical to the previous one fails the run unless
+    /// `allow_repeated_pages`). A server that caps the page below
     /// `page_size` returns short pages mid-stream, so enable this only when the
     /// API is known never to clamp.
     #[serde(default)]
@@ -122,6 +125,29 @@ pub struct GraphqlOffsetPagination {
     /// `false` (variable injection, the #550 behavior).
     #[serde(default)]
     pub substitute_in_query: bool,
+    /// JSONPath to the page's upstream row array, counted to decide whether
+    /// the page was full and how far the offset advances. Set it when
+    /// `records_path` can return fewer rows than the server sent (a filter, a
+    /// slice, or a path that drops rows missing a nested field): otherwise
+    /// the offset advances by the extracted count and rows are skipped. Also
+    /// the rows a repeated-page check fingerprints. When unset, `records_path`
+    /// is the page, and a page whose parent collection (the part of
+    /// `records_path` before its first `[`) is non-empty but extracts 0
+    /// records fails the run instead of ending with rows unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
+    pub rows_path: Option<String>,
+    /// Page past a page identical to the one just before it (and to an
+    /// earlier one) instead of failing the run. Requires `max_pages`, which
+    /// then bounds a server that ignores the offset. An identical adjacent
+    /// page otherwise fails the run: the server may ignore the offset or clamp
+    /// it to its last page (every row may already have been read), or two
+    /// pages carry identical projected records. This flag accepts duplicate
+    /// rows: a server that clamps the offset to its last page is read up to
+    /// `max_pages` times, duplicating that page. Try `rows_path` or a unique
+    /// projected field first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_repeated_pages: bool,
 }
 
 /// Pagination style for the GraphQL source.
@@ -430,14 +456,33 @@ impl GraphqlStreamConfig {
                 "GraphQL source needs `variables` to be an object".into(),
             ));
         }
-        if let Some(GraphqlPaginationSpec::Offset(off)) = &self.pagination
-            && off.page_size == 0
-        {
-            return Err(FaucetError::Config(
-                "GraphQL offset pagination requires `page_size` > 0 \
-                 (a zero page size never advances the offset)"
-                    .into(),
-            ));
+        if let Some(GraphqlPaginationSpec::Offset(off)) = &self.pagination {
+            if off.page_size == 0 {
+                return Err(FaucetError::Config(
+                    "GraphQL offset pagination requires `page_size` > 0 \
+                     (a zero page size never advances the offset)"
+                        .into(),
+                ));
+            }
+            if off.allow_repeated_pages && self.max_pages.is_none() {
+                return Err(FaucetError::Config(
+                    "graphql: offset pagination `allow_repeated_pages` needs `max_pages`: with \
+                     repeated pages allowed, `max_pages` is what bounds a server that ignores \
+                     the offset"
+                        .into(),
+                ));
+            }
+            if off.rows_path.is_none()
+                && let Some(path) = &self.records_path
+                && selects_a_subset(path)
+            {
+                return Err(FaucetError::Config(format!(
+                    "graphql: `records_path` ({path}) selects a subset of the upstream rows \
+                     (filter, slice or union), so the extracted count is not the page size and \
+                     the offset would advance wrongly; set pagination.rows_path to the \
+                     unfiltered rows array"
+                )));
+            }
         }
         if let Some(tls) = &self.tls {
             tls.validate()?;
@@ -515,6 +560,69 @@ impl GraphqlStreamConfig {
         }
         Ok(())
     }
+}
+
+/// Whether a JSONPath selector provably returns a subset of the elements it
+/// walks: a filter (`[?...]`), a slice (`[a:b]`) or a union / multi-index
+/// (`[0,1]`, `['a','b']`). Plain steps, wildcards and `..` pass. Syntactic and
+/// best effort: it cannot tell whether a path drops rows whose nested field is
+/// missing (`$.data.users.edges[*].node`); use `rows_path` for that.
+fn selects_a_subset(path: &str) -> bool {
+    let chars: Vec<char> = path.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' => {
+                // Inspect the bracket's content up to its matching `]`.
+                let mut depth = 1;
+                let mut j = i + 1;
+                let mut q: Option<char> = None;
+                let mut first = true;
+                while j < chars.len() && depth > 0 {
+                    let d = chars[j];
+                    if let Some(qc) = q {
+                        if d == '\\' {
+                            j += 1;
+                        } else if d == qc {
+                            q = None;
+                        }
+                    } else {
+                        match d {
+                            '\'' | '"' => q = Some(d),
+                            '[' => depth += 1,
+                            ']' => depth -= 1,
+                            '?' if first => return true,
+                            ':' | ',' if depth == 1 => return true,
+                            c if c.is_whitespace() => {
+                                j += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        first = false;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -741,6 +849,8 @@ mod tests {
                 page_size: 250,
                 stop_when_short: true,
                 substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
             });
         assert!(matches!(
             config.pagination,
@@ -757,6 +867,8 @@ mod tests {
                 page_size: 0,
                 stop_when_short: true,
                 substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
             });
         assert!(matches!(config.validate(), Err(FaucetError::Config(_))));
     }
@@ -770,6 +882,8 @@ mod tests {
                 page_size: 1,
                 stop_when_short: false,
                 substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
             });
         assert!(config.validate().is_ok());
     }
@@ -886,5 +1000,36 @@ mod debug_redaction_tests {
                 .unwrap();
         let dbg = format!("{v:?}");
         assert!(!dbg.contains("S3CRET") && dbg.contains("***"), "{dbg}");
+    }
+    #[test]
+    fn selects_a_subset_reads_quotes_escapes_and_nesting() {
+        // Filters, slices and unions are subsets, however they are spaced.
+        for path in [
+            "$.a[?(@.x)]",
+            "$.a[ ?(@.x)]",
+            "$.a[:10]",
+            "$.a[0,1]",
+            "$.a['b','c']",
+            "$.a[0][1:2]",
+        ] {
+            assert!(selects_a_subset(path), "{path}");
+        }
+        // Plain steps, wildcards, recursion and a quoted key holding the
+        // delimiters are not.
+        for path in [
+            "$.a[*].b",
+            "$..nodes",
+            "$.a['x:y,z']",
+            "$[\"a:b\"]",
+            "$.a['it\\'s:fine']",
+            "$.a[0]",
+            "$['a']['b']",
+            "$.a[[0]]",
+        ] {
+            assert!(!selects_a_subset(path), "{path}");
+        }
+        // A quote outside brackets hides what follows it.
+        assert!(!selects_a_subset("$.'a:b'"));
+        assert!(!selects_a_subset("$.'a\\'b:c'"));
     }
 }

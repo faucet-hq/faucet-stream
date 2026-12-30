@@ -199,12 +199,19 @@ pub struct RestStreamConfig {
     /// re-read the same pages forever — unless `assume_ordered` is set.
     #[serde(default = "default_max_pages")]
     pub max_pages: Option<usize>,
-    /// Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds
-    /// the same records as an earlier, non-adjacent page of the pass, instead
-    /// of failing the run. For feeds whose pages can legitimately repeat (a
-    /// sparse report returning `[{"count": 0}]` on several pages). Requires
-    /// `max_pages`, which then bounds a server that cycles pages. A page
-    /// identical to the page just before it still ends paging.
+    /// Page past repeated pages instead of failing the run: for `Offset` /
+    /// `OffsetInBody`, a page identical to the page just before it (otherwise
+    /// an error: the server may ignore or clamp the offset, so rows may be
+    /// unread); for `PageNumber` / `Offset` / `OffsetInBody`, a page identical
+    /// to an earlier, non-adjacent page of the pass. For feeds whose pages can
+    /// legitimately repeat (a sparse report returning `[{"count": 0}]` on
+    /// several pages). Requires `max_pages`, which then bounds a server that
+    /// cycles pages. It accepts duplicate rows: a server that clamps the
+    /// offset to its last page is read up to `max_pages` times, duplicating
+    /// that page, so try a `total_path`, a `rows_path` or a unique projected
+    /// field first. It does not apply to a `PageNumber` page identical to the
+    /// page just before it (a clamp-to-last-page echo): that still ends
+    /// paging, and an incremental pass keeps no bookmark over it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_repeated_pages: bool,
     /// The feed returns records in ascending `replication_key` order, so an
@@ -986,6 +993,20 @@ impl RestStreamConfig {
         }
         if let Some(job) = &self.async_job {
             job.validate()?;
+            // A body locator is read from the parsed JSON response; a decode
+            // chain or a CSV / Excel / JSONL page never materializes one, so the
+            // read would stop after page one and present it as the whole result.
+            if job.fetch.locator_body.is_some()
+                && (!self.decode.is_empty()
+                    || !matches!(self.response_format, ResponseFormat::Json))
+            {
+                return Err(faucet_core::FaucetError::Config(
+                    "rest: `async_job.fetch.locator_body` reads the continuation from the parsed \
+                     JSON response, so it needs `response_format: json` and no `decode:` chain; \
+                     use `locator_header`, or remove the decode chain"
+                        .into(),
+                ));
+            }
             // Size-based routing (#629) is the one shape that legitimately
             // carries both: the job for large objects, and the ordinary
             // paginated read — which needs its own pagination style — for
@@ -1403,8 +1424,8 @@ impl RestStreamConfig {
         self
     }
 
-    /// Keep paging past a page that repeats an earlier, non-adjacent page;
-    /// see [`allow_repeated_pages`](Self::allow_repeated_pages). Needs
+    /// Keep paging past repeated pages (accepting duplicate rows); see
+    /// [`allow_repeated_pages`](Self::allow_repeated_pages). Needs
     /// [`max_pages`](Self::max_pages).
     pub fn allow_repeated_pages(mut self, allow: bool) -> Self {
         self.allow_repeated_pages = allow;

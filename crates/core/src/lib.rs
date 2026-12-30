@@ -124,7 +124,7 @@ pub use adaptive::{
 pub use anomaly::AnomalyMethod;
 pub use auth::{
     AuthProvider, AuthReference, AuthSpec, Credential, CredentialPlacement, RequestAuth,
-    SharedAuthProvider, rejects_credential, send_with_reauth,
+    SharedAuthProvider, rejects_credential, send_with_reauth, send_with_reauth_in,
 };
 pub use budget::{
     BudgetGrant, BudgetHandle, BudgetKind, BudgetLedger, BudgetSink, BudgetSpec, BudgetState,

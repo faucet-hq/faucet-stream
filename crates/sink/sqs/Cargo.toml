@@ -17,6 +17,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 schemars.workspace = true
 aws-sdk-sqs.workspace = true
+aws-smithy-runtime-api.workspace = true
+hyper-util.workspace = true
+metrics.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
@@ -32,6 +35,7 @@ yaml_serde.workspace = true
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["localstack"] }
 wiremock = "0.6"
+metrics-util.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

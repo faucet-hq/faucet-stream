@@ -18,8 +18,8 @@ pub(crate) fn contents_sql(n_tables: usize) -> String {
         "SELECT SCN, OPERATION_CODE, RAWTOHEX(XID), SEG_OWNER, TABLE_NAME, SQL_REDO, CSF, \
          ROW_ID, ROLLBACK, TO_CHAR(TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS'), INFO \
          FROM V$LOGMNR_CONTENTS \
-         WHERE SCN > :1 AND SCN <= :2 AND (OPERATION_CODE IN (6, 7, 36) \
-         OR ((SEG_OWNER, TABLE_NAME) IN ({}) AND OPERATION_CODE IN (1, 2, 3, 5, 10, 11, 68, 70, 71, 255)))",
+         WHERE SCN > :1 AND SCN <= :2 AND (OPERATION_CODE IN (6, 7, 34, 36) \
+         OR ((SEG_OWNER, TABLE_NAME) IN ({}) AND OPERATION_CODE IN (1, 2, 3, 5, 10, 11, 29, 68, 70, 71, 255)))",
         table_filter(n_tables, 3)
     )
 }
@@ -225,6 +225,10 @@ mod tests {
             q.contains("68, 70, 71"),
             "binary XMLType rows reach on_unsupported: {q}"
         );
+        // MISSING_SCN (34, no owner or table) is a control row; LOB_ERASE (29)
+        // is scoped to the captured tables (R95, R99).
+        assert!(q.contains("OPERATION_CODE IN (6, 7, 34, 36)"), "{q}");
+        assert!(q.contains("10, 11, 29, 68"), "{q}");
         assert!(ARCHIVED_LOGS_SQL.contains("RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE#"));
         // #843: a START_SCN of 0 is excluded from the oldest-open lookup.
         assert!(

@@ -19,8 +19,13 @@ use futures::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
+
+/// JetStream messages a buffered read holds un-acked until the whole read has
+/// succeeded (#1168 R216).
+type Deferred = Arc<Mutex<Vec<async_nats::jetstream::Message>>>;
 
 /// A source that drains messages from a NATS subject (or a JetStream durable
 /// consumer) and emits each payload as a JSON record.
@@ -142,17 +147,128 @@ impl Source for NatsSource {
         self.calls.install_recorder(recorder);
     }
 
+    /// A buffered read. It reuses the streaming path (one drain
+    /// implementation) but defers settlement: a JetStream message is acked only
+    /// once every page was collected, so a later page error returns the error
+    /// with nothing acked (redelivery), never the earlier pages' loss. When the
+    /// consumer's `max_ack_pending` stops delivery before the read is provably
+    /// complete the read fails with a typed error instead of ending silently
+    /// short (#1168 R216).
     async fn fetch_with_context(
         &self,
         context: &HashMap<String, Value>,
     ) -> Result<Vec<Value>, FaucetError> {
-        // Reuse the streaming path so there is a single drain implementation.
-        let mut pages = self.stream_pages(context, self.config.batch_size);
+        let _ = context;
+        let deferred: Option<Deferred> = self.config.is_jetstream().then(Deferred::default);
+        let mut pages = self.pages(deferred.clone());
         let mut out = Vec::new();
         while let Some(page) = pages.next().await {
             out.extend(page?.records);
         }
+        drop(pages);
+        if let Some(deferred) = deferred {
+            let messages = std::mem::take(&mut *deferred.lock().unwrap_or_else(|p| p.into_inner()));
+            let client = self.client().await?;
+            finish_settlement(settle_all(&client, messages).await)?;
+        }
         Ok(out)
+    }
+
+    /// Probe without consuming: connect (and flush) and, for JetStream, read
+    /// the stream and consumer info. Core NATS has no side-effect-free read
+    /// probe, so no subscription is ever opened (a queue-group subscription
+    /// would steal deliveries; a pull consumes delivery attempts and
+    /// `on_decode_error: skip` terminates an undecodable message) (#1168 R213).
+    async fn check(
+        &self,
+        ctx: &faucet_core::check::CheckContext,
+    ) -> Result<faucet_core::check::CheckReport, FaucetError> {
+        use faucet_core::check::{CheckReport, Probe};
+        let started = Instant::now();
+        let connected = tokio::time::timeout(ctx.timeout, async {
+            let client = self.client().await?;
+            client
+                .flush()
+                .await
+                .map_err(|e| FaucetError::Source(format!("nats flush: {e}")))?;
+            Ok::<_, FaucetError>(client)
+        })
+        .await;
+        let client = match connected {
+            Ok(Ok(client)) => client,
+            Ok(Err(e)) => {
+                return Ok(CheckReport::single(Probe::fail(
+                    "connect",
+                    started.elapsed(),
+                    e.to_string(),
+                )));
+            }
+            Err(_) => {
+                return Ok(CheckReport::single(Probe::fail(
+                    "connect",
+                    started.elapsed(),
+                    "timed out connecting to the NATS server",
+                )));
+            }
+        };
+        let mut report = CheckReport::single(Probe::pass("connect", started.elapsed()));
+        if !self.config.is_jetstream() {
+            report.probes.push(Probe::skip(
+                "subscribe",
+                "core NATS has no side-effect-free read probe; no subscription is opened",
+            ));
+            return Ok(report);
+        }
+        let stream_name = self.config.jetstream_stream.as_deref().unwrap_or_default();
+        let consumer_name = self
+            .config
+            .jetstream_consumer
+            .as_deref()
+            .unwrap_or_default();
+        let js = async_nats::jetstream::new(client);
+        let at = Instant::now();
+        let stream = tokio::time::timeout(ctx.timeout, js.get_stream(stream_name)).await;
+        let stream = match stream {
+            Ok(Ok(stream)) => {
+                report.probes.push(Probe::pass("stream", at.elapsed()));
+                stream
+            }
+            Ok(Err(e)) => {
+                report.probes.push(Probe::fail(
+                    "stream",
+                    at.elapsed(),
+                    format!("get_stream '{stream_name}': {e}"),
+                ));
+                return Ok(report);
+            }
+            Err(_) => {
+                report
+                    .probes
+                    .push(Probe::fail("stream", at.elapsed(), "timed out"));
+                return Ok(report);
+            }
+        };
+        let at = Instant::now();
+        let consumer: Result<async_nats::jetstream::consumer::PullConsumer, _> =
+            match tokio::time::timeout(ctx.timeout, stream.get_consumer(consumer_name)).await {
+                Ok(c) => c.map_err(|e| e.to_string()),
+                Err(_) => Err("timed out".to_string()),
+            };
+        match consumer {
+            Ok(consumer) => {
+                let policy = check_ack_policy(&consumer.cached_info().config);
+                report.probes.push(match policy {
+                    Ok(()) => Probe::pass("consumer", at.elapsed()),
+                    Err(e) => Probe::fail("consumer", at.elapsed(), e.to_string()),
+                });
+            }
+            Err(e) => report.probes.push(Probe::fail(
+                "consumer",
+                at.elapsed(),
+                format!("get_consumer '{consumer_name}': {e}"),
+            )),
+        }
+        Ok(report)
     }
 
     /// Stream messages page-by-page. The trait-level `batch_size` argument is
@@ -165,6 +281,35 @@ impl Source for NatsSource {
         &'a self,
         _context: &'a HashMap<String, Value>,
         _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(None)
+    }
+
+    fn config_schema(&self) -> Value {
+        serde_json::to_value(faucet_core::schema_for!(NatsSourceConfig)).unwrap_or(Value::Null)
+    }
+
+    fn consumes_destructively(&self) -> bool {
+        self.config.consumes_destructively()
+    }
+
+    fn connector_name(&self) -> &'static str {
+        "nats"
+    }
+
+    fn dataset_uri(&self) -> String {
+        faucet_common_nats::dataset_uri(&self.config.connection.servers, &self.config.subject)
+    }
+}
+
+impl NatsSource {
+    /// The drain loop behind both the streaming and the buffered read.
+    /// `defer = None` acks each page after it is written (the streaming
+    /// contract); `defer = Some(..)` holds every page's messages un-acked and
+    /// hands them over when the stream ends cleanly.
+    fn pages<'a>(
+        &'a self,
+        defer: Option<Deferred>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
         let page_chunk = if batch_size == 0 {
@@ -208,7 +353,7 @@ impl Source for NatsSource {
                         })
                     })
                     .await?;
-                let consumer: async_nats::jetstream::consumer::PullConsumer = calls
+                let mut consumer: async_nats::jetstream::consumer::PullConsumer = calls
                     .call_once("query", async {
                         js_stream.get_consumer(consumer_name).await.map_err(|e| {
                             FaucetError::Source(format!(
@@ -217,6 +362,12 @@ impl Source for NatsSource {
                         })
                     })
                     .await?;
+                // Acks happen only after a page is written, which needs an
+                // explicit-ack consumer: under `none` a message settles on
+                // delivery and under `all` one ack settles earlier deliveries,
+                // other workers' included (#1168 R212).
+                check_ack_policy(&consumer.cached_info().config)?;
+                let max_ack_pending = consumer.cached_info().config.max_ack_pending;
                 // Acks happen only after a page is written, so a page larger
                 // than the consumer's `max_ack_pending` would stall: the server
                 // stops delivering and later redelivers (#789 MSG-47).
@@ -227,6 +378,8 @@ impl Source for NatsSource {
                 // the page is yielded (i.e. once the pipeline has written it).
                 let mut page_msgs: Vec<async_nats::jetstream::Message> = Vec::with_capacity(cap);
                 let mut to_ack: Vec<async_nats::jetstream::Message> = Vec::new();
+                // A buffered read keeps its collected pages here, un-acked.
+                let mut kept: Vec<async_nats::jetstream::Message> = Vec::new();
                 let mut total = 0usize;
                 let mut last_at = Instant::now();
                 let progress = self.config.progress_interval_secs;
@@ -244,19 +397,23 @@ impl Source for NatsSource {
                         ack_page(&calls, &client, std::mem::take(&mut to_ack)).await;
                         hold(&page_msgs, &to_ack);
                     }
+                    // The pull window is capped at the poll interval so an empty
+                    // window is noticed, and a partial page flushed, at least
+                    // that often (#1168 R214).
 
                     // Pull exactly what the page and the run still need — never
                     // a prefetch past `max_messages` that would sit leased,
                     // unacked, until `ack_wait` (#789 MSG-45).
                     let want = pull_size(page_cap, buffer.len(), max_messages, total);
                     let (budget, deadline) = poll_budget(idle, last_at, poll_fallback);
+                    let expiry = pull_expiry(budget, poll_fallback);
                     let mut batch = Box::pin(
                         calls
                             .call_once("pull", async {
                                 consumer
                                     .batch()
                                     .max_messages(want)
-                                    .expires(budget.max(Duration::from_millis(100)))
+                                    .expires(expiry)
                                     .messages()
                                     .await
                                     .map_err(|e| FaucetError::Source(format!("nats jetstream pull: {e}")))
@@ -277,7 +434,7 @@ impl Source for NatsSource {
                             record = with_metadata(record, &msg.subject, seq, message_id(msg.headers.as_ref()));
                         }
                         page_msgs.push(msg);
-                        hold(&page_msgs, &to_ack);
+                        hold(&page_msgs, if defer.is_some() { &kept } else { &to_ack });
                         buffer.push(record);
                         total += 1;
                         got += 1;
@@ -285,17 +442,54 @@ impl Source for NatsSource {
                     if got > 0 {
                         last_at = Instant::now();
                     }
-                    let stop = total >= max_messages || (got == 0 && idle_expired(deadline));
+                    let mut stop = total >= max_messages || (got == 0 && idle_expired(deadline));
 
-                    if !buffer.is_empty() && buffer.len() >= page_cap {
+                    // A buffered read holds every message un-acked; at the
+                    // consumer's `max_ack_pending` the server stops delivering,
+                    // which is indistinguishable from "queue complete" unless
+                    // the consumer reports nothing left to deliver.
+                    // `max_ack_pending` is per consumer, so another worker holding
+                    // part of it stalls delivery below this reader's own cap: the
+                    // end of a buffered read by idle expiry asks the consumer
+                    // too, and a read that ends with messages still pending
+                    // fails rather than end short.
+                    if got == 0
+                        && defer.is_some()
+                        && total < max_messages
+                        && (cap_reached(page_msgs.len() + kept.len(), max_ack_pending)
+                            || idle_expired(deadline))
+                    {
+                        let info = calls
+                            .call_once("query", async {
+                                consumer.info().await.map(|i| i.num_pending).map_err(|e| {
+                                    FaucetError::Source(format!("nats jetstream consumer info: {e}"))
+                                })
+                            })
+                            .await?;
+                        buffered_end(info, max_ack_pending)?;
+                        stop = true;
+                    }
+
+                    if !buffer.is_empty()
+                        && (buffer.len() >= page_cap || (flush_partial(got, buffer.len()) && !stop))
+                    {
                         let records = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
-                        to_ack = std::mem::take(&mut page_msgs);
+                        if defer.is_some() {
+                            kept.append(&mut page_msgs);
+                            hold(&page_msgs, &kept);
+                        } else {
+                            to_ack = std::mem::take(&mut page_msgs);
+                        }
                         // The bookmark makes the pipeline flush the sink before
                         // it resumes us — and resuming is when this page is acked.
                         yield StreamPage {
                             records,
                             bookmark: Some(page_bookmark(stream_name, consumer_name, total)),
                         };
+                        // The idle window restarts when the pipeline resumes us,
+                        // not when the last message arrived: a slow sink must not
+                        // eat it (#1168 R217).
+                        last_at = Instant::now();
                     }
 
                     if stop {
@@ -311,7 +505,14 @@ impl Source for NatsSource {
                         records: buffer,
                         bookmark: Some(page_bookmark(stream_name, consumer_name, total)),
                     };
-                    ack_page(&calls, &client, std::mem::take(&mut page_msgs)).await;
+                    if defer.is_some() {
+                        kept.append(&mut page_msgs);
+                    } else {
+                        ack_page(&calls, &client, std::mem::take(&mut page_msgs)).await;
+                    }
+                }
+                if let Some(deferred) = &defer {
+                    deferred.lock().unwrap_or_else(|p| p.into_inner()).append(&mut kept);
                 }
                 drop(lease);
                 tracing::info!(messages = total, "nats source: jetstream stream complete");
@@ -384,6 +585,7 @@ impl Source for NatsSource {
                     if !buffer.is_empty() && buffer.len() >= page_chunk {
                         let records = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
                         yield StreamPage { records, bookmark: None };
+                        last_at = Instant::now();
                     }
 
                     if stop {
@@ -397,22 +599,6 @@ impl Source for NatsSource {
                 tracing::info!(messages = total, "nats source: core stream complete");
             }
         })
-    }
-
-    fn config_schema(&self) -> Value {
-        serde_json::to_value(faucet_core::schema_for!(NatsSourceConfig)).unwrap_or(Value::Null)
-    }
-
-    fn consumes_destructively(&self) -> bool {
-        self.config.consumes_destructively()
-    }
-
-    fn connector_name(&self) -> &'static str {
-        "nats"
-    }
-
-    fn dataset_uri(&self) -> String {
-        faucet_common_nats::dataset_uri(&self.config.connection.servers, &self.config.subject)
     }
 }
 
@@ -439,6 +625,113 @@ fn poll_budget(
 /// Whether the idle deadline (if set) has passed.
 fn idle_expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// An empty pull window while messages are buffered: yield them as a partial
+/// page rather than wait for `page_cap` messages that two readers sharing a
+/// consumer's `max_ack_pending` may never receive (#1168 R214). Pure.
+fn flush_partial(got: usize, buffered: usize) -> bool {
+    got == 0 && buffered > 0
+}
+
+/// The pull window: the remaining idle budget, capped at the poll interval so
+/// an empty window is noticed at least that often, and never below the 100 ms
+/// the server accepts. Pure.
+fn pull_expiry(budget: Duration, poll_fallback: Duration) -> Duration {
+    budget.min(poll_fallback).max(Duration::from_millis(100))
+}
+
+/// Whether `held` un-acked messages sit at the consumer's `max_ack_pending`
+/// (`<= 0` = unlimited). Pure.
+fn cap_reached(held: usize, max_ack_pending: i64) -> bool {
+    max_ack_pending > 0 && held >= max_ack_pending as usize
+}
+
+/// The source acks a page only after the sink wrote it, which needs a consumer
+/// with `ack_policy: explicit`. Under `none` a message settles on delivery and
+/// under `all` one ack settles earlier deliveries, other workers' included on a
+/// shared pull consumer (#1168 R212). Pure.
+fn check_ack_policy(config: &async_nats::jetstream::consumer::Config) -> Result<(), FaucetError> {
+    use async_nats::jetstream::consumer::AckPolicy;
+    let policy = match config.ack_policy {
+        AckPolicy::Explicit => return Ok(()),
+        AckPolicy::None => "none",
+        AckPolicy::All => "all",
+        _ => "an unsupported policy",
+    };
+    Err(FaucetError::Config(format!(
+        "nats jetstream consumer '{}' has ack_policy {policy}; the source acknowledges after the \
+         sink has written, which requires ack_policy: explicit (recreate the consumer)",
+        config
+            .name
+            .as_deref()
+            .or(config.durable_name.as_deref())
+            .unwrap_or("?")
+    )))
+}
+
+/// How far the final settlement of a buffered read got.
+pub(crate) struct Settlement {
+    /// Messages acked.
+    pub(crate) settled: usize,
+    /// Messages not acked (redelivered by the server).
+    pub(crate) unsettled: usize,
+    /// The failure that stopped the pass.
+    pub(crate) first: Option<FaucetError>,
+}
+
+/// What a settlement that stopped part-way means for the caller. Nothing acked:
+/// the error is returned and every message is redelivered, so no record is
+/// lost. Some acked: those messages are gone from the server, so their records
+/// must reach the caller; the rest are redelivered (a duplicate, never a loss)
+/// and the failure is warned and counted.
+pub(crate) fn finish_settlement(s: Settlement) -> Result<(), FaucetError> {
+    let Some(first) = s.first else {
+        return Ok(());
+    };
+    if s.settled == 0 {
+        return Err(first);
+    }
+    metrics::counter!("faucet_source_unsettled_total", "connector" => "nats")
+        .increment(s.unsettled as u64);
+    tracing::warn!(
+        settled = s.settled,
+        unsettled = s.unsettled,
+        error = %first,
+        "nats source: settling the buffered read stopped part-way; the unacked messages will be redelivered"
+    );
+    Ok(())
+}
+
+/// Ack every message of a finished buffered read, stopping at the first failure.
+async fn settle_all(
+    client: &async_nats::Client,
+    messages: Vec<async_nats::jetstream::Message>,
+) -> Settlement {
+    let total = messages.len();
+    let mut settled = 0usize;
+    for msg in messages {
+        if let Err(e) = msg.ack().await {
+            return Settlement {
+                settled,
+                unsettled: total - settled,
+                first: Some(FaucetError::Source(format!(
+                    "nats: acking the buffered read failed: {e}"
+                ))),
+            };
+        }
+        settled += 1;
+    }
+    let first = client.flush().await.err().map(|e| {
+        FaucetError::Source(format!(
+            "nats: flushing the buffered read's acks failed: {e}"
+        ))
+    });
+    Settlement {
+        settled,
+        unsettled: 0,
+        first,
+    }
 }
 
 /// The informational bookmark every JetStream page carries: the consumer, not
@@ -506,6 +799,21 @@ fn page_capacity(page_chunk: usize, max_ack_pending: i64) -> usize {
     } else {
         page_chunk
     }
+}
+
+/// The end of a buffered read that found nothing more to pull: fine when the
+/// consumer reports nothing left to deliver, a typed stall when messages are
+/// still pending (the server stopped delivering at `max_ack_pending`, which
+/// other workers of the consumer share).
+fn buffered_end(num_pending: u64, max_ack_pending: i64) -> Result<(), FaucetError> {
+    if num_pending == 0 {
+        return Ok(());
+    }
+    Err(FaucetError::Source(format!(
+        "nats: a buffered read stalled with {num_pending} message(s) still pending and the \
+         consumer delivering no more (its max_ack_pending is {max_ack_pending}, shared with \
+         other workers of the consumer); raise it or use stream_pages"
+    )))
 }
 
 /// How many messages one pull requests: what the page and the run still need,
@@ -580,6 +888,81 @@ mod tests {
         assert_eq!(pull_size(200, 0, 30, 25), 5);
         assert_eq!(pull_size(usize::MAX, 0, usize::MAX, 0), 10_000);
         assert_eq!(pull_size(10, 10, 100, 0), 1);
+    }
+
+    #[test]
+    fn only_an_explicit_ack_consumer_is_accepted() {
+        use async_nats::jetstream::consumer::{AckPolicy, Config};
+        let cfg = |policy| Config {
+            ack_policy: policy,
+            durable_name: Some("faucet".into()),
+            ..Default::default()
+        };
+        assert!(check_ack_policy(&cfg(AckPolicy::Explicit)).is_ok());
+        let none = check_ack_policy(&cfg(AckPolicy::None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            none.contains("ack_policy none") && none.contains("faucet"),
+            "{none}"
+        );
+        let all = check_ack_policy(&cfg(AckPolicy::All))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            all.contains("ack_policy all") && all.contains("ack_policy: explicit"),
+            "{all}"
+        );
+        assert!(matches!(
+            check_ack_policy(&cfg(AckPolicy::None)),
+            Err(FaucetError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn an_empty_pull_window_flushes_a_partial_page() {
+        assert!(flush_partial(0, 3));
+        assert!(!flush_partial(0, 0), "nothing buffered");
+        assert!(!flush_partial(2, 3), "messages still arriving");
+    }
+
+    #[test]
+    fn the_pull_window_is_capped_at_the_poll_interval() {
+        let poll = Duration::from_millis(500);
+        assert_eq!(pull_expiry(Duration::from_secs(30), poll), poll);
+        assert_eq!(
+            pull_expiry(Duration::from_millis(200), poll),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            pull_expiry(Duration::ZERO, poll),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn the_ack_pending_cap_is_reached_only_when_one_is_set() {
+        assert!(cap_reached(10, 10));
+        assert!(cap_reached(11, 10));
+        assert!(!cap_reached(9, 10));
+        assert!(!cap_reached(1_000_000, -1));
+        assert!(!cap_reached(1_000_000, 0));
+    }
+
+    #[test]
+    fn the_idle_window_restarts_when_the_clock_does() {
+        // After a resume, `last_at` is reset to now: a full window remains no
+        // matter how long the downstream sink took.
+        let idle = Some(Duration::from_secs(5));
+        let (_, deadline) = poll_budget(
+            idle,
+            Instant::now() - Duration::from_secs(60),
+            Duration::from_millis(500),
+        );
+        assert!(idle_expired(deadline), "a stale clock has expired");
+        let (budget, deadline) = poll_budget(idle, Instant::now(), Duration::from_millis(500));
+        assert!(!idle_expired(deadline));
+        assert!(budget > Duration::from_secs(4));
     }
 
     #[test]
@@ -707,5 +1090,39 @@ mod tests {
         let mut pages = source.stream_pages(&ctx, 10);
         let first = pages.next().await;
         assert!(matches!(first, Some(Err(FaucetError::Custom(_)))));
+    }
+
+    #[test]
+    fn a_buffered_end_with_messages_pending_is_a_stall() {
+        assert!(buffered_end(0, 1000).is_ok());
+        let err = buffered_end(5000, 1000).unwrap_err().to_string();
+        assert!(
+            err.contains("5000") && err.contains("max_ack_pending"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_partly_settled_read_keeps_its_records_and_an_unsettled_one_errors() {
+        let boom = || Some(FaucetError::Source("connection reset".into()));
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 0,
+            first: None,
+        })
+        .unwrap();
+        finish_settlement(Settlement {
+            settled: 2,
+            unsettled: 8,
+            first: boom(),
+        })
+        .expect("records of acked messages must reach the caller");
+        let err = finish_settlement(Settlement {
+            settled: 0,
+            unsettled: 10,
+            first: boom(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
     }
 }

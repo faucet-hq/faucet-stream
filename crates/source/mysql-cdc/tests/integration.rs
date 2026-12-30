@@ -874,3 +874,140 @@ async fn filtered_traffic_ends_the_cycle_and_moves_the_bookmark() {
     let bookmark = bookmark.expect("filtered commits move the bookmark");
     assert_ne!(bookmark, start);
 }
+
+/// R31: a commit made while an XA transaction is prepared must not become a
+/// page (and so a persisted bookmark) before the XA transaction's rows are in
+/// a page. With `batch_size: 1` the first page after the XA COMMIT carries the
+/// held commit and the XA rows together; resuming from it loses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xa_release_is_one_atomic_page_and_resume_keeps_the_xa_rows() {
+    let (_container, url) = start_mysql_cdc().await;
+    {
+        let mut conn = connect(&url).await;
+        conn.query_drop("CREATE TABLE test.xar (id INT PRIMARY KEY)")
+            .await
+            .expect("create table");
+    }
+    let mut config = build_config(&url);
+    config.batch_size = 1;
+    let source = MysqlCdcSource::new(config).await.expect("source");
+
+    let writer_url = url.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut a = connect(&writer_url).await;
+        let mut b = connect(&writer_url).await;
+        for sql in [
+            "XA START 'r31'",
+            "INSERT INTO test.xar VALUES (1)",
+            "XA END 'r31'",
+            "XA PREPARE 'r31'",
+        ] {
+            a.query_drop(sql).await.expect(sql);
+        }
+        b.query_drop("INSERT INTO test.xar VALUES (2)")
+            .await
+            .expect("insert b");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a.query_drop("XA COMMIT 'r31'").await.expect("xa commit");
+    });
+
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 0);
+    let mut first_with_rows = None;
+    while let Some(page) = pages.next().await {
+        let page = page.expect("page");
+        if !page.records.is_empty() {
+            first_with_rows = Some(page);
+            break;
+        }
+    }
+    drop(pages);
+    writer.await.expect("writer");
+    let first = first_with_rows.expect("a page with rows");
+    let ids: Vec<i64> = first
+        .records
+        .iter()
+        .map(|r| r["after"]["id"].as_i64().expect("id"))
+        .collect();
+    assert!(
+        ids.contains(&1) && ids.contains(&2),
+        "the held commit and the XA rows leave together: {ids:?}"
+    );
+
+    // Resume from that page's bookmark: nothing is replayed and nothing lost.
+    source
+        .apply_start_bookmark(first.bookmark.expect("bookmark"))
+        .await
+        .expect("resume");
+    let (records, _) = drain(&source).await;
+    assert!(records.is_empty(), "no replay: {records:?}");
+}
+
+/// R395: a burst of row events for an excluded table must not delay a due
+/// page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn excluded_traffic_does_not_starve_the_due_page() {
+    let (_container, url) = start_mysql_cdc().await;
+    {
+        let mut conn = connect(&url).await;
+        for sql in [
+            "CREATE TABLE test.wanted (id INT PRIMARY KEY)",
+            "CREATE TABLE test.noise (id INT PRIMARY KEY, pad VARCHAR(64))",
+        ] {
+            conn.query_drop(sql).await.expect(sql);
+        }
+    }
+    let config: MysqlCdcSourceConfig = serde_json::from_value(json!({
+        "connection_url": url,
+        "server_id": 1003,
+        "include_tables": ["test.wanted"],
+        "start_position": { "type": "current" },
+        "idle_timeout": 30,
+        "batch_size": 10
+    }))
+    .expect("config");
+    let source = MysqlCdcSource::new(config).await.expect("source");
+
+    let writer_url = url.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut conn = connect(&writer_url).await;
+        conn.query_drop("INSERT INTO test.wanted VALUES (1)")
+            .await
+            .expect("wanted");
+        for chunk in 0..20 {
+            let values: Vec<String> = (0..1000)
+                .map(|i| format!("({}, 'x')", chunk * 1000 + i))
+                .collect();
+            conn.query_drop(format!(
+                "INSERT INTO test.noise VALUES {}",
+                values.join(",")
+            ))
+            .await
+            .expect("noise");
+        }
+    });
+
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 0);
+    let started = std::time::Instant::now();
+    let page = loop {
+        let page = tokio::time::timeout(Duration::from_secs(20), pages.next())
+            .await
+            .expect("the due page arrives while noise is flowing")
+            .expect("stream open")
+            .expect("page");
+        if !page.records.is_empty() {
+            break page;
+        }
+    };
+    drop(pages);
+    writer.await.expect("writer");
+    assert_eq!(page.records[0]["after"]["id"], json!(1));
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the page was due after a second, not after the noise: {:?}",
+        started.elapsed()
+    );
+}

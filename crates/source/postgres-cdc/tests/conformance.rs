@@ -96,6 +96,7 @@ fn cfg(url: &str) -> PostgresCdcSourceConfig {
         // batch_size argument is ignored by this source).
         batch_size: BATCH,
         slot_acquire_retries: 10,
+        on_slot_mismatch: faucet_source_postgres_cdc::config::OnSlotMismatch::default(),
     }
 }
 

@@ -23,6 +23,7 @@ async-stream.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing.workspace = true
+metrics.workspace = true
 
 [dev-dependencies]
 faucet-conformance = { workspace = true, features = ["containers"] }
@@ -35,6 +36,7 @@ yaml_serde.workspace = true
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["localstack"] }
 tempfile = "3"
+wiremock = "0.6"
 
 [package.metadata.docs.rs]
 all-features = true

@@ -581,3 +581,102 @@ async fn a_retry_fails_when_another_writer_committed_the_page_with_another_token
         "only the other writer's page landed"
     );
 }
+
+/// Records the sink committed through the idempotent path after `from` events.
+fn idempotent_records_after(log: &EventLog, from: usize) -> usize {
+    log.events()[from..]
+        .iter()
+        .map(|e| match e {
+            Event::IdempotentWrite { records, .. } => *records,
+            _ => 0,
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn returning_to_exactly_once_after_an_at_least_once_stretch_does_not_rewind() {
+    // exactly_once -> at_least_once -> exactly_once (R392). The at-least-once
+    // run advanced the state past the sink's old token; the bare bookmark it
+    // left must win over that token, or the source is rewound and every page
+    // the at-least-once run delivered is written again.
+    let log = EventLog::new();
+    let sink = ScriptedSink::new(log.clone()).idempotent();
+    let store = Arc::new(sink.state_store());
+
+    let first = PagedSource::new(3, 2);
+    Pipeline::new(&first, &sink)
+        .with_state_store(store.clone())
+        .with_delivery(DeliveryMode::ExactlyOnce)
+        .run()
+        .await
+        .expect("exactly-once run");
+
+    let middle = PagedSource::new(5, 2);
+    Pipeline::new(&middle, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .expect("at-least-once stretch");
+    assert_eq!(middle.emitted_pages(), vec![3, 4]);
+
+    let before = log.events().len();
+    let last = PagedSource::new(5, 2);
+    Pipeline::new(&last, &sink)
+        .with_state_store(store.clone())
+        .with_delivery(DeliveryMode::ExactlyOnce)
+        .run()
+        .await
+        .expect("back to exactly-once");
+    assert!(
+        last.emitted_pages().is_empty(),
+        "the source must not be rewound to the old token: {:?}",
+        last.emitted_pages()
+    );
+    assert_eq!(idempotent_records_after(&log, before), 0);
+}
+
+#[tokio::test]
+async fn a_crash_in_the_first_exactly_once_page_after_at_least_once_replays_nothing() {
+    // at_least_once -> exactly_once (R392). The state is a bare bookmark; the
+    // exactly-once run rewrites it as the envelope before its first write, so
+    // a crash after page 2 committed (token written, state not) re-anchors at
+    // the token and writes only what follows.
+    let log = EventLog::new();
+    let sink = ScriptedSink::new(log.clone()).idempotent();
+    let store = Arc::new(sink.state_store());
+
+    let al = PagedSource::new(2, 3);
+    Pipeline::new(&al, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .expect("at-least-once run");
+
+    // put #0 is the conversion, put #1 the first page's bookmark: it fails
+    // after the sink committed the page.
+    sink.rearm(Boundary::StatePut(1));
+    let crashed = PagedSource::new(4, 3);
+    let run = Pipeline::new(&crashed, &sink)
+        .with_state_store(store.clone())
+        .with_delivery(DeliveryMode::ExactlyOnce)
+        .run()
+        .await;
+    assert!(run.is_err(), "the first page's state write fails");
+    assert!(log.any(|e| matches!(e, Event::IdempotentWrite { .. })));
+
+    sink.rearm(Boundary::Never);
+    let before = log.events().len();
+    let resumed = PagedSource::new(4, 3);
+    Pipeline::new(&resumed, &sink)
+        .with_state_store(store.clone())
+        .with_delivery(DeliveryMode::ExactlyOnce)
+        .run()
+        .await
+        .expect("resumed run");
+    assert_eq!(
+        resumed.emitted_pages(),
+        vec![3],
+        "re-anchored at the committed page, nothing replayed"
+    );
+    assert_eq!(idempotent_records_after(&log, before), 3);
+}

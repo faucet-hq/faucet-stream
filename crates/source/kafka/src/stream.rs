@@ -48,6 +48,11 @@ pub struct KafkaSource {
     /// instance (`faucet doctor`, `status`, `lag`) must never trigger a
     /// rebalance of the group's running members (#789 MSG-73).
     subscribed: std::sync::Mutex<bool>,
+    /// Set while a stream is open and cleared when it ends normally: a source
+    /// reused after a stream that was dropped or failed holds an in-memory
+    /// position past data nobody checkpointed, so it rejoins the group
+    /// (R394).
+    unclean: std::sync::atomic::AtomicBool,
     #[cfg(feature = "schema-registry")]
     sr_client: Option<SchemaRegistryClient>,
     /// The registry the key format names (it may differ from the value's),
@@ -104,7 +109,7 @@ impl KafkaSource {
         }
         faucet_common_kafka::check_client_config(&client_config)?;
 
-        let context = BookmarkContext::new();
+        let context = BookmarkContext::new().with_start_lookup(config.start_offset_lookup_secs);
         context.earliest.store(
             matches!(
                 config.auto_offset_reset,
@@ -135,6 +140,7 @@ impl KafkaSource {
             member_shard: std::sync::Mutex::new(None),
             emitted: std::sync::Mutex::new(None),
             subscribed: std::sync::Mutex::new(false),
+            unclean: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "schema-registry")]
             sr_client,
             #[cfg(feature = "schema-registry")]
@@ -150,8 +156,36 @@ impl KafkaSource {
             .subscribed
             .lock()
             .map_err(|e| FaucetError::State(format!("kafka subscribe mutex poisoned: {e}")))?;
+        let topics: Vec<&str> = self.config.topics.iter().map(String::as_str).collect();
+        let pending = self
+            .context
+            .pending_bookmark
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if must_resubscribe(*done, pending, self.unclean.load(Ordering::Acquire)) {
+            // An already-assigned consumer never rebalances, so a new start
+            // bookmark (or an interrupted stream) would be ignored and its
+            // in-memory position, past data nobody checkpointed, would carry
+            // on. Rejoin so the rebalance path seeds it afresh (R394). The
+            // cycle's `first_floors` are kept: a rewind within one cycle keeps
+            // that cycle's start identity.
+            self.consumer.unsubscribe();
+            if let Ok(mut d) = self.context.delivered.lock() {
+                d.clear();
+            }
+            if let Ok(mut f) = self.context.assign_floors.lock() {
+                f.clear();
+            }
+            if let Ok(mut f) = self.assigned_floor.lock() {
+                f.clear();
+            }
+            if let Ok(mut e) = self.emitted.lock() {
+                *e = None;
+            }
+            *done = false;
+        }
         if !*done {
-            let topics: Vec<&str> = self.config.topics.iter().map(String::as_str).collect();
             self.consumer
                 .subscribe(&topics)
                 .map_err(|e| FaucetError::Source(format!("kafka subscribe: {e}")))?;
@@ -255,21 +289,29 @@ impl KafkaSource {
         }
 
         if !need_watermark.is_empty() {
-            if !matches!(
-                self.config.auto_offset_reset,
-                crate::config::OffsetReset::Earliest
-            ) {
-                tracing::warn!(
-                    partitions = ?need_watermark,
-                    "kafka source: the start offset of these partitions was not resolved at \
-                     assignment; recording the current high watermark, which may skip records \
-                     produced since the run started if it stops before they are delivered"
-                );
-            }
             let earliest = matches!(
                 self.config.auto_offset_reset,
                 crate::config::OffsetReset::Earliest
             );
+            // Under `latest` (or `none`) a partition whose start was not
+            // resolved at assignment has no safe floor: the watermark now is
+            // the live tip, newer than where the partition really started, so
+            // recording it would skip what arrived in between (R33). Fail
+            // instead; the lookups were already retried within
+            // `start_offset_lookup_secs`. Partitions the start bookmark or
+            // this run's deliveries cover need no floor.
+            if let Some(e) = unresolved_floor_error(
+                &need_watermark,
+                earliest,
+                self.start_bookmark().as_ref(),
+                consumed,
+                self.config.start_offset_lookup_secs.as_secs(),
+            ) {
+                return Err(e);
+            }
+            if !earliest {
+                return Ok((out, floors));
+            }
             let consumer = Arc::clone(&self.consumer);
             let to_fetch = need_watermark.clone();
             // `fetch_watermarks` is a blocking librdkafka broker call — run it
@@ -703,6 +745,7 @@ impl Source for KafkaSource {
         _context: &HashMap<String, Value>,
     ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
         self.ensure_subscribed()?;
+        self.unclean.store(true, Ordering::Release);
         let mut records: Vec<Value> = Vec::new();
         let mut pending_offsets: HashMap<(String, i32), i64> = HashMap::new();
         let mut last_message_at = Instant::now();
@@ -778,6 +821,8 @@ impl Source for KafkaSource {
 
         let bookmark_value = self.build_bookmark(&pending_offsets).await?;
         self.note_emitted(bookmark_value.as_ref());
+        self.unclean.store(false, Ordering::Release);
+        self.context.end_cycle();
         Ok((records, bookmark_value))
     }
 
@@ -830,6 +875,10 @@ impl Source for KafkaSource {
 
         Box::pin(async_stream::try_stream! {
             self.ensure_subscribed()?;
+            // Open until the stream ends normally (R394).
+            self.unclean.store(true, Ordering::Release);
+            let mut last_page_bookmark: Option<Value> =
+                self.start_bookmark().and_then(|b| b.to_value().ok());
             let calls = self.calls.get();
             let mut buffer: Vec<Value> = Vec::with_capacity(initial_capacity);
             let mut pending_offsets: HashMap<(String, i32), i64> = HashMap::new();
@@ -924,6 +973,12 @@ impl Source for KafkaSource {
                     Err(e)?;
                 }
 
+                // The rebalance callback runs while `recv()` waits: an error it
+                // recorded (a failed start-offset lookup) must surface before a
+                // page carrying a record read from the wrong start leaves the
+                // source with a bookmark.
+                self.check_callback_error()?;
+
                 // Yield a full page as soon as the buffer hits `page_chunk`.
                 // Bookmark = cumulative snapshot of pending_offsets after this
                 // page's last message. Snapshot before flushing the buffer so
@@ -937,6 +992,9 @@ impl Source for KafkaSource {
                     );
                     let bookmark = self.build_bookmark(&pending_offsets).await?;
                     self.note_emitted(bookmark.as_ref());
+                    if bookmark.is_some() {
+                        last_page_bookmark = bookmark.clone();
+                    }
                     let durable_snapshot = pending_offsets.clone();
                     yield StreamPage { records: page_records, bookmark };
                     // Resumed ⇒ the page above is durable; commit its offsets
@@ -952,10 +1010,20 @@ impl Source for KafkaSource {
             // Flush the trailing buffer (may be empty if the run terminated
             // exactly on a page boundary). When non-empty, emit one final
             // page carrying the cumulative bookmark.
+            self.check_callback_error()?;
             if !buffer.is_empty() {
                 let bookmark = self.build_bookmark(&pending_offsets).await?;
                 self.note_emitted(bookmark.as_ref());
                 yield StreamPage { records: buffer, bookmark };
+            } else {
+                // A quiet run (or partitions assigned after the last full
+                // page) still records where it started, so the next run does
+                // not start at the then-current tip (R34).
+                let bookmark = self.build_bookmark(&pending_offsets).await?;
+                if needs_anchor_page(bookmark.as_ref(), last_page_bookmark.as_ref()) {
+                    self.note_emitted(bookmark.as_ref());
+                    yield StreamPage { records: Vec::new(), bookmark };
+                }
             }
 
             // This code runs only when the pipeline polls past the final page
@@ -964,6 +1032,8 @@ impl Source for KafkaSource {
             // durable. Committing it hands the group's next member a clean
             // starting position (covers the tail the mid-loop commit missed).
             self.commit_durable(&pending_offsets, true).await;
+            self.unclean.store(false, Ordering::Release);
+            self.context.end_cycle();
 
             tracing::info!(
                 messages = total,
@@ -984,6 +1054,9 @@ impl Source for KafkaSource {
 
     async fn apply_start_bookmark(&self, bookmark: Value) -> Result<(), FaucetError> {
         let parsed = Bookmark::from_value(bookmark)?;
+        // A new durable position starts a new cycle: the previous cycle's
+        // first-assignment floors no longer describe where it starts.
+        self.context.start_cycle();
         // `pending_bookmark` is consumed by the rebalance callback to seed the
         // assigned partitions' starting offsets. `start_offsets` keeps a
         // retained copy so previously-known partitions that are empty this run
@@ -1224,6 +1297,63 @@ impl Source for KafkaSource {
     }
 }
 
+/// Whether a reused source must leave and rejoin the group before streaming:
+/// it is already subscribed and either has a new start bookmark to apply (only
+/// a rebalance consumes it) or its last stream did not end normally (R394).
+pub(crate) fn must_resubscribe(subscribed: bool, pending_bookmark: bool, unclean: bool) -> bool {
+    subscribed && (pending_bookmark || unclean)
+}
+
+/// Assigned partitions that have no start position to record and no safe
+/// floor: under any reset other than `earliest`, a partition the assignment
+/// did not resolve and neither the start bookmark nor this run's deliveries
+/// cover (R33). Under `earliest` the log start is a safe floor.
+pub(crate) fn latest_floor_unresolved(
+    need: &[(String, i32)],
+    earliest: bool,
+    start: Option<&Bookmark>,
+    consumed: &HashMap<(String, i32), i64>,
+) -> Vec<(String, i32)> {
+    if earliest {
+        return Vec::new();
+    }
+    unrecorded_partitions(need, &[], start, consumed)
+}
+
+/// The failure for partitions whose start offset was not resolved and has no
+/// safe floor (see [`latest_floor_unresolved`]); `None` when every partition
+/// is covered.
+pub(crate) fn unresolved_floor_error(
+    need: &[(String, i32)],
+    earliest: bool,
+    start: Option<&Bookmark>,
+    consumed: &HashMap<(String, i32), i64>,
+    lookup_secs: u64,
+) -> Option<FaucetError> {
+    let unresolved = latest_floor_unresolved(need, earliest, start, consumed);
+    if unresolved.is_empty() {
+        return None;
+    }
+    Some(FaucetError::Source(format!(
+        "kafka source: the start offset of assigned partition(s) {unresolved:?} was \
+         not resolved at assignment within start_offset_lookup_secs ({lookup_secs}s); failing \
+         rather than recording the live log tip, which would skip the records \
+         produced since the run started. Check broker connectivity or raise \
+         start_offset_lookup_secs (at most 60)"
+    )))
+}
+
+/// Whether a quiet run must still emit its bookmark: a bookmark was built and
+/// it differs from the last one emitted (or the start bookmark). Without this
+/// a run that read nothing persists no position, and a later run starts at
+/// the tip again (R34).
+pub(crate) fn needs_anchor_page(new: Option<&Value>, last: Option<&Value>) -> bool {
+    match new {
+        None => false,
+        Some(n) => Some(n) != last,
+    }
+}
+
 /// Attempts per partition at a watermark lookup before giving up.
 const WATERMARK_ATTEMPTS: usize = 3;
 
@@ -1278,6 +1408,61 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_source_rejoins_only_for_a_new_position_or_an_interrupted_stream() {
+        assert!(!must_resubscribe(false, true, true), "never joined yet");
+        assert!(!must_resubscribe(true, false, false));
+        assert!(must_resubscribe(true, true, false));
+        assert!(must_resubscribe(true, false, true));
+    }
+
+    #[test]
+    fn latest_has_no_safe_floor_for_a_partition_nothing_records() {
+        let t = |p| ("t".to_string(), p);
+        let need = vec![t(0), t(1), t(2)];
+        let start = Bookmark {
+            partition_offsets: vec![PartitionOffset {
+                topic: "t".into(),
+                partition: 1,
+                offset: 5,
+            }],
+        };
+        let consumed = HashMap::from([(t(2), 9)]);
+        assert_eq!(
+            latest_floor_unresolved(&need, false, Some(&start), &consumed),
+            vec![t(0)]
+        );
+        assert!(latest_floor_unresolved(&need, true, None, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn unresolved_start_offsets_fail_the_run_naming_the_partitions_and_the_budget() {
+        let need = vec![("t".to_string(), 0), ("t".to_string(), 1)];
+        let consumed = HashMap::from([(("t".to_string(), 1), 9)]);
+        let e = unresolved_floor_error(&need, false, None, &consumed, 7)
+            .expect("partition 0 is unresolved");
+        let FaucetError::Source(msg) = e else {
+            panic!("expected a source error");
+        };
+        assert!(msg.contains("(\"t\", 0)"), "{msg}");
+        assert!(!msg.contains("(\"t\", 1)"), "{msg}");
+        assert!(msg.contains("(7s)"), "{msg}");
+        // Under earliest, or when everything is covered, there is no error.
+        assert!(unresolved_floor_error(&need, true, None, &HashMap::new(), 7).is_none());
+        let all = HashMap::from([(("t".to_string(), 0), 1), (("t".to_string(), 1), 2)]);
+        assert!(unresolved_floor_error(&need, false, None, &all, 7).is_none());
+    }
+
+    #[test]
+    fn a_quiet_run_emits_its_bookmark_only_when_it_changed() {
+        let a = json!({"partition_offsets": [{"topic": "t", "partition": 0, "offset": 3}]});
+        let b = json!({"partition_offsets": [{"topic": "t", "partition": 0, "offset": 4}]});
+        assert!(!needs_anchor_page(None, Some(&a)));
+        assert!(!needs_anchor_page(Some(&a), Some(&a)));
+        assert!(needs_anchor_page(Some(&a), Some(&b)));
+        assert!(needs_anchor_page(Some(&a), None));
+    }
+
+    #[test]
     fn partition_lag_counts_from_the_next_offset() {
         assert_eq!(partition_lag(0, 100, Some(40), false), 60);
         assert_eq!(partition_lag(50, 100, Some(10), false), 50);
@@ -1306,6 +1491,7 @@ mod tests {
             max_messages: Some(1),
             idle_timeout: None,
             poll_timeout: Duration::from_secs(1),
+            start_offset_lookup_secs: Duration::from_secs(15),
             session_timeout: Duration::from_secs(30),
             on_decode_error: OnDecodeError::Fail,
             extra_client_config: BTreeMap::new(),
@@ -1314,6 +1500,19 @@ mod tests {
         KafkaSource::new(config)
             .await
             .expect("offline construction")
+    }
+
+    /// The start-lookup failure recorded by the rebalance callback surfaces
+    /// from the check the page loop now runs before every yield, exactly once.
+    #[tokio::test]
+    async fn a_recorded_callback_error_is_returned_once_by_the_pre_yield_check() {
+        let source = offline_source().await;
+        source.check_callback_error().expect("nothing recorded");
+        *source.context.callback_error.lock().unwrap() =
+            Some(FaucetError::Source("start lookup failed".into()));
+        let err = source.check_callback_error().unwrap_err();
+        assert!(err.to_string().contains("start lookup failed"), "{err}");
+        source.check_callback_error().expect("drained");
     }
 
     #[tokio::test]
@@ -1329,6 +1528,7 @@ mod tests {
             max_messages: Some(1),
             idle_timeout: None,
             poll_timeout: Duration::from_secs(1),
+            start_offset_lookup_secs: Duration::from_secs(15),
             session_timeout: Duration::from_secs(30),
             on_decode_error: OnDecodeError::Fail,
             extra_client_config: BTreeMap::from([

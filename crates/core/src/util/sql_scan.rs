@@ -424,4 +424,22 @@ mod tests {
         assert_eq!(trim_statement("select 'a'", Lex::Postgres), "select 'a'");
         assert_eq!(trim_statement("", Lex::Postgres), "");
     }
+
+    #[test]
+    fn a_bracketed_identifier_ends_at_a_single_bracket_and_an_unclosed_one_is_not_one() {
+        let spans = scan("select [a]]b] from t", Lex::Mssql);
+        assert!(
+            spans
+                .iter()
+                .any(|(r, k)| *k == Kind::Ident && r.start == 7 && r.end == 13),
+            "{spans:?}"
+        );
+        let open = "select [never closed";
+        assert!(
+            scan(open, Lex::Mssql)
+                .iter()
+                .all(|(_, k)| *k != Kind::Ident),
+            "an unterminated bracket is plain code"
+        );
+    }
 }

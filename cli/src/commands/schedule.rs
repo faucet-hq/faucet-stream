@@ -739,6 +739,109 @@ async fn run_once(
     Ok(())
 }
 
+/// Seed the scheduler's run count from the cursor (`max_runs` across
+/// restarts). Returns whether `max_runs` is already reached, in which case the
+/// scheduler idles.
+fn adopt_stored_runs(
+    successes: u64,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    pipeline: &str,
+) -> bool {
+    state.set_successful_runs(successes);
+    let idle = compiled.max_runs.is_some_and(|max| successes >= max);
+    if idle {
+        tracing::warn!(pipeline = %pipeline, runs = successes, "max_runs already reached; idling (remove the `__schedule__` state key to reset)");
+    }
+    m::exhausted(pipeline, idle);
+    idle
+}
+
+/// Claim `tick` in the cursor before it can run: the first process to move the
+/// cursor to it owns it. Returns whether a peer already took it. A store that
+/// fails does not stop the run; at worst a peer runs the tick too.
+async fn claim_due_tick(
+    c: &CatchUp,
+    compiled: &CompiledSchedule,
+    tick: DateTime<Utc>,
+    now: DateTime<Utc>,
+    pipeline: &str,
+) -> bool {
+    match crate::schedule::cursor::claim_tick(&*c.store, &c.key, compiled, tick, &c.owner, now)
+        .await
+    {
+        Ok(crate::schedule::cursor::Claim::Won) => false,
+        Ok(crate::schedule::cursor::Claim::Peer) => true,
+        Err(e) => {
+            m::state_error(pipeline, "claim");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not claim the tick in the state store; running it anyway");
+            false
+        }
+    }
+}
+
+/// Count a successful run in the cursor so processes sharing it agree on how
+/// many there were. Returns whether `max_runs` is now reached (the scheduler
+/// idles, never exiting into a restart loop) and the possibly adjusted
+/// follow-up.
+async fn record_success(
+    c: &CatchUp,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    done_at: DateTime<Utc>,
+    mut after: AfterRun,
+    pipeline: &str,
+) -> (bool, AfterRun) {
+    let mut idle = false;
+    match crate::schedule::cursor::record_success(&*c.store, &c.key, compiled, done_at).await {
+        Ok(total) => {
+            state.set_successful_runs(total);
+            if compiled.max_runs.is_some_and(|max| total >= max) {
+                idle = true;
+                m::exhausted(pipeline, true);
+                tracing::info!(pipeline = %pipeline, runs = total, "max_runs reached; idling (remove the `__schedule__` state key to reset)");
+                if matches!(after, AfterRun::ExitOk) {
+                    after = AfterRun::Continue {
+                        dispatch_pending: false,
+                    };
+                }
+            }
+        }
+        Err(e) => {
+            m::state_error(pipeline, "success");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not record the successful run in the state store");
+        }
+    }
+    (idle, after)
+}
+
+/// After a reload: a changed cron or time zone starts the cursor afresh (the
+/// old cadence is never replayed), and `max_runs` is re-judged against the
+/// count. Returns whether the scheduler now idles.
+async fn reset_cursor_on_reload(
+    c: &CatchUp,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    pipeline: &str,
+) -> bool {
+    match crate::schedule::cursor::reset_if_changed(&*c.store, &c.key, compiled, Utc::now()).await {
+        Ok(true) => {
+            state.set_successful_runs(0);
+            tracing::warn!(pipeline = %pipeline, "the reloaded schedule changed its cron or timezone; the cursor starts afresh (no catch-up)");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            m::state_error(pipeline, "reload");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not reset the schedule cursor on reload");
+        }
+    }
+    let idle = compiled
+        .max_runs
+        .is_some_and(|max| state.successful_runs() >= max);
+    m::exhausted(pipeline, idle);
+    idle
+}
+
 /// The scheduling loop.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
@@ -772,12 +875,7 @@ async fn run_loop(
     let mut idle = false;
     let mut claimed_tick: Option<DateTime<Utc>> = None;
     if let Some(c) = &catch {
-        state.set_successful_runs(c.successes);
-        idle = compiled.max_runs.is_some_and(|max| c.successes >= max);
-        if idle {
-            tracing::warn!(pipeline = %pipeline_name, runs = c.successes, "max_runs already reached; idling (remove the `__schedule__` state key to reset)");
-        }
-        m::exhausted(&pipeline_name, idle);
+        idle = adopt_stored_runs(c.successes, &mut state, &compiled, &pipeline_name);
     }
     // The circuit-breaker re-entry cooldown, if a breaker is configured. Used to
     // delay the next tick after a run trips the breaker. Recomputed on reload.
@@ -848,23 +946,12 @@ async fn run_loop(
             // Claim the tick before it can run: the first process to move the
             // cursor to it owns it (#1168 R345). A store that fails here does
             // not stop the run; at worst a peer runs the tick too.
-            let mut taken = false;
-            if let Some(c) = &catch
-                && claimed_tick != Some(next_due)
-            {
-                match crate::schedule::cursor::claim_tick(
-                    &*c.store, &c.key, &compiled, next_due, &c.owner, now,
-                )
-                .await
-                {
-                    Ok(crate::schedule::cursor::Claim::Won) => {}
-                    Ok(crate::schedule::cursor::Claim::Peer) => taken = true,
-                    Err(e) => {
-                        m::state_error(&pipeline_name, "claim");
-                        tracing::warn!(pipeline = %pipeline_name, error = %e, "could not claim the tick in the state store; running it anyway");
-                    }
+            let taken = match &catch {
+                Some(c) if claimed_tick != Some(next_due) => {
+                    claim_due_tick(c, &compiled, next_due, now, &pipeline_name).await
                 }
-            }
+                _ => false,
+            };
             let action = if taken {
                 None
             } else {
@@ -1044,30 +1131,11 @@ async fn run_loop(
                 if let Some(c) = &catch
                     && finished.outcome == RunOutcome::Success
                 {
-                    match crate::schedule::cursor::record_success(
-                        &*c.store, &c.key, &compiled, done_at,
-                    )
-                    .await
-                    {
-                        Ok(total) => {
-                            // Count from the cursor, so processes sharing it
-                            // agree on how many runs there have been.
-                            state.set_successful_runs(total);
-                            if compiled.max_runs.is_some_and(|max| total >= max) {
-                                idle = true;
-                                m::exhausted(&pipeline_name, true);
-                                tracing::info!(pipeline = %pipeline_name, runs = total, "max_runs reached; idling (remove the `__schedule__` state key to reset)");
-                                if matches!(after, AfterRun::ExitOk) {
-                                    // Idle, never exit into a restart loop.
-                                    after = AfterRun::Continue { dispatch_pending: false };
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            m::state_error(&pipeline_name, "success");
-                            tracing::warn!(pipeline = %pipeline_name, error = %e, "could not record the successful run in the state store");
-                        }
-                    }
+                    let (now_idle, next_after) =
+                        record_success(c, &mut state, &compiled, done_at, after, &pipeline_name)
+                            .await;
+                    idle |= now_idle;
+                    after = next_after;
                 }
                 m::consecutive_failures(&pipeline_name, state.consecutive_failures());
                 match after {
@@ -1157,25 +1225,8 @@ async fn run_loop(
                         // A changed cron or time zone starts the cursor afresh,
                         // so the old cadence is never replayed (#1168 R345).
                         if let Some(c) = &catch {
-                            match crate::schedule::cursor::reset_if_changed(
-                                &*c.store, &c.key, &compiled, Utc::now(),
-                            )
-                            .await
-                            {
-                                Ok(true) => {
-                                    state.set_successful_runs(0);
-                                    tracing::warn!(pipeline = %pipeline_name, "the reloaded schedule changed its cron or timezone; the cursor starts afresh (no catch-up)");
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    m::state_error(&pipeline_name, "reload");
-                                    tracing::warn!(pipeline = %pipeline_name, error = %e, "could not reset the schedule cursor on reload");
-                                }
-                            }
-                            idle = compiled
-                                .max_runs
-                                .is_some_and(|max| state.successful_runs() >= max);
-                            m::exhausted(&pipeline_name, idle);
+                            idle = reset_cursor_on_reload(c, &mut state, &compiled, &pipeline_name)
+                                .await;
                         }
                         nodes = b.nodes;
                         execution = b.execution;
@@ -1982,5 +2033,240 @@ mod tests {
         // A second process finds the occurrence already taken.
         let b = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
         assert!(b.first_tick.is_none());
+    }
+
+    async fn seeded(
+        dir: &std::path::Path,
+        sched: &str,
+        edit: impl FnOnce(&mut crate::schedule::cursor::ScheduleCursor),
+        c: &CompiledSchedule,
+    ) -> PipelineConfig {
+        let cfg = catch_cfg(dir, sched, true);
+        let store = crate::state::build_state_store(cfg.pipeline.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cursor = crate::schedule::cursor::ScheduleCursor::fresh(c, Utc::now());
+        edit(&mut cursor);
+        store
+            .put(
+                &crate::schedule::cursor::cursor_key("cu"),
+                &serde_json::to_value(&cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        cfg
+    }
+
+    const EVERY_MINUTE: &str = "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n";
+    const EVERY_MINUTE_YAML: &str = "cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\n";
+
+    #[tokio::test]
+    async fn catch_up_start_runs_the_latest_missed_tick_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| cur.last_tick = Utc::now() - chrono::Duration::minutes(10),
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        let tick = started.first_tick.expect("a missed tick is run");
+        assert!(tick <= Utc::now());
+        // The range is recorded and the tick claimed: a second process finds it taken.
+        let again = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(again.first_tick.is_none());
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_resets_a_cursor_of_another_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| {
+                cur.cron_hash = "another".into();
+                cur.last_tick = Utc::now() - chrono::Duration::minutes(10);
+                cur.successful_runs = 7;
+            },
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(started.first_tick.is_none(), "no catch-up after a reset");
+        assert_eq!(started.successes, 0, "the cursor started afresh");
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_keeps_a_cursor_ahead_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| {
+                cur.last_tick = Utc::now() + chrono::Duration::hours(1);
+                cur.successful_runs = 3;
+            },
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(started.first_tick.is_none());
+        assert_eq!(started.successes, 3);
+    }
+
+    fn sched_state(c: &CompiledSchedule) -> SchedulerState {
+        SchedulerState::new(c)
+    }
+
+    #[test]
+    fn stored_runs_at_max_runs_idle_the_scheduler() {
+        let c = compiled("cron: \"* * * * *\"\ntimezone: UTC\nmax_runs: 3\n");
+        let mut st = sched_state(&c);
+        assert!(!adopt_stored_runs(2, &mut st, &c, "p"));
+        assert_eq!(st.successful_runs(), 2);
+        assert!(adopt_stored_runs(3, &mut st, &c, "p"));
+        let uncapped = compiled("cron: \"* * * * *\"\ntimezone: UTC\n");
+        assert!(!adopt_stored_runs(
+            99,
+            &mut sched_state(&uncapped),
+            &uncapped,
+            "p"
+        ));
+    }
+
+    async fn catch_for(
+        dir: &std::path::Path,
+        sched: &str,
+        yaml: &str,
+    ) -> (CatchUp, CompiledSchedule) {
+        let c = compiled(yaml);
+        let cfg = catch_cfg(dir, sched, true);
+        (CatchUp::start(&cfg, &c, "cu", W).await.unwrap(), c)
+    }
+
+    #[tokio::test]
+    async fn a_due_tick_is_won_once_and_then_found_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = catch_for(dir.path(), EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        let tick = Utc::now() + chrono::Duration::minutes(1);
+        assert!(!claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await);
+        assert!(
+            claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await,
+            "a second claim of the same tick finds it taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_allowed_run_idles_instead_of_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n  max_runs: 2\n";
+        let yaml = "cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\nmax_runs: 2\n";
+        let (c, comp) = catch_for(dir.path(), sched, yaml).await;
+        let mut st = sched_state(&comp);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(!idle);
+        assert!(matches!(after, AfterRun::ExitOk), "one of two runs done");
+        assert_eq!(st.successful_runs(), 1);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(idle);
+        assert!(
+            matches!(
+                after,
+                AfterRun::Continue {
+                    dispatch_pending: false
+                }
+            ),
+            "never exit into a restart loop"
+        );
+        assert_eq!(st.successful_runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_changes_the_cron_resets_the_count_and_one_that_does_not_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = catch_for(dir.path(), EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        let mut st = sched_state(&comp);
+        crate::schedule::cursor::record_success(&*c.store, &c.key, &comp, Utc::now())
+            .await
+            .unwrap();
+        st.set_successful_runs(1);
+        // Same schedule: nothing resets.
+        assert!(!reset_cursor_on_reload(&c, &mut st, &comp, "cu").await);
+        assert_eq!(st.successful_runs(), 1);
+        // A different cron starts the cursor afresh.
+        let other = compiled("cron: \"*/5 * * * *\"\ntimezone: UTC\ncatch_up: true\nmax_runs: 1\n");
+        st.set_successful_runs(1);
+        let idle = reset_cursor_on_reload(&c, &mut st, &other, "cu").await;
+        assert_eq!(st.successful_runs(), 0);
+        assert!(!idle, "the count restarted below max_runs");
+    }
+
+    /// A store whose every call fails, so the cursor helpers take their
+    /// error arms.
+    struct DownStore;
+
+    #[async_trait::async_trait]
+    impl faucet_core::StateStore for DownStore {
+        async fn get(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+        async fn put(
+            &self,
+            _key: &str,
+            _value: &serde_json::Value,
+        ) -> Result<(), faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+        async fn delete(&self, _key: &str) -> Result<(), faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+    }
+
+    async fn down_catch(dir: &std::path::Path) -> (CatchUp, CompiledSchedule) {
+        let (mut c, comp) = catch_for(dir, EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        c.store = std::sync::Arc::new(DownStore);
+        (c, comp)
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_does_not_stop_a_tick_from_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let tick = Utc::now() + chrono::Duration::minutes(1);
+        assert!(
+            !claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await,
+            "a store that fails runs the tick anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_leaves_the_success_count_and_follow_up_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let mut st = sched_state(&comp);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(!idle);
+        assert!(matches!(after, AfterRun::ExitOk));
+        assert_eq!(st.successful_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_on_reload_keeps_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let mut st = sched_state(&comp);
+        st.set_successful_runs(1);
+        assert!(!reset_cursor_on_reload(&c, &mut st, &comp, "cu").await);
+        assert_eq!(st.successful_runs(), 1);
     }
 }

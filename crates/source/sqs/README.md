@@ -74,6 +74,29 @@ not redelivered into the same run. With renewal off (`0`), set the queue's
 visibility timeout comfortably above the time it takes to assemble and write
 one page.
 
+A renewal request that succeeds can still refuse individual messages (an
+invalid or expired receipt handle means the message became visible again and
+may be redelivered and processed twice). Those per-entry failures are no longer
+ignored: each renewal tick logs one warning with the count, the first codes and
+whether any was the sender's fault, and increments
+`faucet_source_lease_renewal_failures_total{connector="sqs"}`. Held handles are
+not resurrected; the later delete of such a handle fails per entry and is
+logged.
+
+**Buffered reads (`fetch_all`) defer settlement.** Nothing is deleted until the
+whole read has succeeded, so an error on a later receive returns the error with
+no message deleted (SQS redelivers them). A buffered read of a **FIFO** queue is
+refused with a `Config` error: the broker withholds a message group until
+earlier messages are settled, and settling per page would lose messages on a
+later error. Use `stream_pages` (the pipeline path). Library callers that
+buffered a FIFO queue must switch.
+
+**Idle window.** `idle_timeout_secs` restarts when the pipeline resumes the
+source after a page, not when the last message arrived, so a slow sink cannot use
+up the window. The long-poll wait of each receive is capped to what is left of
+the idle window (at least one second), so idle termination overshoots by at most
+a second instead of a whole `wait_time_seconds`.
+
 ## LocalStack
 
 ```yaml

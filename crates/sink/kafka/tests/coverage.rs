@@ -372,3 +372,36 @@ async fn flush_observes_the_run_cancel_token() {
         "{err:?}"
     );
 }
+
+/// #1168 R133: with a DLQ the per-row write path reports a record skipped by
+/// `on_key_error: skip` as a failed row (so it reaches the DLQ) instead of
+/// counting it as written; without one it stays a skip.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_key_row_is_a_failure_on_the_per_row_path_only() {
+    let (_c, brokers) = start_kafka().await;
+    let topic = "cov-key-skip-per-row";
+    let mut cfg = sink_config(&brokers, KafkaSinkTopic::Fixed { name: topic.into() });
+    cfg.key_path = Some("$.k".into());
+    cfg.key_format = Some(KafkaValueFormat::Json);
+    cfg.on_key_error = OnKeyError::Skip;
+    let sink = KafkaSink::new(cfg).await.unwrap();
+
+    let outcomes = sink
+        .write_batch_partial(&[json!({"v": 1}), json!({"k": 5, "v": 2})])
+        .await
+        .unwrap();
+    let err = outcomes[0].as_ref().unwrap_err().to_string();
+    assert!(
+        err.contains("record skipped") && err.contains("on_key_error=skip") && err.contains("$.k"),
+        "{err}"
+    );
+    assert!(outcomes[1].is_ok(), "{outcomes:?}");
+
+    // The whole-page path keeps the skip: it is not an error and not counted written.
+    let report = sink
+        .write_batch_reported(&[json!({"v": 3}), json!({"k": 6, "v": 4})])
+        .await
+        .unwrap();
+    assert_eq!((report.accepted, report.skipped), (1, 1), "{report:?}");
+    sink.flush().await.unwrap();
+}

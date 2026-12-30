@@ -22,7 +22,7 @@ pub mod pb {
 }
 
 use pb::echo_service_server::{EchoService, EchoServiceServer};
-use pb::{Event, Item, ListRequest, ListResponse, TailRequest};
+use pb::{Event, Inner, Item, ListRequest, ListResponse, Reading, TailRequest};
 
 /// Path on disk to the descriptor set emitted by `build.rs`.
 pub fn descriptor_set_path() -> PathBuf {
@@ -85,7 +85,12 @@ impl EchoService for EchoServer {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
             let mut emitted: u32 = 0;
-            while emitted < req.count {
+            let count = if attempt > 0 && req.retry_count > 0 {
+                req.retry_count
+            } else {
+                req.count
+            };
+            while emitted < count {
                 // Fail-after injection: on the *first* attempt only, close
                 // the stream with an UNAVAILABLE status after `fail_after`
                 // events. Subsequent attempts run to completion so the test
@@ -111,11 +116,49 @@ impl EchoService for EchoServer {
                 }
                 emitted += 1;
             }
-            if req.hold_open {
+            if req.big_last {
+                let _ = tx
+                    .send(Ok(Event {
+                        seq: u64::from(emitted),
+                        payload: "x".repeat(64 * 1024),
+                    }))
+                    .await;
+            }
+            if req.hold_open || (req.first_hold && attempt == 0) {
                 tx.closed().await;
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn measure(&self, request: Request<ListRequest>) -> Result<Response<Reading>, Status> {
+        let finite = request.into_inner().count == 1;
+        let (f, d, ds, inner, by_name) = if finite {
+            (1.5, 2.5, vec![0.5, 1.5], 3.5, 4.5)
+        } else {
+            (
+                f32::NAN,
+                f64::INFINITY,
+                vec![1.5, f64::NEG_INFINITY, f64::NAN],
+                f64::NAN,
+                f64::NAN,
+            )
+        };
+        Ok(Response::new(Reading {
+            f,
+            d,
+            ds,
+            label: "NaN".into(),
+            inner: Some(Inner { v: inner }),
+            by_name: [("a".to_string(), by_name)].into_iter().collect(),
+        }))
+    }
+
+    async fn upload(
+        &self,
+        _request: Request<tonic::Streaming<Event>>,
+    ) -> Result<Response<ListResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 }
 

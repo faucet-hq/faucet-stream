@@ -146,8 +146,7 @@ async fn commit_topic_exists(
 pub(crate) async fn read_last_token(
     config: &KafkaSinkConfig,
     base: &ClientConfig,
-    scope: &str,
-    with_legacy: bool,
+    keys: Vec<TokenKey>,
 ) -> Result<Option<String>, FaucetError> {
     let mut cfg = base.clone();
     cfg.set("group.id", "faucet-commit-token-reader");
@@ -159,32 +158,127 @@ pub(crate) async fn read_last_token(
     // what `poll` delivers. librdkafka defaults to this, but it is load-bearing
     // for exactly-once correctness, so pin it explicitly.
     cfg.set("isolation.level", "read_committed");
-    let spec = config.exactly_once_spec();
-    let topic = spec.commit_token_topic;
-    let prefix = spec.transactional_id_prefix;
-    let key = token_key(prefix.as_deref(), scope);
-    // The unprefixed-key migration applies to the legacy read only: a
-    // destination-qualified key (R321) has no older spelling to fall back to,
-    // and falling back would skip the adoption refusal rule.
-    let legacy = (with_legacy && prefix.is_some() && spec.migrate_unprefixed_token)
-        .then(|| scope.to_string());
+    let topic = config.exactly_once_spec().commit_token_topic;
     let timeout = config.message_timeout;
 
-    tokio::task::spawn_blocking(move || {
-        read_last_token_blocking(&cfg, &topic, &key, legacy.as_deref(), timeout)
-    })
-    .await
-    .map_err(|e| FaucetError::Sink(format!("kafka token read task: {e}")))?
+    tokio::task::spawn_blocking(move || read_last_token_blocking(&cfg, &topic, &keys, timeout))
+        .await
+        .map_err(|e| FaucetError::Sink(format!("kafka token read task: {e}")))?
 }
 
-/// The side-topic key a scope's commit token is written under. With an
-/// explicit `transactional_id_prefix` it is `"{prefix}.{scope}"`, so two
-/// environments that share pipeline/row names on one cluster never read each
-/// other's watermark; without one it stays the bare scope.
+/// Legacy transactional ids already fenced by this process, keyed
+/// `"{brokers}|{id}"`. An id is inserted only after its fence attempt finished,
+/// success or warning (#1168 N4).
+static FENCED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether this process has already fenced `key`.
+pub(crate) fn fence_already_done(key: &str) -> bool {
+    FENCED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(key))
+}
+
+/// Record that the fence for `key` has been attempted.
+pub(crate) fn mark_fence_done(key: String) {
+    FENCED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(key);
+}
+
+/// One side-topic record key to read a token under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenKey {
+    /// The exact record key.
+    pub key: String,
+    /// Skip a token whose embedded bookmark names its source (a topic, stream,
+    /// consumer ...): the key is the unqualified dotted spelling, which a
+    /// different destination of another pipeline can share, and the sink has no
+    /// way to tell whose source the bookmark names (#1168 R125).
+    pub skip_identity: bool,
+}
+
+impl TokenKey {
+    pub(crate) fn plain(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            skip_identity: false,
+        }
+    }
+}
+
+/// The side-topic key a scope's commit token is written under. With an explicit
+/// `transactional_id_prefix` it is `"{prefix}\u{1e}{scope}"` (the record
+/// separator cannot occur in a validated prefix, so two `(prefix, scope)` pairs
+/// never share a key: `("a", "b.c")` and `("a.b", "c")` used to collide as
+/// `a.b.c`), so two environments that share pipeline/row names on one cluster
+/// never read each other's watermark; without one it stays the bare scope.
 pub(crate) fn token_key(prefix: Option<&str>, scope: &str) -> String {
     match prefix {
-        Some(p) => format!("{p}.{scope}"),
+        Some(p) => format!("{p}\u{1e}{scope}"),
         None => scope.to_string(),
+    }
+}
+
+/// The record keys an earlier release wrote this scope's token under, read when
+/// resuming so an upgrade does not lose its watermark. `scope` is the raw
+/// (unqualified) scope, `qualified` the destination-qualified one.
+///
+/// Without a prefix the only earlier spelling is the bare scope. With a prefix:
+/// - A: `"{prefix}.{scope}"`, before the destination qualified the key;
+/// - B: `"{prefix}.{qualified}"`, the spelling just before the injective key;
+/// - C: the bare scope, when `migrate_unprefixed_token` is on.
+pub(crate) fn legacy_token_keys(
+    prefix: Option<&str>,
+    migrate_unprefixed: bool,
+    scope: &str,
+    qualified: &str,
+) -> Vec<TokenKey> {
+    let Some(p) = prefix else {
+        return vec![TokenKey::plain(scope)];
+    };
+    let mut keys = vec![
+        TokenKey {
+            key: format!("{p}.{scope}"),
+            skip_identity: true,
+        },
+        TokenKey::plain(format!("{p}.{qualified}")),
+    ];
+    if migrate_unprefixed {
+        keys.push(TokenKey::plain(scope));
+    }
+    keys
+}
+
+/// Whether a bookmark names the source it was read from. Pure.
+///
+/// A token's bookmark that carries a topic, stream, consumer, queue, slot,
+/// collection, table or bucket belongs to one source; a bookmark made only of
+/// positions (an LSN, a binlog file and offset) does not.
+pub(crate) fn bookmark_carries_identity(bookmark: &serde_json::Value) -> bool {
+    const IDENTITY_KEYS: &[&str] = &[
+        "t",
+        "topic",
+        "topics",
+        "stream",
+        "stream_name",
+        "consumer",
+        "queue",
+        "slot",
+        "collection",
+        "table",
+        "bucket",
+    ];
+    match bookmark {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| IDENTITY_KEYS.contains(&k.as_str()) || bookmark_carries_identity(v)),
+        serde_json::Value::Array(items) => items.iter().any(bookmark_carries_identity),
+        _ => false,
     }
 }
 
@@ -261,8 +355,7 @@ fn wait_for_stable_offsets(
 fn read_last_token_blocking(
     cfg: &ClientConfig,
     topic: &str,
-    scope: &str,
-    legacy: Option<&str>,
+    keys: &[TokenKey],
     timeout: Duration,
 ) -> Result<Option<String>, FaucetError> {
     let consumer: BaseConsumer = cfg
@@ -335,8 +428,7 @@ fn read_last_token_blocking(
     // themselves — so a non-compacted or not-yet-compacted side-topic with an
     // unbounded backlog cannot blow up memory at startup. Each polled record is
     // folded in and discarded.
-    let mut max_token: Option<String> = None;
-    let mut legacy_token: Option<String> = None;
+    let mut found: Vec<Option<String>> = vec![None; keys.len()];
     let mut drained: u64 = 0;
     if position_reached(&consumer, &ends) {
         // Every partition empty (or already at its watermark) — nothing to read.
@@ -346,9 +438,8 @@ fn read_last_token_blocking(
         match consumer.poll(timeout) {
             Some(Ok(msg)) => {
                 let key = msg.key().unwrap_or(&[]);
-                max_token = fold_token_for_scope(max_token, key, msg.payload(), scope);
-                if let Some(legacy) = legacy {
-                    legacy_token = fold_token_for_scope(legacy_token, key, msg.payload(), legacy);
+                for (slot, wanted) in found.iter_mut().zip(keys) {
+                    *slot = fold_token_for_key(slot.take(), key, msg.payload(), wanted);
                 }
                 drained += 1;
                 if position_reached(&consumer, &ends) {
@@ -381,21 +472,68 @@ fn read_last_token_blocking(
         }
     }
 
-    Ok(max_token.or(legacy_token))
+    Ok(highest_token(found))
+}
+
+/// The token with the highest sequence among those found under each key.
+fn highest_token(found: Vec<Option<String>>) -> Option<String> {
+    found.into_iter().flatten().reduce(|best, next| {
+        let seq = |t: &str| faucet_core::idempotency::parse_token(t).unwrap_or(0);
+        if seq(&next) > seq(&best) { next } else { best }
+    })
+}
+
+/// [`fold_token_for_scope`] for a [`TokenKey`]: a key that skips identity
+/// carrying bookmarks ignores a token whose bookmark names its source.
+pub(crate) fn fold_token_for_key(
+    running: Option<String>,
+    key: &[u8],
+    value: Option<&[u8]>,
+    wanted: &TokenKey,
+) -> Option<String> {
+    if wanted.skip_identity
+        && key == wanted.key.as_bytes()
+        && let Some(text) = value.and_then(|v| std::str::from_utf8(v).ok())
+        && let Some((_, Some(bookmark))) = faucet_core::idempotency::parse_token_parts(text)
+        && bookmark_carries_identity(&bookmark)
+    {
+        tracing::warn!(
+            "kafka: ignoring a commit token under the legacy key {:?}: its bookmark names a \
+             source and the key is shared by other destinations, so it cannot be adopted safely \
+             (the last page may be delivered again)",
+            wanted.key
+        );
+        return running;
+    }
+    fold_token_for_scope(running, key, value, &wanted.key)
 }
 
 /// Derive the producer `transactional.id` from a stable pipeline scope.
 ///
-/// The result is `"{prefix}.{sanitized}"`, where `sanitized` replaces any
-/// character outside `[A-Za-z0-9._-]` with `_`. This keeps the id stable across
-/// restarts of the same pipeline-row (so a restart fences its own zombie) and
-/// unique across rows/pipelines whose scopes differ after sanitization (so
-/// distinct pipelines never fence each other). Sanitization is many-to-one, so
-/// callers must keep their scopes distinct under it; faucet derives scopes from
-/// the pipeline/row identity (`{name}::{row_id}`), which stay distinct. `prefix`
-/// is interpolated verbatim — validating it as a legal `transactional.id`
-/// fragment is the caller's responsibility.
+/// The result is `"{prefix}.{escaped}"`. `escaped` keeps `[A-Za-z0-9_-]` and
+/// writes every other UTF-8 byte as `~HH` (so `~` itself is `~7E` and `.` is
+/// `~2E`): the mapping is injective, and since `escaped` never holds a `.`, the
+/// id splits at its last `.` into exactly one `(prefix, scope)` pair. Two
+/// distinct pipelines can therefore never fence each other by accident, and a
+/// restart of the same pipeline-row still derives the same id (so it fences its
+/// own zombie). The prefix is validated at config load
+/// ([`crate::config::KafkaExactlyOnceSpec`]).
 pub(crate) fn derive_transactional_id(prefix: &str, scope: &str) -> String {
+    let mut escaped = String::with_capacity(scope.len());
+    for byte in scope.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("~{byte:02X}"));
+        }
+    }
+    format!("{prefix}.{escaped}")
+}
+
+/// The `transactional.id` earlier releases derived: every character outside
+/// `[A-Za-z0-9._-]` mapped to `_` (many-to-one). Kept only so the new id can
+/// fence a producer an old release still runs under it.
+pub(crate) fn legacy_transactional_id(prefix: &str, scope: &str) -> String {
     let sanitized: String = scope
         .chars()
         .map(|c| {
@@ -633,17 +771,67 @@ mod tests {
     }
 
     #[test]
-    fn derive_sanitizes_scope_separators() {
+    fn derive_escapes_scope_separators_injectively() {
+        // (Replaces `derive_sanitizes_scope_separators`, which asserted the
+        // lossy `_` mapping: the defect.)
         assert_eq!(
             derive_transactional_id("faucet", "pipe::row0"),
-            "faucet.pipe__row0"
+            "faucet.pipe~3A~3Arow0"
         );
     }
 
     #[test]
     fn derive_keeps_allowed_chars_and_prefix() {
-        assert_eq!(derive_transactional_id("acme", "a.b-c_1"), "acme.a.b-c_1");
-        assert_eq!(derive_transactional_id("faucet", "x/y z"), "faucet.x_y_z");
+        // (Replaces the old test of the same name, which asserted `.` was kept
+        // and other bytes became `_`.)
+        assert_eq!(derive_transactional_id("acme", "a-c_1"), "acme.a-c_1");
+        assert_eq!(derive_transactional_id("acme", "a.b"), "acme.a~2Eb");
+        assert_eq!(
+            derive_transactional_id("faucet", "x/y z"),
+            "faucet.x~2Fy~20z"
+        );
+        // Non-ASCII is escaped per UTF-8 byte.
+        assert_eq!(derive_transactional_id("p", "é"), "p.~C3~A9");
+        assert_eq!(derive_transactional_id("p", "~"), "p.~7E");
+    }
+
+    #[test]
+    fn derive_transactional_id_is_injective_over_a_small_alphabet() {
+        let alphabet = ['a', '.', '_', '-', ':', '~', ' '];
+        let mut scopes = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            scopes.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let mut seen = std::collections::HashMap::new();
+        for prefix in ["a", "a.b", "ab"] {
+            for scope in &scopes {
+                let id = derive_transactional_id(prefix, scope);
+                if let Some(prior) = seen.insert(id.clone(), (prefix, scope.clone())) {
+                    panic!("{id:?} derived from {prior:?} and {:?}", (prefix, scope));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_transactional_id_matches_the_old_derivation() {
+        // The old strings, frozen.
+        assert_eq!(
+            legacy_transactional_id("faucet", "pipe::row0"),
+            "faucet.pipe__row0"
+        );
+        assert_eq!(legacy_transactional_id("acme", "a.b-c_1"), "acme.a.b-c_1");
+        assert_eq!(legacy_transactional_id("faucet", "x/y z"), "faucet.x_y_z");
     }
 
     #[test]
@@ -716,8 +904,10 @@ mod tests {
 
     #[test]
     fn token_key_is_namespaced_only_by_an_explicit_prefix() {
+        // (The spelling assertion changed from `staging.p::row` to the
+        // record-separator form: the dotted form was the collision.)
         assert_eq!(token_key(None, "p::row"), "p::row");
-        assert_eq!(token_key(Some("staging"), "p::row"), "staging.p::row");
+        assert_eq!(token_key(Some("staging"), "p::row"), "staging\u{1e}p::row");
         assert_ne!(
             token_key(Some("staging"), "p::row"),
             token_key(Some("prod"), "p::row"),
@@ -732,5 +922,83 @@ mod tests {
             &token_key(Some("staging"), "p::row"),
         );
         assert_eq!(theirs, None);
+    }
+
+    #[test]
+    fn token_key_distinguishes_dotted_prefix_and_scope_pairs() {
+        assert_ne!(token_key(Some("a"), "b.c"), token_key(Some("a.b"), "c"));
+        assert_ne!(token_key(Some("a"), "b"), token_key(Some("ab"), ""));
+    }
+
+    #[test]
+    fn token_key_without_prefix_is_the_bare_scope() {
+        assert_eq!(
+            token_key(None, "p::row\u{1f}kafka://h/t"),
+            "p::row\u{1f}kafka://h/t"
+        );
+    }
+
+    #[test]
+    fn legacy_keys_cover_every_earlier_spelling() {
+        let q = "s\u{1f}kafka://h/t";
+        assert_eq!(
+            legacy_token_keys(None, false, "s", q),
+            vec![TokenKey::plain("s")]
+        );
+        let with = legacy_token_keys(Some("p"), false, "s", q);
+        assert_eq!(with.len(), 2);
+        assert_eq!(with[0].key, "p.s");
+        assert!(with[0].skip_identity);
+        assert_eq!(with[1], TokenKey::plain(format!("p.{q}")));
+        let migrating = legacy_token_keys(Some("p"), true, "s", q);
+        assert_eq!(migrating.last(), Some(&TokenKey::plain("s")));
+    }
+
+    #[test]
+    fn an_identity_carrying_bookmark_is_recognised() {
+        use serde_json::json;
+        assert!(bookmark_carries_identity(
+            &json!({"partition_offsets": [{"t": "x", "p": 0, "offset": 99}]})
+        ));
+        assert!(bookmark_carries_identity(&json!({"stream": "s"})));
+        assert!(!bookmark_carries_identity(&json!({"lsn": "0/16B3748"})));
+        assert!(!bookmark_carries_identity(
+            &json!({"file": "bin.001", "pos": 4})
+        ));
+        assert!(!bookmark_carries_identity(&json!(null)));
+    }
+
+    #[test]
+    fn an_unqualified_dotted_token_with_an_identity_bookmark_is_skipped() {
+        use faucet_core::idempotency::format_token_with_bookmark;
+        let key = TokenKey {
+            key: "p.s".into(),
+            skip_identity: true,
+        };
+        let with_identity = format_token_with_bookmark(
+            4,
+            Some(&serde_json::json!({"partition_offsets": [{"t": "x", "p": 0, "offset": 1}]})),
+        );
+        let positional = format_token_with_bookmark(3, Some(&serde_json::json!({"lsn": "0/1"})));
+        let mut found = fold_token_for_key(None, b"p.s", Some(with_identity.as_bytes()), &key);
+        assert_eq!(found, None, "skipped");
+        found = fold_token_for_key(found, b"p.s", Some(positional.as_bytes()), &key);
+        assert_eq!(found.as_deref(), Some(positional.as_str()));
+        // A qualified key never skips.
+        let plain = TokenKey::plain("p.s");
+        assert_eq!(
+            fold_token_for_key(None, b"p.s", Some(with_identity.as_bytes()), &plain).as_deref(),
+            Some(with_identity.as_str())
+        );
+    }
+
+    #[test]
+    fn the_highest_sequence_across_keys_wins() {
+        let t = faucet_core::idempotency::format_token;
+        assert_eq!(
+            highest_token(vec![Some(t(3)), None, Some(t(9)), Some(t(5))]).as_deref(),
+            Some(t(9).as_str())
+        );
+        assert_eq!(highest_token(vec![None, None]), None);
     }
 }

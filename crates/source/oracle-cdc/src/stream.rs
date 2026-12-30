@@ -78,6 +78,19 @@ fn pdb_incarnation(conn: &Connection) -> Option<u64> {
     })
 }
 
+/// `position` tied to the database incarnation (`RESETLOGS_CHANGE#`) and PDB
+/// incarnation it was captured in. A fresh capture has no incarnation yet, so
+/// this only records them; a later read binds against the same values.
+pub(crate) fn bound_position(
+    mut position: Position,
+    resetlogs: u64,
+    pdb: Option<u64>,
+) -> Result<Position, FaucetError> {
+    position.bind_incarnation(resetlogs)?;
+    position.bind_pdb_incarnation(pdb)?;
+    Ok(position)
+}
+
 /// A LogMiner start failure; a missing log (ORA-01291) is lost redo.
 fn start_error(e: &faucet_common_oracle::oracle::Error, from: u64, to: u64) -> FaucetError {
     classify_start_error(faucet_common_oracle::ora_code(e), &e.to_string(), from, to)
@@ -707,7 +720,15 @@ impl Source for OracleCdcSource {
                 "query",
                 blocking(move || {
                     let conn = shared.conn()?;
-                    Ok(Some(shared.position_now(&conn)?.to_value()))
+                    let position = shared.position_now(&conn)?;
+                    // Bind the incarnations the position was taken in, so a
+                    // recovery or flashback between this capture and the first
+                    // read is refused instead of silently re-bound (R98).
+                    let (resetlogs,): (u64,) = conn
+                        .query_row_as(RESETLOGS_SQL, &[])
+                        .map_err(|e| src_err("incarnation check", &e))?;
+                    let pdb = pdb_incarnation(&conn);
+                    Ok(Some(bound_position(position, resetlogs, pdb)?.to_value()))
                 }),
             )
             .await
@@ -856,6 +877,31 @@ fn keeps_cycle_alive(captured: bool, to: u64, current: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_captured_position_carries_its_incarnations_and_refuses_another_later() {
+        let bound = bound_position(Position::at(10, 5), 100, Some(7)).unwrap();
+        let v = bound.to_value();
+        assert_eq!(v["resetlogs_scn"], 100);
+        assert_eq!(v["pdb_incarnation_scn"], 7);
+        // The first real run binds against the same incarnation and succeeds;
+        // after a recovery in between it is refused.
+        let mut same = Position::from_value(&v).unwrap();
+        same.bind_incarnation(100).unwrap();
+        let mut recovered = Position::from_value(&v).unwrap();
+        let err = recovered.bind_incarnation(200).unwrap_err().to_string();
+        assert!(err.contains("RESETLOGS at SCN 200"), "{err}");
+        let mut pdb_recovered = Position::from_value(&v).unwrap();
+        assert!(pdb_recovered.bind_pdb_incarnation(Some(9)).is_err());
+        // Outside a PDB nothing is recorded for it.
+        let plain = bound_position(Position::at(10, 5), 100, None).unwrap();
+        assert!(plain.to_value().get("pdb_incarnation_scn").is_none());
+        // A position already tied to another incarnation is refused here too.
+        let mut other = Position::at(10, 5);
+        other.resetlogs_scn = Some(1);
+        assert!(bound_position(other, 100, None).is_err());
+    }
 
     #[test]
     fn catching_up_is_never_idle() {
@@ -904,7 +950,6 @@ mod tests {
         );
         assert_eq!(schema_table(&serde_json::json!({"table": "ORDERS"})), None);
     }
-    use super::*;
 
     #[test]
     fn helpers() {

@@ -20,7 +20,9 @@ pub use faucet_common_kafka::{
 };
 pub use faucet_core::{FaucetError, Sink};
 
-pub use config::{Acks, KafkaSinkConfig, KafkaSinkTopic};
+pub use config::{
+    Acks, KafkaExactlyOnceSpec, KafkaSinkConfig, KafkaSinkTopic, LegacyTokenAdoption,
+};
 pub use sink::KafkaSink;
 
 mod descriptor;

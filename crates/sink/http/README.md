@@ -15,7 +15,7 @@ Reach for it when the destination speaks HTTP but isn't one of the first-class w
 - **Concurrent sends** — `Individual` mode drives a `FuturesUnordered` with at most `concurrency` requests in flight, refilling as each completes (no up-front permit acquisition, no deadlock).
 - **Four auth methods** — `none`, `bearer`, `basic`, and `custom` headers — all on the project-wide `{ type, config }` wire shape. Tokens/passwords are masked (`***`) in `Debug` output.
 - **Shared auth providers** — point `auth` at a `{ ref: <name> }` in the CLI's top-level `auth:` catalog to share one OAuth2 token (with single-flight refresh) across many sinks.
-- **Configurable retry** — retriable failures (network errors, 5xx, 429) are retried up to `max_retries`; 4xx client errors fail fast.
+- **Configurable retry** — retriable failures (429, a 503 with `Retry-After`, failures to connect; 5xx and timeouts for an idempotent method or `idempotent_endpoint: true`) are retried up to `max_retries`; 4xx client errors fail fast.
 - **Per-row DLQ in Individual mode** — `write_batch_partial` attempts every record and dead-letters only the ones that actually failed, so already-delivered rows are never duplicated against a non-idempotent endpoint.
 - **Client built once** — the `reqwest::Client` is created in `new()` and reused for every request, with connection pooling and keep-alive.
 
@@ -79,14 +79,15 @@ faucet run pipeline.yaml
 | `batch_mode` | `HttpBatchMode` | `Individual` | `Individual` = one POST per record; `Array` = records sent as one JSON-array body. See [Batch modes](#batch-modes). |
 | `concurrency` | int | `10` | Max concurrent in-flight requests in `Individual` mode. Above `1` a page's records are sent in parallel and **may arrive out of order** — set `1` when the endpoint is last-write-wins and a page can hold several updates to one entity. No effect in `Array` mode (one POST per chunk, issued sequentially). Clamped to a floor of `1`. |
 | `batch_size` | int | `1000` | Max records per outbound HTTP request in `Array` mode (re-chunks the upstream page). **`0` = "no batching" sentinel** — forwards the whole page as one JSON array. **No effect in `Individual` mode** (each record is already its own request); kept for config-shape parity and validated via `faucet_core::validate_batch_size`. |
-| `timeout` | int / null | `30` | Per-request timeout in seconds — a stalled peer fails the request (so retries and resilience act) instead of hanging the run. `null` disables it. |
+| `timeout` | int / null | `30` | Per-request timeout in seconds — a stalled peer fails the request (so retries and resilience act) instead of hanging the run. `null` disables the per-request bound entirely (not even the engine's 300 s default applies); a larger value than 300 is honoured. Resolving a shared auth provider's credential is not covered by it: auth is bounded by the provider itself (roughly 3 minutes worst case for the built-in providers) and by the run deadline, because dropping a refresh request mid-flight can lose a rotated token. A library-supplied `AuthProvider` must bound itself. |
 | `connect_timeout` | int / null | `10` | Timeout for establishing a connection, in seconds. `null` disables it. |
 
 ### Reliability
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_retries` | int | `0` | Number of retries on retriable failures (network errors, 5xx, 429). Retries back off exponentially with jitter from 250 ms; a `429` (or `503`) carrying `Retry-After` waits the stated time instead (a stated wait over 3600 s fails at once). 4xx client errors fail fast. After exhausting retries the last error is returned. A non-idempotent method (`POST`, `PATCH`) is **not** retried after a timeout or a connection dropped mid-response, because the endpoint may already have accepted the body; connection failures before sending, 5xx and 429 are still retried. |
+| `max_retries` | int | `0` | Number of retries on retriable failures (network errors, 5xx, 429). Retries back off exponentially with jitter from 250 ms; a `429` (or `503`) carrying `Retry-After` waits the stated time instead (a stated wait over 3600 s fails at once). 4xx client errors fail fast. After exhausting retries the last error is returned. A non-idempotent method (`POST`, `PATCH`) is **not** retried after a 5xx, a timeout or a connection dropped mid-response, because the endpoint may already have accepted the body; only a `429`, a `503` with `Retry-After` and a failure to connect (nothing was sent) are retried. In `batch_mode: Array` a 5xx on a POST therefore fails the page's chunk (and every later chunk) instead of being resent; in `Individual` mode the single row fails and a DLQ can route it. |
+| `idempotent_endpoint` | bool | `false` | Declare that the endpoint de-duplicates a resent body (for example through an `Idempotency-Key` header). A `POST` / `PATCH` is then retried after a 5xx or timeout like `PUT` / `DELETE` (which are always treated as idempotent). Without it, an unknown outcome is never resent. |
 
 ## Authentication
 
@@ -239,7 +240,7 @@ Attach a shared `AuthProvider` (so several sinks share one token with single-fli
 - Auth is resolved **once per batch** — the shared provider (if attached) wins, otherwise inline `auth` is used.
 - `Individual` mode drives a `FuturesUnordered`, seeding it with up to `concurrency` futures and refilling as each completes — so exactly `concurrency` requests are in flight without acquiring permits up-front.
 - `Array` mode collects each `batch_size` chunk into a `Value::Array` and POSTs it as one request body.
-- Every response runs through `faucet_core::util::check_http_response`, which maps non-2xx statuses to typed `FaucetError`s; retriable ones (network, 5xx, 429) are retried up to `max_retries`.
+- Every response runs through `faucet_core::util::check_http_response`, which maps non-2xx statuses to typed `FaucetError`s; retriable ones are retried up to `max_retries` under the rules in the `max_retries` row (`POST` / `PATCH` are not resent after a 5xx unless `idempotent_endpoint: true`).
 
 The sink runs on the HTTP family driver (RFC 0014): its `Endpoint` implements
 `faucet_core::driver::HttpDriver` — resolve credentials once per page, send
@@ -266,7 +267,8 @@ This crate has no optional features of its own; enable it in the CLI/umbrella vi
 | `batch_size` seems ignored | You're in `Individual` mode, where each record is its own request — `batch_size` only affects `Array` mode. Switch to `batch_mode: Array` to pack records, or use `concurrency` to tune `Individual`. |
 | Endpoint rejects large array bodies (`413` / timeout) | The `Array` body exceeds the destination's limit. Lower `batch_size` to its documented per-request cap. |
 | Duplicate rows after a partial failure | The destination isn't idempotent. Use `batch_mode: Individual` + a DLQ so only failed rows are retried/dead-lettered, and make the endpoint idempotent (key on a record field). |
-| `4xx` errors not retried | Intentional — only retriable failures (network, 5xx, 429) are retried. Fix the request shape (`url`, `method`, body) for 4xx. |
+| `4xx` errors not retried | Intentional — only retriable failures are retried. Fix the request shape (`url`, `method`, body) for 4xx. |
+| A `POST` fails after a 5xx instead of being retried | Intentional since #1168: the endpoint may already hold the body. If it de-duplicates (an `Idempotency-Key` header), set `idempotent_endpoint: true`. |
 
 ## See also
 
@@ -291,8 +293,9 @@ The crate exports `DESCRIPTOR` (RFC 0013): append only, with no idempotent write
 ## Timeouts, cancellation and redirects
 
 Every request runs through the pipeline's `CallContext` (#880): `max_retries`
-retries a `5xx` / `429` / connection failure with jittered backoff (a `429`
-waits its `Retry-After`), every attempt is counted as a `send` round trip, and
+retries a `429` / failed connection (and a `5xx` for an idempotent method or
+`idempotent_endpoint: true`) with jittered backoff (a `429` waits its
+`Retry-After`), every attempt is counted as a `send` round trip, and
 a caller deadline ends the call. Custom auth headers are marked sensitive.
 Redirects are followed by `faucet_core::http::Client`: a hop to another
 origin keeps only standard request headers (`faucet_core::http::CROSS_ORIGIN_SAFE_HEADERS`): `Authorization`, cookies and every other header stay behind, and a request

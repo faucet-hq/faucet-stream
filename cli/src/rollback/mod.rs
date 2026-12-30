@@ -1846,4 +1846,102 @@ mod tests {
         assert!(pending_markers(&Bare, "p::row").await.unwrap().is_empty());
         refuse_pending(&Bare, "p::row", None).await.unwrap();
     }
+
+    /// A store whose every read fails.
+    struct Down;
+
+    #[async_trait::async_trait]
+    impl StateStore for Down {
+        async fn get(&self, _k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+        async fn put(&self, _k: &str, _v: &Value) -> Result<(), faucet_core::FaucetError> {
+            Ok(())
+        }
+        async fn delete(&self, _k: &str) -> Result<(), faucet_core::FaucetError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_entry_whose_marker_is_gone_is_skipped() {
+        let store = faucet_core::MemoryStateStore::new();
+        store
+            .put(&state::index_key("p::row"), &json!({"runs": ["gone"]}))
+            .await
+            .unwrap();
+        assert!(pending_markers(&store, "p::row").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admission_returns_the_store_error_when_completion_cannot_read_it() {
+        let (node, _, _) = flaky_case();
+        let lost = faucet_core::CancellationToken::new();
+        let err = resume_at_admission(
+            &node,
+            Arc::new(Down),
+            "p::row",
+            "owner",
+            &lost,
+            &Default::default(),
+            "p",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("store down"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_cannot_read_its_marker_may_be_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let (mut node, _, inputs) = flaky_case();
+        node.state = Some(crate::config::StateStoreSpec {
+            kind: "file".into(),
+            config: json!({"path": blocker.join("under")}),
+        });
+        assert!(
+            undo_may_be_partial(&[node], &inputs).await,
+            "an unreadable marker is not known to be untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_undo_that_finds_the_run_gone_is_not_applied_and_changes_no_progress() {
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let sink = FlakyUndo {
+            commits: false,
+            undone: Default::default(),
+            fail: 0.into(),
+        };
+        let (node, marker, inputs) = flaky_case();
+        store
+            .put(
+                &state::marker_key("p::row", "r"),
+                &marker_value(&marker).unwrap(),
+            )
+            .await
+            .unwrap();
+        let first = rollback_with_sink(&node, store.clone(), marker.clone(), &inputs, None, &sink)
+            .await
+            .unwrap();
+        assert!(first.outcome.applied);
+        let again = rollback_with_sink(&node, store, marker, &inputs, None, &sink)
+            .await
+            .unwrap();
+        // The destination holds nothing of the run any more: the repeat is a
+        // no-op that says so, and rewinds neither the bookmark nor the token.
+        assert!(!again.outcome.applied, "{again:?}");
+        assert!(
+            again
+                .outcome
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("nothing of this run was found"),
+            "{again:?}"
+        );
+        assert!(!again.bookmark_rewound && !again.token_rewound);
+    }
 }

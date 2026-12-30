@@ -46,6 +46,16 @@
         "null"
       ]
     },
+    "fifo_batch": {
+      "description": "Send several messages of the FIFO message group in one\n`SendMessageBatch` request. A transient per-entry failure can then put\nthe group out of order (the failed message is resent after later ones\nSQS already accepted). Default `false`: a FIFO queue gets one message\nper request, so a request never holds two messages of one group and a\nresend cannot reorder it; `batch_size` is then ignored. Has no effect\non a standard queue.",
+      "type": "boolean",
+      "default": false
+    },
+    "hold_failed_groups": {
+      "description": "After a message of a FIFO message group fails definitively (a sender\nfault, a refused request, retries exhausted), send nothing more of that\ngroup for the rest of this sink's life, so a later page cannot overtake\nthe message a dead-letter queue will replay. Default `true`. This sink\nuses one static `message_group_id`, so after one failed message every\nlater message of the run fails the same way (and is dead-lettered when a\n`dlq:` is configured). `false` keeps the hold within one write call\nonly. Has no effect on a standard queue.",
+      "type": "boolean",
+      "default": true
+    },
     "batch_size": {
       "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
       "type": "integer",

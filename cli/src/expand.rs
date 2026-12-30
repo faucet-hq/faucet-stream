@@ -687,6 +687,16 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
     // (`${session}` in a header). They are legal only in connector configs,
     // and only the names the config actually declares.
     let connector_tokens = connector_placeholders(cfg);
+    // An offset variable named like a row id (or a reserved id) would resolve
+    // as a record reference at run time instead of reaching the connector.
+    for name in offset_variables(cfg) {
+        if id_set.contains(name.as_str()) || RESERVED_IDS.contains(&name.as_str()) {
+            return Err(CliError::Config(format!(
+                "graphql: pagination.offset_variable `{name}` collides with the row id \
+                 `{name}`; rename it"
+            )));
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         let id = ids[i].as_str();
         if let Some(p) = &row.source
@@ -2428,6 +2438,7 @@ fn has_discovery_recipe(config: &Value) -> bool {
 fn connector_placeholders(cfg: &PipelineConfig) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
     out.insert("next_token".into());
+    out.extend(offset_variables(cfg));
     for provider in cfg.auth.iter().flat_map(|m| m.values()) {
         if provider.get("type").and_then(Value::as_str) != Some("flow") {
             continue;
@@ -2446,6 +2457,43 @@ fn connector_placeholders(cfg: &PipelineConfig) -> HashSet<String> {
             }
         }
     }
+    out
+}
+
+/// The offset variables of every offset-paginated source in `cfg` that writes
+/// the offset into its query string (`pagination.substitute_in_query: true`):
+/// the connector substitutes `${offset_variable}` itself per request, so it is
+/// a legal bare token in that source's config (R507).
+fn offset_variables(cfg: &PipelineConfig) -> HashSet<String> {
+    match serde_json::to_value(cfg) {
+        Ok(doc) => pagination_placeholders(&doc),
+        Err(_) => HashSet::new(),
+    }
+}
+
+/// The offset variable names declared by any `pagination` object inside
+/// `config` with `substitute_in_query: true` and a plain `offset_variable`
+/// name. Pure; only the declared name is allowed, so a typo stays an error.
+pub(crate) fn pagination_placeholders(config: &Value) -> HashSet<String> {
+    fn walk(v: &Value, out: &mut HashSet<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(p)) = m.get("pagination")
+                    && p.get("substitute_in_query").and_then(Value::as_bool) == Some(true)
+                    && let Some(name) = p.get("offset_variable").and_then(Value::as_str)
+                    && !name.is_empty()
+                    && !name.contains(['.', ':', '$', '{', '}'])
+                {
+                    out.insert(name.to_string());
+                }
+                m.values().for_each(|c| walk(c, out));
+            }
+            Value::Array(a) => a.iter().for_each(|c| walk(c, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    walk(config, &mut out);
     out
 }
 
@@ -3463,6 +3511,78 @@ pipeline:
         for n in ["next_token", "session", "sig", "ts", "nonce"] {
             assert!(names.contains(n), "{n}");
         }
+    }
+
+    fn graphql_offset(token: &str, substitute: bool) -> PipelineConfig {
+        cfg(&format!(
+            r#"
+version: 1
+pipeline:
+  source:
+    type: graphql
+    config:
+      endpoint: "https://x/graphql"
+      query: "{{ report(query: \"FROM t LIMIT 10 OFFSET {token}\") {{ rows }} }}"
+      pagination:
+        type: Offset
+        offset_variable: q_offset
+        page_size: 10
+        substitute_in_query: {substitute}
+  sink: {{ type: stdout, config: {{}} }}
+"#
+        ))
+    }
+
+    #[test]
+    fn graphql_offset_variable_passes_ref_validation_when_substituting_in_query() {
+        expand(&graphql_offset("${q_offset}", true)).expect("the declared offset token is legal");
+        let names = connector_placeholders(&graphql_offset("${q_offset}", true));
+        assert!(names.contains("q_offset") && names.contains("next_token"));
+    }
+
+    #[test]
+    fn offset_variable_without_substitute_in_query_is_still_unknown() {
+        let err = expand(&graphql_offset("${q_offset}", false)).unwrap_err();
+        assert!(
+            matches!(err, CliError::UnknownInterpolationId { ref id, .. } if id == "q_offset"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn typo_of_the_offset_variable_still_fails() {
+        let err = expand(&graphql_offset("${q_ofset}", true)).unwrap_err();
+        assert!(
+            matches!(err, CliError::UnknownInterpolationId { ref id, .. } if id == "q_ofset"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn offset_variable_equal_to_a_row_id_is_refused() {
+        let c = cfg(r#"
+version: 1
+pipeline:
+  source:
+    type: graphql
+    config:
+      endpoint: "https://x/graphql"
+      query: "{ r(q: \"OFFSET ${now}\") }"
+      pagination: { type: Offset, offset_variable: now, page_size: 10, substitute_in_query: true }
+  sink: { type: stdout, config: {} }
+"#);
+        let err = expand(&c).unwrap_err().to_string();
+        assert!(err.contains("collides with the row id"), "{err}");
+    }
+
+    #[test]
+    fn pagination_placeholders_reads_only_declared_substituting_names() {
+        use serde_json::json;
+        let doc = json!({"a": [{"pagination": {"substitute_in_query": true, "offset_variable": "o1"}}],
+            "b": {"pagination": {"substitute_in_query": false, "offset_variable": "o2"}},
+            "c": {"pagination": {"substitute_in_query": true, "offset_variable": "x.y"}}});
+        let names = pagination_placeholders(&doc);
+        assert_eq!(names, HashSet::from(["o1".to_string()]));
     }
 
     #[test]

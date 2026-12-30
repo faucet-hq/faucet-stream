@@ -1284,6 +1284,32 @@ async fn a_scratch_file_beside_a_marker_does_not_block_recovery() {
     );
 }
 
+/// A completion receipt another run damaged makes the commit census
+/// unreadable. An abort of a run with no commit marker of its own holds
+/// nothing to recover, so it still clears its own staging and leaves the
+/// destination alone; a commit refuses.
+#[tokio::test]
+async fn an_unreadable_census_does_not_keep_this_runs_staging() {
+    let mem = Arc::new(Mem::default());
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert("pre/d/part-00001.jsonl".into(), b"keep\n".to_vec());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    w.write_rows(&rows(2)).await.unwrap();
+    w.flush().await.unwrap();
+    w.backend
+        .write_side_file(COMPLETION_RECEIPT, "not a receipt")
+        .await
+        .unwrap();
+    let err = w.commit_overwrite().await.unwrap_err();
+    assert!(err.to_string().contains("overwrite recovery:"), "{err}");
+    w.abort_overwrite().await.unwrap();
+    assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
+    assert_eq!(mem.text("pre/d/part-00001.jsonl"), "keep\n");
+}
+
 #[tokio::test]
 async fn an_abort_discards_the_swap_area_and_what_was_in_flight() {
     let mem = Arc::new(Mem::default());

@@ -9430,6 +9430,21 @@
               "$ref": "#/$defs/WholeParameter"
             }
           ]
+        },
+        "stalled_send_secs": {
+          "description": "The **no-progress window** (seconds) after which a table whose feed is\nfull is dropped from the current stream cycle. It is not a limit on one\npage's processing time: a table stalls only when its pipeline has\nconfirmed no page for this long while its queue is full, so a slow but\nadvancing destination never stalls. A stalled table is retried from its\nown committed position after an exponential backoff (30 s, doubling to\n10 min) and never counts toward `max_table_failures`, so a slow sink\ndoes not pause into a re-snapshot. Keep it below the source's own\nkeepalive limit (PostgreSQL's `wal_sender_timeout` defaults to 60 s) and\nraise it per source for destinations that load in long batches. Must be\nat least 1.",
+          "default": 30,
+          "anyOf": [
+            {
+              "x-faucet-unit": "seconds",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -12843,7 +12858,7 @@
           ]
         },
         "locator_body": {
-          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header). The locator is\nread from the parsed JSON response, so this needs `response_format: json`\nand no `decode:` chain (a decoded or CSV / Excel / JSONL page has no\nparsed body to read it from); use `locator_header` there.",
           "type": [
             "string",
             "null"
@@ -12872,6 +12887,13 @@
           },
           "default": [
             "null"
+          ]
+        },
+        "locator_echo_is_end": {
+          "description": "`fetch` only (#1168): treat a locator that comes back **unchanged** (the\nserver returns the locator it was just sent) as the end of the result.\nOff by default: an echoed locator cannot be told from a stalled server,\nso an incremental job fails on it rather than store a bookmark for rows\nnever read (a full-table job ends with a warning and no bookmark). Set\nit for a server that echoes the locator on completion with a value no\nfixed `locator_terminal_values` entry can name (a job-specific cursor or\nself-link). An **earlier** locator coming back is always an error.",
+          "type": [
+            "boolean",
+            "string"
           ]
         }
       },
@@ -13018,7 +13040,7 @@
           ]
         },
         "locator_body": {
-          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header). The locator is\nread from the parsed JSON response, so this needs `response_format: json`\nand no `decode:` chain (a decoded or CSV / Excel / JSONL page has no\nparsed body to read it from); use `locator_header` there.",
           "type": [
             "string",
             "null"
@@ -13047,6 +13069,13 @@
           },
           "default": [
             "null"
+          ]
+        },
+        "locator_echo_is_end": {
+          "description": "`fetch` only (#1168): treat a locator that comes back **unchanged** (the\nserver returns the locator it was just sent) as the end of the result.\nOff by default: an echoed locator cannot be told from a stalled server,\nso an incremental job fails on it rather than store a bookmark for rows\nnever read (a full-table job ends with a warning and no bookmark). Set\nit for a server that echoes the locator on completion with a value no\nfixed `locator_terminal_values` entry can name (a job-specific cursor or\nself-link). An **earlier** locator coming back is always an error.",
+          "type": [
+            "boolean",
+            "string"
           ]
         },
         "count_path": {
@@ -13612,7 +13641,7 @@
       }
     },
     "source_graphql__GraphqlOffsetPagination": {
-      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by `page_size` after each page.",
+      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by the rows each page returned. A page\nidentical to the previous one fails the run unless `allow_repeated_pages`\nis set.",
       "type": "object",
       "properties": {
         "type": {
@@ -13633,7 +13662,7 @@
           "minimum": 0
         },
         "stop_when_short": {
-          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page, an identical\nrepeated page, or `max_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
+          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page or `max_pages`;\na page identical to the previous one fails the run unless\n`allow_repeated_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
           "type": [
             "boolean",
             "string"
@@ -13647,6 +13676,21 @@
             "string"
           ],
           "default": false
+        },
+        "rows_path": {
+          "description": "JSONPath to the page's upstream row array, counted to decide whether\nthe page was full and how far the offset advances. Set it when\n`records_path` can return fewer rows than the server sent (a filter, a\nslice, or a path that drops rows missing a nested field): otherwise\nthe offset advances by the extracted count and rows are skipped. Also\nthe rows a repeated-page check fingerprints. When unset, `records_path`\nis the page, and a page whose parent collection (the part of\n`records_path` before its first `[`) is non-empty but extracts 0\nrecords fails the run instead of ending with rows unread.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "allow_repeated_pages": {
+          "description": "Page past a page identical to the one just before it (and to an\nearlier one) instead of failing the run. Requires `max_pages`, which\nthen bounds a server that ignores the offset. An identical adjacent\npage otherwise fails the run: the server may ignore the offset or clamp\nit to its last page (every row may already have been read), or two\npages carry identical projected records. This flag accepts duplicate\nrows: a server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. Try `rows_path` or a unique\nprojected field first.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -14776,6 +14820,21 @@
               "const": "prefer"
             }
           }
+        }
+      ]
+    },
+    "source_postgres-cdc__OnSlotMismatch": {
+      "description": "What a resume does about a missing or advanced replication slot.",
+      "oneOf": [
+        {
+          "description": "Fail the run with an error naming the slot and both positions. Default.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Log the mismatch and continue from the slot.",
+          "type": "string",
+          "const": "warn"
         }
       ]
     },
@@ -24824,7 +24883,7 @@
       "type": "object",
       "properties": {
         "transactional_id_prefix": {
-          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{sanitized_scope}\"`; defaults to `\"faucet\"`. Set it\nto isolate transactional ids across clusters or environments that share\na pipeline scope namespace.",
+          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{escaped_scope}\"` (every byte of the scope outside\n`[A-Za-z0-9_-]` is written `~HH`, so distinct scopes never share an id);\ndefaults to `\"faucet\"`. Set it to isolate transactional ids across\nclusters or environments that share a pipeline scope namespace. Must not\ncontain control characters.",
           "type": [
             "string",
             "null"
@@ -24859,9 +24918,37 @@
             "boolean",
             "string"
           ]
+        },
+        "fence_legacy_transactional_id": {
+          "description": "On the first start of this process after upgrading, fence a producer\nstill using the previous `transactional.id` spelling so it cannot commit\nor hold the side-topic's stable offset (default `true`). The fence needs\n`Write` on the previous id; when that is denied or the coordinator does\nnot answer, a warning is logged and the run continues. Set `false` when\nthe principal may use only the new id. Old-release instances sharing the\nprefix should be stopped first.",
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true
+        },
+        "legacy_token_adoption": {
+          "description": "What to do about a watermark an earlier release wrote under an older\nspelling of the record key. `auto` (default) reads those spellings and\nadopts one that is exactly one page ahead of the state store; a token\nfurther ahead is refused (it may belong to another writer). `ignore`\nskips them and resumes from the state store: recovery from a refused\nadoption, at the price of delivering the last page again.",
+          "$ref": "#/$defs/sink_kafka__LegacyTokenAdoption",
+          "default": "auto"
         }
       },
       "additionalProperties": true
+    },
+    "sink_kafka__LegacyTokenAdoption": {
+      "description": "See [`KafkaExactlyOnceSpec::legacy_token_adoption`].",
+      "oneOf": [
+        {
+          "description": "Read the earlier key spellings and adopt a token one page ahead.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Do not read the earlier spellings; resume from the state store.",
+          "type": "string",
+          "const": "ignore"
+        }
+      ]
     },
     "sink_kinesis__KinesisCredentials": {
       "description": "How to authenticate with AWS Kinesis.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
@@ -29361,7 +29448,7 @@
                           ]
                         },
                         "allow_repeated_pages": {
-                          "description": "Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds\nthe same records as an earlier, non-adjacent page of the pass, instead\nof failing the run. For feeds whose pages can legitimately repeat (a\nsparse report returning `[{\"count\": 0}]` on several pages). Requires\n`max_pages`, which then bounds a server that cycles pages. A page\nidentical to the page just before it still ends paging.",
+                          "description": "Page past repeated pages instead of failing the run: for `Offset` /\n`OffsetInBody`, a page identical to the page just before it (otherwise\nan error: the server may ignore or clamp the offset, so rows may be\nunread); for `PageNumber` / `Offset` / `OffsetInBody`, a page identical\nto an earlier, non-adjacent page of the pass. For feeds whose pages can\nlegitimately repeat (a sparse report returning `[{\"count\": 0}]` on\nseveral pages). Requires `max_pages`, which then bounds a server that\ncycles pages. It accepts duplicate rows: a server that clamps the\noffset to its last page is read up to `max_pages` times, duplicating\nthat page, so try a `total_path`, a `rows_path` or a unique projected\nfield first. It does not apply to a `PageNumber` page identical to the\npage just before it (a clamp-to-last-page echo): that still ends\npaging, and an incremental pass keeps no bookmark over it.",
                           "anyOf": [
                             {
                               "type": [
@@ -30733,7 +30820,7 @@
                           ]
                         },
                         "allow_repeated_pages": {
-                          "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+                          "description": "Page past repeated pages instead of failing the run — for feeds whose\npages can legitimately repeat. Requires `max_pages`, which then bounds\na server that cycles pages. For `Offset` paging it covers a page\nidentical to the one just before it (otherwise an error) and one\nidentical to an earlier, non-adjacent page. It accepts duplicate rows:\na server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. It has no effect on\n`PageNumber` paging's adjacent echo (a repeat of the previous page\nstill ends paging, with a warning and a\n`faucet_source_page_echo_stops_total` count, because a server that\nignores the page parameter looks the same as a clamp), and a body\ncursor that repeats an earlier one always fails.",
                           "anyOf": [
                             {
                               "type": [
@@ -32110,6 +32197,18 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "on_slot_mismatch": {
+                          "description": "What to do when a run that resumes from a **durable bookmark** finds\nthe replication slot missing, or its `confirmed_flush_lsn` ahead of the\nbookmark: the changes in between cannot be replayed from that slot.\n\n- `fail` (default): the run fails with an error naming the slot and\n  both positions. Re-snapshot the destination if the slot was dropped\n  or replaced.\n- `warn`: log the mismatch and continue from the slot (a missing slot\n  is recreated at the current position). Use it only after restoring\n  the state store from a backup while the destination and the slot\n  are intact.\n\nA `slot_type: temporary` slot is recreated at the current position on\nevery run, so under `fail` a resume is accepted only when the bookmark\nis at or past that position and refused when it is behind (changes\nwould be skipped); use `slot_type: permanent` for resumable runs.\n\nDoes not apply to a run with no bookmark (a first run, or `start_lsn`\noverride), nor to `faucet mirror`'s position capture, which creates the\nslot.",
+                          "default": "fail",
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/source_postgres-cdc__OnSlotMismatch"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -36401,7 +36500,7 @@
                           ]
                         },
                         "aggregation_pipeline": {
-                          "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.",
+                          "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.\n\nKeep `lsid` and `txnNumber` in every projection: they identify the\nmulti-document transaction an event belongs to, and the page cut uses\nthem so one committed transaction is never split across pages. An\ninclusion `$project` that names neither gets both added. A stage that\ncan remove them (an exclusion `$project` or `$unset` naming either,\n`$replaceRoot` / `$replaceWith`, or `$set` / `$addFields` assigning\neither) logs a warning, and pages are then cut only when the stream has\nnothing more to deliver or the buffer reaches 100,000 events (or\n`max_staged_records` when smaller), which may split a transaction.",
                           "default": [],
                           "anyOf": [
                             {
@@ -41204,6 +41303,24 @@
                         "poll_timeout": {
                           "description": "Single-poll timeout (advisory). Default 1 second.",
                           "default": 1,
+                          "anyOf": [
+                            {
+                              "x-faucet-unit": "seconds",
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "start_offset_lookup_secs": {
+                          "description": "How long, in seconds, partition assignment may keep retrying the\nbroker lookups that decide where each partition starts (the group's\ncommitted offsets and, for a partition with none, the log start or\nend that `auto_offset_reset` names). Within this window a failed\nlookup is retried; once it passes the run fails with an error rather\nthan start a partition at the live log tip, which would silently skip\nthe records produced since the last bookmark. `0` makes exactly one\nattempt. The lookups run inside the group rebalance, so the value is\ncapped at 60 to avoid holding it. Default 15.",
+                          "default": 15,
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -46295,7 +46412,7 @@
                               ]
                             },
                             "allow_repeated_pages": {
-                              "description": "Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds\nthe same records as an earlier, non-adjacent page of the pass, instead\nof failing the run. For feeds whose pages can legitimately repeat (a\nsparse report returning `[{\"count\": 0}]` on several pages). Requires\n`max_pages`, which then bounds a server that cycles pages. A page\nidentical to the page just before it still ends paging.",
+                              "description": "Page past repeated pages instead of failing the run: for `Offset` /\n`OffsetInBody`, a page identical to the page just before it (otherwise\nan error: the server may ignore or clamp the offset, so rows may be\nunread); for `PageNumber` / `Offset` / `OffsetInBody`, a page identical\nto an earlier, non-adjacent page of the pass. For feeds whose pages can\nlegitimately repeat (a sparse report returning `[{\"count\": 0}]` on\nseveral pages). Requires `max_pages`, which then bounds a server that\ncycles pages. It accepts duplicate rows: a server that clamps the\noffset to its last page is read up to `max_pages` times, duplicating\nthat page, so try a `total_path`, a `rows_path` or a unique projected\nfield first. It does not apply to a `PageNumber` page identical to the\npage just before it (a clamp-to-last-page echo): that still ends\npaging, and an incremental pass keeps no bookmark over it.",
                               "anyOf": [
                                 {
                                   "type": [
@@ -47667,7 +47784,7 @@
                               ]
                             },
                             "allow_repeated_pages": {
-                              "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+                              "description": "Page past repeated pages instead of failing the run — for feeds whose\npages can legitimately repeat. Requires `max_pages`, which then bounds\na server that cycles pages. For `Offset` paging it covers a page\nidentical to the one just before it (otherwise an error) and one\nidentical to an earlier, non-adjacent page. It accepts duplicate rows:\na server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. It has no effect on\n`PageNumber` paging's adjacent echo (a repeat of the previous page\nstill ends paging, with a warning and a\n`faucet_source_page_echo_stops_total` count, because a server that\nignores the page parameter looks the same as a clamp), and a body\ncursor that repeats an earlier one always fails.",
                               "anyOf": [
                                 {
                                   "type": [
@@ -49044,6 +49161,18 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "on_slot_mismatch": {
+                              "description": "What to do when a run that resumes from a **durable bookmark** finds\nthe replication slot missing, or its `confirmed_flush_lsn` ahead of the\nbookmark: the changes in between cannot be replayed from that slot.\n\n- `fail` (default): the run fails with an error naming the slot and\n  both positions. Re-snapshot the destination if the slot was dropped\n  or replaced.\n- `warn`: log the mismatch and continue from the slot (a missing slot\n  is recreated at the current position). Use it only after restoring\n  the state store from a backup while the destination and the slot\n  are intact.\n\nA `slot_type: temporary` slot is recreated at the current position on\nevery run, so under `fail` a resume is accepted only when the bookmark\nis at or past that position and refused when it is behind (changes\nwould be skipped); use `slot_type: permanent` for resumable runs.\n\nDoes not apply to a run with no bookmark (a first run, or `start_lsn`\noverride), nor to `faucet mirror`'s position capture, which creates the\nslot.",
+                              "default": "fail",
+                              "anyOf": [
+                                {
+                                  "$ref": "#/$defs/source_postgres-cdc__OnSlotMismatch"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -53335,7 +53464,7 @@
                               ]
                             },
                             "aggregation_pipeline": {
-                              "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.",
+                              "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.\n\nKeep `lsid` and `txnNumber` in every projection: they identify the\nmulti-document transaction an event belongs to, and the page cut uses\nthem so one committed transaction is never split across pages. An\ninclusion `$project` that names neither gets both added. A stage that\ncan remove them (an exclusion `$project` or `$unset` naming either,\n`$replaceRoot` / `$replaceWith`, or `$set` / `$addFields` assigning\neither) logs a warning, and pages are then cut only when the stream has\nnothing more to deliver or the buffer reaches 100,000 events (or\n`max_staged_records` when smaller), which may split a transaction.",
                               "default": [],
                               "anyOf": [
                                 {
@@ -58138,6 +58267,24 @@
                             "poll_timeout": {
                               "description": "Single-poll timeout (advisory). Default 1 second.",
                               "default": 1,
+                              "anyOf": [
+                                {
+                                  "x-faucet-unit": "seconds",
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "start_offset_lookup_secs": {
+                              "description": "How long, in seconds, partition assignment may keep retrying the\nbroker lookups that decide where each partition starts (the group's\ncommitted offsets and, for a partition with none, the log start or\nend that `auto_offset_reset` names). Within this window a failed\nlookup is retried; once it passes the run fails with an error rather\nthan start a partition at the live log tip, which would silently skip\nthe records produced since the last bookmark. `0` makes exactly one\nattempt. The lookups run inside the group rebalance, so the value is\ncapped at 60 to avoid holding it. Default 15.",
+                              "default": 15,
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -65813,6 +65960,36 @@
                             }
                           ]
                         },
+                        "fifo_batch": {
+                          "description": "Send several messages of the FIFO message group in one\n`SendMessageBatch` request. A transient per-entry failure can then put\nthe group out of order (the failed message is resent after later ones\nSQS already accepted). Default `false`: a FIFO queue gets one message\nper request, so a request never holds two messages of one group and a\nresend cannot reorder it; `batch_size` is then ignored. Has no effect\non a standard queue.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "hold_failed_groups": {
+                          "description": "After a message of a FIFO message group fails definitively (a sender\nfault, a refused request, retries exhausted), send nothing more of that\ngroup for the rest of this sink's life, so a later page cannot overtake\nthe message a dead-letter queue will replay. Default `true`. This sink\nuses one static `message_group_id`, so after one failed message every\nlater message of the run fails the same way (and is dead-lettered when a\n`dlq:` is configured). `false` keeps the hold within one write call\nonly. Has no effect on a standard queue.",
+                          "default": true,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "batch_size": {
                           "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
                           "default": 10,
@@ -70350,7 +70527,7 @@
                           ]
                         },
                         "max_retries": {
-                          "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+                          "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is retried only when the request provably did not\ntake effect: HTTP 429, a 503 with `Retry-After`, or a failure to\nconnect. It is not retried after a 5xx, a timeout or a connection\ndropped mid-response, since the endpoint may already hold the body;\nset [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those\ntoo.",
                           "default": 0,
                           "anyOf": [
                             {
@@ -70360,6 +70537,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "idempotent_endpoint": {
+                          "description": "The endpoint de-duplicates a resent body, for example through an\n`Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a\n5xx or a timeout like an idempotent method. Defaults to `false`:\nwithout it a `POST` / `PATCH` whose outcome is unknown is not resent,\nand the row (or, in `Array` mode, the chunk) fails.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -70401,7 +70593,7 @@
                           ]
                         },
                         "timeout": {
-                          "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+                          "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it: no per-request bound is applied, not even the\nengine's 300 s default. Defaults to `30`. Resolving a shared auth\nprovider's credential is not covered by this timeout; it is bounded by\nthe provider itself and by the run deadline.",
                           "default": 30,
                           "anyOf": [
                             {
@@ -72579,6 +72771,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "hold_failed_ordering_keys": {
+                          "description": "After a message with an ordering key fails (it could not be encoded,\nthe publish failed, or its confirmation timed out), publish nothing more\nwith that ordering key for the life of this sink, so a later page cannot\novertake the message a dead-letter queue will replay. Default `true`:\nafter one failed message every later message of its key fails as held\n(and is dead-lettered when a `dlq:` is configured). `false` keeps the\nhold within one write call. At most 100 000 keys are held; beyond that\nthe write fails rather than grow.",
+                          "default": true,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -77598,6 +77805,36 @@
                                 }
                               ]
                             },
+                            "fifo_batch": {
+                              "description": "Send several messages of the FIFO message group in one\n`SendMessageBatch` request. A transient per-entry failure can then put\nthe group out of order (the failed message is resent after later ones\nSQS already accepted). Default `false`: a FIFO queue gets one message\nper request, so a request never holds two messages of one group and a\nresend cannot reorder it; `batch_size` is then ignored. Has no effect\non a standard queue.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "hold_failed_groups": {
+                              "description": "After a message of a FIFO message group fails definitively (a sender\nfault, a refused request, retries exhausted), send nothing more of that\ngroup for the rest of this sink's life, so a later page cannot overtake\nthe message a dead-letter queue will replay. Default `true`. This sink\nuses one static `message_group_id`, so after one failed message every\nlater message of the run fails the same way (and is dead-lettered when a\n`dlq:` is configured). `false` keeps the hold within one write call\nonly. Has no effect on a standard queue.",
+                              "default": true,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "batch_size": {
                               "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
                               "default": 10,
@@ -82135,7 +82372,7 @@
                               ]
                             },
                             "max_retries": {
-                              "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+                              "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is retried only when the request provably did not\ntake effect: HTTP 429, a 503 with `Retry-After`, or a failure to\nconnect. It is not retried after a 5xx, a timeout or a connection\ndropped mid-response, since the endpoint may already hold the body;\nset [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those\ntoo.",
                               "default": 0,
                               "anyOf": [
                                 {
@@ -82145,6 +82382,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "idempotent_endpoint": {
+                              "description": "The endpoint de-duplicates a resent body, for example through an\n`Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a\n5xx or a timeout like an idempotent method. Defaults to `false`:\nwithout it a `POST` / `PATCH` whose outcome is unknown is not resent,\nand the row (or, in `Array` mode, the chunk) fails.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -82186,7 +82438,7 @@
                               ]
                             },
                             "timeout": {
-                              "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+                              "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it: no per-request bound is applied, not even the\nengine's 300 s default. Defaults to `30`. Resolving a shared auth\nprovider's credential is not covered by this timeout; it is bounded by\nthe provider itself and by the run deadline.",
                               "default": 30,
                               "anyOf": [
                                 {
@@ -84364,6 +84616,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "hold_failed_ordering_keys": {
+                              "description": "After a message with an ordering key fails (it could not be encoded,\nthe publish failed, or its confirmation timed out), publish nothing more\nwith that ordering key for the life of this sink, so a later page cannot\novertake the message a dead-letter queue will replay. Default `true`:\nafter one failed message every later message of its key fails as held\n(and is dead-lettered when a `dlq:` is configured). `false` keeps the\nhold within one write call. At most 100 000 keys are held; beyond that\nthe write fails rather than grow.",
+                              "default": true,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -91181,6 +91448,21 @@
         "lag_warning_secs": {
           "description": "A table whose last applied change is older than this (seconds) while\nothers advance is reported as lagging and logged as a warning — it is\nholding the shared stream's resume position back.",
           "default": 300,
+          "anyOf": [
+            {
+              "x-faucet-unit": "seconds",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
+        },
+        "stalled_send_secs": {
+          "description": "The **no-progress window** (seconds) after which a table whose feed is\nfull is dropped from the current stream cycle. It is not a limit on one\npage's processing time: a table stalls only when its pipeline has\nconfirmed no page for this long while its queue is full, so a slow but\nadvancing destination never stalls. A stalled table is retried from its\nown committed position after an exponential backoff (30 s, doubling to\n10 min) and never counts toward `max_table_failures`, so a slow sink\ndoes not pause into a re-snapshot. Keep it below the source's own\nkeepalive limit (PostgreSQL's `wal_sender_timeout` defaults to 60 s) and\nraise it per source for destinations that load in long batches. Must be\nat least 1.",
+          "default": 30,
           "anyOf": [
             {
               "x-faucet-unit": "seconds",

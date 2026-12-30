@@ -393,7 +393,9 @@ pub(crate) fn dlq_write_error(context: &str, e: FaucetError) -> FaucetError {
     match e {
         e @ (FaucetError::PolicyViolation { .. }
         | FaucetError::BudgetExceeded { .. }
-        | FaucetError::RowsUnaccounted { .. }) => e,
+        | FaucetError::RowsUnaccounted { .. }
+        | FaucetError::ConsumerClosed { .. }
+        | FaucetError::OutcomeUnknown { .. }) => e,
         e => FaucetError::Sink(format!("{context}: {e}")),
     }
 }
@@ -708,6 +710,41 @@ mod tests {
         async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
             Ok(r.len())
         }
+    }
+
+    /// #1168 R251 / N2: the refusals and stops that must keep their type when
+    /// the DLQ sink's own write fails; any other error is a DLQ sink failure.
+    #[test]
+    fn a_failed_dlq_write_keeps_the_typed_refusals() {
+        let typed = [
+            FaucetError::BudgetExceeded {
+                budget: "max_records".into(),
+                limit: 1,
+                actual: 2,
+            },
+            FaucetError::RowsUnaccounted {
+                offered: 2,
+                accepted: 1,
+            },
+            FaucetError::ConsumerClosed {
+                sink: "stdout".into(),
+            },
+            FaucetError::OutcomeUnknown {
+                operation: "sqs send".into(),
+                message: "timed out".into(),
+            },
+        ];
+        for e in typed {
+            let kept = dlq_write_error("DLQ write failed", e);
+            assert!(
+                !matches!(kept, FaucetError::Sink(_)),
+                "a typed refusal must not be flattened: {kept:?}"
+            );
+        }
+        assert!(matches!(
+            dlq_write_error("DLQ write failed", FaucetError::Transform("x".into())),
+            FaucetError::Sink(m) if m.contains("DLQ write failed")
+        ));
     }
 
     #[cfg(feature = "contract")]

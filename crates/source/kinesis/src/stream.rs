@@ -26,6 +26,21 @@ pub struct KinesisSource {
     calls: CallSlot,
 }
 
+/// The shard workers of one stream, aborted when the stream is dropped as
+/// well as when it ends: a dropped stream detaches (does not stop) plain
+/// task handles, and a worker that already has a sequence and receives empty
+/// responses never sends again, so it would never see the closed channel
+/// (R38).
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 /// One discovered shard eligible for consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EligibleShard {
@@ -228,7 +243,7 @@ impl faucet_core::Source for KinesisSource {
                     .map(|s| (s.id.clone(), tokio::sync::watch::channel(false).0))
                     .collect();
             let total_shards = shards.len();
-            let mut handles = Vec::with_capacity(total_shards);
+            let mut handles = AbortOnDrop(Vec::with_capacity(total_shards));
             for shard in &shards {
                 let permits = semaphore.clone();
                 let client = self.client.clone();
@@ -252,7 +267,7 @@ impl faucet_core::Source for KinesisSource {
                     .collect();
                 let done = drained.get(&shard_id).cloned();
                 let calls = self.calls.get();
-                handles.push(tokio::spawn(async move {
+                handles.0.push(tokio::spawn(async move {
                     for mut parent in parents {
                         if parent.wait_for(|d| *d).await.is_err() {
                             return;
@@ -355,9 +370,7 @@ impl faucet_core::Source for KinesisSource {
 
             // Stop the workers (drops their send side) and surface results.
             rx.close();
-            for h in handles {
-                h.abort();
-            }
+            drop(handles);
             if let Some(error) = failure {
                 Err(error)?;
             }

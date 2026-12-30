@@ -17,6 +17,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 schemars.workspace = true
 aws-sdk-kinesis.workspace = true
+aws-smithy-runtime-api.workspace = true
+hyper-util.workspace = true
+metrics.workspace = true
 async-trait.workspace = true
 async-stream.workspace = true
 futures.workspace = true

@@ -5086,6 +5086,43 @@ mod tests {
             assert_eq!(again.len(), 1);
         }
 
+        /// The same release for a shard: a shard claim held with no execution
+        /// goes back to pending through the shard fence.
+        #[tokio::test]
+        async fn a_held_shard_claim_with_no_execution_is_released() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            seed_run(&state, "r", RunStatus::Sharded).await;
+            state
+                .history()
+                .insert_shards(
+                    "r",
+                    &[ShardInsert {
+                        shard_id: "0".into(),
+                        descriptor: serde_json::json!({}),
+                        size_estimate: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            let claimed = state
+                .history()
+                .claim_shards(1, &crate::serve::pools::default_only())
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            let p = state.history().shard_progress("r").await.unwrap();
+            assert_eq!((p.running, p.pending), (1, 0), "{p:?}");
+            assert_eq!(
+                crate::serve::cluster::reconcile_held(&state, false).await,
+                1
+            );
+            let p = state.history().shard_progress("r").await.unwrap();
+            assert_eq!((p.running, p.pending), (0, 1), "{p:?}");
+        }
+
         /// R28: with one execution slot, a backlog of shards is claimed one
         /// at a time, however many polls pass while it reloads.
         #[tokio::test]

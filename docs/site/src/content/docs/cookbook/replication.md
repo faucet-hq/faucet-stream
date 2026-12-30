@@ -226,6 +226,13 @@ persisted bookmark. `faucet mirror` starts that next cycle straight away; under
 `faucet schedule` the next tick resumes; a one-shot `faucet run` (or a `faucet
 serve` run) ends with the cycle.
 
+A restart that resumes against a **missing replication slot** (or one whose
+`confirmed_flush_lsn` is ahead of the table's bookmark) is refused by default
+(`on_slot_mismatch: fail`): recreating the slot at the current LSN would skip the
+changes in between. Re-snapshot the affected tables if the slot was dropped; set
+`on_slot_mismatch: warn` on `pipeline.source` only when the state store was
+restored from a backup and the destination and slot are intact.
+
 ### Log retention must outlast the snapshot
 
 The captured position is only useful while the source still has the log from `P`
@@ -327,6 +334,10 @@ so exactly-once composes per table. A one-shot run (`continuous: false`) exits
 with an error naming every table whose snapshot or last stream cycle failed,
 even under `on_table_error: pause`.
 
+**Re-snapshotting a replacing destination.** On sinks that replace a destination atomically, a table whose destination was served before (or already holds data) is re-snapshotted as **one** atomic overwrite, so `snapshot.shards` applies only to a destination that does not exist yet: clearing it first and writing ranges afterwards could leave it empty or partial on a failure. (A schemaless replacing sink — a file or an object store — reports no schema; where the sink can read its output back that shows the location is populated, otherwise `snapshot.shards` may still clear a populated location first.) Parallel atomic multi-range replacement is parked until the sink lifecycle accepts several writers into one staging area.
+
+**Snapshot attempts do not share a bookmark.** A snapshot source that reads incrementally keeps its bookmark under a per-attempt state key (`{name}::{table}::snapshot::{epoch}`): a new snapshot always reads the whole table, and only an interrupted snapshot of a source that can resume (an incremental bookmark, a DynamoDB scan's segments) picks up where it stopped, still joining the stream at its original position. A crash redo of a snapshot source that cannot resume re-reads the table, which duplicates rows already written on an append destination (upsert and overwrite destinations absorb it). Binary rollbacks that rewrite the marker drop the epoch (absent means 0; the next snapshot uses 1), and the keys an earlier release used are never read again.
+
 **Per-table handoff.** Each table's snapshot starts from a stream position
 captured just before it and recorded as that table's join point; the stream
 keeps that position until the table joins, and replays everything after it over
@@ -346,7 +357,11 @@ logged) until you empty the destination and snapshot it again.
 | Table dropped at the source | It is marked `dropped` and no longer routed. Its destination table is **never** dropped. |
 | A table's sink keeps failing | After `max_table_failures` failed cycles (default 3) it is `paused` with its error in status; the rest of the stream continues and is not held back. After `retry_paused_secs` (default 300) it is re-snapshotted and rejoins. `on_table_error: fail` stops the whole mirror instead. |
 | A table's state key is deleted or reset | The table resumes from its last known position — its snapshot join point — when that is not older than where the stream starts for the other tables; its changes since then are applied again (a warning says so; upsert destinations absorb the replay). When the join point is older, or unknown, the table is not streamed: it goes back to `pending` with the reason in status and is snapshotted again, so the shared stream is never rewound for one table. |
-| A table lags | A table whose last applied change is older than `lag_warning_secs` is flagged `lagging` in status and logged — it is holding the stream's resume position (and the slot's WAL) back. |
+| A table lags | A table the stream offered a position that it has not applied for `lag_warning_secs` is flagged `lagging` and logged — it is holding the stream's resume position (and the slot's WAL) back. A source that is quiet never produces lag, and `last applied` moves only when the table's own pipeline confirmed a page (its sink flushed and its position was written), never when a page was merely queued. |
+| A table's pipeline stops or hangs | The cycle ends as soon as any table's pipeline is gone, after the page in flight has been offered to every live table; the failure is recorded at once and every table reconnects from its own committed position after the backoff. A table whose queue is full and whose pipeline has confirmed **no page** for `stalled_send_secs` (default 30, a no-progress window, not a limit on one page's time) is dropped from the cycle (`stalled`), retried from its committed position after 30 s doubling to 10 min, and never counts toward `max_table_failures` — a slow destination does not pause into a re-snapshot. While it backs off the stream is held at its position (so keep `stalled_send_secs` below the source's own keepalive limit, e.g. Postgres' `wal_sender_timeout`, and raise it for destinations that load in long batches). The restart costs one reconnect. |
+| A table's destination is edited | A change of the sink kind or the table's destination values (`mirror.tables.destination`, the default destination field, `per_table.<t>.sink`) sends a streaming, paused or snapshotting table back to `pending` and it is snapshotted again into the new destination; the old one is left untouched (an append destination receives the rows again). Credentials, TLS, `batch_size` and other tuning never trigger it, and a marker written by an earlier release adopts the current destination. A change of the destination's *uri* alone (a DNS cutover, a restore onto a new host) only logs a warning and shows `destination uri changed` in status — change the destination keys or re-snapshot the table to sync the new location. Rolling a binary back and forward can silently adopt a destination edited in between. |
+| A live table stops resolving | A **successful** discovery that definitively refuses a table that was streaming or snapshotting (its key is gone, its config is invalid) moves it to `paused` with the refusal reason, and the open stream cycle restarts without it; it is snapshotted again if it resolves later (an append-only mirror receives its rows again, so fix the refusal rather than relying on pause/resume). A discovery that *fails* (a catalog blip) never pauses a table, and one that fails at start is fatal: there is no table set to keep, so the process exits and a supervisor restarts it. |
+| A table is dropped while the stream runs | The cycle that was routing it is restarted once; at most one more page can reach its pipeline before it stops (the stop is cooperative, at a page boundary). |
 | DDL on a mirrored table | Routed through that table's [schema-drift](/faucet-stream/cookbook/schema-drift/) policy (`per_table.<table>.schema_drift` overrides the top-level one). |
 
 **Status.** `faucet mirror status <config>` (or `--json`, or

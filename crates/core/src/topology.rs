@@ -1753,6 +1753,11 @@ struct SinkResume {
     /// committed them. Set only for a node ahead of the replay start, and only
     /// when the source can order its positions.
     skip_through: Option<Value>,
+    /// A node whose state was a bare bookmark (an at-least-once run's) rewrites
+    /// it as the exactly-once envelope `(bookmark, seq)` before its first sink
+    /// write, so a token ahead of a bare state can only mean exactly-once ->
+    /// at-least-once -> exactly-once.
+    convert: Option<(Option<Value>, u64)>,
 }
 
 /// The source's resume point plus each sink node's resume state.
@@ -1865,34 +1870,44 @@ async fn compute_resume(
     }
 
     let mut positions: Vec<(String, Option<Value>, u64)> = Vec::with_capacity(sinks.len());
+    let mut converts: HashMap<String, (Option<Value>, u64)> = HashMap::new();
     for ((id, sink), (_, value)) in sinks.iter().zip(stored) {
-        let (mut bm, mut seq) = value
-            .as_ref()
-            .map(crate::idempotency::unwrap_state)
-            .unwrap_or((None, 0));
+        let (shape, mut bm, mut seq) = crate::idempotency::classify_state(value.as_ref());
         let key = crate::state_key::StateKey::invocation(opts.pipeline_name.as_str(), id.as_str())
             .render();
-        // A legacy (unqualified) watermark is adopted, ignored or refused first.
+        // The sink's watermark is reconciled with the node's state by the one
+        // rule `Pipeline::run` uses (`idempotency::reconcile`): a legacy
+        // watermark is adopted, ignored or refused first, then the token's
+        // bookmark re-anchors the node only when that is provably not a rewind.
         if let (Some(sink), Some(src)) = (sink, source)
             && sink.supports_idempotent_writes()
             && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
         {
-            crate::idempotency::adopt_legacy_watermark(*sink, &key, seq, destination_static)
-                .await?;
-        }
-        if let (Some(sink), Some(src)) = (sink, source)
-            && sink.supports_idempotent_writes()
-            && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
-            && let Some(token) = sink.last_committed_token(&key).await?
-            && let (token_seq, Some(token_bm)) = crate::idempotency::read_watermark(&key, &token)?
-            && token_seq > seq
-        {
-            bm = Some(token_bm);
-            seq = token_seq;
+            let reconciled = crate::idempotency::reconcile(
+                *sink,
+                |a, b| src.position_le(a, b),
+                &key,
+                shape,
+                bm.clone(),
+                seq,
+                destination_static,
+            )
+            .await?;
+            bm = reconciled.bookmark;
+            seq = reconciled.seq;
+            if shape == crate::idempotency::StateShape::Bare {
+                converts.insert(id.clone(), (bm.clone(), seq));
+            }
         }
         positions.push((id.clone(), bm, seq));
     }
-    plan_exactly_once(&positions, source_count, source, &opts.pipeline_name)
+    let mut plan = plan_exactly_once(&positions, source_count, source, &opts.pipeline_name)?;
+    for (id, convert) in converts {
+        if let Some(resume) = plan.sinks.get_mut(&id) {
+            resume.convert = Some(convert);
+        }
+    }
+    Ok(plan)
 }
 
 /// Pure exactly-once resume decision over each sink's `(id, position, seq)`.
@@ -1911,6 +1926,7 @@ fn plan_exactly_once(
                     SinkResume {
                         start_seq: *seq,
                         skip_through: skip(bm),
+                        convert: None,
                     },
                 )
             })
@@ -2631,6 +2647,16 @@ async fn run_sink_node(
                     None => 0,
                 },
             };
+            // A bare at-least-once state becomes the envelope holding the
+            // decided pair before this node's first sink write (R392).
+            if let Some((bookmark, seq)) = opts.resume.as_ref().and_then(|r| r.convert.as_ref()) {
+                store
+                    .put(
+                        &key,
+                        &crate::idempotency::wrap_state(bookmark.as_ref(), *seq),
+                    )
+                    .await?;
+            }
             run_opts = run_opts.with_delivery(opts.delivery).with_start_seq(seq);
             if let Some(replay) = opts.replay {
                 run_opts = run_opts.with_replay_guarantee(replay);
@@ -4595,6 +4621,97 @@ mod graph_safety_tests {
         assert_eq!(*applied.lock().unwrap(), None, "nothing was replayed");
         assert!(ahead.ns().is_empty() && behind.ns().is_empty());
         assert_eq!(stored_seq(&store, "p::ahead").await, 9);
+    }
+
+    fn one_sink_graph(source: LogSource, sink: TokenSink) -> Topology {
+        Topology::builder()
+            .source("s", Box::new(source))
+            .sink("k", Box::new(sink))
+            .edge("s", "k")
+            .build()
+            .unwrap()
+    }
+
+    /// R392: exactly-once -> at-least-once -> exactly-once. The node's state
+    /// is a bare bookmark newer than the old token: the source is not rewound
+    /// to the token, and the state is rewritten as the envelope holding the
+    /// decided pair before any write.
+    #[tokio::test]
+    async fn eo_a_bare_state_newer_than_the_token_is_not_rewound() {
+        let store = Arc::new(MemoryStateStore::new());
+        store.put("p::k", &json!({ "pos": 7 })).await.unwrap();
+        let sink = TokenSink::new().committed("p::k", 3, 4);
+        // Nothing past position 7: no page runs, so the state shows the
+        // conversion alone.
+        let (source, applied) = LogSource::new(7, 5, true);
+        one_sink_graph(source, sink.clone())
+            .run_with(
+                TopologyOptions::new("p").with_state_store(store.clone()),
+                eo(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*applied.lock().unwrap(), Some(json!({ "pos": 7 })));
+        let stored = store.get("p::k").await.unwrap().unwrap();
+        assert!(crate::idempotency::is_eo_envelope(
+            &crate::state_version::peel_versioned(&stored)
+        ));
+        assert_eq!(
+            stored_seq(&store, "p::k").await,
+            3,
+            "the sink's sequence adopted"
+        );
+
+        // With records past the state position, only those are written.
+        let store = Arc::new(MemoryStateStore::new());
+        store.put("p::k", &json!({ "pos": 7 })).await.unwrap();
+        let sink = TokenSink::new().committed("p::k", 3, 4);
+        let (source, _) = LogSource::new(10, 5, true);
+        one_sink_graph(source, sink.clone())
+            .run_with(
+                TopologyOptions::new("p").with_state_store(store.clone()),
+                eo(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sink.ns(), vec![8, 9, 10], "no rewind to position 4");
+    }
+
+    /// R392: the crash window of an at-least-once -> exactly-once migration
+    /// written by an older binary (a bare state, the first page committed): the
+    /// source proves the token is ahead, so it anchors there without duplicates.
+    #[tokio::test]
+    async fn eo_a_bare_state_older_than_the_token_anchors_at_the_token() {
+        let store = Arc::new(MemoryStateStore::new());
+        store.put("p::k", &json!({ "pos": 4 })).await.unwrap();
+        let sink = TokenSink::new().committed("p::k", 1, 7);
+        let (source, applied) = LogSource::new(10, 5, true);
+        one_sink_graph(source, sink.clone())
+            .run_with(
+                TopologyOptions::new("p").with_state_store(store.clone()),
+                eo(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*applied.lock().unwrap(), Some(json!({ "pos": 7 })));
+        assert_eq!(sink.ns(), vec![8, 9, 10]);
+    }
+
+    /// R392: a source that cannot order positions keeps the bare state.
+    #[tokio::test]
+    async fn eo_an_unordered_source_keeps_a_bare_state() {
+        let store = Arc::new(MemoryStateStore::new());
+        store.put("p::k", &json!({ "pos": 7 })).await.unwrap();
+        let sink = TokenSink::new().committed("p::k", 3, 4);
+        let (source, applied) = LogSource::new(10, 5, false);
+        one_sink_graph(source, sink.clone())
+            .run_with(
+                TopologyOptions::new("p").with_state_store(store.clone()),
+                eo(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*applied.lock().unwrap(), Some(json!({ "pos": 7 })));
     }
 
     /// #862 M-027: a replayed page that straddles the position a sink ahead

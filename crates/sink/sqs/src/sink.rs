@@ -5,6 +5,7 @@
 //! record and publishes a page's messages; `MessageSinkDriver` reports each
 //! row and serves the plain, reported and per-row write paths.
 
+use crate::classify::{PutClass, classify_put_error, failure_kind};
 use crate::config::SqsSinkConfig;
 use aws_sdk_sqs::Client;
 use aws_sdk_sqs::types::SendMessageBatchRequestEntry;
@@ -14,7 +15,7 @@ use faucet_core::driver::{
 use faucet_core::io::{CallContext, CallSlot};
 use faucet_core::{FaucetError, RowOutcome};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 /// One record encoded and ready to ship, tagged with its input position so
@@ -54,48 +55,6 @@ pub(crate) fn backoff_delay(initial_ms: u64, max_ms: u64, attempt: usize) -> Dur
 /// The request-size limit SQS enforced before raising it to 1 MiB, still in
 /// force on some SQS-compatible services.
 const LEGACY_BATCH_BYTES: usize = 262_144;
-
-/// Error codes a `SendMessageBatch` request may succeed on when retried.
-const RETRIABLE_CODES: &[&str] = &[
-    "RequestThrottled",
-    "ThrottlingException",
-    "Throttling",
-    "ServiceUnavailable",
-    "InternalError",
-    "InternalFailure",
-    "KmsThrottled",
-];
-
-/// Whether a failed request is worth retrying: a transport failure or
-/// timeout, an HTTP 5xx/429, or a throttling/availability error code. Any
-/// other service error (a missing queue, access denied, a malformed request)
-/// fails at once instead of burning the retry budget (#789 MSG-91). Pure.
-pub(crate) fn retriable_request(status: Option<u16>, code: Option<&str>, transport: bool) -> bool {
-    transport
-        || matches!(status, Some(429) | Some(500..=599))
-        || code.is_some_and(|c| RETRIABLE_CODES.contains(&c))
-}
-
-/// FIFO partial failure: the entries to send again after entry `failed`
-/// failed — it and every later entry of its message group in `chunk`, which
-/// SQS may have accepted ahead of it (#789 MSG-35). Pure.
-pub(crate) fn fifo_resend(chunk: &[Encoded], failed: &HashSet<usize>) -> HashSet<usize> {
-    let mut first: std::collections::HashMap<Option<&str>, usize> = Default::default();
-    for e in chunk {
-        if failed.contains(&e.index) {
-            first.entry(e.group_id.as_deref()).or_insert(e.index);
-        }
-    }
-    chunk
-        .iter()
-        .filter(|e| {
-            first
-                .get(&e.group_id.as_deref())
-                .is_some_and(|&f| e.index >= f)
-        })
-        .map(|e| e.index)
-        .collect()
-}
 
 /// Stringify a top-level record field for use as a `MessageDeduplicationId`.
 /// Missing / null / non-scalar fields are per-record errors.
@@ -159,6 +118,10 @@ pub struct SqsSink {
 pub(crate) struct SqsDriver {
     config: SqsSinkConfig,
     client: Client,
+    /// FIFO message groups that failed definitively earlier in this sink's
+    /// life, with why. Survives across `publish` calls so a later page cannot
+    /// overtake a message a dead-letter queue will replay (#1168 R128).
+    held: std::sync::Mutex<HashMap<Option<String>, &'static str>>,
 }
 
 /// The header that carries a message's `MessageDeduplicationId` from
@@ -170,14 +133,29 @@ impl SqsSink {
     /// (no network I/O).
     pub async fn new(config: SqsSinkConfig) -> Result<Self, FaucetError> {
         config.validate()?;
-        let client = faucet_common_sqs::build_client(
+        let client = faucet_common_sqs::build_client_for_sink(
             config.region.as_deref(),
             config.endpoint_url.as_deref(),
             &config.credentials,
         )
         .await?;
+        if faucet_common_sqs::is_fifo(&config.queue_url)
+            && !config.fifo_batch
+            && config.batch_size != 1
+        {
+            tracing::info!(
+                queue = %config.queue_url,
+                batch_size = config.batch_size,
+                "sqs: a FIFO queue sends one message per request, so batch_size is ignored; \
+                 set fifo_batch: true to send several messages of the group per request"
+            );
+        }
         Ok(Self {
-            inner: DriverSink::new(MessageSinkDriver::new(SqsDriver { config, client })),
+            inner: DriverSink::new(MessageSinkDriver::new(SqsDriver {
+                config,
+                client,
+                held: std::sync::Mutex::new(HashMap::new()),
+            })),
         })
     }
 
@@ -235,25 +213,93 @@ fn box_fut<'a, T>(
     Box::pin(fut)
 }
 
+/// Why a message group is held: the failure that held it, for the
+/// `faucet_sink_held_total` reason label.
+const REASON_REFUSED: &str = "refused";
+const REASON_SENDER_FAULT: &str = "sender_fault";
+
+/// One chunk's outcomes: per entry, and why a failed entry's group is held.
+struct ChunkOutcome {
+    rows: BTreeMap<usize, Result<(), FaucetError>>,
+    holds: BTreeMap<usize, &'static str>,
+}
+
+/// How the attempts of a chunk ended when they failed as a whole.
+struct SendEnd {
+    error: FaucetError,
+    /// The request may have been applied (a timeout, a reset, any 5xx).
+    unknown: bool,
+    /// The message failed definitively: the service refused it or the retries
+    /// ran out without it being written. Only these hold a FIFO group.
+    definitive: bool,
+}
+
+impl SendEnd {
+    fn definitive(error: FaucetError) -> Self {
+        Self {
+            error,
+            unknown: false,
+            definitive: true,
+        }
+    }
+}
+
+/// A send call that ended by timeout or cancel while its request may have been
+/// in flight: whether SQS applied it is unknown.
+fn call_cut_is_unknown(error: &FaucetError) -> bool {
+    matches!(
+        error,
+        FaucetError::Timeout { .. } | FaucetError::Cancelled { .. }
+    )
+}
+
 impl SqsDriver {
-    /// Send one chunk, retrying per-entry partial failures with backoff.
-    /// Returns per-entry outcomes keyed by input index. A whole-request
-    /// failure that outlives the retry budget is the outer `Err` while no
-    /// entry is decided yet; after a partial success it fails only the entries
-    /// still undecided, and the ones SQS already answered keep their outcome.
+    fn is_fifo(&self) -> bool {
+        faucet_common_sqs::is_fifo(&self.config.queue_url)
+    }
+
+    /// Send one chunk, resending only what provably did not take effect.
+    ///
+    /// Returns per-entry outcomes keyed by input index. A request that fails as
+    /// a whole is the outer `Err` while no entry is decided yet; after a
+    /// partial success it fails only the entries still undecided, and the ones
+    /// SQS already answered keep their outcome. On a FIFO queue a request whose
+    /// outcome is unknown fails the whole page with
+    /// [`FaucetError::OutcomeUnknown`] instead (#1168 N2): nothing is
+    /// dead-lettered, the bookmark does not advance, and the next run resends
+    /// the page, where FIFO de-duplication collapses a copy that landed.
     async fn put_chunk(
         &self,
         calls: &CallSlot,
         mut pending: Vec<Encoded>,
-    ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
+    ) -> Result<ChunkOutcome, FaucetError> {
         let mut outcomes = RowOutcomes::new();
-        let attempt = box_fut(self.send_attempts(calls, &mut pending, &mut outcomes)).await;
+        let mut holds: BTreeMap<usize, &'static str> = BTreeMap::new();
+        let attempt =
+            box_fut(self.send_attempts(calls, &mut pending, &mut outcomes, &mut holds)).await;
         match attempt {
-            Ok(()) => Ok(outcomes.into_map()),
-            Err(e) if !outcomes.has_decisions() => Err(e),
-            Err(e) => {
-                outcomes.fail_undecided(pending.iter().map(|p| p.index), &e, "sqs");
-                Ok(outcomes.into_map())
+            Ok(()) => Ok(ChunkOutcome {
+                rows: outcomes.into_map(),
+                holds,
+            }),
+            Err(end) if end.unknown && self.is_fifo() => Err(FaucetError::OutcomeUnknown {
+                operation: "sqs send".into(),
+                message: end.error.to_string(),
+            }),
+            Err(end) if !outcomes.has_decisions() => Err(end.error),
+            Err(end) => {
+                for p in pending.iter() {
+                    if !outcomes.is_decided(p.index) {
+                        outcomes.fail(p.index, request_failure(&end.error));
+                        if end.definitive {
+                            holds.insert(p.index, REASON_REFUSED);
+                        }
+                    }
+                }
+                Ok(ChunkOutcome {
+                    rows: outcomes.into_map(),
+                    holds,
+                })
             }
         }
     }
@@ -265,9 +311,13 @@ impl SqsDriver {
         calls: &CallSlot,
         pending: &mut Vec<Encoded>,
         outcomes: &mut RowOutcomes,
-    ) -> Result<(), FaucetError> {
+        holds: &mut BTreeMap<usize, &'static str>,
+    ) -> Result<(), SendEnd> {
         let retry_cfg = self.config.retry_spec();
         let mut attempt = 0usize;
+        // The highest input index confirmed so far per message group, to notice
+        // a failed message that lands after a later one of its group.
+        let mut confirmed_max: HashMap<Option<String>, usize> = HashMap::new();
         loop {
             let entries: Vec<SendMessageBatchRequestEntry> = pending
                 .iter()
@@ -281,8 +331,11 @@ impl SqsDriver {
                     if let Some(d) = &e.dedup_id {
                         b = b.message_deduplication_id(d);
                     }
-                    b.build()
-                        .map_err(|err| FaucetError::Sink(format!("sqs: entry build failed: {err}")))
+                    b.build().map_err(|err| {
+                        SendEnd::definitive(FaucetError::Sink(format!(
+                            "sqs: entry build failed: {err}"
+                        )))
+                    })
                 })
                 .collect::<Result<_, _>>()?;
 
@@ -296,15 +349,38 @@ impl SqsDriver {
                         .send()
                         .await)
                 })
-                .await?;
+                .await
+                .map_err(|error| {
+                    // A request dropped at the call timeout, or cut by a cancel
+                    // or the deadline while in flight, may have landed.
+                    let unknown = call_cut_is_unknown(&error);
+                    if unknown {
+                        metrics::counter!(
+                            "faucet_sink_unknown_outcome_rows_total",
+                            "connector" => "sqs"
+                        )
+                        .increment(pending.len() as u64);
+                    }
+                    SendEnd {
+                        unknown,
+                        definitive: false,
+                        error,
+                    }
+                })?;
 
             match response {
                 Ok(out) => {
                     for s in out.successful() {
                         if let Ok(idx) = s.id().parse::<usize>() {
                             outcomes.confirm(idx);
+                            if let Some(e) = pending.iter().find(|e| e.index == idx) {
+                                self.note_confirmed(&mut confirmed_max, e, attempt);
+                            }
                         }
                     }
+                    // Per-entry failures in a 200 are messages SQS did not
+                    // write: only those are sent again. The ones it accepted
+                    // are final (never reopened or resent).
                     let mut retry_indices: HashSet<usize> = HashSet::new();
                     for f in out.failed() {
                         let Ok(idx) = f.id().parse::<usize>() else {
@@ -321,6 +397,14 @@ impl SqsDriver {
                                     f.code(),
                                     f.message().unwrap_or("(no message)")
                                 )),
+                            );
+                            holds.insert(
+                                idx,
+                                if f.sender_fault() {
+                                    REASON_SENDER_FAULT
+                                } else {
+                                    REASON_REFUSED
+                                },
                             );
                         } else {
                             retry_indices.insert(idx);
@@ -341,12 +425,6 @@ impl SqsDriver {
                     if retry_indices.is_empty() {
                         return Ok(());
                     }
-                    if faucet_common_sqs::is_fifo(&self.config.queue_url) {
-                        retry_indices = fifo_resend(pending, &retry_indices);
-                        for idx in &retry_indices {
-                            outcomes.reopen(*idx);
-                        }
-                    }
                     pending.retain(|e| retry_indices.contains(&e.index));
                     attempt += 1;
                     let delay = backoff_delay(
@@ -361,42 +439,106 @@ impl SqsDriver {
                         delay_ms = delay.as_millis() as u64,
                         "sqs: retrying partially-failed SendMessageBatch entries"
                     );
-                    calls.wait(delay).await?;
+                    calls.wait(delay).await.map_err(|error| SendEnd {
+                        error,
+                        unknown: false,
+                        definitive: false,
+                    })?;
                 }
                 Err(err) => {
                     use aws_sdk_sqs::error::ProvideErrorMetadata as _;
                     attempt += 1;
-                    let transport = matches!(
-                        err,
-                        aws_sdk_sqs::error::SdkError::DispatchFailure(_)
-                            | aws_sdk_sqs::error::SdkError::TimeoutError(_)
-                            | aws_sdk_sqs::error::SdkError::ResponseError(_)
-                    );
+                    let kind = failure_kind(&err);
                     let status = err.raw_response().map(|r| r.status().as_u16());
-                    let retriable = retriable_request(status, err.code(), transport);
+                    let class = classify_put_error(status, err.code(), kind);
+                    let code = err.code().map(str::to_owned);
                     let service = err.into_service_error();
-                    if !retriable || attempt >= retry_cfg.max_attempts {
-                        return Err(FaucetError::Sink(format!(
-                            "sqs: SendMessageBatch to '{}' failed after {attempt} attempt(s): {service}",
-                            self.config.queue_url
-                        )));
+                    let detail = match &code {
+                        Some(c) => format!("{c}: {service}"),
+                        None => service.to_string(),
+                    };
+                    match class {
+                        PutClass::Refused => {
+                            return Err(SendEnd::definitive(FaucetError::Sink(format!(
+                                "sqs: SendMessageBatch to '{}' refused: {detail}",
+                                self.config.queue_url
+                            ))));
+                        }
+                        PutClass::Unknown => {
+                            metrics::counter!(
+                                "faucet_sink_unknown_outcome_rows_total",
+                                "connector" => "sqs"
+                            )
+                            .increment(pending.len() as u64);
+                            return Err(SendEnd {
+                                error: FaucetError::Sink(format!(
+                                    "sqs: SendMessageBatch to '{}' outcome unknown after \
+                                     {attempt} attempt(s): {detail}; the messages may have been \
+                                     sent and are not re-sent",
+                                    self.config.queue_url
+                                )),
+                                unknown: true,
+                                definitive: false,
+                            });
+                        }
+                        PutClass::NotApplied => {
+                            if attempt >= retry_cfg.max_attempts {
+                                return Err(SendEnd::definitive(FaucetError::Sink(format!(
+                                    "sqs: SendMessageBatch to '{}' failed after {attempt} \
+                                     attempt(s): {detail}",
+                                    self.config.queue_url
+                                ))));
+                            }
+                            let delay = backoff_delay(
+                                retry_cfg.initial_backoff_ms,
+                                retry_cfg.max_backoff_ms,
+                                attempt,
+                            );
+                            tracing::warn!(
+                                queue = %self.config.queue_url,
+                                error = %detail,
+                                attempt,
+                                delay_ms = delay.as_millis() as u64,
+                                "sqs: SendMessageBatch was not applied; retrying"
+                            );
+                            calls.wait(delay).await.map_err(|error| SendEnd {
+                                error,
+                                unknown: false,
+                                definitive: false,
+                            })?;
+                        }
                     }
-                    let delay = backoff_delay(
-                        retry_cfg.initial_backoff_ms,
-                        retry_cfg.max_backoff_ms,
-                        attempt,
-                    );
-                    tracing::warn!(
-                        queue = %self.config.queue_url,
-                        error = %service,
-                        attempt,
-                        delay_ms = delay.as_millis() as u64,
-                        "sqs: SendMessageBatch request failed; retrying"
-                    );
-                    calls.wait(delay).await?;
                 }
             }
         }
+    }
+
+    /// Note a confirmed message, and count an order inversion when it was
+    /// resent after a later message of its group had already been accepted.
+    fn note_confirmed(
+        &self,
+        confirmed_max: &mut HashMap<Option<String>, usize>,
+        entry: &Encoded,
+        attempt: usize,
+    ) {
+        if attempt > 0
+            && confirmed_max
+                .get(&entry.group_id)
+                .is_some_and(|&max| max > entry.index)
+        {
+            tracing::warn!(
+                queue = %self.config.queue_url,
+                group = ?entry.group_id,
+                "sqs: a message that failed was accepted after a later message of the same \
+                 group; the group's order is inverted"
+            );
+            metrics::counter!("faucet_sink_order_inversions_total", "connector" => "sqs")
+                .increment(1);
+        }
+        let max = confirmed_max
+            .entry(entry.group_id.clone())
+            .or_insert(entry.index);
+        *max = (*max).max(entry.index);
     }
 
     /// [`put_chunk`](Self::put_chunk), falling back to 256 KiB requests when
@@ -406,34 +548,32 @@ impl SqsDriver {
         &self,
         calls: &CallSlot,
         chunk: Vec<Encoded>,
-    ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
+        held: &mut HashMap<Option<String>, &'static str>,
+    ) -> Result<ChunkOutcome, FaucetError> {
         let total: usize = chunk.iter().map(Encoded::request_bytes).sum();
         let backup = (chunk.len() > 1 && total > LEGACY_BATCH_BYTES).then(|| chunk.clone());
         match self.put_chunk(calls, chunk).await {
             Err(e) if backup.is_some() && e.to_string().contains("BatchRequestTooLong") => {
                 // Each part keeps its own outcome: a part that fails as a
                 // whole fails only its entries, never those of parts SQS
-                // already accepted. On a FIFO queue a group with a failed
-                // message sends nothing more, as `ship` does across chunks.
-                let fifo = faucet_common_sqs::is_fifo(&self.config.queue_url);
-                let mut merged = BTreeMap::new();
-                let mut failed_groups: HashSet<Option<String>> = HashSet::new();
+                // already accepted, and a part is never sent twice. On a FIFO
+                // queue a group with a failed message sends nothing more, as
+                // `ship` does across chunks.
+                let fifo = self.is_fifo();
+                let mut merged = ChunkOutcome {
+                    rows: BTreeMap::new(),
+                    holds: BTreeMap::new(),
+                };
                 for part in chunk_requests(
                     backup.unwrap_or_default(),
-                    self.config.batch_size,
+                    self.config.effective_batch_size(),
                     LEGACY_BATCH_BYTES,
                 ) {
-                    let (send, held): (Vec<Encoded>, Vec<Encoded>) = part
+                    let (send, skipped): (Vec<Encoded>, Vec<Encoded>) = part
                         .into_iter()
-                        .partition(|e| !(fifo && failed_groups.contains(&e.group_id)));
-                    for e in held {
-                        merged.insert(
-                            e.index,
-                            Err(FaucetError::Sink(
-                                "sqs: not sent — an earlier message of its FIFO group failed"
-                                    .into(),
-                            )),
-                        );
+                        .partition(|e| !(fifo && held.contains_key(&e.group_id)));
+                    for e in skipped {
+                        merged.rows.insert(e.index, Err(held_error()));
                     }
                     if send.is_empty() {
                         continue;
@@ -441,8 +581,12 @@ impl SqsDriver {
                     let indices: Vec<usize> = send.iter().map(|e| e.index).collect();
                     let groups: Vec<Option<String>> =
                         send.iter().map(|e| e.group_id.clone()).collect();
-                    let result = self.put_chunk(calls, send).await;
-                    merge_chunk(&mut merged, &mut failed_groups, indices, groups, result);
+                    match self.put_chunk(calls, send).await {
+                        Err(e @ FaucetError::OutcomeUnknown { .. }) => return Err(e),
+                        result => {
+                            fold_chunk(&mut merged.rows, held, &indices, &groups, result);
+                        }
+                    }
                 }
                 Ok(merged)
             }
@@ -460,75 +604,145 @@ impl SqsDriver {
         use futures::StreamExt;
         let chunks = chunk_requests(
             encoded,
-            self.config.batch_size,
+            self.config.effective_batch_size(),
             crate::config::MAX_BATCH_BYTES,
         );
         let mut merged: BTreeMap<usize, Result<(), FaucetError>> = BTreeMap::new();
-        if faucet_common_sqs::is_fifo(&self.config.queue_url) {
-            // Requests go one at a time; a group whose message failed for good
-            // sends nothing more, so no later message overtakes it (#862 M-082).
-            let mut failed_groups: HashSet<Option<String>> = HashSet::new();
-            for chunk in chunks {
-                let (send, held): (Vec<Encoded>, Vec<Encoded>) = chunk
-                    .into_iter()
-                    .partition(|e| !failed_groups.contains(&e.group_id));
-                for e in held {
-                    merged.insert(
-                        e.index,
-                        Err(FaucetError::Sink(
-                            "sqs: not sent — an earlier message of its FIFO group failed".into(),
-                        )),
-                    );
-                }
-                if send.is_empty() {
-                    continue;
-                }
-                let indices: Vec<usize> = send.iter().map(|e| e.index).collect();
-                let groups: Vec<Option<String>> = send.iter().map(|e| e.group_id.clone()).collect();
-                let result = self.put_chunk_sized(calls, send).await;
-                merge_chunk(&mut merged, &mut failed_groups, indices, groups, result);
-            }
-            return Ok(merged);
+        if self.is_fifo() {
+            return self.ship_fifo(calls, chunks).await;
         }
         // A chunk whose whole request failed reports that error on each of its
-        // entries, so the other chunks' outcomes are kept (#789 MSG-93).
+        // entries, so the other chunks' outcomes are kept (#789 MSG-93). A
+        // standard queue has no group order, so nothing is held.
+        let mut no_hold: HashMap<Option<String>, &'static str> = HashMap::new();
         let mut stream = futures::stream::iter(chunks.into_iter().map(|chunk| async move {
             let indices: Vec<usize> = chunk.iter().map(|e| e.index).collect();
             let groups: Vec<Option<String>> = chunk.iter().map(|e| e.group_id.clone()).collect();
-            (indices, groups, self.put_chunk_sized(calls, chunk).await)
+            let mut scratch = HashMap::new();
+            (
+                indices,
+                groups,
+                self.put_chunk_sized(calls, chunk, &mut scratch).await,
+            )
         }))
         .buffered(self.config.effective_concurrency());
-        let mut failed_groups: HashSet<Option<String>> = HashSet::new();
         while let Some((indices, groups, result)) = stream.next().await {
-            merge_chunk(&mut merged, &mut failed_groups, indices, groups, result);
+            fold_chunk(&mut merged, &mut no_hold, &indices, &groups, result);
         }
+        Ok(merged)
+    }
+
+    /// A FIFO queue: requests go one at a time, and a group whose message
+    /// failed definitively sends nothing more, so no later message overtakes it
+    /// (#862 M-082). The held set outlives the call when `hold_failed_groups`
+    /// is on (#1168 R128). A request with an unknown outcome fails the page
+    /// ([`FaucetError::OutcomeUnknown`]) and holds nothing.
+    async fn ship_fifo(
+        &self,
+        calls: &CallSlot,
+        chunks: Vec<Vec<Encoded>>,
+    ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
+        let keep = self.config.hold_failed_groups;
+        let before: HashMap<Option<String>, &'static str> = if keep {
+            self.held.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        } else {
+            HashMap::new()
+        };
+        let mut held = before.clone();
+        let mut merged: BTreeMap<usize, Result<(), FaucetError>> = BTreeMap::new();
+        let mut held_rows = 0usize;
+        let mut outcome = Ok(());
+        for chunk in chunks {
+            let (send, skipped): (Vec<Encoded>, Vec<Encoded>) = chunk
+                .into_iter()
+                .partition(|e| !held.contains_key(&e.group_id));
+            for e in skipped {
+                held_rows += 1;
+                let reason = held.get(&e.group_id).copied().unwrap_or(REASON_REFUSED);
+                metrics::counter!(
+                    "faucet_sink_held_total",
+                    "connector" => "sqs",
+                    "reason" => reason
+                )
+                .increment(1);
+                merged.insert(e.index, Err(held_error()));
+            }
+            if send.is_empty() {
+                continue;
+            }
+            let indices: Vec<usize> = send.iter().map(|e| e.index).collect();
+            let groups: Vec<Option<String>> = send.iter().map(|e| e.group_id.clone()).collect();
+            match self.put_chunk_sized(calls, send, &mut held).await {
+                Ok(result) => fold_chunk(&mut merged, &mut held, &indices, &groups, Ok(result)),
+                Err(e @ FaucetError::OutcomeUnknown { .. }) => {
+                    outcome = Err(e);
+                    break;
+                }
+                Err(e) => fold_chunk(&mut merged, &mut held, &indices, &groups, Err(e)),
+            }
+        }
+        if keep {
+            let mut shared = self.held.lock().unwrap_or_else(|p| p.into_inner());
+            for (group, reason) in &held {
+                if !before.contains_key(group) {
+                    tracing::warn!(
+                        queue = %self.config.queue_url,
+                        group = ?group,
+                        reason,
+                        "sqs: a message failed definitively, so this FIFO message group is held: \
+                         no later message of the group is sent for the rest of this run. This \
+                         sink has one static message_group_id, so every later message fails \
+                         (and is dead-lettered when a dlq is configured); set \
+                         hold_failed_groups: false to hold per write call only"
+                    );
+                }
+                shared.entry(group.clone()).or_insert(reason);
+            }
+        }
+        if held_rows > 0 {
+            tracing::warn!(
+                queue = %self.config.queue_url,
+                rows = held_rows,
+                "sqs: {held_rows} message(s) of this page were not sent because their FIFO \
+                 message group failed earlier"
+            );
+        }
+        outcome?;
         Ok(merged)
     }
 }
 
-/// Fold one request's outcomes into `merged`, noting the groups that failed.
-fn merge_chunk(
+/// The error of a message held back behind an earlier failed one of its group.
+fn held_error() -> FaucetError {
+    FaucetError::Sink("sqs: not sent — an earlier message of its FIFO group failed".into())
+}
+
+/// Fold one request's outcomes into `merged`, holding the groups that failed
+/// definitively.
+fn fold_chunk(
     merged: &mut BTreeMap<usize, Result<(), FaucetError>>,
-    failed_groups: &mut HashSet<Option<String>>,
-    indices: Vec<usize>,
-    groups: Vec<Option<String>>,
-    result: Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError>,
+    held: &mut HashMap<Option<String>, &'static str>,
+    indices: &[usize],
+    groups: &[Option<String>],
+    result: Result<ChunkOutcome, FaucetError>,
 ) {
     match result {
-        Ok(outcomes) => {
+        Ok(chunk) => {
             for (idx, group) in indices.iter().zip(groups) {
-                if let Some(o) = outcomes.get(idx) {
-                    if o.is_err() {
-                        failed_groups.insert(group);
+                if let Some(o) = chunk.rows.get(idx) {
+                    if o.is_err()
+                        && let Some(reason) = chunk.holds.get(idx)
+                    {
+                        held.entry(group.clone()).or_insert(reason);
                     }
                     merged.insert(*idx, clone_outcome(o));
                 }
             }
         }
         Err(e) => {
-            for (idx, group) in indices.into_iter().zip(groups) {
-                failed_groups.insert(group);
-                merged.insert(idx, Err(request_failure(&e)));
+            for (idx, group) in indices.iter().zip(groups) {
+                held.entry(group.clone()).or_insert(REASON_REFUSED);
+                merged.insert(*idx, Err(request_failure(&e)));
             }
         }
     }
@@ -714,37 +928,71 @@ mod tests {
     #[test]
     fn a_request_cut_short_fails_its_entries_with_the_cut_type() {
         let mut merged = BTreeMap::new();
-        let mut failed_groups = HashSet::new();
+        let mut held = HashMap::new();
         let cut = FaucetError::Timeout {
             operation: "put call".into(),
             after: Duration::from_secs(1),
         };
-        merge_chunk(
+        fold_chunk(&mut merged, &mut held, &[0], &[None], Err(cut));
+        fold_chunk(
             &mut merged,
-            &mut failed_groups,
-            vec![0],
-            vec![None],
-            Err(cut),
-        );
-        merge_chunk(
-            &mut merged,
-            &mut failed_groups,
-            vec![1],
-            vec![None],
+            &mut held,
+            &[1],
+            &[None],
             Err(FaucetError::Cancelled {
                 operation: "put call".into(),
             }),
         );
-        merge_chunk(
+        fold_chunk(
             &mut merged,
-            &mut failed_groups,
-            vec![2],
-            vec![None],
+            &mut held,
+            &[2],
+            &[None],
             Err(FaucetError::Sink("sqs: refused".into())),
         );
         assert!(matches!(merged[&0], Err(FaucetError::Timeout { .. })));
         assert!(matches!(merged[&1], Err(FaucetError::Cancelled { .. })));
         assert!(matches!(&merged[&2], Err(FaucetError::Sink(m)) if m.contains("sqs: refused")));
+    }
+
+    #[test]
+    fn only_a_definitive_failure_holds_its_group() {
+        let mut merged = BTreeMap::new();
+        let mut held = HashMap::new();
+        let mut rows = BTreeMap::new();
+        rows.insert(0, Err(FaucetError::Sink("rejected".into())));
+        rows.insert(1, Err(FaucetError::Sink("no reason recorded".into())));
+        rows.insert(2, Ok(()));
+        let mut holds = BTreeMap::new();
+        holds.insert(0, REASON_SENDER_FAULT);
+        fold_chunk(
+            &mut merged,
+            &mut held,
+            &[0, 1, 2],
+            &[Some("a".into()), Some("b".into()), Some("c".into())],
+            Ok(ChunkOutcome { rows, holds }),
+        );
+        assert_eq!(held.get(&Some("a".to_string())), Some(&REASON_SENDER_FAULT));
+        assert!(
+            !held.contains_key(&Some("b".to_string())),
+            "no recorded reason"
+        );
+        assert!(
+            !held.contains_key(&Some("c".to_string())),
+            "a confirmed row"
+        );
+    }
+
+    #[test]
+    fn a_cancel_or_timeout_of_the_send_call_is_an_unknown_outcome() {
+        assert!(call_cut_is_unknown(&FaucetError::Cancelled {
+            operation: "put call".into()
+        }));
+        assert!(call_cut_is_unknown(&FaucetError::Timeout {
+            operation: "put call".into(),
+            after: Duration::from_secs(1),
+        }));
+        assert!(!call_cut_is_unknown(&FaucetError::Sink("refused".into())));
     }
 
     #[test]
@@ -763,40 +1011,6 @@ mod tests {
         assert!(fifo_dedup_problem(true, true, false).is_none());
         assert!(fifo_dedup_problem(true, false, true).is_none());
         assert!(fifo_dedup_problem(false, false, false).is_none());
-    }
-
-    #[test]
-    fn only_transient_request_failures_are_retried() {
-        assert!(retriable_request(None, None, true));
-        assert!(retriable_request(Some(503), None, false));
-        assert!(retriable_request(Some(429), None, false));
-        assert!(retriable_request(
-            Some(400),
-            Some("RequestThrottled"),
-            false
-        ));
-        assert!(!retriable_request(
-            Some(400),
-            Some("AWS.SimpleQueueService.NonExistentQueue"),
-            false
-        ));
-        assert!(!retriable_request(Some(403), Some("AccessDenied"), false));
-        assert!(!retriable_request(None, None, false));
-    }
-
-    #[test]
-    fn a_fifo_failure_resends_the_rest_of_its_group() {
-        let e = |index: usize, g: &str| Encoded {
-            index,
-            body: String::new(),
-            group_id: Some(g.into()),
-            dedup_id: None,
-        };
-        let chunk = vec![e(0, "a"), e(1, "a"), e(2, "b"), e(3, "a"), e(4, "b")];
-        let failed: HashSet<usize> = [1].into();
-        let mut got: Vec<usize> = fifo_resend(&chunk, &failed).into_iter().collect();
-        got.sort();
-        assert_eq!(got, vec![1, 3]);
     }
 
     fn enc(index: usize, bytes: usize) -> Encoded {

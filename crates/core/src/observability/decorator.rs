@@ -462,6 +462,8 @@ pub(crate) fn error_kind(e: &FaucetError) -> &'static str {
         FaucetError::CircuitOpen { .. } => "CircuitOpen",
         FaucetError::Timeout { .. } => "Timeout",
         FaucetError::Cancelled { .. } => "Cancelled",
+        FaucetError::ConsumerClosed { .. } => "ConsumerClosed",
+        FaucetError::OutcomeUnknown { .. } => "OutcomeUnknown",
         FaucetError::Custom(_) => "Custom",
     }
 }
@@ -1243,6 +1245,13 @@ pub(crate) mod source_tests {
                     after: Duration::from_secs(1),
                 },
                 "Timeout",
+            ),
+            (
+                FaucetError::OutcomeUnknown {
+                    operation: "put".into(),
+                    message: "m".into(),
+                },
+                "OutcomeUnknown",
             ),
             (
                 FaucetError::Custom(Box::new(std::io::Error::other("boom"))),

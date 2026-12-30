@@ -258,12 +258,18 @@ pub struct XmlStreamConfig {
     pub pagination: Option<XmlPagination>,
     /// Maximum number of pages to fetch.
     pub max_pages: Option<usize>,
-    /// Keep paging when a page holds the same records as an earlier,
-    /// non-adjacent page of the read, instead of failing the run — for feeds
-    /// whose pages can legitimately repeat. Requires `max_pages`, which then
-    /// bounds a server that cycles pages. A page identical to the one just
-    /// before it still ends paging, and a body cursor that repeats an earlier
-    /// one always fails.
+    /// Page past repeated pages instead of failing the run — for feeds whose
+    /// pages can legitimately repeat. Requires `max_pages`, which then bounds
+    /// a server that cycles pages. For `Offset` paging it covers a page
+    /// identical to the one just before it (otherwise an error) and one
+    /// identical to an earlier, non-adjacent page. It accepts duplicate rows:
+    /// a server that clamps the offset to its last page is read up to
+    /// `max_pages` times, duplicating that page. It has no effect on
+    /// `PageNumber` paging's adjacent echo (a repeat of the previous page
+    /// still ends paging, with a warning and a
+    /// `faucet_source_page_echo_stops_total` count, because a server that
+    /// ignores the page parameter looks the same as a clamp), and a body
+    /// cursor that repeats an earlier one always fails.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_repeated_pages: bool,
     /// Accept a response with no element on the path to the records (the
@@ -428,9 +434,8 @@ impl XmlStreamConfig {
         self
     }
 
-    /// Set the maximum number of pages.
-    /// Page past a page identical to an earlier, non-adjacent one (needs
-    /// `max_pages`).
+    /// Page past repeated pages for `Offset` paging and non-adjacent repeats
+    /// (needs `max_pages`; accepts duplicate rows).
     pub fn allow_repeated_pages(mut self, allow: bool) -> Self {
         self.allow_repeated_pages = allow;
         self

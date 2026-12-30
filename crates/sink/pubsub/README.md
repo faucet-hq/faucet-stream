@@ -20,6 +20,7 @@ sink:
     attributes_field: __attributes    # optional: record field -> msg attributes
     batch_size: 100                   # records per publish batch (1..=1000; 0 is rejected — see below)
     concurrency: 4                     # bounded in-flight publishes
+    hold_failed_ordering_keys: true    # default: a failed key stays held for the run
 ```
 
 ### Ordering key
@@ -39,6 +40,22 @@ If `attributes_field` names a record field holding a JSON object of scalars,
 those key/value pairs become the message attributes and the field is stripped
 from the published payload — the inverse of the source's `attributes_key`, so a
 Pub/Sub → Pub/Sub pipeline round-trips attributes.
+
+### `hold_failed_ordering_keys`
+
+Default `true`. Once a message with an ordering key fails (it could not be
+encoded, its publish failed, or its confirmation timed out), nothing more with
+that key is published for the life of the sink, so a later page cannot overtake
+the message a DLQ will replay. Held rows fail with "not published — an earlier
+message with ordering key '…' failed". **After one poison message, every later
+message of that key fails the same way (and is dead-lettered when a `dlq:` is
+configured), so the run can still finish green; set
+`hold_failed_ordering_keys: false` to hold per write call only.** The first
+hold logs a warning naming the key, each page with held rows logs one, and
+`faucet_sink_held_total{connector="pubsub",reason}` counts held rows
+(`reason` is `encode` or `publish`). At most 100 000 keys are held; past that the
+write fails with an explicit error rather than growing the set. The SDK has no
+way to pause a key, so this hold is the only protection across pages.
 
 ### `value_format`
 
@@ -96,6 +113,24 @@ already landed a second time). See
 ## Capabilities
 
 Declares `write_mode: append` only; no idempotent writes. `faucet list --json` prints the declaration.
+
+## Retries and unknown outcomes
+
+The SDK publisher retries a `Publish` RPC itself. Its default resends after
+`Unavailable`, `Unknown`, `Aborted`, `Cancelled`, `DeadlineExceeded`,
+`ResourceExhausted` and `Internal`, several of which can follow a request the
+service already applied. The sink restricts the SDK retry to `ResourceExhausted`
+and `Unavailable` with three attempts (at most four sends); every other code
+fails the row. A lost response on `Unavailable` can still produce a duplicate
+(Pub/Sub is at-least-once), which is why downstream de-duplication stays
+recommended.
+
+A confirmation that does not arrive within 120 s fails the row with a typed
+`timeout` error. That is an **unknown outcome**: the SDK worker keeps the message
+and may still publish it, and the SDK has no cancel for an enqueued message
+(tracked upstream, blocked-upstream, no workaround here). The sink never resends
+it inside the run, and with `hold_failed_ordering_keys` the key stays held. A row
+that reaches the DLQ can duplicate on a replay.
 
 ## Timeouts, cancellation and retries
 

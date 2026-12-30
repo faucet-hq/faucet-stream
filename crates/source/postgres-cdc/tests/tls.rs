@@ -34,6 +34,7 @@ fn cfg(url: String, slot: &str, tls: CdcTls) -> PostgresCdcSourceConfig {
         tcp_keepalive: Duration::from_secs(60),
         batch_size: faucet_core::DEFAULT_BATCH_SIZE,
         slot_acquire_retries: 3,
+        on_slot_mismatch: faucet_source_postgres_cdc::config::OnSlotMismatch::default(),
     }
 }
 

@@ -182,6 +182,7 @@ impl GraphqlStream {
             .driver()
             .fetch_all_with_context(self.inner.calls(), &std::collections::HashMap::new())
             .await
+            .map(|(records, _)| records)
     }
 
     #[cfg(test)]
@@ -254,15 +255,22 @@ impl GraphqlDriver {
         &self,
         calls: &CallSlot,
         context: &std::collections::HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
+    ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
         use futures::StreamExt as _;
         let mut pages = self.stream_pages_inner(calls, context);
         let mut all_records = Vec::new();
+        let mut bookmark = None;
         while let Some(page) = pages.next().await {
-            all_records.extend(page?.records);
+            let page = page?;
+            all_records.extend(page.records);
+            // The stream's own bookmark (the last one it attached), so the
+            // buffered incremental API agrees with the streamed read (R510).
+            if page.bookmark.is_some() {
+                bookmark = page.bookmark;
+            }
         }
         tracing::info!(records = all_records.len(), "GraphQL fetch complete");
-        Ok(all_records)
+        Ok((all_records, bookmark))
     }
 
     fn is_incremental(&self) -> bool {
@@ -314,7 +322,7 @@ impl GraphqlDriver {
     async fn execute_query(
         &self,
         calls: &CallSlot,
-        cursor: &Option<String>,
+        cursor: &Option<Value>,
         offset: usize,
         context: &std::collections::HashMap<String, Value>,
         start: Option<&Value>,
@@ -347,7 +355,8 @@ impl GraphqlDriver {
             // "use upstream default" sentinel — we omit the size variable.
             Some(GraphqlPaginationSpec::Cursor(pag)) => {
                 if let (Some(cursor_val), Value::Object(map)) = (cursor, &mut variables) {
-                    map.insert(pag.cursor_variable.clone(), json!(cursor_val));
+                    // The cursor goes back with the JSON type the server gave it (R509).
+                    map.insert(pag.cursor_variable.clone(), cursor_val.clone());
                 }
                 if self.config.batch_size != 0
                     && let Value::Object(map) = &mut variables
@@ -380,102 +389,105 @@ impl GraphqlDriver {
 
         // A shared provider's credential is re-fetched and the request retried
         // once when the server rejects it (#789 API-06).
-        let body: Value = faucet_core::send_with_reauth(self.auth_provider.as_ref(), |cred| {
-            let payload = &payload;
-            async move {
-                let shared = cred.is_some();
-                let mut req = self
-                    .client
-                    .post(&self.config.endpoint)
-                    .headers(self.config.headers.clone())
-                    .json(payload);
+        let body: Value =
+            faucet_core::send_with_reauth_in(&calls.get(), self.auth_provider.as_ref(), |cred| {
+                let payload = &payload;
+                async move {
+                    let shared = cred.is_some();
+                    let mut req = self
+                        .client
+                        .post(&self.config.endpoint)
+                        .headers(self.config.headers.clone())
+                        .json(payload);
 
-                // Resolve credentials to concrete auth. A shared auth provider
-                // (from `auth: { ref }` or injected by a library caller) takes
-                // precedence; otherwise the inline auth config is used directly.
-                let effective_auth: GraphqlAuth = match cred {
-                    Some(cred) => credential_to_auth(cred),
-                    None => match &self.config.auth {
-                        AuthSpec::Inline(a) => a.clone(),
-                        AuthSpec::Reference(r) => {
-                            return Err(FaucetError::Auth(format!(
-                                "auth references provider '{}' but no provider was supplied; \
+                    // Resolve credentials to concrete auth. A shared auth provider
+                    // (from `auth: { ref }` or injected by a library caller) takes
+                    // precedence; otherwise the inline auth config is used directly.
+                    let effective_auth: GraphqlAuth = match cred {
+                        Some(cred) => credential_to_auth(cred),
+                        None => match &self.config.auth {
+                            AuthSpec::Inline(a) => a.clone(),
+                            AuthSpec::Reference(r) => {
+                                return Err(FaucetError::Auth(format!(
+                                    "auth references provider '{}' but no provider was supplied; \
                                  set one via the CLI `auth:` catalog or `with_auth_provider`",
-                                r.name
-                            )));
-                        }
-                    },
-                };
-
-                // Apply resolved auth to the request.
-                match effective_auth {
-                    GraphqlAuth::None => {}
-                    GraphqlAuth::Bearer { token } => {
-                        req = req.bearer_auth(token);
-                    }
-                    GraphqlAuth::Custom { headers } => {
-                        let mut hm = reqwest::header::HeaderMap::new();
-                        for (name, value) in &headers {
-                            let n = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                                .map_err(|e| {
-                                    FaucetError::Auth(format!(
-                                        "invalid custom header name {name:?}: {e}"
-                                    ))
-                                })?;
-                            let mut v =
-                                reqwest::header::HeaderValue::from_str(value).map_err(|e| {
-                                    FaucetError::Auth(format!(
-                                        "invalid custom header value for {name:?}: {e}"
-                                    ))
-                                })?;
-                            v.set_sensitive(true);
-                            hm.insert(n, v);
-                        }
-                        req = req.headers(hm);
-                    }
-                }
-
-                // Retry transient failures (5xx / connection resets) with
-                // jittered backoff, matching the REST source's reliability layer
-                // (#78/#16). GraphQL-level `errors` in a 200 body are application
-                // errors and are handled below — unless a `retry_on_response`
-                // rule marks them as throttling (#767), which retries the whole
-                // request here.
-                let matches = std::sync::atomic::AtomicU32::new(0);
-                calls
-                    .call("request", || {
-                        let attempt = req.try_clone();
-                        let matches = &matches;
-                        async move {
-                            let req = attempt.ok_or_else(|| {
-                                FaucetError::Source(
-                                    "graphql: request is not cloneable for retry".into(),
-                                )
-                            })?;
-                            let resp = self.client.send(req).await?;
-                            if self.config.retry_on_response.is_empty() {
-                                let resp = util::check_http_response_rate_limited(
-                                    resp,
-                                    DEFAULT_ERROR_BODY_MAX_LEN,
-                                )
-                                .await?;
-                                return self.client.json_value(resp).await;
+                                    r.name
+                                )));
                             }
-                            self.read_with_matchers(resp, matches).await
+                        },
+                    };
+
+                    // Apply resolved auth to the request.
+                    match effective_auth {
+                        GraphqlAuth::None => {}
+                        GraphqlAuth::Bearer { token } => {
+                            req = req.bearer_auth(token);
                         }
-                    })
-                    .await
-                    .and_then(|body| match unauthenticated_error(&body) {
-                        Some(message) if shared => Err(FaucetError::HttpStatus {
-                            status: 401,
-                            url: faucet_core::util::redact_uri_credentials(&self.config.endpoint),
-                            body: message,
-                        }),
-                        _ => Ok(body),
-                    })
-            }
-        })
-        .await?;
+                        GraphqlAuth::Custom { headers } => {
+                            let mut hm = reqwest::header::HeaderMap::new();
+                            for (name, value) in &headers {
+                                let n = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                                    .map_err(|e| {
+                                        FaucetError::Auth(format!(
+                                            "invalid custom header name {name:?}: {e}"
+                                        ))
+                                    })?;
+                                let mut v =
+                                    reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+                                        FaucetError::Auth(format!(
+                                            "invalid custom header value for {name:?}: {e}"
+                                        ))
+                                    })?;
+                                v.set_sensitive(true);
+                                hm.insert(n, v);
+                            }
+                            req = req.headers(hm);
+                        }
+                    }
+
+                    // Retry transient failures (5xx / connection resets) with
+                    // jittered backoff, matching the REST source's reliability layer
+                    // (#78/#16). GraphQL-level `errors` in a 200 body are application
+                    // errors and are handled below — unless a `retry_on_response`
+                    // rule marks them as throttling (#767), which retries the whole
+                    // request here.
+                    let matches = std::sync::atomic::AtomicU32::new(0);
+                    calls
+                        .call("request", || {
+                            let attempt = req.try_clone();
+                            let matches = &matches;
+                            async move {
+                                let req = attempt.ok_or_else(|| {
+                                    FaucetError::Source(
+                                        "graphql: request is not cloneable for retry".into(),
+                                    )
+                                })?;
+                                let resp = self.client.send(req).await?;
+                                if self.config.retry_on_response.is_empty() {
+                                    let resp = util::check_http_response_rate_limited(
+                                        resp,
+                                        DEFAULT_ERROR_BODY_MAX_LEN,
+                                    )
+                                    .await?;
+                                    return self.client.json_value(resp).await;
+                                }
+                                self.read_with_matchers(resp, matches).await
+                            }
+                        })
+                        .await
+                        .and_then(|body| match unauthenticated_error(&body) {
+                            Some(message) if shared => Err(FaucetError::HttpStatus {
+                                status: 401,
+                                url: faucet_core::util::redact_uri_credentials(
+                                    &self.config.endpoint,
+                                ),
+                                body: message,
+                            }),
+                            _ => Ok(body),
+                        })
+                }
+            })
+            .await?;
 
         // Check for GraphQL-level errors.
         if let Some(errors) = body.get("errors")
@@ -502,7 +514,11 @@ impl GraphqlDriver {
         let status = resp.status().as_u16();
         let url = resp.url().to_string();
         let headers = resp.headers().clone();
-        let text = self.client.text(resp).await?;
+        // Rules match on lossy text, but the body is decoded strictly from the
+        // bytes, as the plain path does: invalid UTF-8 is an error, never a
+        // replacement character in a row (R511).
+        let bytes = self.client.bytes(resp).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(rule) = faucet_core::resilience::find_match(
             &self.config.retry_on_response,
             status,
@@ -536,7 +552,7 @@ impl GraphqlDriver {
             };
             return Err(FaucetError::HttpStatus { status, url, body });
         }
-        faucet_core::fidelity::from_str(&text).map_err(FaucetError::Json)
+        faucet_core::fidelity::from_slice(&bytes).map_err(FaucetError::Json)
     }
 
     /// Extract records from a GraphQL response using the configured JSONPath
@@ -598,7 +614,7 @@ impl GraphqlDriver {
         let owned_context: std::collections::HashMap<String, Value> = context.clone();
 
         Box::pin(async_stream::try_stream! {
-            let mut cursor: Option<String> = None;
+            let mut cursor: Option<Value> = None;
             let mut offset = 0usize;
             let mut cursor_guard = CursorGuard::new();
             let mut prev_fingerprint: Option<u64> = None;
@@ -634,10 +650,45 @@ impl GraphqlDriver {
                 let mut body = self
                     .execute_query(calls, &cursor, offset, &owned_context, start.as_ref())
                     .await?;
+                // With `rows_path`, the upstream page (not the extracted
+                // records) sets the offset advance and the repeat fingerprint;
+                // measured before the records are moved out of the body (R508).
+                let upstream = match &self.config.pagination {
+                    Some(GraphqlPaginationSpec::Offset(GraphqlOffsetPagination {
+                        rows_path: Some(path),
+                        ..
+                    })) => Some(upstream_rows(&body, path)?),
+                    _ => None,
+                };
+                // Without `rows_path`, the collection `records_path` walks (the
+                // parent of its first selector, e.g. `edges`) is the structural
+                // signal for a lossy extraction: measured before the records
+                // are moved out of the body.
+                let parent_rows = match (&self.config.pagination, &upstream, &self.config.records_path) {
+                    (Some(GraphqlPaginationSpec::Offset(_)), None, Some(rp)) => {
+                        parent_collection_len(&body, rp)
+                    }
+                    _ => 0,
+                };
                 let mut records = self.take_records(&mut body)?;
                 let records_in_page = records.len();
+                if records_in_page == 0 && parent_rows > 0 {
+                    // The offset advances by the extracted count, so stopping
+                    // here would end the run green with rows unread and
+                    // continuing would resend the same offset.
+                    Err::<(), _>(FaucetError::Source(format!(
+                        "graphql: records_path `{}` extracted 0 records from a page whose parent \
+                         collection holds {parent_rows} upstream row(s), so the offset cannot \
+                         advance and rows would be left unread; fix `records_path` or set \
+                         pagination.rows_path to the unfiltered rows array",
+                        self.config.records_path.as_deref().unwrap_or_default()
+                    )))?;
+                }
                 let fingerprint = match &self.config.pagination {
-                    Some(GraphqlPaginationSpec::Offset(_)) => page_fingerprint(&records),
+                    Some(GraphqlPaginationSpec::Offset(_)) => match &upstream {
+                        Some(u) => u.fingerprint,
+                        None => page_fingerprint(&records),
+                    },
                     _ => 0,
                 };
                 pages_fetched += 1;
@@ -665,7 +716,7 @@ impl GraphqlDriver {
                 let has_next = match &self.config.pagination {
                     Some(GraphqlPaginationSpec::Cursor(pag)) => {
                         let (step, unresolved) =
-                            decide_next_page(&body, pag, cursor.as_deref());
+                            decide_next_page(&body, pag, cursor.as_ref().and_then(cursor_text).as_deref());
                         if unresolved && !warned_unresolved_has_next {
                             tracing::warn!(
                                 path = %pag.has_next_page_path,
@@ -689,6 +740,10 @@ impl GraphqlDriver {
                                 false
                             }
                             PageStep::Advance(next) => {
+                                // The typed value the server gave (R509); the
+                                // guards compare the text form.
+                                let typed = extract_cursor_value(&body, &pag.cursor_path)
+                                    .unwrap_or_else(|| Value::String(next.clone()));
                                 if cursor_guard.is_repeat(&next) {
                                     if !unresolved {
                                         Err::<(), _>(FaucetError::Source(format!(
@@ -704,7 +759,7 @@ impl GraphqlDriver {
                                     end = PassEnd::Truncated(Truncation::Cycle);
                                     false
                                 } else {
-                                    cursor = Some(next);
+                                    cursor = Some(typed);
                                     true
                                 }
                             }
@@ -714,18 +769,29 @@ impl GraphqlDriver {
                         // Advance by the rows the server returned, not the
                         // requested size: a server that clamps the page would
                         // otherwise have rows skipped on every page (API-15).
+                        let count = upstream.as_ref().map_or(records_in_page, |u| u.count);
                         let repeated = prev_fingerprint == Some(fingerprint);
                         prev_fingerprint = Some(fingerprint);
-                        let earlier = records_in_page > 0
+                        let earlier = count > 0
                             && !repeated
                             && !seen_fingerprints.insert(fingerprint);
-                        if repeated && records_in_page > 0 {
-                            tracing::warn!(
-                                "GraphQL offset pagination returned an identical page; stopping"
-                            );
-                            records.clear();
-                            false
-                        } else if earlier {
+                        if repeated && count > 0 && !off.allow_repeated_pages {
+                            // Stopping quietly here would end the run green
+                            // with rows possibly unread (R90).
+                            Err::<(), _>(FaucetError::Source(format!(
+                                "graphql: offset pagination returned the same records at offset \
+                                 {offset} as at the previous offset; either the server ignores \
+                                 the offset argument, or clamps it to its last page (in which \
+                                 case every row may already have been read), or two pages carry \
+                                 identical records (for example a projection without an id). \
+                                 Rows may be unread. First try `pagination.rows_path` or project \
+                                 a unique field. `allow_repeated_pages: true` (needs max_pages) \
+                                 pages PAST repeats: it accepts duplicate rows, and a server that \
+                                 clamps to its last page is read up to max_pages times, \
+                                 duplicating that page"
+                            )))?;
+                        }
+                        if earlier && !off.allow_repeated_pages {
                             tracing::warn!(
                                 "GraphQL offset pagination returned a page identical to an \
                                  earlier one; stopping"
@@ -734,9 +800,9 @@ impl GraphqlDriver {
                             end = PassEnd::Truncated(Truncation::Cycle);
                             false
                         } else {
-                            let advance = offset_should_continue(records_in_page, off);
+                            let advance = offset_should_continue(count, off);
                             if advance {
-                                offset += records_in_page;
+                                offset += count;
                             }
                             advance
                         }
@@ -831,11 +897,7 @@ impl SourceDriver for GraphqlDriver {
         calls: &CallSlot,
         context: &std::collections::HashMap<String, Value>,
     ) -> Option<Result<(Vec<Value>, Option<Value>), FaucetError>> {
-        Some(
-            self.fetch_all_with_context(calls, context)
-                .await
-                .map(|records| (records, None)),
-        )
+        Some(self.fetch_all_with_context(calls, context).await)
     }
 
     /// Stream GraphQL responses page-by-page without buffering the full
@@ -1096,6 +1158,65 @@ fn extract_cursor(body: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// The typed next-page cursor (R509): the string or number the server gave,
+/// so it goes back as the same JSON type.
+fn extract_cursor_value(body: &Value, path: &str) -> Option<Value> {
+    match body.query(path).ok()?.first()? {
+        v @ (Value::String(_) | Value::Number(_)) => Some((*v).clone()),
+        _ => None,
+    }
+}
+
+/// The text form of a typed cursor, as the loop guards compare it.
+fn cursor_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// What `rows_path` measured on a page before its records were moved out.
+struct UpstreamRows {
+    count: usize,
+    fingerprint: u64,
+}
+
+/// Rows matched by `rows_path`: an array's length, 1 for any other value, 0
+/// for null or no match, and a fingerprint of those rows (R508).
+fn upstream_rows(body: &Value, path: &str) -> Result<UpstreamRows, FaucetError> {
+    let hits = body
+        .query(path)
+        .map_err(|e| FaucetError::JsonPath(format!("graphql: rows_path '{path}': {e}")))?;
+    let rows: Vec<Value> = match hits.as_slice() {
+        [] => Vec::new(),
+        [Value::Array(a)] => a.clone(),
+        [Value::Null] => Vec::new(),
+        many => many
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| (*v).clone())
+            .collect(),
+    };
+    Ok(UpstreamRows {
+        count: rows.len(),
+        fingerprint: page_fingerprint(&rows),
+    })
+}
+
+/// Length of the array a `records_path` walks before its first bracket
+/// selector (`$.data.edges[*].node` walks `$.data.edges`); 0 when the path has
+/// no such parent or it is not a non-empty array.
+fn parent_collection_len(body: &Value, records_path: &str) -> usize {
+    let Some(end) = records_path.find('[') else {
+        return 0;
+    };
+    match body.query(&records_path[..end]).ok().as_deref() {
+        Some([Value::Array(a)]) => a.len(),
+        _ => 0,
+    }
+}
+
 /// Content fingerprint of a page's extracted records, the offset-pagination
 /// loop guard for a server that ignores the offset. The records, not the body:
 /// an envelope's `extensions` (query cost, request ids) differ on every
@@ -1186,6 +1307,57 @@ fn unauthenticated_error(body: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_helpers_keep_the_type_and_the_text() {
+        let body = json!({"p": {"s": "abc", "n": 42, "b": true, "o": {}}});
+        assert_eq!(extract_cursor(&body, "$.p.s").as_deref(), Some("abc"));
+        assert_eq!(extract_cursor(&body, "$.p.n").as_deref(), Some("42"));
+        assert_eq!(extract_cursor(&body, "$.p.b"), None);
+        assert_eq!(extract_cursor(&body, "$.p.missing"), None);
+        assert_eq!(extract_cursor_value(&body, "$.p.s"), Some(json!("abc")));
+        assert_eq!(extract_cursor_value(&body, "$.p.n"), Some(json!(42)));
+        assert_eq!(extract_cursor_value(&body, "$.p.b"), None);
+        assert_eq!(extract_cursor_value(&body, "$.p.o"), None);
+        assert_eq!(cursor_text(&json!("abc")).as_deref(), Some("abc"));
+        assert_eq!(cursor_text(&json!(7)).as_deref(), Some("7"));
+        assert_eq!(cursor_text(&json!(true)), None);
+    }
+
+    #[test]
+    fn upstream_rows_counts_arrays_scalars_nulls_and_misses() {
+        let body = json!({"d": {"rows": [{"id": 1}, {"id": 2}], "one": {"id": 3}, "none": null,
+                                "list": [[1], [2]]}});
+        assert_eq!(upstream_rows(&body, "$.d.rows").unwrap().count, 2);
+        assert_eq!(upstream_rows(&body, "$.d.one").unwrap().count, 1);
+        assert_eq!(upstream_rows(&body, "$.d.none").unwrap().count, 0);
+        assert_eq!(upstream_rows(&body, "$.d.absent").unwrap().count, 0);
+        // Several matches count each non-null one.
+        assert_eq!(upstream_rows(&body, "$.d.rows[*].id").unwrap().count, 2);
+        // The fingerprint follows the rows, not their position in the body.
+        let again = json!({"x": {"rows": [{"id": 1}, {"id": 2}]}});
+        assert_eq!(
+            upstream_rows(&body, "$.d.rows").unwrap().fingerprint,
+            upstream_rows(&again, "$.x.rows").unwrap().fingerprint
+        );
+        assert!(matches!(
+            upstream_rows(&body, "$.d.rows["),
+            Err(FaucetError::JsonPath(_))
+        ));
+    }
+
+    #[test]
+    fn parent_collection_len_reads_the_array_before_the_first_selector() {
+        let body = json!({"d": {"edges": [{"node": null}, {"node": 1}], "obj": {"a": 1}}});
+        assert_eq!(parent_collection_len(&body, "$.d.edges[*].node"), 2);
+        assert_eq!(parent_collection_len(&body, "$.d.edges"), 0, "no selector");
+        assert_eq!(
+            parent_collection_len(&body, "$.d.obj[*]"),
+            0,
+            "not an array"
+        );
+        assert_eq!(parent_collection_len(&body, "$.d.gone[*]"), 0);
+    }
 
     #[test]
     fn extract_string_from_json() {
@@ -1287,6 +1459,8 @@ mod tests {
             page_size,
             stop_when_short,
             substitute_in_query: false,
+            rows_path: None,
+            allow_repeated_pages: false,
         }
     }
 

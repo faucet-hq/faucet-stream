@@ -74,6 +74,16 @@ cardinality and never a Prometheus label.
   emits `submit` / `poll` / `fetch` / `page` / `discover`. Retries count: a
   retried call is a real round trip. A connector that has not been instrumented
   emits nothing.
+- **Messaging sinks and sources** (#1168):
+  `faucet_sink_unknown_outcome_rows_total{connector}` (rows of a request whose
+  outcome is unknown and that is never resent: a timeout, a reset after the body
+  was written, a 5xx; Kinesis, SQS), `faucet_sink_order_inversions_total{connector}`
+  (a failed message accepted after a later one of its FIFO group / Kinesis key),
+  `faucet_sink_held_total{connector,reason}` (rows not sent because their SQS
+  FIFO group / Pub/Sub ordering key failed earlier in the run; `reason` is
+  `refused`, `sender_fault`, `encode` or `publish`) and
+  `faucet_source_lease_renewal_failures_total{connector}` (messages whose
+  visibility renewal the broker refused, SQS source).
 - **Transform:** `faucet_transform_records_in_total`,
   `faucet_transform_records_out_total` (use the `out/in` ratio for
   filter drop rate or explode fan-out), `faucet_transform_errors_total{kind}`,

@@ -610,6 +610,44 @@ mod tests {
         );
     }
 
+    /// A crossing whose confirmation the history keeps refusing is retried
+    /// within the poll's limit, then fails the poll with the crossing named
+    /// (the next poll re-fires it under the same key).
+    #[tokio::test]
+    async fn a_crossing_that_cannot_be_confirmed_fails_the_poll() {
+        let history = std::sync::Arc::new(crate::serve::test_support::Flaky {
+            inner: std::sync::Arc::new(crate::serve::history::memory::MemoryHistory::new(
+                Duration::from_secs(60),
+            )),
+            down: Default::default(),
+            writes_down: Default::default(),
+        });
+        let state = crate::serve::state::ServerState::new(
+            &crate::serve::test_support::test_config(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history,
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let watcher = QueueDepthWatcher::new(
+            trigger(),
+            Box::new(Fixed(Default::default())),
+            10,
+            Duration::from_secs(30),
+        )
+        .with_poll_timeout(Some(Duration::from_secs(1)));
+        let err = watcher.confirm(&state, 7).await.unwrap_err();
+        assert!(
+            err.message
+                .contains("could not record that crossing 7 was submitted"),
+            "{}",
+            err.message
+        );
+    }
+
     #[test]
     fn a_probe_gets_most_of_the_poll_limit() {
         assert_eq!(

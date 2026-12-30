@@ -120,7 +120,9 @@ These fields apply only under `delivery: exactly_once` (ignored otherwise). See 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `exactly_once` | block | *(unset)* | Exactly-once knobs, grouped — see below. Only consulted under `delivery: exactly_once`. |
-| `exactly_once.transactional_id_prefix` | string | `"faucet"` | Namespace prefix for the producer's auto-derived `transactional.id` (`"{prefix}.{sanitized_scope}"`). Set it to isolate transactional ids across clusters/environments that share a pipeline-scope namespace; with an explicit prefix the commit token is also keyed `"{prefix}.{scope}"` on the side-topic, so environments never read each other's watermark. |
+| `exactly_once.transactional_id_prefix` | string | `"faucet"` | Namespace prefix for the producer's auto-derived `transactional.id` (`"{prefix}.{escaped_scope}"`: every byte of the scope outside `[A-Za-z0-9_-]` is written `~HH`, so two scopes never share an id). Set it to isolate transactional ids across clusters/environments that share a pipeline-scope namespace; with an explicit prefix the commit token is also keyed `"{prefix}\u{1e}{scope}"` on the side-topic (the record separator cannot occur in a prefix), so environments never read each other's watermark. Control characters are refused. |
+| `exactly_once.fence_legacy_transactional_id` | bool | `true` | On the first start of a process after upgrading, fence a producer still using the previous `transactional.id` spelling (`init_transactions` on that id) so it cannot commit or hold the side-topic's stable offset. Needs `Write` on the previous id: when it is denied or the coordinator does not answer, a warning is logged and the run continues. Set `false` when the principal may use only the new id. Done once per process, not per run. |
+| `exactly_once.legacy_token_adoption` | `"auto" \| "ignore"` | `"auto"` | `auto` reads the earlier record-key spellings of the commit token and adopts one exactly one page ahead of the state store (a token further ahead is refused). `ignore` skips them and resumes from the state store: the recovery for a refused adoption, at the price of delivering the last page again. |
 | `exactly_once.migrate_unprefixed_token` | bool | `false` | With a prefix, resume from the bare-scope token an unprefixed sink wrote until this sink commits its own. Set it only on the deployment that is adding a prefix to an already-running pipeline; another environment's token would make this one skip pages. Without it, the first prefixed run resumes from the state store. |
 | `exactly_once.commit_token_topic` | string | `"__faucet_commit_token"` | Compacted side-topic that holds one commit-token record per pipeline scope. Auto-created with `cleanup.policy=compact` if absent. |
 | `exactly_once.commit_token_topic_partitions` | int | `1` | Partition count used when auto-creating the commit-token topic. Must be ≥ 1. |
@@ -251,7 +253,7 @@ Use `${env:VAR}` / `${secret:…}` interpolation so credentials never land in th
 | Value | Behaviour |
 |-------|-----------|
 | `fail` *(default)* | Abort the batch with `FaucetError::Sink`. |
-| `skip` | Drop the record, log a `WARN`, continue. The dropped records are reported as *skipped* to the pipeline's row accounting — on the exactly-once path too (`write_batch_idempotent_reported`) — so the run stays balanced. |
+| `skip` | Drop the record, log a `WARN`, continue. Without a DLQ the dropped records are reported as *skipped* to the pipeline's row accounting — on the exactly-once path too (`write_batch_idempotent_reported`) — so the run stays balanced. With a `dlq:` configured (the per-row write path) each dropped record is instead a **failed row** (`kafka: record skipped: key_path '…' did not resolve and on_key_error=skip`), so it reaches the DLQ and is not counted as written; note that `poison.action: drop` then drops these rows as well, leaving only the poison metric as a trace. |
 | `round_robin` | Send the record with no key; librdkafka assigns the partition. Record is kept. |
 
 It does **not** apply to `from_path` topic failures (including a path resolving to `null`) — those are always fatal.
@@ -518,3 +520,38 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 - **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
 - **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
 - `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.
+
+## Upgrading the exactly-once identifiers (#1168 R125)
+
+The `transactional.id` and, with an explicit `transactional_id_prefix`, the
+commit-token record key are now injective. The old spellings joined prefix and
+scope with a bare `.` and mapped every other character to `_`, so
+`("a", "b.c")` and `("a.b", "c")` shared a watermark (silently) and an id
+(by fencing each other).
+
+- **Stop old-release instances first, and upgrade every instance that shares a
+  prefix together.** The first start of this process fences the previous
+  `transactional.id` (`fence_legacy_transactional_id`), which aborts an old
+  producer's open transaction and makes its commit fail with `ProducerFenced`.
+  The old derivation was many-to-one, so the legacy id of one row can equal the
+  id of a different row still on the old release; it is then fenced each time
+  the first row starts, for as long as the other stays on the old release. It is
+  the same mutual fencing those rows already inflicted on each other before the
+  upgrade.
+- **Token keys are adopted automatically.** The previous key spellings (the
+  destination-qualified dotted key, the unqualified dotted key, and the bare
+  scope with `migrate_unprefixed_token`) are read when resuming. A token exactly
+  one page ahead of the state store (the crash window of the old release) is
+  adopted into the new key; one further ahead is refused (it may be another
+  writer's) with a message naming both pages. Set
+  `exactly_once.legacy_token_adoption: ignore` to resume from the state store
+  instead, or restore the state store to its previous position. The unqualified
+  dotted spelling can be shared by other destinations, so a token under it whose
+  bookmark names its source (a topic, stream, consumer ...) is not adopted; the
+  last page may then be delivered again. One identity-less foreign token at
+  exactly state + 1 under that spelling is the accepted residual.
+- **No downgrade without resetting state.** After the upgrade the tokens live
+  under the new keys; a downgraded release reads the stale old key and would
+  resume from it.
+- ACLs: the producer needs `Write` on the new transactional id and, for the
+  fence, on the previous one.

@@ -411,8 +411,17 @@ async fn webhook_handler(
     }
     inbox.bytes += body.len();
     inbox.stored += 1;
+    // Lock order: the inbox lock is taken first, here and in `next_batch`. The
+    // window closes only AFTER the accepted payload is counted above, never
+    // before, so the payload that fills it is not refused, and no later request
+    // is admitted while ready pages keep the page stream from reaching its own
+    // close check (R93).
+    if decision.done {
+        inbox.closed = true;
+    }
     if !state.hold && state.max_buffered_bytes > 0 && inbox.bytes >= state.max_buffered_bytes {
         // The window is full: emit it rather than wait for a refused POST.
+        inbox.closed = true;
         state.done.notify_one();
     }
     let key = replay_key.map(|(key, ts, _)| {
@@ -534,6 +543,23 @@ impl Session {
         loop {
             let deadline = {
                 let mut inbox = self.state.inbox.lock().await;
+                // Close admission here too, not only when the select below
+                // wakes: with full pages ready on every poll the window end and
+                // the cancel token would never be observed, and the handler
+                // would keep accepting past them (R93). Same lock as the handler.
+                if !inbox.closed {
+                    if tokio::time::Instant::now() >= self.window_end {
+                        inbox.closed = true;
+                        tracing::info!("webhook timeout reached");
+                    } else if self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        inbox.closed = true;
+                        tracing::info!("run cancelled; emitting what is held");
+                    }
+                }
                 if let Some(n) = take_count(
                     inbox.held.len(),
                     inbox.held.front().map(|h| h.at.elapsed()),

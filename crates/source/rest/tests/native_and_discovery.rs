@@ -168,15 +168,18 @@ async fn the_columnar_gate_is_closed_for_shapes_it_cannot_serve() {
     json_job.response_format = faucet_source_rest::ResponseFormat::Json;
     assert!(!RestStream::new(json_job).unwrap().supports_columnar());
 
-    // A body locator needs the parsed document this path never materializes.
+    // A body locator needs the parsed document this path never materializes:
+    // a CSV read with one is refused at construction (R68), so the columnar
+    // gate can never see it.
     let mut body_loc = csv_native_config(&server);
     let mut job = csv_job(&server);
     job["fetch"]["locator_body"] = json!("$.next");
     body_loc.async_job = Some(serde_json::from_value(job).unwrap());
-    assert!(
-        !RestStream::new(body_loc).unwrap().supports_columnar(),
-        "a body locator must fall back to the Value path"
-    );
+    let err = RestStream::new(body_loc)
+        .err()
+        .expect("a csv read with a body locator is refused")
+        .to_string();
+    assert!(err.contains("locator_body"), "{err}");
 }
 
 #[tokio::test]

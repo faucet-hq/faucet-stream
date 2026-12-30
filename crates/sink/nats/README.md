@@ -92,9 +92,27 @@ already landed a second time). See
 
 Declares `write_mode: append` only; no idempotent writes. `faucet list --json` prints the declaration.
 
+## Delivery guarantees
+
+- **Core NATS** (`jetstream: false`): a row counts as written once it was
+  handed to the client and the client's buffer was flushed to the socket. The
+  flush does **not** wait for a server PONG (async-nats exposes no such flush;
+  tracked upstream and in faucet as blocked-upstream), so a disconnect before
+  the server processes the buffer can lose rows reported written. Even a PONG
+  would only prove server receipt, not subscriber delivery: core NATS is
+  fire-and-forget by protocol. The sink logs one warning per sink instance at
+  its first core publish. Use `jetstream: true` for confirmed delivery.
+- **JetStream** (`jetstream: true`): each row is decided as its own `PubAck`
+  arrives. When `publish_timeout_secs` elapses (or the run's deadline or a
+  cancel ends the call), the rows already acknowledged keep their `Ok` outcome
+  and only the unacknowledged rows fail, with a typed `timeout` error. Such a
+  row is an *unknown outcome*: the stream may still store it, so a DLQ replay
+  can duplicate it. async-nats also has its own acknowledgement timeout
+  (5 s by default) that bounds a stalled ack independently.
+
 ## Timeouts, cancellation and retries
 
-The connect, each publish group and `flush` run through the pipeline's `CallContext` (#880): the run's deadline ends them promptly, `publish_timeout_secs` still bounds each, and the rows of a group cut short fail per row (DLQ-routable). Each counts as one round trip (`connect`, `publish`, `flush`) in `faucet_sink_roundtrips_total`. The sink never re-publishes itself.
+The connect, each publish group and `flush` run through the pipeline's `CallContext` (#880): the run's deadline ends them promptly, `publish_timeout_secs` still bounds each (the driver enforces it itself so acknowledged rows keep their outcome), and the rows of a group cut short fail per row (DLQ-routable). Each counts as one round trip (`connect`, `publish`, `flush`) in `faucet_sink_roundtrips_total`. The sink never re-publishes itself.
 
 ## How it is built
 

@@ -217,6 +217,28 @@ pub fn interpolate_record(input: &str, ctx: &HashMap<String, Value>) -> CliResul
     })
 }
 
+/// [`interpolate_record`] that leaves a bare `${name}` token whose name is in
+/// `keep` verbatim: a connector substitutes it itself per request (a GraphQL
+/// offset written into a string-literal query, an XML body cursor). A token
+/// with a path, or a name not in `keep`, resolves (or fails) as before.
+pub fn interpolate_record_keeping(
+    input: &str,
+    ctx: &HashMap<String, Value>,
+    keep: &std::collections::HashSet<String>,
+) -> CliResult<String> {
+    rewrite(input, |body| match classify_directive(body) {
+        Directive::LoadTime { .. } => Ok(None),
+        Directive::Deferred { id, path } => {
+            if path.is_empty() && keep.contains(id) {
+                return Ok(None);
+            }
+            Ok(Some(value_to_string_record(&resolve_token(
+                body, id, path, ctx,
+            )?)))
+        }
+    })
+}
+
 /// The value a deferred `${id.path}` token names in `ctx`.
 fn resolve_token(
     body: &str,

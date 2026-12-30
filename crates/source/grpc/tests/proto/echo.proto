@@ -12,6 +12,13 @@ service EchoService {
   // Server-streaming RPC: emits `count` Events, optionally failing on
   // a chosen index to exercise reconnect logic.
   rpc Tail(TailRequest) returns (stream Event);
+
+  // Unary RPC returning float/double fields, finite or not by request.
+  rpc Measure(ListRequest) returns (Reading);
+
+  // Client-streaming RPC (never callable by the source; used to check that
+  // the method cardinality is refused).
+  rpc Upload(stream Event) returns (ListResponse);
 }
 
 message ListRequest {
@@ -46,9 +53,33 @@ message TailRequest {
   uint32 start_delay_ms = 5;
   // Send an all-default (zero-length) Event before each real event.
   bool empty_between = 6;
+  // If > 0, a retried call (any attempt after the first) emits this many
+  // events instead of `count`, to exercise a replay shorter than the first
+  // stream.
+  uint32 retry_count = 7;
+  // Keep the first call open after `count` events and never close it, so a
+  // cancel is the only way the read ends.
+  bool first_hold = 8;
+  // Send one extra event with a 64 KiB payload after the `count` events, to
+  // exceed a client's decoding limit.
+  bool big_last = 9;
 }
 
 message Event {
   uint64 seq = 1;
   string payload = 2;
+}
+
+message Inner {
+  double v = 1;
+}
+
+// Float and double fields in every position the source walks.
+message Reading {
+  float f = 1;
+  double d = 2;
+  repeated double ds = 3;
+  string label = 4;
+  Inner inner = 5;
+  map<string, double> by_name = 6;
 }

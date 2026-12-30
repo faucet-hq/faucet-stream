@@ -85,6 +85,7 @@ fn cfg(url: &str, slot: &str, publication: &str) -> PostgresCdcSourceConfig {
         tcp_keepalive: Duration::from_secs(60),
         batch_size: faucet_core::DEFAULT_BATCH_SIZE,
         slot_acquire_retries: 10,
+        on_slot_mismatch: faucet_source_postgres_cdc::config::OnSlotMismatch::default(),
     }
 }
 
@@ -893,4 +894,80 @@ async fn money_decodes_with_the_server_locale_fraction_digits() {
             serde_json::json!("-0.07")
         ]
     );
+}
+
+/// R32: a run resuming from a durable bookmark refuses a dropped slot (it
+/// would be silently recreated at the current LSN, skipping the changes in
+/// between), unless `on_slot_mismatch: warn`.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_against_a_dropped_slot_fails_unless_warn() {
+    let (_pg, url) = start_postgres().await;
+    ddl(
+        &url,
+        "CREATE TABLE public.users (id int4 PRIMARY KEY, name text); \
+         CREATE PUBLICATION faucet_pub FOR TABLE public.users;",
+    )
+    .await;
+    let s1 = PostgresCdcSource::new(cfg(&url, "faucet_slot", "faucet_pub"))
+        .await
+        .expect("source 1");
+    let _ = s1.fetch_all_incremental().await.expect("warm-up");
+    ddl(&url, "INSERT INTO public.users VALUES (1, 'a');").await;
+    let (_, bookmark) = s1.fetch_all_incremental().await.expect("first fetch");
+    let bm = bookmark.expect("bookmark");
+    s1.drop_slot().await.expect("drop the slot");
+    ddl(&url, "INSERT INTO public.users VALUES (2, 'b');").await;
+
+    let s2 = PostgresCdcSource::new(cfg(&url, "faucet_slot", "faucet_pub"))
+        .await
+        .expect("source 2");
+    s2.apply_start_bookmark(bm.clone()).await.expect("bookmark");
+    let err = s2.fetch_all_incremental().await.unwrap_err().to_string();
+    assert!(
+        err.contains("'faucet_slot' does not exist") && err.contains("on_slot_mismatch: warn"),
+        "{err}"
+    );
+
+    // `warn` keeps the old behaviour: the slot is recreated and the run goes on.
+    let mut config = cfg(&url, "faucet_slot", "faucet_pub");
+    config.on_slot_mismatch = faucet_source_postgres_cdc::OnSlotMismatch::Warn;
+    let s3 = PostgresCdcSource::new(config).await.expect("source 3");
+    s3.apply_start_bookmark(bm).await.expect("bookmark");
+    s3.fetch_all_incremental()
+        .await
+        .expect("warn continues from the recreated slot");
+}
+
+/// R32: a slot recreated ahead of the bookmark is refused as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_against_a_slot_ahead_of_the_bookmark_fails() {
+    let (_pg, url) = start_postgres().await;
+    ddl(
+        &url,
+        "CREATE TABLE public.users (id int4 PRIMARY KEY, name text); \
+         CREATE PUBLICATION faucet_pub FOR TABLE public.users;",
+    )
+    .await;
+    let s1 = PostgresCdcSource::new(cfg(&url, "faucet_slot", "faucet_pub"))
+        .await
+        .expect("source 1");
+    let _ = s1.fetch_all_incremental().await.expect("warm-up");
+    ddl(&url, "INSERT INTO public.users VALUES (1, 'a');").await;
+    let (_, bookmark) = s1.fetch_all_incremental().await.expect("first fetch");
+    let bm = bookmark.expect("bookmark");
+    s1.drop_slot().await.expect("drop the slot");
+    ddl(&url, "INSERT INTO public.users VALUES (2, 'b');").await;
+    // Recreate the slot now, at a later position than the bookmark.
+    ddl(
+        &url,
+        "SELECT pg_create_logical_replication_slot('faucet_slot', 'pgoutput')",
+    )
+    .await;
+
+    let s2 = PostgresCdcSource::new(cfg(&url, "faucet_slot", "faucet_pub"))
+        .await
+        .expect("source 2");
+    s2.apply_start_bookmark(bm).await.expect("bookmark");
+    let err = s2.fetch_all_incremental().await.unwrap_err().to_string();
+    assert!(err.contains("ahead of the bookmark"), "{err}");
 }

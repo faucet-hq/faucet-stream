@@ -325,3 +325,269 @@ async fn legacy_watermark_is_adopted_refused_or_ignored() {
     })
     .await;
 }
+
+// ─── #1168 R125: injective token keys and transactional ids ──────────────────
+
+fn prefixed(brokers: &str, topic: &str, prefix: &str) -> KafkaSinkConfig {
+    let mut cfg = eo_config(brokers, topic);
+    cfg.exactly_once = Some(KafkaExactlyOnceSpec {
+        transactional_id_prefix: Some(prefix.to_string()),
+        ..KafkaExactlyOnceSpec::default()
+    });
+    cfg
+}
+
+/// Seed a record on the commit-token side-topic (the topic must exist).
+async fn seed(brokers: &str, key: &str, token: &str) {
+    let producer: rdkafka::producer::FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    producer
+        .send(
+            rdkafka::producer::FutureRecord::<str, str>::to("__faucet_commit_token")
+                .key(key)
+                .payload(token),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|(e, _)| e)
+        .expect("seed a token");
+}
+
+/// `("a", "b.c")` and `("a.b", "c")` used to share the token key `a.b.c` and the
+/// transactional id: one environment's watermark overwrote the other's.
+#[tokio::test]
+async fn colliding_prefix_scope_pairs_do_not_share_a_watermark() {
+    let (_container, brokers) = start_kafka().await;
+    let first = KafkaSink::new(prefixed(&brokers, "eo_collide", "a"))
+        .await
+        .unwrap();
+    let second = KafkaSink::new(prefixed(&brokers, "eo_collide", "a.b"))
+        .await
+        .unwrap();
+    first
+        .write_batch_idempotent(&[json!({"id": 1})], "b.c", &format_token(1))
+        .await
+        .unwrap();
+    assert_eq!(second.last_committed_token("c").await.unwrap(), None);
+    second
+        .write_batch_idempotent(&[json!({"id": 2})], "c", &format_token(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.last_committed_token("b.c").await.unwrap(),
+        Some(format_token(1))
+    );
+    assert_eq!(
+        second.last_committed_token("c").await.unwrap(),
+        Some(format_token(5))
+    );
+}
+
+fn qualified(sink: &KafkaSink, scope: &str) -> String {
+    faucet_core::idempotency::token_store_scope(scope, Some(&sink.dataset_uri()))
+}
+
+/// The spelling just before the injective key (`{prefix}.{scope}\u{1f}{dest}`)
+/// is read, adopted when exactly one page ahead of the state store, and refused
+/// when further ahead.
+#[tokio::test]
+async fn an_earlier_dotted_token_is_adopted_under_the_new_key() {
+    use faucet_core::idempotency::adopt_legacy_watermark;
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::row";
+    let sink = KafkaSink::new(prefixed(&brokers, "eo_adopt", "acme"))
+        .await
+        .unwrap();
+    sink.last_committed_token("warm").await.unwrap(); // creates the side-topic
+    seed(
+        &brokers,
+        &format!("acme.{}", qualified(&sink, scope)),
+        &format_token(3),
+    )
+    .await;
+    assert_eq!(
+        sink.legacy_committed_token(scope).await.unwrap(),
+        Some(format_token(3))
+    );
+    // state + 1: the crash window of the earlier release: adopted.
+    adopt_legacy_watermark(&sink, scope, 2, true).await.unwrap();
+    assert_eq!(
+        sink.last_committed_token(scope).await.unwrap(),
+        Some(format_token(3)),
+        "adopted under the new key"
+    );
+
+    // state + 5 (a second scope): refused.
+    let far = "pipe::far";
+    seed(
+        &brokers,
+        &format!("acme.{}", qualified(&sink, far)),
+        &format_token(8),
+    )
+    .await;
+    let err = adopt_legacy_watermark(&sink, far, 2, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("more than one page ahead"), "{err}");
+}
+
+/// The unqualified dotted spelling (before destinations qualified the key) is
+/// adopted at state + 1 when its bookmark names no source.
+#[tokio::test]
+async fn the_crash_window_token_at_state_plus_one_is_adopted() {
+    use faucet_core::idempotency::{adopt_legacy_watermark, format_token_with_bookmark};
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::cdc";
+    let sink = KafkaSink::new(prefixed(&brokers, "eo_window", "acme"))
+        .await
+        .unwrap();
+    sink.last_committed_token("warm").await.unwrap();
+    let token = format_token_with_bookmark(3, Some(&json!({"lsn": "0/16B3748"})));
+    seed(&brokers, &format!("acme.{scope}"), &token).await;
+    adopt_legacy_watermark(&sink, scope, 2, true).await.unwrap();
+    assert_eq!(sink.last_committed_token(scope).await.unwrap(), Some(token));
+}
+
+/// The unqualified dotted key can be shared by another destination; a token
+/// whose bookmark names its source cannot be told apart from a foreign one and
+/// is never adopted.
+#[tokio::test]
+async fn a_foreign_legacy_token_with_a_mismatched_identity_is_not_adopted() {
+    use faucet_core::idempotency::format_token_with_bookmark;
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::shared";
+    let sink = KafkaSink::new(prefixed(&brokers, "eo_foreign", "acme"))
+        .await
+        .unwrap();
+    sink.last_committed_token("warm").await.unwrap();
+    let token = format_token_with_bookmark(
+        3,
+        Some(&json!({"partition_offsets": [{"t": "other-topic", "p": 0, "offset": 9}]})),
+    );
+    seed(&brokers, &format!("acme.{scope}"), &token).await;
+    assert_eq!(sink.legacy_committed_token(scope).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn legacy_token_adoption_ignore_resumes_from_state() {
+    use faucet_sink_kafka::LegacyTokenAdoption;
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::ignore";
+    let mut cfg = prefixed(&brokers, "eo_ignore", "acme");
+    cfg.exactly_once.as_mut().unwrap().legacy_token_adoption = LegacyTokenAdoption::Ignore;
+    let sink = KafkaSink::new(cfg).await.unwrap();
+    sink.last_committed_token("warm").await.unwrap();
+    seed(
+        &brokers,
+        &format!("acme.{}", qualified(&sink, scope)),
+        &format_token(9),
+    )
+    .await;
+    assert_eq!(sink.legacy_committed_token(scope).await.unwrap(), None);
+}
+
+/// A producer an old release still runs under the previous id holds the
+/// side-topic's stable offset with an open transaction. The new sink fences it
+/// before reading, so the read does not wait out `stable_wait`.
+#[tokio::test]
+async fn the_legacy_producer_is_fenced_before_the_token_read_and_the_read_does_not_wait() {
+    use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::row0";
+    let sink = KafkaSink::new(eo_config(&brokers, "eo_fence"))
+        .await
+        .unwrap();
+    sink.last_committed_token("warm").await.unwrap();
+
+    // The id an old release derived: `faucet.pipe__row0`.
+    let old: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("transactional.id", "faucet.pipe__row0")
+        .set("transaction.timeout.ms", "60000")
+        .create()
+        .unwrap();
+    old.init_transactions(Duration::from_secs(15)).unwrap();
+    old.begin_transaction().unwrap();
+    old.send(
+        FutureRecord::<str, str>::to("__faucet_commit_token")
+            .key("someone")
+            .payload(&format_token(1)),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let token = KafkaSink::new(eo_config(&brokers, "eo_fence"))
+        .await
+        .unwrap()
+        .last_committed_token(scope)
+        .await
+        .unwrap();
+    assert_eq!(token, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "the read waited for the old producer's transaction ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        old.commit_transaction(Duration::from_secs(10)).is_err(),
+        "the old producer was fenced"
+    );
+}
+
+/// The legacy id is fenced once per process, not for every sink of the row.
+#[tokio::test]
+async fn the_fence_runs_once_per_process() {
+    use rdkafka::producer::{FutureProducer, Producer};
+    let (_container, brokers) = start_kafka().await;
+    let scope = "pipe::once";
+    let first = KafkaSink::new(eo_config(&brokers, "eo_once"))
+        .await
+        .unwrap();
+    first.last_committed_token(scope).await.unwrap();
+
+    // An old-release producer starts after the first fence...
+    let old: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("transactional.id", "faucet.pipe__once")
+        .set("transaction.timeout.ms", "60000")
+        .create()
+        .unwrap();
+    old.init_transactions(Duration::from_secs(15)).unwrap();
+
+    // ...and a second sink of the same row in this process does not fence it again.
+    let second = KafkaSink::new(eo_config(&brokers, "eo_once"))
+        .await
+        .unwrap();
+    second.last_committed_token(scope).await.unwrap();
+    old.begin_transaction().unwrap();
+    old.commit_transaction(Duration::from_secs(10))
+        .expect("the second sink did not fence the legacy id again");
+}
+
+#[tokio::test]
+async fn the_fence_can_be_disabled() {
+    use rdkafka::producer::{FutureProducer, Producer};
+    let (_container, brokers) = start_kafka().await;
+    let mut cfg = eo_config(&brokers, "eo_nofence");
+    cfg.exactly_once = Some(KafkaExactlyOnceSpec {
+        fence_legacy_transactional_id: false,
+        ..KafkaExactlyOnceSpec::default()
+    });
+    let old: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("transactional.id", "faucet.pipe__off")
+        .set("transaction.timeout.ms", "60000")
+        .create()
+        .unwrap();
+    old.init_transactions(Duration::from_secs(15)).unwrap();
+    let sink = KafkaSink::new(cfg).await.unwrap();
+    sink.last_committed_token("pipe::off").await.unwrap();
+    old.begin_transaction().unwrap();
+    old.commit_transaction(Duration::from_secs(10))
+        .expect("nothing fenced the legacy id");
+}

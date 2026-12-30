@@ -108,7 +108,7 @@ fn conformance_descriptor_matches_built_source() {
         let typed = GrpcStreamConfig::new(
             "http://127.0.0.1:1",
             "faucet.test.echo.EchoService",
-            "List",
+            method_for(kind),
             common::descriptor_set_path(),
         )
         .request(json!({ "count": 1 }))
@@ -127,11 +127,20 @@ fn conformance_descriptor_matches_built_source() {
 
 // ── Check: backend calls honour the call deadline and cancel (#880) ──────────
 
+/// The fixture method whose cardinality matches `kind` (a mismatch is refused
+/// when the source is built).
+fn method_for(kind: RpcKind) -> &'static str {
+    match kind {
+        RpcKind::Unary => "List",
+        RpcKind::ServerStreaming => "Tail",
+    }
+}
+
 fn hung_source(endpoint: &str, kind: RpcKind) -> GrpcStream {
     let config = GrpcStreamConfig::new(
         endpoint,
         "faucet.test.echo.EchoService",
-        "List",
+        method_for(kind),
         common::descriptor_set_path(),
     )
     .request(json!({ "count": 1 }))

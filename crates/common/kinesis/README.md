@@ -24,6 +24,14 @@ sink crate rather than this one directly.
   region / `endpoint_url` (LocalStack, VPC endpoints) / credentials.
   Credential resolution stays inside `aws-config`, so rotating credentials
   refresh automatically.
+- **`build_client_for_sink`** — the same client with the AWS SDK's own retry
+  layer turned off, for the **write** path. `PutRecords` is not idempotent: the
+  SDK would resend a timed-out, reset or 5xx request inside `.send()` before the
+  sink sees an error, duplicating records the service already applied. The sink
+  classifies each outcome itself (refused / not applied / unknown) and resends
+  only what provably did not take effect. Disabling the SDK layer also removes
+  its clock-skew and expired-credential retry, which the sink handles through
+  the expiry error codes. The source keeps `build_client`.
 
 ## License
 

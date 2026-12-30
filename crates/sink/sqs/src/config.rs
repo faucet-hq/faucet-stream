@@ -41,6 +41,26 @@ pub struct SqsSinkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_deduplication_id_field: Option<String>,
 
+    /// Send several messages of the FIFO message group in one
+    /// `SendMessageBatch` request. A transient per-entry failure can then put
+    /// the group out of order (the failed message is resent after later ones
+    /// SQS already accepted). Default `false`: a FIFO queue gets one message
+    /// per request, so a request never holds two messages of one group and a
+    /// resend cannot reorder it; `batch_size` is then ignored. Has no effect
+    /// on a standard queue.
+    #[serde(default)]
+    pub fifo_batch: bool,
+    /// After a message of a FIFO message group fails definitively (a sender
+    /// fault, a refused request, retries exhausted), send nothing more of that
+    /// group for the rest of this sink's life, so a later page cannot overtake
+    /// the message a dead-letter queue will replay. Default `true`. This sink
+    /// uses one static `message_group_id`, so after one failed message every
+    /// later message of the run fails the same way (and is dead-lettered when a
+    /// `dlq:` is configured). `false` keeps the hold within one write call
+    /// only. Has no effect on a standard queue.
+    #[serde(default = "default_true")]
+    pub hold_failed_groups: bool,
+
     /// Max entries per `SendMessageBatch` request (1–10). Default 10.
     ///
     /// **The house `batch_size = 0` "no batching" sentinel does not apply
@@ -82,6 +102,9 @@ pub struct SqsSinkConfig {
     pub retry_max_backoff_ms: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_batch_size() -> usize {
     MAX_ENTRIES_PER_REQUEST
 }
@@ -124,6 +147,8 @@ impl SqsSinkConfig {
             credentials: SqsCredentials::default(),
             message_group_id: None,
             message_deduplication_id_field: None,
+            fifo_batch: false,
+            hold_failed_groups: true,
             batch_size: default_batch_size(),
             concurrency: default_concurrency(),
             retry: None,
@@ -180,6 +205,16 @@ impl SqsSinkConfig {
         faucet_core::BatchAtomicity::BestEffort
     }
 
+    /// Entries per request: `batch_size`, or 1 on a FIFO queue unless
+    /// `fifo_batch` is set (#1168 R127).
+    pub fn effective_batch_size(&self) -> usize {
+        if faucet_common_sqs::is_fifo(&self.queue_url) && !self.fifo_batch {
+            1
+        } else {
+            self.batch_size
+        }
+    }
+
     /// In-flight requests: `concurrency`, or 1 for a FIFO queue (#789 MSG-35).
     pub fn effective_concurrency(&self) -> usize {
         if faucet_common_sqs::is_fifo(&self.queue_url) {
@@ -215,6 +250,21 @@ mod tests {
             SqsSinkConfig::new("https://h/1/q").effective_concurrency(),
             4
         );
+    }
+
+    #[test]
+    fn a_fifo_queue_sends_one_message_per_request_unless_batched() {
+        let mut c = SqsSinkConfig::new("https://h/1/q.fifo");
+        c.message_group_id = Some("g".into());
+        assert_eq!(c.effective_batch_size(), 1);
+        c.fifo_batch = true;
+        assert_eq!(c.effective_batch_size(), 10);
+        // A standard queue always uses batch_size.
+        assert_eq!(
+            SqsSinkConfig::new("https://h/1/q").effective_batch_size(),
+            10
+        );
+        assert!(c.hold_failed_groups, "holding failed groups is the default");
     }
 
     #[test]

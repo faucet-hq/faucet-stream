@@ -70,6 +70,11 @@
       "format": "uint",
       "minimum": 0,
       "default": 4
+    },
+    "hold_failed_ordering_keys": {
+      "description": "After a message with an ordering key fails (it could not be encoded,\nthe publish failed, or its confirmation timed out), publish nothing more\nwith that ordering key for the life of this sink, so a later page cannot\novertake the message a dead-letter queue will replay. Default `true`:\nafter one failed message every later message of its key fails as held\n(and is dead-lettered when a `dlq:` is configured). `false` keeps the\nhold within one write call. At most 100 000 keys are held; beyond that\nthe write fails rather than grow.",
+      "type": "boolean",
+      "default": true
     }
   },
   "required": [

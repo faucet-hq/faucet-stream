@@ -25,7 +25,7 @@ use crate::auth_catalog::AuthCatalog;
 use crate::config::{DispatchOrder, ExecutionSpec, OnError};
 use crate::error::{CliError, CliResult};
 use crate::expand::{ExpandedNode, NodeRole};
-use crate::interpolate::interpolate_record;
+use crate::interpolate::{interpolate_record, interpolate_record_keeping};
 use crate::pipeline_state::lease::LeaseGuard;
 use crate::pipeline_state::markers::{OutcomeExtras, RunMarkers};
 use crate::registry::{build_sink, build_source};
@@ -446,6 +446,12 @@ pub enum InvocationErrorKind {
     /// The invocation never ran because its parent or a `depends_on` row
     /// failed or was skipped.
     Skipped,
+    /// [`FaucetError::ConsumerClosed`] — the sink's consumer went away (a
+    /// closed shell pipe, #1168 R251). The page in flight was not
+    /// checkpointed. `faucet run` exits 0 quietly when every failed
+    /// invocation is this kind; SLA, `run_failure` notifications and failure
+    /// history leave it out, as for [`Self::Skipped`].
+    ConsumerClosed,
     /// Any other failure. No consumer needs to distinguish these yet, and it
     /// stays separate from `None` (= this outcome was never classified, e.g. a
     /// synthetic placeholder outcome) so the two are never confused.
@@ -590,6 +596,8 @@ pub fn classify_error(err: &CliError) -> InvocationErrorKind {
         CliError::Faucet(FaucetError::BudgetExceeded { .. })
         | CliError::BudgetSinkNotAllowed { .. } => InvocationErrorKind::BudgetExceeded,
         CliError::LeaseHeld(_) => InvocationErrorKind::LeaseHeld,
+        // Placed before the feed catch-all below so it is reachable under `full`.
+        CliError::Faucet(FaucetError::ConsumerClosed { .. }) => InvocationErrorKind::ConsumerClosed,
         #[cfg(feature = "source-feed")]
         CliError::Faucet(e) => match faucet_source_feed::FeedSourceError::of(e) {
             Some(faucet_source_feed::FeedSourceError::Held { .. }) => InvocationErrorKind::FeedHeld,
@@ -694,6 +702,18 @@ impl RunSummary {
     }
     pub fn had_failures(&self) -> bool {
         self.failure_count() > 0
+    }
+    /// True when the run failed and every failed invocation failed because the
+    /// sink's consumer closed (a shell pipe whose reader exited, #1168 R251):
+    /// a quiet stop, not an error. Any other failure, in any row, makes it false.
+    pub fn is_quiet_stop(&self) -> bool {
+        let mut failed = self
+            .invocations
+            .iter()
+            .filter(|i| i.error.is_some() && i.error_kind != Some(InvocationErrorKind::Skipped))
+            .peekable();
+        failed.peek().is_some()
+            && failed.all(|i| i.error_kind == Some(InvocationErrorKind::ConsumerClosed))
     }
     /// The first invocation refused because another run holds its row's
     /// lease, as the error an orchestrator fails the whole run with.
@@ -3862,7 +3882,11 @@ async fn run_one_invocation(
         resolve_xml_body_fields(&node.source.kind, &mut source_cfg, &fanout_ctx)?;
         resolve_resource_fields(true, &node.source.kind, &mut source_cfg, &fanout_ctx)?;
         resolve_resource_fields(false, &node.sink.kind, &mut sink_cfg, &fanout_ctx)?;
-        resolve_inplace(&mut source_cfg, &fanout_ctx)?;
+        // Bare tokens the source substitutes per request stay verbatim: the
+        // GraphQL offset variable of a string-literal query, and `next_token`.
+        let mut keep = crate::expand::pagination_placeholders(&source_cfg);
+        keep.insert("next_token".into());
+        resolve_inplace_keeping(&mut source_cfg, &fanout_ctx, &keep)?;
         resolve_inplace(&mut sink_cfg, &fanout_ctx)?;
         let is_fanout = |id: &str| fanout_ctx.contains_key(id);
         crate::sql_bind::check_identifier_fields(&source_before, &source_cfg, is_fanout, "source")?;
@@ -4527,6 +4551,9 @@ async fn run_one_invocation(
     // Roots only, and never for dry-run / --limit / shard / cancelled runs —
     // the same scoping the notification pass below reuses.
     let is_notifiable_root = matches!(node.role, NodeRole::Root)
+        // A closed consumer is a stop the operator asked for, not a failure to
+        // alert on or count against freshness (#1168 R251).
+        && !matches!(&result, Err(FaucetError::ConsumerClosed { .. }))
         && !opts.dry_run
         && opts.limit.is_none()
         && opts.shard.is_none()
@@ -5064,6 +5091,8 @@ fn faucet_error_kind(err: &FaucetError) -> &'static str {
         FaucetError::BudgetExceeded { .. } => "budget_exceeded",
         FaucetError::RowsUnaccounted { .. } => "rows_unaccounted",
         FaucetError::Timeout { .. } => "timeout",
+        FaucetError::ConsumerClosed { .. } => "consumer_closed",
+        FaucetError::OutcomeUnknown { .. } => "outcome_unknown",
         _ => "error",
     }
 }
@@ -5238,15 +5267,62 @@ fn connector_schema(is_source: bool, kind: &str) -> Option<Arc<Value>> {
 /// string leaf in `value` and replaces `${id.path}` tokens with stringified
 /// values from `ctx`.
 fn resolve_inplace(value: &mut Value, ctx: &HashMap<String, Value>) -> CliResult<()> {
+    resolve_inplace_keeping(value, ctx, &HashSet::new())
+}
+
+/// [`resolve_inplace`] that leaves the bare tokens a connector substitutes
+/// itself (`keep`) in place, so a fan-out child row sees the same `${offset}`
+/// / `${next_token}` its parent config declared (R507).
+fn resolve_inplace_keeping(
+    value: &mut Value,
+    ctx: &HashMap<String, Value>,
+    keep: &HashSet<String>,
+) -> CliResult<()> {
     match value {
         Value::String(s) => {
-            let resolved = interpolate_record(s, ctx)?;
+            let resolved = if keep.is_empty() {
+                interpolate_record(s, ctx)?
+            } else {
+                interpolate_record_keeping(s, ctx, keep)?
+            };
             *s = resolved;
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|v| resolve_inplace(v, ctx)),
-        Value::Object(m) => m.values_mut().try_for_each(|v| resolve_inplace(v, ctx)),
+        Value::Array(a) => a
+            .iter_mut()
+            .try_for_each(|v| resolve_inplace_keeping(v, ctx, keep)),
+        Value::Object(m) => m
+            .values_mut()
+            .try_for_each(|v| resolve_inplace_keeping(v, ctx, keep)),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod keep_token_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// R507: a fan-out child's source config keeps the connector's own bare
+    /// offset token while parent-record tokens resolve.
+    #[test]
+    fn child_row_keeps_the_graphql_offset_token_verbatim() {
+        let ctx: HashMap<String, Value> = HashMap::from([("parent".into(), json!({"id": 7}))]);
+        let mut cfg = json!({
+            "query": "{ r(query: \"WHERE p = ${parent.id} OFFSET ${q_offset}\") }",
+            "pagination": {"type": "Offset", "offset_variable": "q_offset",
+                           "page_size": 10, "substitute_in_query": true}
+        });
+        let mut keep = crate::expand::pagination_placeholders(&cfg);
+        keep.insert("next_token".into());
+        resolve_inplace_keeping(&mut cfg, &ctx, &keep).unwrap();
+        assert_eq!(
+            cfg["query"],
+            "{ r(query: \"WHERE p = 7 OFFSET ${q_offset}\") }"
+        );
+        // Without the keep set the bare token is an unknown id, as before.
+        let mut plain = json!({"query": "OFFSET ${q_offset}"});
+        assert!(resolve_inplace(&mut plain, &ctx).is_err());
     }
 }
 
@@ -6591,6 +6667,55 @@ mod tests {
                 "must not be CircuitOpen: {err}"
             );
         }
+    }
+
+    /// #1168 R251: a closed consumer classifies as its own kind, before the
+    /// feed catch-all (reachable under `full`), and ignores the message text.
+    #[test]
+    fn classify_error_maps_consumer_closed_before_the_feed_arm() {
+        assert_eq!(
+            classify_error(&CliError::Faucet(FaucetError::ConsumerClosed {
+                sink: "stdout".into()
+            })),
+            InvocationErrorKind::ConsumerClosed
+        );
+        assert_eq!(
+            classify_error(&CliError::Faucet(FaucetError::Sink(
+                "stdout consumer closed the pipe".into()
+            ))),
+            InvocationErrorKind::Other
+        );
+    }
+
+    fn outcome_with(kind: Option<InvocationErrorKind>, failed: bool) -> InvocationOutcome {
+        InvocationOutcome {
+            row_id: "r".into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: 0,
+            error: failed.then(|| "x".to_string()),
+            error_kind: kind,
+            metrics: None,
+            usage: None,
+            policy_denial: None,
+        }
+    }
+
+    /// #1168 R251: a run is a quiet stop only when every failed invocation is
+    /// a closed consumer; one real failure keeps the non-zero exit.
+    #[test]
+    fn a_quiet_stop_needs_every_failure_to_be_a_closed_consumer() {
+        let closed = || outcome_with(Some(InvocationErrorKind::ConsumerClosed), true);
+        let real = || outcome_with(Some(InvocationErrorKind::Other), true);
+        let ok = || outcome_with(None, false);
+        let skipped = || outcome_with(Some(InvocationErrorKind::Skipped), true);
+        let summary = |invocations| RunSummary { invocations };
+        assert!(summary(vec![closed()]).is_quiet_stop());
+        assert!(summary(vec![closed(), ok(), skipped()]).is_quiet_stop());
+        assert!(!summary(vec![closed(), real()]).is_quiet_stop());
+        assert!(!summary(vec![real()]).is_quiet_stop());
+        assert!(!summary(vec![ok()]).is_quiet_stop());
+        assert!(!summary(vec![]).is_quiet_stop());
     }
 
     /// A source advertising both fast paths, so the per-row state-key wrapper
@@ -10733,6 +10858,19 @@ matrix:
                     accepted: 1,
                 },
                 "rows_unaccounted",
+            ),
+            (
+                FaucetError::ConsumerClosed {
+                    sink: "stdout".into(),
+                },
+                "consumer_closed",
+            ),
+            (
+                FaucetError::OutcomeUnknown {
+                    operation: "sqs send".into(),
+                    message: "m".into(),
+                },
+                "outcome_unknown",
             ),
             (FaucetError::Transform("x".into()), "error"),
         ];

@@ -245,6 +245,8 @@ The source overrides `Source::stream_pages`: it connects, sends the subscribe fr
 
 `batch_size: 0` is the **no-batching sentinel**: the entire run window is buffered and emitted as a single page. Because a live feed has no natural end, only use `0` together with `max_messages` (a bounded window) — otherwise the run never emits.
 
+At a reconnect gap the messages buffered so far are delivered (and checkpointed) **before** the backoff wait and the replacement handshake, so a failing reconnect, an exhausted attempt budget or a cancel during the backoff cannot lose them; pages can therefore be smaller around reconnects.
+
 There is **no resumable position**: a live feed has no replayable offset, so on reconnect the source simply re-subscribes to the live stream from the current moment. With a `state:` block the flush bookmark is stored, but the source ignores it on the next run (`SourceDriver::resume_from` does nothing). Because the row's state key then holds a value owned by `websocket`, switching that row to another source kind later needs `faucet state reset` for the row first; otherwise the run refuses the stored state as incompatible. The run is a tap on "now," not a replay of history.
 
 ### Termination

@@ -15,7 +15,7 @@ pub mod replication;
 pub mod state;
 pub mod stream;
 
-pub use config::{CdcTls, PostgresCdcSourceConfig, SlotType};
+pub use config::{CdcTls, OnSlotMismatch, PostgresCdcSourceConfig, SlotType};
 pub use descriptor::DESCRIPTOR;
 pub use faucet_core::{FaucetError, Source};
 pub use state::Bookmark;

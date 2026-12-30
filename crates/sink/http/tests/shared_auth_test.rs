@@ -141,3 +141,133 @@ async fn a_revoked_shared_token_is_refreshed_and_the_request_retried() {
         .expect("the refreshed token is accepted");
     assert_eq!(written, 2);
 }
+
+// ─── Auth waits (#1168 R253) ─────────────────────────────────────────────────
+
+/// A provider that never answers `credential`.
+#[derive(Debug)]
+struct Stalled;
+
+#[async_trait::async_trait]
+impl AuthProvider for Stalled {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        std::future::pending().await
+    }
+    fn provider_name(&self) -> &'static str {
+        "stalled"
+    }
+}
+
+fn deadline_in(ms: u64) -> faucet_core::CallContext {
+    faucet_core::CallContext::new()
+        .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(ms))
+}
+
+#[tokio::test]
+async fn a_stalled_provider_is_bounded_by_the_call_deadline() {
+    let server = MockServer::start().await;
+    let sink = HttpSink::new(HttpSinkConfig::new(format!("{}/ingest", server.uri())))
+        .with_auth_provider(Arc::new(Stalled));
+    sink.set_call_context(deadline_in(300));
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sink.write_batch(&[json!({"id": 1})]),
+    )
+    .await
+    .expect("the run deadline must end the auth wait, not the test guard");
+    assert!(
+        matches!(outcome, Err(FaucetError::Timeout { .. })),
+        "{outcome:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A provider whose `invalidate` never answers.
+#[derive(Debug)]
+struct StalledInvalidate;
+
+#[async_trait::async_trait]
+impl AuthProvider for StalledInvalidate {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        Ok(Credential::Bearer("t0".into()))
+    }
+    async fn invalidate(&self, _stale: &Credential) -> Result<Credential, FaucetError> {
+        std::future::pending().await
+    }
+    fn provider_name(&self) -> &'static str {
+        "stalled-invalidate"
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_invalidate_is_bounded() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let sink = HttpSink::new(HttpSinkConfig::new(format!("{}/ingest", server.uri())))
+        .with_auth_provider(Arc::new(StalledInvalidate));
+    sink.set_call_context(deadline_in(500));
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sink.write_batch(&[json!({"id": 1})]),
+    )
+    .await
+    .expect("the run deadline must end the invalidate wait");
+    assert!(outcome.is_err(), "{outcome:?}");
+}
+
+/// A provider that answers after a delay longer than the sink's request
+/// timeout.
+#[derive(Debug)]
+struct SlowButFine(std::time::Duration);
+
+#[async_trait::async_trait]
+impl AuthProvider for SlowButFine {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        #[allow(clippy::disallowed_methods)] // test: a slow identity provider
+        tokio::time::sleep(self.0).await;
+        Ok(Credential::Bearer("slow".into()))
+    }
+    fn provider_name(&self) -> &'static str {
+        "slow-but-fine"
+    }
+}
+
+/// No sink-side timer cancels a shared provider: a rotating refresh grant that
+/// dropped its request could lose a token the IdP already issued.
+#[tokio::test]
+async fn auth_is_not_cancelled_by_a_sink_side_timer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("authorization", "Bearer slow"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    for timeout in [None, Some(std::time::Duration::from_millis(100))] {
+        let sink =
+            HttpSink::new(HttpSinkConfig::new(format!("{}/ingest", server.uri())).timeout(timeout))
+                .with_auth_provider(Arc::new(SlowButFine(std::time::Duration::from_millis(700))));
+        let written = sink
+            .write_batch(&[json!({"id": 1})])
+            .await
+            .expect("a slow provider answers before any sink-side bound");
+        assert_eq!(written, 1);
+    }
+}
+
+#[tokio::test]
+async fn check_bounds_auth_resolution() {
+    let server = MockServer::start().await;
+    let sink = HttpSink::new(HttpSinkConfig::new(format!("{}/ingest", server.uri())))
+        .with_auth_provider(Arc::new(Stalled));
+    let ctx = faucet_core::check::CheckContext {
+        timeout: std::time::Duration::from_millis(200),
+    };
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), sink.check(&ctx))
+        .await
+        .expect("the probe timeout bounds auth resolution")
+        .unwrap();
+    assert_eq!(report.failed_count(), 1);
+}

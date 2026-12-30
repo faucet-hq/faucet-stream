@@ -30,7 +30,7 @@ pub fn row_to_json(row: &Row) -> Result<Value, FaucetError> {
 }
 
 /// Whether a column is `MONEY` / `SMALLMONEY`.
-fn is_money(ty: &tiberius::ColumnType) -> bool {
+pub(crate) fn is_money(ty: &tiberius::ColumnType) -> bool {
     matches!(
         ty,
         tiberius::ColumnType::Money | tiberius::ColumnType::Money4
@@ -157,6 +157,24 @@ mod tests {
             super::cell_to_json(false, &ColumnData::F64(Some(1.5))),
             Some(serde_json::json!(1.5))
         );
+    }
+
+    /// R100: a money column cast to `DECIMAL(19,4)` arrives as a numeric and
+    /// renders exactly, including values the `f64` path collapsed.
+    #[test]
+    fn a_cast_money_value_is_exact_above_two_to_the_fifty_third() {
+        use tiberius::numeric::Numeric;
+        let n = |unscaled: i128| super::numeric_json(Numeric::new_with_scale(unscaled, 4));
+        assert_eq!(
+            n(9_000_000_000_000_000_000),
+            serde_json::json!("900000000000000.0000")
+        );
+        assert_eq!(
+            n(9_000_000_000_000_000_001),
+            serde_json::json!("900000000000000.0001")
+        );
+        assert_eq!(n(-5000), serde_json::json!("-0.5000"));
+        assert_eq!(n(123_456), serde_json::json!("12.3456"));
     }
 
     #[test]

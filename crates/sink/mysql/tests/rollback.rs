@@ -445,6 +445,74 @@ async fn overwrite_rollback_renames_the_previous_table_back() {
     assert!(!table_exists(&url, "users__faucet_prev").await);
 }
 
+/// An overwrite undo that was interrupted leaves its `undoing` marker. A dry
+/// run says an undo is in progress, and a retry that finds the swap done
+/// (the kept table is gone) finishes it: it drops what is left and records
+/// the undo, which a later repeat answers from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_overwrite_undo_is_reported_and_then_finished() {
+    let (_c, url) = start_mysql().await;
+    exec(&url, CREATE_USERS).await;
+    exec(
+        &url,
+        "INSERT INTO users VALUES (1, 'old-1', 'r0'), (2, 'old-2', 'r0')",
+    )
+    .await;
+    overwrite_run(&url, "r1", true, &[user(9, "new-9", "r1")]).await;
+    let journal =
+        faucet_common_sql::SqlDialect::journal_sql(&faucet_common_sql::dialects::Mysql).unwrap();
+    exec(&url, &journal.create()).await;
+    let pool = sqlx::MySqlPool::connect(&url).await.expect("pool");
+    sqlx::query(&journal.insert(1))
+        .bind("r1")
+        .bind(faucet_core::rollback::TOMBSTONE_TABLE)
+        .bind(faucet_core::rollback::tombstone_undoing_key("users"))
+        .bind(Some(faucet_core::rollback::tombstone_image(0, 2)))
+        .execute(&pool)
+        .await
+        .expect("the undoing marker");
+    pool.close().await;
+
+    let sink = MysqlSink::new(config(&url, "users", WriteSpec::default()))
+        .await
+        .unwrap();
+    let mut dry = opts(RollbackMode::Overwrite);
+    dry.dry_run = true;
+    // The swap has not happened yet: the kept table is still there.
+    let out = sink.rollback_run("r1", &dry).await.unwrap();
+    assert_eq!((out.restored, out.applied), (2, false), "{out:?}");
+    assert_eq!(
+        out.note.as_deref(),
+        Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE)
+    );
+    assert_eq!(rows(&url).await.len(), 1, "a dry run changes nothing");
+
+    // The swap ran before the failure: the kept table is gone.
+    exec(&url, "DROP TABLE users__faucet_prev").await;
+    let out = sink.rollback_run("r1", &dry).await.unwrap();
+    assert_eq!((out.restored, out.applied), (2, false), "{out:?}");
+    assert_eq!(
+        out.note.as_deref(),
+        Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE)
+    );
+    let out = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert_eq!((out.restored, out.applied), (2, true), "{out:?}");
+    let again = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert!(
+        again
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn capability_readback_and_token_rewind() {
     let (_c, url) = start_mysql().await;

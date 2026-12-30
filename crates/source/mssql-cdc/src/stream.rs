@@ -57,6 +57,11 @@ pub struct MssqlCdcSource {
     /// The bookmark map last handed to the pipeline this run — where
     /// [`Source::lag`] measures from (#733).
     emitted: Mutex<Option<Bookmarks>>,
+    /// The column shape of each capture instance's change function, learned
+    /// once per process by a zero-row probe (R100). Keyed on the instance name
+    /// and its `start_lsn`, so an instance dropped and re-created under the
+    /// same name is probed again.
+    projections: Mutex<ProjectionCache>,
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// round-trip recorder; `statement_timeout_secs` bounds each statement.
     calls: faucet_core::CallSlot,
@@ -115,6 +120,7 @@ impl MssqlCdcSource {
             tables,
             pending_bookmark: Mutex::new(None),
             emitted: Mutex::new(None),
+            projections: Mutex::new(ProjectionCache::default()),
             calls,
         })
     }
@@ -449,7 +455,19 @@ impl MssqlCdcSource {
         conn: &'c mut MssqlPooledConnection<'_>,
         q: &ChangeQuery,
     ) -> (Result<tiberius::QueryStream<'c>, FaucetError>, bool) {
-        let sql = changes_sql(&q.ci);
+        let projection = match self.projection(conn, q).await {
+            Ok(p) => p,
+            // The probe is the poll's own statement class: its failure is the
+            // poll's failure, never a fallback to the float path (R100).
+            Err(e) => return (Err(e), false),
+        };
+        let sql = match &projection {
+            Projection::Plain => changes_sql(&q.ci),
+            Projection::Money(columns) => match changes_sql_with(&q.ci, columns) {
+                Ok(sql) => sql,
+                Err(e) => return (Err(e), false),
+            },
+        };
         let (from_hex, to_hex) = (q.from.to_hex(), q.to.to_hex());
         let params: [&dyn ToSql; 2] = [&from_hex, &to_hex];
         let failed = |e: tiberius::error::Error| {
@@ -467,6 +485,72 @@ impl MssqlCdcSource {
             || FaucetError::Source("mssql-cdc: get_all_changes timed out".into()),
         )
         .await
+    }
+
+    /// The column shape of one capture instance's change function: read once
+    /// per process from the metadata of a zero-row run of the poll's own
+    /// statement (`changes_probe_sql`). The driver hands MONEY over as `f64`,
+    /// so an instance with a money column is read through a statement that
+    /// casts it to `DECIMAL(19,4)` server-side; every other instance keeps the
+    /// unchanged query. A failed probe is not cached.
+    async fn projection(
+        &self,
+        conn: &mut MssqlPooledConnection<'_>,
+        q: &ChangeQuery,
+    ) -> Result<Projection, FaucetError> {
+        if let Some(known) = self
+            .projections
+            .lock()
+            .expect("projections mutex poisoned")
+            .get(&q.ci, q.start)
+        {
+            return Ok(known);
+        }
+        let sql = changes_probe_sql(&q.ci);
+        let (from_hex, to_hex) = (q.from.to_hex(), q.to.to_hex());
+        let params: [&dyn ToSql; 2] = [&from_hex, &to_hex];
+        let ci = q.ci.clone();
+        let run = async {
+            let failed = |e: tiberius::error::Error| {
+                FaucetError::Source(format!(
+                    "mssql-cdc: reading the column types of {ci} failed: {e}"
+                ))
+            };
+            let mut stream = conn.query(&sql, &params).await.map_err(failed)?;
+            let columns = stream.columns().await.map_err(failed)?.map(|cols| {
+                cols.iter()
+                    .map(|c| {
+                        (
+                            c.name().to_string(),
+                            crate::decode::is_money(&c.column_type()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            // Drain the (empty) result: dropping a half-read stream
+            // desynchronises the connection.
+            stream.into_results().await.map_err(failed)?;
+            Ok(columns)
+        };
+        let (out, cut) = call_statement(&self.calls.get(), "query", self.timeout(), run, || {
+            FaucetError::Source("mssql-cdc: column type probe timed out".into())
+        })
+        .await;
+        if cut {
+            self.recover(conn).await;
+        }
+        let columns = out?.ok_or_else(|| {
+            FaucetError::Source(format!(
+                "mssql-cdc: the change function of {} returned no column metadata",
+                q.ci
+            ))
+        })?;
+        let projection = Projection::from_columns(&columns);
+        self.projections
+            .lock()
+            .expect("projections mutex poisoned")
+            .insert(&q.ci, q.start, projection.clone());
+        Ok(projection)
     }
 
     /// Run a query and collect its first result set, as one backend call
@@ -619,33 +703,35 @@ impl MssqlCdcSource {
 
                 // Plan every capture instance on one connection, released
                 // before the change streams open.
-                let mut queries: Vec<ChangeQuery> = Vec::new();
-                {
+                let (queries, anchored): (Vec<ChangeQuery>, Vec<String>) = {
                     let mut conn = self.checkout("pool").await?;
                     let mut all_bounds = Vec::with_capacity(self.config.capture_instances.len());
                     for ci in &self.config.capture_instances {
                         all_bounds.push(self.query_lsn_bounds(&mut conn, ci).await?);
                     }
-                    // One upper bound for the whole poll: instances planned
-                    // against different max LSNs would let a transaction read
-                    // from one mark another as consumed past its own range.
-                    let max = poll_upper_bound(&all_bounds);
-                    for (ci, bounds) in self.config.capture_instances.iter().zip(all_bounds) {
-                        let bounds = shared_upper_bound(bounds, max);
-                        match plan_instance(ci, &self.tables, bounds, &mut marks, start_position, self.config.on_gap)? {
-                            InstanceStep::Idle => {}
-                            InstanceStep::Query(q) => queries.push(q),
-                            InstanceStep::Anchored => {
-                                if per_transaction {
-                                    yield StreamPage {
-                                        records: Vec::new(),
-                                        bookmark: Some(self.note_emitted(&marks)?),
-                                    };
-                                } else {
-                                    agg_dirty = true;
-                                }
-                            }
-                        }
+                    plan_all(
+                        &self.config.capture_instances,
+                        &self.tables,
+                        all_bounds,
+                        &mut marks,
+                        start_position,
+                        self.config.on_gap,
+                    )?
+                };
+                // Every instance the poll anchored is persisted in ONE page,
+                // after planning finished (a planning error aborts before any
+                // anchor is yielded) and outside the pooled connection: a
+                // restart between two per-instance pages would find a map with
+                // only the first instance and anchor the others at a later LSN,
+                // skipping what they captured in between (R96).
+                if !anchored.is_empty() {
+                    if per_transaction {
+                        yield StreamPage {
+                            records: Vec::new(),
+                            bookmark: Some(self.note_emitted(&marks)?),
+                        };
+                    } else {
+                        agg_dirty = true;
                     }
                 }
 
@@ -768,6 +854,9 @@ struct ChangeQuery {
     table: String,
     from: Lsn,
     to: Lsn,
+    /// `cdc.change_tables.start_lsn` of the instance: changes when the
+    /// instance is dropped and re-created under the same name.
+    start: Option<Lsn>,
 }
 
 /// One decoded change row.
@@ -817,6 +906,34 @@ fn decode_change(decoded: Value) -> Result<Change, FaucetError> {
     })
 }
 
+/// Plan every capture instance of one poll against a single upper bound:
+/// the queries to run and the instances a fresh `current` start anchored (all
+/// of them in `marks` at once, so one page persists them together).
+fn plan_all(
+    capture_instances: &[String],
+    tables: &HashMap<String, (String, String)>,
+    all_bounds: Vec<LsnBounds>,
+    marks: &mut Bookmarks,
+    start: StartPosition,
+    on_gap: OnGap,
+) -> Result<(Vec<ChangeQuery>, Vec<String>), FaucetError> {
+    // One upper bound for the whole poll: instances planned against different
+    // max LSNs would let a transaction read from one mark another as consumed
+    // past its own range.
+    let max = poll_upper_bound(&all_bounds);
+    let mut queries = Vec::new();
+    let mut anchored = Vec::new();
+    for (ci, bounds) in capture_instances.iter().zip(all_bounds) {
+        let bounds = shared_upper_bound(bounds, max);
+        match plan_instance(ci, tables, bounds, marks, start, on_gap)? {
+            InstanceStep::Idle => {}
+            InstanceStep::Query(q) => queries.push(q),
+            InstanceStep::Anchored => anchored.push(ci.clone()),
+        }
+    }
+    Ok((queries, anchored))
+}
+
 /// What one capture instance contributes to a poll.
 enum InstanceStep {
     /// Nothing to read.
@@ -859,6 +976,7 @@ fn plan_instance(
                 table,
                 from,
                 to,
+                start: bounds.start,
             }))
         }
     }
@@ -979,16 +1097,96 @@ fn advance_marks(marks: &mut Bookmarks, queries: &[ChangeQuery], lsn: Lsn) {
 /// instance. The commit LSN and sequence value are surfaced as hex-string
 /// aliases; the bind markers `@P1`/`@P2` carry the `from`/`to` LSN hex.
 fn changes_sql(capture_instance: &str) -> String {
+    changes_statement(capture_instance, "*", "")
+}
+
+/// The same statement as [`changes_sql`] with a constant-false predicate: it
+/// returns no rows but the same column metadata, which is how the column types
+/// of the change function are learned without any extra permission (R100).
+fn changes_probe_sql(capture_instance: &str) -> String {
+    changes_statement(capture_instance, "*", "WHERE 1 = 0 ")
+}
+
+fn changes_statement(capture_instance: &str, columns: &str, filter: &str) -> String {
     format!(
         "SELECT CONVERT(VARCHAR(20), __$start_lsn, 2) AS {lsn}, \
-                CONVERT(VARCHAR(20), __$seqval, 2) AS {seq}, * \
+                CONVERT(VARCHAR(20), __$seqval, 2) AS {seq}, {columns} \
          FROM cdc.fn_cdc_get_all_changes_{ci}(\
                 CONVERT(BINARY(10), @P1, 2), CONVERT(BINARY(10), @P2, 2), N'all') \
-         ORDER BY __$start_lsn, __$seqval, __$operation",
+         {filter}ORDER BY __$start_lsn, __$seqval, __$operation",
         lsn = LSN_ALIAS,
         seq = SEQVAL_ALIAS,
         ci = capture_instance,
     )
+}
+
+/// The change query of an instance with a money column: every column named
+/// explicitly, MONEY / SMALLMONEY cast to `DECIMAL(19,4)` so the driver returns
+/// an exact numeric instead of an `f64`. `columns` is the probe's column list;
+/// its first two entries are the LSN and sequence aliases already selected.
+fn changes_sql_with(
+    capture_instance: &str,
+    columns: &[(String, bool)],
+) -> Result<String, FaucetError> {
+    match columns {
+        [(a, _), (b, _), ..] if a == LSN_ALIAS && b == SEQVAL_ALIAS => {}
+        _ => {
+            return Err(FaucetError::Source(format!(
+                "mssql-cdc: the change function of {capture_instance} did not return the \
+                 expected leading columns"
+            )));
+        }
+    }
+    let list = columns[2..]
+        .iter()
+        .map(|(name, money)| {
+            let quoted = format!("[{}]", name.replace(']', "]]"));
+            if *money {
+                format!("CAST({quoted} AS DECIMAL(19,4)) AS {quoted}")
+            } else {
+                quoted
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(changes_statement(capture_instance, &list, ""))
+}
+
+/// Projections per `(capture instance, start LSN)`: a re-created instance has
+/// a new start LSN and so never reuses a stale column list.
+#[derive(Default)]
+struct ProjectionCache(HashMap<String, (Option<Lsn>, Projection)>);
+
+impl ProjectionCache {
+    fn get(&self, ci: &str, start: Option<Lsn>) -> Option<Projection> {
+        match self.0.get(ci) {
+            Some((s, p)) if *s == start => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, ci: &str, start: Option<Lsn>, projection: Projection) {
+        self.0.insert(ci.to_string(), (start, projection));
+    }
+}
+
+/// The column shape of a capture instance's change function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Projection {
+    /// No money column: the unchanged `SELECT *` statement.
+    Plain,
+    /// At least one money column: the probe's `(name, is_money)` list.
+    Money(Vec<(String, bool)>),
+}
+
+impl Projection {
+    fn from_columns(columns: &[(String, bool)]) -> Self {
+        if columns.iter().any(|(_, money)| *money) {
+            Self::Money(columns.to_vec())
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 /// Whether every capture instance of the record's table that `position`
@@ -1107,6 +1305,7 @@ mod tests {
             table: ci.into(),
             from: lsn("00000000000000000001"),
             to: lsn("00000000000000000100"),
+            start: None,
         }
     }
 
@@ -1177,6 +1376,46 @@ mod tests {
         .unwrap();
         assert!(matches!(again, InstanceStep::Idle));
         assert_eq!(marks.get("dbo_t"), Some(lsn("00000000000000000020")));
+    }
+
+    #[test]
+    fn plan_all_anchors_every_fresh_instance_in_one_step() {
+        let bounds = LsnBounds {
+            min: Some(lsn("00000000000000000010")),
+            max: Some(lsn("00000000000000000020")),
+            start: None,
+        };
+        let cis = vec!["dbo_a".to_string(), "dbo_b".to_string()];
+        let mut marks = Bookmarks::new();
+        let (queries, anchored) = plan_all(
+            &cis,
+            &HashMap::new(),
+            vec![bounds, bounds],
+            &mut marks,
+            StartPosition::Current,
+            OnGap::Fail,
+        )
+        .unwrap();
+        assert!(queries.is_empty());
+        assert_eq!(anchored, cis);
+        assert!(marks.get("dbo_a").is_some() && marks.get("dbo_b").is_some());
+        // A gap that fails planning aborts before any anchor is reported.
+        let gap = LsnBounds {
+            min: Some(lsn("00000000000000000090")),
+            max: Some(lsn("00000000000000000099")),
+            start: Some(lsn("00000000000000000090")),
+        };
+        let mut marks = Bookmarks::new();
+        marks.set("dbo_b", lsn("00000000000000000010"));
+        let err = plan_all(
+            &cis,
+            &HashMap::new(),
+            vec![bounds, gap],
+            &mut marks,
+            StartPosition::Current,
+            OnGap::Fail,
+        );
+        assert!(err.is_err());
     }
 
     #[test]
@@ -1359,6 +1598,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_capture_instance_is_probed_again() {
+        let mut cache = ProjectionCache::default();
+        let (a, b) = (
+            Some(lsn("00000000000000000001")),
+            Some(lsn("00000000000000000009")),
+        );
+        cache.insert("dbo_a", a, Projection::Plain);
+        assert_eq!(cache.get("dbo_a", a), Some(Projection::Plain));
+        // Same name, new start LSN: the cached shape is not reused.
+        assert_eq!(cache.get("dbo_a", b), None);
+        cache.insert("dbo_a", b, Projection::Money(vec![("m".into(), true)]));
+        assert_eq!(
+            cache.get("dbo_a", b),
+            Some(Projection::Money(vec![("m".into(), true)]))
+        );
+        assert_eq!(cache.get("dbo_a", a), None);
+    }
+
+    #[test]
     fn marks_never_pass_an_instance_s_own_upper_bound() {
         let short = ChangeQuery {
             to: lsn("00000000000000000050"),
@@ -1447,6 +1705,7 @@ mod tests {
             table: ci.into(),
             from: Lsn::from_hex("00000000000000000001").unwrap(),
             to: Lsn::from_hex("00000000000000000100").unwrap(),
+            start: None,
         };
         let mut marks = Bookmarks::new();
         let ahead = Lsn::from_hex("00000000000000000090").unwrap();
@@ -1471,6 +1730,55 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_original_statement_is_unchanged_and_the_probe_only_adds_a_false_predicate() {
+        let sql = changes_sql("dbo_t");
+        assert_eq!(
+            sql,
+            "SELECT CONVERT(VARCHAR(20), __$start_lsn, 2) AS __faucet_lsn, \
+             CONVERT(VARCHAR(20), __$seqval, 2) AS __faucet_seqval, * \
+             FROM cdc.fn_cdc_get_all_changes_dbo_t(\
+             CONVERT(BINARY(10), @P1, 2), CONVERT(BINARY(10), @P2, 2), N'all') \
+             ORDER BY __$start_lsn, __$seqval, __$operation"
+        );
+        let probe = changes_probe_sql("dbo_t");
+        assert_eq!(probe, sql.replace("ORDER BY", "WHERE 1 = 0 ORDER BY"));
+    }
+
+    #[test]
+    fn a_money_instance_casts_only_its_money_columns_in_probe_order() {
+        let cols = |c: &[(&str, bool)]| -> Vec<(String, bool)> {
+            c.iter().map(|(n, m)| (n.to_string(), *m)).collect()
+        };
+        let probe = cols(&[
+            ("__faucet_lsn", false),
+            ("__faucet_seqval", false),
+            ("__$operation", false),
+            ("a]b", true),
+            ("price", true),
+            ("id", false),
+        ]);
+        let sql = changes_sql_with("dbo_t", &probe).unwrap();
+        assert!(
+            sql.contains(
+                "AS __faucet_seqval, [__$operation], CAST([a]]b] AS DECIMAL(19,4)) AS [a]]b], \
+                 CAST([price] AS DECIMAL(19,4)) AS [price], [id] FROM"
+            ),
+            "{sql}"
+        );
+        assert_eq!(
+            Projection::from_columns(&probe),
+            Projection::Money(probe.clone())
+        );
+        assert_eq!(
+            Projection::from_columns(&cols(&[("id", false)])),
+            Projection::Plain
+        );
+        // A probe that does not lead with the aliases is refused.
+        let bad = cols(&[("__$operation", false), ("id", false)]);
+        assert!(changes_sql_with("dbo_t", &bad).is_err());
+    }
 
     #[test]
     fn changes_sql_embeds_validated_instance_and_aliases() {

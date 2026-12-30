@@ -80,6 +80,8 @@ read too, also parents first.
 persist re-delivers records at the boundary — key downstream on
 `sequence_number` (e.g. an upsert sink) when replays must converge.
 
+A `latest` iterator that expires (`ExpiredIteratorException`) before the shard delivered any record is re-acquired at the worker's start time (`AT_TIMESTAMP`, a few seconds early), not at the new tip, so the records written since the first iterator are not skipped; this can repeat a record, never lose one. Dropping the stream stops every shard worker.
+
 ## Throttling
 
 `ProvisionedThroughputExceededException` (the 2 MB/s/shard read cap) triggers

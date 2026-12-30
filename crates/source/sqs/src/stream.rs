@@ -98,16 +98,42 @@ pub(crate) fn held_handles(assembling: &[Option<String>], yielded: &[String]) ->
         .collect()
 }
 
+/// One message whose visibility could not be renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenewFailure {
+    /// Position of the message's handle in the held set.
+    pub handle_index: usize,
+    /// The service's error code for the entry.
+    pub code: String,
+    /// The service says the request was at fault: an invalid or expired
+    /// receipt handle, i.e. the message has become visible again.
+    pub sender_fault: bool,
+}
+
+/// What one visibility renewal tick did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenewReport {
+    /// Messages whose visibility was renewed.
+    pub renewed: usize,
+    /// Messages the service refused to renew, per entry (a 200 response can
+    /// carry failed entries) (#1168 R215).
+    pub failed: Vec<RenewFailure>,
+}
+
 /// Renew the visibility timeout of `handles`, chunked to the 10-entry API cap.
-/// Best-effort: a failure is logged and the message may be redelivered.
-async fn extend_visibility(
+/// Best-effort: a failure is logged and the message may be redelivered. Entry
+/// failures inside a successful response are read, not ignored: one warning per
+/// tick names how many failed and the first codes, and
+/// `faucet_source_lease_renewal_failures_total{connector="sqs"}` counts them.
+pub(crate) async fn extend_visibility(
     client: Client,
     calls: CallContext,
     queue_url: String,
     handles: Vec<String>,
     secs: i32,
-) {
-    for chunk in handles.chunks(MAX_RECEIVE_BATCH as usize) {
+) -> RenewReport {
+    let mut report = RenewReport::default();
+    for (n, chunk) in handles.chunks(MAX_RECEIVE_BATCH as usize).enumerate() {
         let entries: Result<Vec<_>, _> = chunk
             .iter()
             .enumerate()
@@ -131,7 +157,21 @@ async fn extend_visibility(
             })
             .await;
         let error = match sent {
-            Ok(Ok(_)) => continue,
+            Ok(Ok(out)) => {
+                let base = n * MAX_RECEIVE_BATCH as usize;
+                report.renewed += out.successful().len();
+                for f in out.failed() {
+                    let Ok(position) = f.id().parse::<usize>() else {
+                        continue;
+                    };
+                    report.failed.push(RenewFailure {
+                        handle_index: base + position,
+                        code: f.code().to_string(),
+                        sender_fault: f.sender_fault(),
+                    });
+                }
+                continue;
+            }
             Ok(Err(e)) => e.into_service_error().to_string(),
             Err(e) => e.to_string(),
         };
@@ -141,7 +181,54 @@ async fn extend_visibility(
             "sqs: visibility renewal failed; held messages may be redelivered"
         );
     }
+    if !report.failed.is_empty() {
+        let codes: Vec<&str> = report
+            .failed
+            .iter()
+            .take(3)
+            .map(|f| f.code.as_str())
+            .collect();
+        let expired = report.failed.iter().any(|f| f.sender_fault);
+        metrics::counter!(
+            "faucet_source_lease_renewal_failures_total",
+            "connector" => "sqs"
+        )
+        .increment(report.failed.len() as u64);
+        tracing::warn!(
+            queue = %queue_url,
+            failed = report.failed.len(),
+            codes = ?codes,
+            sender_fault = expired,
+            "sqs: visibility renewal was refused for some messages (an invalid or expired \
+             receipt handle means the message became visible again); they may be redelivered \
+             and processed twice"
+        );
+    }
+    report
 }
+
+/// The long-poll wait for the next `ReceiveMessage`: the configured wait, but
+/// never longer than what is left of the idle window (at least one second), so
+/// idle termination overshoots by at most a second instead of a whole poll
+/// (#1168 R217). A `0` wait (short polling) stays `0`. Pure.
+pub(crate) fn receive_wait(
+    configured: i32,
+    idle: Option<Duration>,
+    since_activity: Duration,
+) -> i32 {
+    let Some(idle) = idle else {
+        return configured;
+    };
+    if configured <= 0 {
+        return configured;
+    }
+    let remaining = idle.saturating_sub(since_activity).as_secs();
+    configured.min(i32::try_from(remaining.max(1)).unwrap_or(i32::MAX))
+}
+
+/// Receipt handles a buffered read keeps un-deleted until the whole read has
+/// succeeded (#1168 R216).
+type Deferred = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 impl SqsSource {
     /// Create a new SQS source. Validates the config and builds the AWS client;
@@ -176,6 +263,40 @@ impl SqsSource {
         )
         .await
         .map(|_| ())
+    }
+
+    /// [`delete_handles`](Self::delete_handles) for the final settlement of a
+    /// buffered read: every chunk is attempted and the outcome says how many
+    /// handles were deleted, so the caller can still return the records of the
+    /// messages that are gone from the queue.
+    async fn settle_handles(&self, handles: &[String]) -> Settlement {
+        let results = faucet_core::batching::map_concurrent(
+            handles
+                .chunks(MAX_RECEIVE_BATCH as usize)
+                .map(<[String]>::to_vec),
+            DELETE_CONCURRENCY,
+            |chunk| async move {
+                let n = chunk.len();
+                Ok::<_, FaucetError>((n, self.delete_chunk(&chunk).await))
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let mut out = Settlement {
+            settled: 0,
+            unsettled: 0,
+            first: None,
+        };
+        for (n, r) in results {
+            match r {
+                Ok(()) => out.settled += n,
+                Err(e) => {
+                    out.unsettled += n;
+                    out.first.get_or_insert(e);
+                }
+            }
+        }
+        out
     }
 
     async fn delete_chunk(&self, chunk: &[String]) -> Result<(), FaucetError> {
@@ -223,27 +344,14 @@ impl SqsSource {
     }
 }
 
-#[faucet_core::async_trait]
-impl faucet_core::Source for SqsSource {
-    /// Drain the queue to termination (`idle_timeout_secs` / `max_messages` —
-    /// at least one is enforced at construction) and return every message.
-    async fn fetch_with_context(
-        &self,
-        context: &std::collections::HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        use futures::StreamExt;
-        let mut pages = self.stream_pages(context, self.config.batch_size);
-        let mut all = Vec::new();
-        while let Some(page) = pages.next().await {
-            all.extend(page?.records);
-        }
-        Ok(all)
-    }
-
-    fn stream_pages<'a>(
+impl SqsSource {
+    /// The drain loop behind both the streaming and the buffered read.
+    /// `defer = None` deletes each page after it is written (the streaming
+    /// contract); `defer = Some(..)` keeps every page's handles and hands them
+    /// over when the stream ends cleanly.
+    fn pages<'a>(
         &'a self,
-        _context: &'a std::collections::HashMap<String, Value>,
-        _batch_size: usize,
+        defer: Option<Deferred>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
         let chunk = if batch_size == 0 {
@@ -267,6 +375,16 @@ impl faucet_core::Source for SqsSource {
             // at the top of the next iteration — by then the consumer has resumed
             // us, so the page is durable downstream (see the module docs).
             let mut pending: Vec<String> = Vec::new();
+            // A buffered read keeps its collected pages' handles here, un-deleted.
+            let mut kept: Vec<String> = Vec::new();
+            // A buffered read holds every message until the read ends; a lease
+            // that lapses (no renewal, or a failed one) makes SQS hand a message
+            // out again with a new receipt handle. Keyed by MessageId: the
+            // record is kept once and its handle replaced by the newest one,
+            // which is the only one SQS honours for the final delete.
+            let mut seen: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut redelivered = 0usize;
             let mut total = 0usize;
             let mut last_activity = Instant::now();
             let renew_secs = self.config.visibility_extension_secs;
@@ -277,13 +395,13 @@ impl faucet_core::Source for SqsSource {
                 LeaseExtender::spawn(
                     Duration::from_secs(u64::from(renew_secs / 3).max(1)),
                     move |handles: Vec<String>| {
-                        extend_visibility(
-                            client.clone(),
-                            calls.clone(),
-                            queue.clone(),
-                            handles,
-                            renew_secs as i32,
-                        )
+                        let (client, calls, queue) =
+                            (client.clone(), calls.clone(), queue.clone());
+                        async move {
+                            let _ =
+                                extend_visibility(client, calls, queue, handles, renew_secs as i32)
+                                    .await;
+                        }
                     },
                 )
             });
@@ -313,7 +431,11 @@ impl faucet_core::Source for SqsSource {
                             .receive_message()
                             .queue_url(&self.config.queue_url)
                             .max_number_of_messages(want)
-                            .wait_time_seconds(self.config.wait_time_seconds);
+                            .wait_time_seconds(receive_wait(
+                                self.config.wait_time_seconds,
+                                idle,
+                                last_activity.elapsed(),
+                            ));
                         // Start each lease at the renewed window, so a queue whose own
                         // timeout is shorter than the renewal interval cannot redeliver.
                         if renew_secs > 0 {
@@ -355,6 +477,24 @@ impl faucet_core::Source for SqsSource {
                 last_activity = Instant::now();
 
                 for msg in messages {
+                    if defer.is_some()
+                        && let (Some(id), Some(handle)) = (msg.message_id(), msg.receipt_handle())
+                        && let Some(old) = seen.insert(id.to_string(), handle.to_string())
+                    {
+                        replace_handle(&mut handles, &mut kept, &old, handle);
+                        if redelivered == 0 {
+                            tracing::warn!(
+                                queue = %self.config.queue_url,
+                                "sqs: a message was received again during a buffered read (its \
+                                 visibility lease lapsed); it is returned once and deleted with \
+                                 its newest receipt handle. Set visibility_extension_secs, or \
+                                 use stream_pages, for reads longer than the queue's visibility \
+                                 timeout"
+                            );
+                        }
+                        redelivered += 1;
+                        continue;
+                    }
                     let body = decode_body(msg.body().unwrap_or(""));
                     buffer.push(if self.config.include_metadata {
                         with_metadata(body, msg.message_id(), msg.message_attributes())
@@ -365,7 +505,7 @@ impl faucet_core::Source for SqsSource {
                     total += 1;
                 }
                 if let Some(l) = &lease {
-                    l.hold(held_handles(&handles, &pending));
+                    l.hold(held_handles(&handles, if defer.is_some() { &kept } else { &pending }));
                 }
 
                 // Emit every full page. Its handles are parked, not deleted: the
@@ -383,11 +523,18 @@ impl faucet_core::Source for SqsSource {
                     let page: Vec<Value> = buffer.drain(..take).collect();
                     let to_delete: Vec<String> =
                         handles.drain(..take).flatten().collect();
-                    pending.extend(to_delete);
+                    if defer.is_some() {
+                        kept.extend(to_delete);
+                    } else {
+                        pending.extend(to_delete);
+                    }
                     yield StreamPage {
                         records: page,
                         bookmark: Some(page_bookmark(&self.config.queue_url, total)),
                     };
+                    // The idle window restarts when the pipeline resumes us, not
+                    // when the last message arrived (#1168 R217).
+                    last_activity = Instant::now();
                 }
 
                 if let Some(m) = max
@@ -409,11 +556,18 @@ impl faucet_core::Source for SqsSource {
             // redelivers — the safe direction.
             if !buffer.is_empty() {
                 let to_delete: Vec<String> = handles.into_iter().flatten().collect();
-                pending.extend(to_delete);
+                if defer.is_some() {
+                    kept.extend(to_delete);
+                } else {
+                    pending.extend(to_delete);
+                }
                 yield StreamPage {
                     records: buffer,
                     bookmark: Some(page_bookmark(&self.config.queue_url, total)),
                 };
+            }
+            if let Some(deferred) = &defer {
+                deferred.lock().unwrap_or_else(|p| p.into_inner()).append(&mut kept);
             }
             if !pending.is_empty() {
                 self.delete_handles(&pending).await?;
@@ -425,6 +579,107 @@ impl faucet_core::Source for SqsSource {
                 "sqs source stream complete"
             );
         })
+    }
+}
+
+/// Replace a buffered message's stale receipt handle `old` with `new`,
+/// wherever it is held: not yet paged (`handles`) or paged and kept for the
+/// final settlement (`kept`). Returns whether it was found.
+fn replace_handle(
+    handles: &mut [Option<String>],
+    kept: &mut [String],
+    old: &str,
+    new: &str,
+) -> bool {
+    if let Some(slot) = handles.iter_mut().find(|h| h.as_deref() == Some(old)) {
+        *slot = Some(new.to_string());
+        return true;
+    }
+    if let Some(slot) = kept.iter_mut().find(|h| h.as_str() == old) {
+        *slot = new.to_string();
+        return true;
+    }
+    false
+}
+
+/// How far the final settlement of a buffered read got.
+pub(crate) struct Settlement {
+    /// Receipt handles deleted.
+    pub(crate) settled: usize,
+    /// Receipt handles not deleted (SQS redelivers them).
+    pub(crate) unsettled: usize,
+    /// The first failure.
+    pub(crate) first: Option<FaucetError>,
+}
+
+/// What a settlement that failed part-way means for the caller. Nothing deleted:
+/// the error is returned, every message is redelivered and no record is lost.
+/// Some deleted: those messages are gone from the queue, so their records must
+/// reach the caller; the rest are redelivered (a duplicate, never a loss), and
+/// the failure is warned and counted.
+pub(crate) fn finish_settlement(s: Settlement) -> Result<(), FaucetError> {
+    let Some(first) = s.first else {
+        return Ok(());
+    };
+    if s.settled == 0 {
+        return Err(first);
+    }
+    metrics::counter!("faucet_source_unsettled_total", "connector" => "sqs")
+        .increment(s.unsettled as u64);
+    tracing::warn!(
+        settled = s.settled,
+        unsettled = s.unsettled,
+        error = %first,
+        "sqs source: settling the buffered read stopped part-way; the undeleted messages will be redelivered"
+    );
+    Ok(())
+}
+
+#[faucet_core::async_trait]
+impl faucet_core::Source for SqsSource {
+    /// Drain the queue to termination (`idle_timeout_secs` / `max_messages` —
+    /// at least one is enforced at construction) and return every message.
+    ///
+    /// A buffered read defers settlement: nothing is deleted until every page
+    /// was collected, so a later error returns the error with no message
+    /// deleted (SQS redelivers them). A FIFO queue is refused: it withholds a
+    /// message group until earlier messages are settled, so a buffered read
+    /// would either stall or settle per page and lose messages on a later error
+    /// (#1168 R216).
+    async fn fetch_with_context(
+        &self,
+        context: &std::collections::HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        use futures::StreamExt;
+        let _ = context;
+        if faucet_common_sqs::is_fifo(&self.config.queue_url) {
+            return Err(FaucetError::Config(
+                "sqs: a buffered read of a FIFO queue is not supported: the broker withholds a \
+                 message group until earlier messages are settled, and settling per page would \
+                 lose messages on a later error; use stream_pages (the pipeline path)"
+                    .into(),
+            ));
+        }
+        let deferred = Deferred::default();
+        let mut pages = self.pages(Some(deferred.clone()));
+        let mut all = Vec::new();
+        while let Some(page) = pages.next().await {
+            all.extend(page?.records);
+        }
+        drop(pages);
+        let handles = std::mem::take(&mut *deferred.lock().unwrap_or_else(|p| p.into_inner()));
+        if !handles.is_empty() {
+            finish_settlement(self.settle_handles(&handles).await)?;
+        }
+        Ok(all)
+    }
+
+    fn stream_pages<'a>(
+        &'a self,
+        _context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(None)
     }
 
     fn config_schema(&self) -> Value {
@@ -657,5 +912,164 @@ mod tests {
         let yielded = vec!["c".to_string()];
         assert_eq!(held_handles(&assembling, &yielded), vec!["a", "b", "c"]);
         assert!(held_handles(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn receive_wait_is_capped_to_the_idle_window() {
+        let idle = Some(Duration::from_secs(10));
+        // No idle timeout: the configured wait is used whole.
+        assert_eq!(receive_wait(20, None, Duration::from_secs(99)), 20);
+        // Plenty of idle left.
+        assert_eq!(receive_wait(10, idle, Duration::from_secs(0)), 10);
+        // 3 s left: never a longer poll than that.
+        assert_eq!(receive_wait(10, idle, Duration::from_secs(7)), 3);
+        // Exhausted or past: at least one second, so the poll still happens.
+        assert_eq!(receive_wait(10, idle, Duration::from_secs(10)), 1);
+        assert_eq!(receive_wait(10, idle, Duration::from_secs(60)), 1);
+        // Short polling stays short.
+        assert_eq!(receive_wait(0, idle, Duration::from_secs(1)), 0);
+    }
+
+    /// A page that waits for the consumer must not use up the idle window: the
+    /// clock restarts after the pipeline resumes the generator.
+    #[test]
+    fn idle_clock_restarts_after_resume() {
+        let idle = Some(Duration::from_secs(1));
+        // A consumer that took 2 s on a page: with the stale clock the wait
+        // collapses to its 1 s floor; with the restarted clock a full window
+        // remains.
+        assert_eq!(receive_wait(10, idle, Duration::from_secs(2)), 1);
+        assert_eq!(receive_wait(10, idle, Duration::ZERO), 1);
+        assert_eq!(
+            receive_wait(10, Some(Duration::from_secs(5)), Duration::ZERO),
+            5
+        );
+    }
+
+    /// #1168 R215: a 200 response whose entries failed is reported, not read as
+    /// a success.
+    #[tokio::test]
+    async fn a_per_entry_visibility_failure_is_reported() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-amz-target", "AmazonSQS.ChangeMessageVisibilityBatch"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-amz-json-1.0")
+                    .set_body_json(serde_json::json!({
+                        "Successful": [{"Id": "0"}],
+                        "Failed": [
+                            {"Id": "1", "SenderFault": true, "Code": "ReceiptHandleIsInvalid", "Message": "gone"},
+                            {"Id": "2", "SenderFault": false, "Code": "InternalError", "Message": "later"}
+                        ]
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let mut cfg = SqsSourceConfig::new(format!("{}/000000000000/q", server.uri()));
+        cfg.max_messages = Some(10);
+        cfg.endpoint_url = Some(server.uri());
+        cfg.region = Some("us-east-1".into());
+        cfg.credentials = faucet_common_sqs::SqsCredentials::AccessKey {
+            access_key_id: "test".into(),
+            secret_access_key: "test".into(),
+            session_token: None,
+        };
+        let source = SqsSource::new(cfg.clone()).await.unwrap();
+        let report = extend_visibility(
+            source.client.clone(),
+            source.calls.get(),
+            cfg.queue_url.clone(),
+            vec!["h0".into(), "h1".into(), "h2".into()],
+            60,
+        )
+        .await;
+        assert_eq!(report.renewed, 1);
+        assert_eq!(
+            report.failed,
+            vec![
+                RenewFailure {
+                    handle_index: 1,
+                    code: "ReceiptHandleIsInvalid".into(),
+                    sender_fault: true
+                },
+                RenewFailure {
+                    handle_index: 2,
+                    code: "InternalError".into(),
+                    sender_fault: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_partly_deleted_read_keeps_its_records_and_an_undeleted_one_errors() {
+        let boom = || Some(FaucetError::Source("throttled".into()));
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 0,
+            first: None,
+        })
+        .unwrap();
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 10,
+            first: boom(),
+        })
+        .expect("records of deleted messages must reach the caller");
+        let err = finish_settlement(Settlement {
+            settled: 0,
+            unsettled: 20,
+            first: boom(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("throttled"), "{err}");
+    }
+
+    #[test]
+    fn replace_handle_swaps_a_handle_not_yet_paged() {
+        let mut handles = vec![Some("rh-a".to_string()), None, Some("rh-b".to_string())];
+        let mut kept = vec!["rh-c".to_string()];
+        assert!(super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-b",
+            "rh-b2"
+        ));
+        assert_eq!(
+            handles,
+            vec![Some("rh-a".into()), None, Some("rh-b2".into())]
+        );
+        assert_eq!(kept, vec!["rh-c".to_string()]);
+    }
+
+    #[test]
+    fn replace_handle_swaps_a_kept_handle() {
+        let mut handles = vec![Some("rh-a".to_string())];
+        let mut kept = vec!["rh-c".to_string(), "rh-d".to_string()];
+        assert!(super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-d",
+            "rh-d2"
+        ));
+        assert_eq!(kept, vec!["rh-c".to_string(), "rh-d2".to_string()]);
+        assert_eq!(handles, vec![Some("rh-a".to_string())]);
+    }
+
+    #[test]
+    fn replace_handle_reports_an_unknown_handle() {
+        let mut handles = vec![Some("rh-a".to_string())];
+        let mut kept = vec!["rh-c".to_string()];
+        assert!(!super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-x",
+            "rh-y"
+        ));
+        assert_eq!(handles, vec![Some("rh-a".to_string())]);
+        assert_eq!(kept, vec!["rh-c".to_string()]);
     }
 }

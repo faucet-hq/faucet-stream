@@ -516,6 +516,43 @@ async fn a_spent_call_context_ends_the_poll_and_cancels_the_statement() {
     );
 }
 
+/// A future dropped while its statement runs (a cancelled run drops the
+/// stream) cancels the statement on a spawned task instead of leaving it
+/// running on the warehouse.
+#[tokio::test]
+async fn a_dropped_execute_cancels_the_running_statement() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": "dropped", "status": {"state": "RUNNING"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/dropped"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": "dropped", "status": {"state": "RUNNING"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/dropped/cancel"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = client(&server.uri(), opts());
+    let req = StatementRequest::new("SELECT 1");
+    let timed = tokio::time::timeout(Duration::from_millis(200), c.execute(&req)).await;
+    assert!(timed.is_err(), "the statement is still running");
+    // The cancel goes out on a spawned task: give it a moment.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn a_deadline_ends_a_hung_submit() {
     let server = MockServer::start().await;

@@ -11,7 +11,7 @@
 //! capture writer (via [`StdoutSink::with_writer`]) instead of the real OS
 //! stream, so the test runs fully offline with no dependency on stdout/stderr.
 use faucet_conformance::assert_config_schema_valid_value;
-use faucet_core::Sink;
+use faucet_core::{FaucetError, Sink};
 use faucet_sink_stdout::{StdoutSink, StdoutSinkConfig};
 use std::io;
 use std::pin::Pin;
@@ -183,23 +183,32 @@ impl AsyncWrite for ClosedOnFlush {
     }
 }
 
-/// A pipe the consumer closed ends output cleanly at flush too.
+/// A pipe the consumer closed fails the flush (the page is not checkpointed),
+/// and keeps failing: closing is sticky (#1168 R251).
 #[tokio::test]
-async fn a_closed_pipe_at_flush_is_clean_termination() {
+async fn a_closed_pipe_at_flush_is_a_consumer_closed_error() {
     let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(ClosedOnFlush));
     sink.write_batch(&[serde_json::json!({"id": 1})])
         .await
         .unwrap();
-    sink.flush().await.unwrap();
-    sink.flush().await.unwrap();
+    let first = sink.flush().await.unwrap_err();
+    assert!(
+        matches!(first, FaucetError::ConsumerClosed { .. }),
+        "{first:?}"
+    );
+    let second = sink.flush().await.unwrap_err();
+    assert!(
+        matches!(second, FaucetError::ConsumerClosed { .. }),
+        "{second:?}"
+    );
     let mut per_record = StdoutSinkConfig::new();
     per_record.flush_per_record = true;
     let sink = StdoutSink::with_writer(per_record, Box::new(ClosedOnFlush));
-    let report = sink
+    let err = sink
         .write_batch_reported(&[serde_json::json!({"id": 1}), serde_json::json!({"id": 2})])
         .await
-        .unwrap();
-    assert_eq!((report.accepted, report.skipped), (0, 2), "{report:?}");
+        .unwrap_err();
+    assert!(matches!(err, FaucetError::ConsumerClosed { .. }), "{err:?}");
 }
 
 /// In TSV, a non-object record fails alone on the per-row path; the

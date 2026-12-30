@@ -29,11 +29,16 @@
       }
     },
     "max_retries": {
-      "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+      "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is retried only when the request provably did not\ntake effect: HTTP 429, a 503 with `Retry-After`, or a failure to\nconnect. It is not retried after a 5xx, a timeout or a connection\ndropped mid-response, since the endpoint may already hold the body;\nset [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those\ntoo.",
       "type": "integer",
       "format": "uint",
       "minimum": 0,
       "default": 0
+    },
+    "idempotent_endpoint": {
+      "description": "The endpoint de-duplicates a resent body, for example through an\n`Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a\n5xx or a timeout like an idempotent method. Defaults to `false`:\nwithout it a `POST` / `PATCH` whose outcome is unknown is not resent,\nand the row (or, in `Array` mode, the chunk) fails.",
+      "type": "boolean",
+      "default": false
     },
     "concurrency": {
       "description": "Maximum number of concurrent requests in Individual mode (default: 10).\nAbove 1 the records of a page are sent in parallel and can reach the\nendpoint out of order — use `1` for a last-write-wins endpoint that\nreceives several updates to one entity per page.",
@@ -50,7 +55,7 @@
       "default": 1000
     },
     "timeout": {
-      "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+      "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it: no per-request bound is applied, not even the\nengine's 300 s default. Defaults to `30`. Resolving a shared auth\nprovider's credential is not covered by this timeout; it is bounded by\nthe provider itself and by the run deadline.",
       "type": [
         "integer",
         "null"

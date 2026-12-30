@@ -461,4 +461,12 @@ mod tests {
         let text = read_google_credentials_file("pubsub", "credentials", &path).unwrap();
         assert_eq!(text, SA);
     }
+
+    #[test]
+    fn a_key_path_that_is_a_directory_is_refused_before_it_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_google_credentials_file("pubsub", "credentials", dir.path()).unwrap_err();
+        assert!(matches!(err, FaucetError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
 }

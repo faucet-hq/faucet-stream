@@ -790,8 +790,10 @@ where
         let cap = if batch_size == 0 { 1024 } else { batch_size };
 
         while let Some(rec) = records.next().await {
-            let rec = rec
-                .map_err(|e| FaucetError::Source(format!("rest: CSV parse error: {e}")))?;
+            let rec = rec.map_err(|e| match e.kind() {
+                csv_async::ErrorKind::Io(io) => read_error("CSV", io),
+                _ => FaucetError::Source(format!("rest: CSV parse error: {e}")),
+            })?;
             if has_headers && headers.is_none() {
                 headers = Some(header_names(&rec)?);
                 continue;

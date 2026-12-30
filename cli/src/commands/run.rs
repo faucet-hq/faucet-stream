@@ -641,12 +641,12 @@ pub(crate) async fn execute(
             let rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
             // Belt-and-suspenders: scrub any resolved secret that reached an
             // error string before it hits stdout (#390 secret-redaction AC).
-            println!("{}", crate::secrets::registry::redact(&rendered));
+            print_line(&crate::secrets::registry::redact(&rendered));
         }
         RunOutput::Ndjson => {
             for row in summary_rows(&summary) {
                 let line = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
-                println!("{}", crate::secrets::registry::redact(&line));
+                print_line(&crate::secrets::registry::redact(&line));
             }
         }
     }
@@ -677,7 +677,12 @@ pub(crate) async fn execute(
     // without the `otel` feature); early error returns flush through `_otel`.
     faucet_core::shutdown_otel();
 
-    let outcome = if summary.had_failures() {
+    let outcome = if summary.is_quiet_stop() {
+        // Every failure was a closed consumer (`faucet run ... | head`): the
+        // page in flight was not checkpointed, and that is the whole story.
+        tracing::info!(pipeline = %pipeline_name, "stopped: the output consumer closed");
+        Ok(())
+    } else if summary.had_failures() {
         Err(CliError::PipelineHadFailures { count: failed })
     } else {
         Ok(())
@@ -691,6 +696,15 @@ pub(crate) async fn execute(
         run_logs.finish().await;
     }
     result
+}
+
+/// Print one line to stdout without panicking when the reader has gone away.
+/// `println!` panics on `BrokenPipe`; a closed pipe is the ordinary end of
+/// `faucet run --output json | head`, so the failure is ignored (#1168 R251).
+fn print_line(line: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
 }
 
 /// Whether this run may stand as the config's last successful run for
@@ -905,12 +919,12 @@ fn finish_topology_run(
             let mut doc = summary_document(pipeline_name, started_at, finished_at, summary);
             doc.log_export = log_export.clone();
             let rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
-            println!("{}", crate::secrets::registry::redact(&rendered));
+            print_line(&crate::secrets::registry::redact(&rendered));
         }
         RunOutput::Ndjson => {
             for row in summary_rows(summary) {
                 let line = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
-                println!("{}", crate::secrets::registry::redact(&line));
+                print_line(&crate::secrets::registry::redact(&line));
             }
         }
     }
@@ -924,6 +938,10 @@ fn finish_topology_run(
 
     faucet_core::shutdown_otel();
 
+    if summary.is_quiet_stop() {
+        tracing::info!(pipeline = %pipeline_name, "stopped: the output consumer closed");
+        return Ok(());
+    }
     if summary.had_failures() {
         return Err(CliError::TopologyHadFailures { count: failed });
     }

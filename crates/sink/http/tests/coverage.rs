@@ -158,8 +158,9 @@ async fn bearer_auth_is_sent_over_the_wire() {
 
 // ─── Retry behaviour ─────────────────────────────────────────────────────────
 
-/// A retriable 5xx followed by a 200 succeeds when `max_retries` allows it.
-/// The first attempt 503s; the second attempt 200s; total two requests.
+/// A retriable 5xx followed by a 200 succeeds when `max_retries` allows it and
+/// the endpoint is declared idempotent (a bare POST is not resent after a 5xx,
+/// #1168 R252). The first attempt 503s; the second attempt 200s; two requests.
 #[tokio::test]
 async fn retries_transient_5xx_then_succeeds() {
     let server = MockServer::start().await;
@@ -179,6 +180,7 @@ async fn retries_transient_5xx_then_succeeds() {
 
     let config = HttpSinkConfig::new(url(&server))
         .batch_mode(HttpBatchMode::Individual)
+        .idempotent_endpoint(true)
         .max_retries(2);
     let sink = HttpSink::new(config);
 
@@ -214,6 +216,7 @@ async fn retry_exhaustion_surfaces_final_error() {
 
     let config = HttpSinkConfig::new(url(&server))
         .batch_mode(HttpBatchMode::Individual)
+        .idempotent_endpoint(true)
         .max_retries(2);
     let sink = HttpSink::new(config);
 

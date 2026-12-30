@@ -41,3 +41,7 @@ faucet_standalone_schedule_state_errors_total: failed cursor writes of a standal
 faucet_standalone_schedule_exhausted: 1 while a standalone schedule idles because max_runs was already reached (#1168); a steady state, not a fault
 faucet_serve_rollbacks_pending: interrupted rollbacks the server remembers (#1168); alerted on by FaucetServeRollbackPending and shown on /readyz and in the console banner
 faucet_serve_rollback_resumes_total: completions of interrupted rollbacks by a clustered server (done|stale|error, #1168); read with faucet_serve_rollbacks_pending
+faucet_source_page_echo_stops_total: a page-number paging pass ended on a repeated page (a clamp or a server ignoring the page parameter, #1168); counted so the quiet stop is visible, nothing to trend
+faucet_pipeline_legacy_skip_total: a rare event (an exactly-once page skipped by count because the sink's watermark carries no resume position, written by an earlier release); nothing to trend, the run logs a WARN each time
+faucet_mirror_table_blocked_seconds: a per-table gauge of how long the shared stream waited for a table's pipeline (0 when not blocked); read with the stall counter and the status view
+faucet_mirror_table_stalls_total: a rare event (a table dropped from a mirror stream cycle for making no progress); `faucet mirror status` shows the stall count per table and the run logs a WARN each time

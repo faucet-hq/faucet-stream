@@ -81,10 +81,21 @@ pub struct HttpSinkConfig {
     #[serde(default)]
     pub batch_mode: HttpBatchMode,
     /// Number of retries on transient failures (default: 0).
-    /// A `POST` / `PATCH` is not retried after a timeout or a
-    /// connection dropped mid-response, since the endpoint may already hold it.
+    /// A `POST` / `PATCH` is retried only when the request provably did not
+    /// take effect: HTTP 429, a 503 with `Retry-After`, or a failure to
+    /// connect. It is not retried after a 5xx, a timeout or a connection
+    /// dropped mid-response, since the endpoint may already hold the body;
+    /// set [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those
+    /// too.
     #[serde(default)]
     pub max_retries: usize,
+    /// The endpoint de-duplicates a resent body, for example through an
+    /// `Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a
+    /// 5xx or a timeout like an idempotent method. Defaults to `false`:
+    /// without it a `POST` / `PATCH` whose outcome is unknown is not resent,
+    /// and the row (or, in `Array` mode, the chunk) fails.
+    #[serde(default)]
+    pub idempotent_endpoint: bool,
     /// Maximum number of concurrent requests in Individual mode (default: 10).
     /// Above 1 the records of a page are sent in parallel and can reach the
     /// endpoint out of order — use `1` for a last-write-wins endpoint that
@@ -116,7 +127,10 @@ pub struct HttpSinkConfig {
     pub batch_size: usize,
     /// Per-request timeout in seconds. Covers one HTTP request (a stalled peer
     /// fails the request, so retries and resilience can act), not the whole
-    /// run. `null` disables it. Defaults to `30`.
+    /// run. `null` disables it: no per-request bound is applied, not even the
+    /// engine's 300 s default. Defaults to `30`. Resolving a shared auth
+    /// provider's credential is not covered by this timeout; it is bounded by
+    /// the provider itself and by the run deadline.
     #[serde(
         with = "faucet_core::config::duration_secs_option",
         default = "default_request_timeout"
@@ -164,6 +178,7 @@ impl std::fmt::Debug for HttpSinkConfig {
             .field("auth", &self.auth)
             .field("batch_mode", &self.batch_mode)
             .field("max_retries", &self.max_retries)
+            .field("idempotent_endpoint", &self.idempotent_endpoint)
             .field("concurrency", &self.concurrency)
             .field("batch_size", &self.batch_size)
             .field("timeout", &self.timeout)
@@ -182,6 +197,7 @@ impl HttpSinkConfig {
             auth: AuthSpec::Inline(HttpSinkAuth::None),
             batch_mode: HttpBatchMode::Individual,
             max_retries: 0,
+            idempotent_endpoint: false,
             concurrency: 10,
             batch_size: DEFAULT_BATCH_SIZE,
             timeout: default_request_timeout(),
@@ -216,6 +232,13 @@ impl HttpSinkConfig {
     /// Set the maximum number of retries.
     pub fn max_retries(mut self, retries: usize) -> Self {
         self.max_retries = retries;
+        self
+    }
+
+    /// Declare that the endpoint de-duplicates a resent body (see
+    /// [`idempotent_endpoint`](Self::idempotent_endpoint)).
+    pub fn idempotent_endpoint(mut self, idempotent: bool) -> Self {
+        self.idempotent_endpoint = idempotent;
         self
     }
 

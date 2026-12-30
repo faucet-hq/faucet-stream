@@ -786,6 +786,90 @@ impl LeaseHealth {
     }
 }
 
+/// Report an operation the last shutdown abandoned (noted in the history by
+/// [`finish_shutdown`]): set the gauge and warn, so an operator checks that the
+/// destination and bookmark agree.
+pub(crate) async fn report_abandoned_inline(state: &ServerState) {
+    if let Ok(Some(at)) = state
+        .history()
+        .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+        .await
+        && let Ok(at) = at.parse::<i64>()
+    {
+        crate::serve::metrics::set_inline_abandoned_last(at);
+        tracing::warn!(
+            at,
+            "the last shutdown of this deployment abandoned a rollback, verify repair or DLQ \
+             replay (--shutdown-inline-grace-secs expired); check that destination and bookmark agree"
+        );
+    }
+}
+
+/// What follows the HTTP server returning: give just-cancelled runs their
+/// cooperative-flush grace, wait for rollback / verify / replay operations
+/// (noting an abandoned one durably), wait out the claim loop, write the
+/// terminal results still queued and release claims that were never
+/// dispatched.
+pub(crate) async fn finish_shutdown(
+    state: &ServerState,
+    flush_grace: Duration,
+    inline_grace: Duration,
+    shutdown_grace: Duration,
+    claim: Option<tokio::task::JoinHandle<()>>,
+) {
+    let _ = tokio::time::timeout(flush_grace, state.registry().wait_drained()).await;
+    // Rollback, verify-repair and DLQ-replay operations run inside a request
+    // with no cancel signal and must finish their rewind, so wait for them
+    // for their own bounded window (#1168, R407).
+    if state.registry().inline_ops() > 0
+        && tokio::time::timeout(inline_grace, state.registry().wait_inline_drained())
+            .await
+            .is_err()
+    {
+        crate::serve::metrics::record_inline_abandoned();
+        // This process is about to exit and cannot be scraped: leave a durable
+        // note for the next server to report.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.history().meta_put(
+                crate::serve::metrics::INLINE_ABANDONED_KEY,
+                &chrono::Utc::now().timestamp().to_string(),
+            ),
+        )
+        .await;
+        tracing::error!(
+            remaining = state.registry().inline_ops(),
+            "shutdown: rollback / verify / replay operation(s) were still running when the \
+             inline grace (--shutdown-inline-grace-secs) expired; a rollback cut off here can \
+             leave the destination undone but the bookmark not rewound"
+        );
+    }
+    // The claim loop was aborted at the first signal, possibly mid-claim: wait
+    // until it is really gone, then write the terminal results still queued
+    // (the leases keep renewing meanwhile, so no peer requeues a run whose
+    // result is about to land) and release any claim that was committed but
+    // never dispatched (#1168, R24, R29).
+    if let Some(claim) = claim {
+        let _ = claim.await;
+    }
+    let abandoned = crate::serve::runner::drain_pending_finalize(
+        state,
+        crate::serve::runner::finalize_drain(shutdown_grace),
+    )
+    .await;
+    if state.cluster().enabled() {
+        let released = crate::serve::cluster::reconcile_held(state, true).await;
+        if released > 0 || abandoned > 0 {
+            tracing::warn!(
+                released,
+                abandoned,
+                "shutdown: released claims that were never dispatched; terminal writes the \
+                 backend never took were left to failover"
+            );
+        }
+    }
+}
+
 /// One lease-heartbeat step: probe a degraded history back to health, renew
 /// this instance's run (and, clustered, shard) leases, and — clustered — when
 /// renewal has failed for `fence_after`, cancel every local run and shard so a
@@ -1651,19 +1735,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         });
         crate::templates::metrics::describe();
     }
-    if let Ok(Some(at)) = state
-        .history()
-        .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
-        .await
-        && let Ok(at) = at.parse::<i64>()
-    {
-        crate::serve::metrics::set_inline_abandoned_last(at);
-        tracing::warn!(
-            at,
-            "the last shutdown of this deployment abandoned a rollback, verify repair or DLQ \
-             replay (--shutdown-inline-grace-secs expired); check that destination and bookmark agree"
-        );
-    }
+    report_abandoned_inline(&state).await;
     #[cfg(feature = "policy")]
     if let (Some(p), Some(path)) = (policy, &config.policy_path) {
         apply_policy_file(&state, config.policy_store, p, path)
@@ -1994,64 +2066,14 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // full cooperative-flush grace to write their terminal status / complete an
     // S3 multipart upload — matching the pipeline's own `RUN_FLUSH_GRACE`, not
     // the old hardcoded 5s that cut buffered sinks off early (audit #321 M8).
-    let _ = tokio::time::timeout(
-        crate::serve::runner::RUN_FLUSH_GRACE,
-        state.registry().wait_drained(),
-    )
-    .await;
-    // Rollback, verify-repair and DLQ-replay operations run inside a request
-    // with no cancel signal and must finish their rewind, so wait for them
-    // for their own bounded window (#1168, R407).
-    if state.registry().inline_ops() > 0
-        && tokio::time::timeout(
-            config.shutdown_inline_grace,
-            state.registry().wait_inline_drained(),
-        )
-        .await
-        .is_err()
-    {
-        crate::serve::metrics::record_inline_abandoned();
-        // This process is about to exit and cannot be scraped: leave a durable
-        // note for the next server to report.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            state.history().meta_put(
-                crate::serve::metrics::INLINE_ABANDONED_KEY,
-                &chrono::Utc::now().timestamp().to_string(),
-            ),
-        )
-        .await;
-        tracing::error!(
-            remaining = state.registry().inline_ops(),
-            "shutdown: rollback / verify / replay operation(s) were still running when the \
-             inline grace (--shutdown-inline-grace-secs) expired; a rollback cut off here can \
-             leave the destination undone but the bookmark not rewound"
-        );
-    }
-    // The claim loop was aborted at the first signal, possibly mid-claim: wait
-    // until it is really gone, then write the terminal results still queued
-    // (the leases keep renewing meanwhile, so no peer requeues a run whose
-    // result is about to land) and release any claim that was committed but
-    // never dispatched (#1168, R24, R29).
-    if let Some(claim) = claim {
-        let _ = claim.await;
-    }
-    let abandoned = crate::serve::runner::drain_pending_finalize(
+    finish_shutdown(
         &state,
-        crate::serve::runner::finalize_drain(config.shutdown_grace),
+        crate::serve::runner::RUN_FLUSH_GRACE,
+        config.shutdown_inline_grace,
+        config.shutdown_grace,
+        claim,
     )
     .await;
-    if state.cluster().enabled() {
-        let released = crate::serve::cluster::reconcile_held(&state, true).await;
-        if released > 0 || abandoned > 0 {
-            tracing::warn!(
-                released,
-                abandoned,
-                "shutdown: released claims that were never dispatched; terminal writes the \
-                 backend never took were left to failover"
-            );
-        }
-    }
     maintenance.abort();
     log_shipper.abort();
     if let Some(worker) = callback_worker {
@@ -2133,6 +2155,9 @@ mod tests {
         members: std::sync::Mutex<Vec<crate::serve::history::InstanceRecord>>,
         pending: std::sync::Mutex<Vec<(String, usize)>>,
         terminal_writes: AtomicUsize,
+        repaired: AtomicUsize,
+        repair_calls: AtomicUsize,
+        fail_repair: AtomicBool,
     }
 
     async fn stall_if(flag: &AtomicBool) {
@@ -2192,6 +2217,13 @@ mod tests {
         }
         async fn renew_shard_leases(&self) -> Result<usize, HistoryError> {
             Ok(0)
+        }
+        async fn repair_labels(&self, _: usize) -> Result<usize, HistoryError> {
+            self.repair_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_repair.load(Ordering::SeqCst) {
+                return Err(HistoryError::Unreachable("down".into()));
+            }
+            Ok(self.repaired.load(Ordering::SeqCst))
         }
         async fn lease_lost(&self, run_id: &str) -> Result<bool, HistoryError> {
             self.single_checks.fetch_add(1, Ordering::SeqCst);
@@ -2910,5 +2942,119 @@ mod tests {
             history.get("live").await.unwrap().is_some(),
             "non-terminal run must be kept"
         );
+    }
+
+    #[tokio::test]
+    async fn the_label_repair_runs_every_tick_and_a_failure_does_not_stop_upkeep() {
+        for (repaired, fail) in [(3usize, false), (0, true)] {
+            let (state, double) = stalling_state(false);
+            double.repaired.store(repaired, Ordering::SeqCst);
+            double.fail_repair.store(fail, Ordering::SeqCst);
+            lease_upkeep_pass(state.clone(), Duration::from_secs(5)).await;
+            let first = double.repair_calls.load(Ordering::SeqCst);
+            if fail {
+                // The history wrapper retries a transient failure before it
+                // trips to its in-memory store, so a failing pass may call the
+                // backend more than once. The pass still returns: a failed
+                // repair does not stop the rest of the upkeep.
+                assert!(first >= 1, "the repair pass ran (fail={fail}): {first}");
+            } else {
+                assert_eq!(first, 1, "the repair pass ran once (fail={fail})");
+                // Every tick repairs again.
+                lease_upkeep_pass(state.clone(), Duration::from_secs(5)).await;
+                assert_eq!(
+                    double.repair_calls.load(Ordering::SeqCst),
+                    2,
+                    "the next tick ran the repair again"
+                );
+            }
+        }
+    }
+
+    /// A run that outlives the flush grace does not hold shutdown up, and the
+    /// terminal result still queued is written before it ends.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_stuck_run_and_writes_the_queued_result() {
+        let (state, double) = stalling_state(true);
+        let stuck = CancellationToken::new();
+        state.registry().register("stuck".into(), stuck.clone());
+        state.registry().mark_running_unqueued();
+        queue_run_finalize(&state, "done");
+        let started = std::time::Instant::now();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(state.registry().in_flight(), 1, "the stuck run is left");
+        assert_eq!(double.finalizes.load(Ordering::SeqCst), 1, "result written");
+    }
+
+    /// An inline operation still running past its grace is noted durably for
+    /// the next start, which reports it; one that finishes in time is not.
+    #[tokio::test]
+    async fn an_abandoned_inline_operation_is_noted_for_the_next_start() {
+        let state = crate::serve::test_support::test_state();
+        let guard = state.registry().begin_inline();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        let noted = state
+            .history()
+            .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+            .await
+            .unwrap()
+            .expect("the abandonment is recorded");
+        assert!(noted.parse::<i64>().unwrap() > 0, "{noted}");
+        assert_eq!(state.registry().inline_ops(), 1);
+        drop(guard);
+        report_abandoned_inline(&state).await;
+
+        let clean = crate::serve::test_support::test_state();
+        finish_shutdown(
+            &clean,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(
+            clean
+                .history()
+                .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A clustered shutdown waits for the claim loop it aborted and releases
+    /// nothing when no claim is held.
+    #[tokio::test]
+    async fn a_clustered_shutdown_waits_for_the_claim_loop() {
+        let (state, _double) = stalling_state(true);
+        let loop_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let started = std::time::Instant::now();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Some(loop_task),
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_millis(40));
     }
 }

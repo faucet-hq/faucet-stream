@@ -89,20 +89,30 @@ impl RabbitMqDriver {
         }
         let (conn, channel) = calls
             .call_once("connect", async {
+                // `connect` bounds itself by `connect_timeout_secs`; the steps
+                // after it get their own window of the same size, so a slow
+                // connect does not starve them and none can hang unbounded
+                // (#1168 R130). Worst case: twice `connect_timeout_secs`.
                 let conn = faucet_common_rabbitmq::connect(&self.config.connection).await?;
-                let channel = conn
-                    .create_channel()
-                    .await
-                    .map_err(|e| sink_error("open channel", e))?;
-                if self.config.confirm {
-                    channel
-                        .confirm_select(ConfirmSelectOptions::default())
+                let setup =
+                    std::time::Duration::from_secs(self.config.connection.connect_timeout_secs);
+                let channel = bounded_setup(setup, async {
+                    let channel = conn
+                        .create_channel()
                         .await
-                        .map_err(|e| sink_error("enable publisher confirms", e))?;
-                }
-                if let Some(kind) = self.config.exchange_kind {
-                    declare_exchange(&channel, &self.config.exchange, kind).await?;
-                }
+                        .map_err(|e| sink_error("open channel", e))?;
+                    if self.config.confirm {
+                        channel
+                            .confirm_select(ConfirmSelectOptions::default())
+                            .await
+                            .map_err(|e| sink_error("enable publisher confirms", e))?;
+                    }
+                    if let Some(kind) = self.config.exchange_kind {
+                        declare_exchange(&channel, &self.config.exchange, kind).await?;
+                    }
+                    Ok(channel)
+                })
+                .await?;
                 Ok((conn, channel))
             })
             .await?;
@@ -157,11 +167,14 @@ impl RabbitMqDriver {
         for (n, group) in prepared.chunks(chunk).enumerate() {
             // Bounded: a broker resource alarm (`connection.blocked`) holds
             // publishers indefinitely (#789 MSG-84).
+            // The group enforces `limit` itself (so confirmed rows keep their
+            // outcome and the expiry is a typed timeout); this outer bound is
+            // only a backstop.
             let done = calls
                 .call_once("publish", async {
                     Ok(tokio::time::timeout(
-                        limit,
-                        self.publish_group(&channel, group, &props, options, &mut outcomes),
+                        limit + std::time::Duration::from_secs(1),
+                        self.publish_group(&channel, group, &props, options, limit, &mut outcomes),
                     )
                     .await)
                 })
@@ -198,12 +211,20 @@ impl RabbitMqDriver {
         group: &[(usize, (String, Vec<u8>))],
         props: &lapin::BasicProperties,
         options: BasicPublishOptions,
+        limit: std::time::Duration,
         outcomes: &mut RowOutcomes,
     ) -> Result<(), FaucetError> {
-        {
-            let mut confirms = FuturesUnordered::new();
-            for (i, (key, body)) in group {
-                let confirm = channel
+        let items: Vec<(usize, (&String, &Vec<u8>))> = group
+            .iter()
+            .map(|(i, (key, body))| (*i, (key, body)))
+            .collect();
+        drive_group(
+            items,
+            tokio::time::Instant::now() + limit,
+            limit,
+            outcomes,
+            |(key, body)| async move {
+                channel
                     .basic_publish(
                         self.config.exchange.as_str().into(),
                         key.as_str().into(),
@@ -212,16 +233,93 @@ impl RabbitMqDriver {
                         props.clone(),
                     )
                     .await
-                    .map_err(|e| sink_error("publish", e))?;
-                let i = *i;
-                confirms.push(async move { (i, confirm.await) });
-            }
-            while let Some((i, result)) = confirms.next().await {
-                let confirmation = result.map_err(|e| sink_error("publisher confirm", e))?;
-                outcomes.decide(i, confirmation_outcome(confirmation, &self.config.exchange));
+                    .map_err(|e| sink_error("publish", e))
+            },
+            |confirmation| confirmation_outcome(confirmation, &self.config.exchange),
+            |e| sink_error("publisher confirm", e),
+        )
+        .await
+    }
+}
+
+/// Publish a group and decide each row as its confirm arrives, within one
+/// absolute `deadline`.
+///
+/// Enqueueing and confirming are interleaved: every ready confirm is decided
+/// before the next message is enqueued, so a stalled enqueue cannot strand rows
+/// the broker already confirmed. An enqueue error fails its own row; a confirm
+/// error fails its own row and draining goes on (never `?`). When the deadline
+/// passes the rows still open are an **unknown outcome** (the broker may confirm
+/// them later and a DLQ replay would then duplicate them): the function returns
+/// the typed [`FaucetError::Timeout`] for the caller to put on them (#1168 R129).
+pub(crate) async fn drive_group<I, F, C, E, EnqFut>(
+    items: impl IntoIterator<Item = (usize, I)>,
+    deadline: tokio::time::Instant,
+    limit: std::time::Duration,
+    outcomes: &mut RowOutcomes,
+    mut enqueue: impl FnMut(I) -> EnqFut,
+    decide: impl Fn(C) -> RowOutcome,
+    confirm_error: impl Fn(E) -> FaucetError,
+) -> Result<(), FaucetError>
+where
+    F: std::future::Future<Output = Result<C, E>>,
+    EnqFut: std::future::Future<Output = Result<F, FaucetError>>,
+{
+    use futures::FutureExt;
+    let mut confirms = FuturesUnordered::new();
+    let mut stalled = false;
+    for (row, item) in items {
+        while let Some(Some((r, result))) = confirms.next().now_or_never() {
+            settle(outcomes, r, result, &decide, &confirm_error);
+        }
+        match tokio::time::timeout_at(deadline, enqueue(item)).await {
+            Ok(Ok(confirm)) => confirms.push(async move { (row, confirm.await) }),
+            Ok(Err(e)) => outcomes.fail(row, e),
+            Err(_) => {
+                // The frame may have been written before the stall.
+                outcomes.fail(row, publish_timeout(limit));
+                stalled = true;
+                break;
             }
         }
-        Ok(())
+    }
+    loop {
+        match tokio::time::timeout_at(deadline, confirms.next()).await {
+            Ok(Some((row, result))) => settle(outcomes, row, result, &decide, &confirm_error),
+            Ok(None) if !stalled => return Ok(()),
+            // Everything confirmed, but an enqueue stalled and rows behind it
+            // were never sent.
+            Ok(None) => return Err(publish_timeout(limit)),
+            Err(_) => return Err(publish_timeout(limit)),
+        }
+    }
+}
+
+fn settle<C, E>(
+    outcomes: &mut RowOutcomes,
+    row: usize,
+    result: Result<C, E>,
+    decide: &impl Fn(C) -> RowOutcome,
+    confirm_error: &impl Fn(E) -> FaucetError,
+) {
+    match result {
+        Ok(confirmation) => outcomes.decide(row, decide(confirmation)),
+        Err(e) => outcomes.fail(row, confirm_error(e)),
+    }
+}
+
+/// Run a connection setup step bounded by `limit`; an expiry is a typed
+/// [`FaucetError::Timeout`] (#1168 R130).
+pub(crate) async fn bounded_setup<T>(
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, FaucetError>>,
+) -> Result<T, FaucetError> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(FaucetError::Timeout {
+            operation: "rabbitmq connect".into(),
+            after: limit,
+        }),
     }
 }
 
@@ -773,5 +871,186 @@ mod tests {
             std::io::Error::other("x"),
         )));
         assert!(matches!(sink_error("ctx", e), FaucetError::Sink(_)));
+    }
+
+    // ─── drive_group / bounded_setup (#1168 R129, R130) ──────────────────────
+
+    type Confirm =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>;
+
+    fn confirmed(ack: bool) -> Confirm {
+        Box::pin(async move { Ok(ack) })
+    }
+
+    fn confirm_fails(msg: &'static str) -> Confirm {
+        Box::pin(async move { Err(msg.to_string()) })
+    }
+
+    fn never() -> Confirm {
+        Box::pin(std::future::pending())
+    }
+
+    /// What an enqueue does for each row of a scripted group.
+    enum Step {
+        Confirm(Confirm),
+        EnqueueError,
+        EnqueueStalls,
+    }
+
+    async fn run(
+        steps: Vec<Step>,
+        within: std::time::Duration,
+    ) -> (Result<(), FaucetError>, RowOutcomes) {
+        let mut outcomes = RowOutcomes::new();
+        let limit = within;
+        let result = drive_group(
+            steps.into_iter().enumerate(),
+            tokio::time::Instant::now() + within,
+            limit,
+            &mut outcomes,
+            |step| async move {
+                match step {
+                    Step::Confirm(c) => Ok(c),
+                    Step::EnqueueError => Err(FaucetError::Sink("enqueue failed".into())),
+                    Step::EnqueueStalls => std::future::pending().await,
+                }
+            },
+            |acked: bool| {
+                if acked {
+                    Ok(())
+                } else {
+                    Err(FaucetError::Sink("nack".into()))
+                }
+            },
+            |e: String| FaucetError::Sink(format!("confirm: {e}")),
+        )
+        .await;
+        (result, outcomes)
+    }
+
+    #[tokio::test]
+    async fn a_failed_enqueue_keeps_earlier_confirmed_rows() {
+        let (result, outcomes) = run(
+            vec![
+                Step::Confirm(confirmed(true)),
+                Step::Confirm(confirmed(true)),
+                Step::EnqueueError,
+            ],
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        result.unwrap();
+        assert!(matches!(outcomes.get(0), Some(Ok(()))));
+        assert!(matches!(outcomes.get(1), Some(Ok(()))));
+        assert!(matches!(outcomes.get(2), Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn a_confirm_error_does_not_stop_draining_the_rest() {
+        let (result, outcomes) = run(
+            vec![
+                Step::Confirm(confirm_fails("channel closed")),
+                Step::Confirm(confirmed(true)),
+                Step::Confirm(confirmed(false)),
+                Step::Confirm(confirmed(true)),
+            ],
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        result.unwrap();
+        assert!(
+            matches!(outcomes.get(0), Some(Err(e)) if e.to_string().contains("channel closed"))
+        );
+        assert!(matches!(outcomes.get(1), Some(Ok(()))));
+        assert!(matches!(outcomes.get(2), Some(Err(e)) if e.to_string().contains("nack")));
+        assert!(matches!(outcomes.get(3), Some(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn a_confirm_timeout_fails_only_unconfirmed_rows_with_a_typed_timeout() {
+        let (result, mut outcomes) = run(
+            vec![Step::Confirm(confirmed(true)), Step::Confirm(never())],
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
+        outcomes.fail_undecided(0..2, &err, "rabbitmq");
+        let rows = outcomes.into_rows(2, "rabbitmq");
+        assert!(rows[0].is_ok(), "{:?}", rows[0]);
+        assert!(
+            matches!(rows[1], Err(FaucetError::Timeout { .. })),
+            "{:?}",
+            rows[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_rows_are_decided_as_they_arrive() {
+        // The second enqueue stalls forever: the first row's confirm was
+        // already ready and is decided before it.
+        let (result, outcomes) = run(
+            vec![
+                Step::Confirm(confirmed(true)),
+                Step::EnqueueStalls,
+                Step::Confirm(confirmed(true)),
+            ],
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        assert!(matches!(result, Err(FaucetError::Timeout { .. })));
+        assert!(matches!(outcomes.get(0), Some(Ok(()))));
+        assert!(matches!(
+            outcomes.get(1),
+            Some(Err(FaucetError::Timeout { .. }))
+        ));
+        assert!(!outcomes.is_decided(2), "never enqueued");
+    }
+
+    #[tokio::test]
+    async fn bounded_setup_times_out_a_pending_future() {
+        let err = bounded_setup(
+            std::time::Duration::from_millis(30),
+            std::future::pending::<Result<(), FaucetError>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, FaucetError::Timeout { ref operation, .. } if operation == "rabbitmq connect")
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_setup_passes_through_the_inner_error() {
+        let err = bounded_setup(std::time::Duration::from_secs(5), async {
+            Err::<(), _>(FaucetError::Sink("channel refused".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Sink(m) if m == "channel refused"));
+        assert_eq!(
+            bounded_setup(std::time::Duration::from_secs(5), async {
+                Ok::<_, FaucetError>(7)
+            })
+            .await
+            .unwrap(),
+            7
+        );
+    }
+
+    /// A slow earlier step does not shorten the window of a later one: each
+    /// `bounded_setup` starts its own.
+    #[tokio::test]
+    async fn a_slow_connect_does_not_starve_channel_setup() {
+        let window = std::time::Duration::from_millis(200);
+        #[allow(clippy::disallowed_methods)] // test: stands in for a slow connect
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        bounded_setup(window, async {
+            #[allow(clippy::disallowed_methods)] // test: a setup step nearly as long as the window
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok::<_, FaucetError>(())
+        })
+        .await
+        .expect("the setup step has its own full window");
     }
 }

@@ -943,6 +943,30 @@ mod tests {
         );
     }
 
+    /// Datasets listed under one identical name were once told apart by an
+    /// 8-hex digest of name and raw patch; that id is still adopted.
+    #[test]
+    fn identical_names_keep_the_older_eight_hex_digest_as_a_legacy_id() {
+        let set = [
+            // Keys out of sorted order: the older digest hashed the patch as
+            // written, the current id hashes it canonically, so the two differ.
+            ds("t", "table", json!({"z": 1, "a": 1})),
+            ds("t", "table", json!({"z": 1, "a": 2})),
+        ];
+        let legacy = legacy_row_ids(&set).unwrap();
+        for ids in &legacy {
+            assert!(
+                ids.iter().any(|id| id.len() == "t-".len() + 8),
+                "an 8-hex legacy id is offered: {ids:?}"
+            );
+            assert!(
+                !ids.iter().any(|id| id == "t"),
+                "the shared plain name is ambiguous, nobody claims it: {ids:?}"
+            );
+        }
+        assert_ne!(legacy[0], legacy[1]);
+    }
+
     // ── schema summary ────────────────────────────────────────────────────────
 
     #[test]

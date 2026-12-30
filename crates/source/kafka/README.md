@@ -91,6 +91,7 @@ All fields are keys under `source.config`.
 |-------|------|---------|-------------|
 | `max_messages` | int \| null | `null` | Stop after this many messages. At least one of `max_messages` / `idle_timeout` is required. |
 | `idle_timeout` | int (seconds) \| null | `null` | Stop after this many seconds with no new message. At least one of `max_messages` / `idle_timeout` is required. |
+| `start_offset_lookup_secs` | int (seconds) | `15` | How long partition assignment may keep retrying the broker lookups that decide where each partition starts (the group's committed offsets and, for a partition with none, the log start or end that `auto_offset_reset` names). A failed lookup is retried within this window; after it the run fails instead of starting a partition at the live log tip, which would silently skip the records produced since the last bookmark. `0` makes exactly one attempt; at most `60` (the lookups hold the group rebalance). |
 | `poll_timeout` | int (seconds) | `1` | Max time to block on a single `consumer.recv()` before re-checking termination. Advisory — rarely needs tuning. |
 | `session_timeout` | int (seconds) | `30` | Kafka `session.timeout.ms` (in seconds). Increase for slow brokers or long GC pauses. |
 
@@ -301,7 +302,11 @@ The bookmark records an offset for **every assigned partition**, not just those 
 
 **A bookmark that fell out of retention.** When a bookmarked offset is below the partition's log start (retention deleted those records while the pipeline was down), the source resumes at the log start and logs a `WARN` naming how many bookmarked records were deleted — it never lets librdkafka reset the partition to `auto_offset_reset` (default `latest`), which would also skip the still-retained backlog. In group-member mode (`shard:`) the same applies to the group's committed offset: a partition whose committed offset is below the log start resumes at the log start, with the same `WARN`.
 
-**Rebalances during a run.** Outside cluster member mode nothing is committed to the consumer group, so a rebalance after the first one (another consumer joining the same `group_id`, a session-timeout rejoin) re-seeks each re-assigned partition from the start bookmark advanced by what this run already delivered, instead of restarting it at `auto_offset_reset`.
+**An unknown start position fails the run.** A partition that is neither bookmarked, nor committed by the group, nor resolved at assignment has no safe starting position: under `latest` the watermark looked up later would be the live tip, newer than where the partition really started. The assignment retries the lookups within `start_offset_lookup_secs`; if a partition is still unresolved the page fails with an error naming the partitions and the knob, instead of recording the tip (under `earliest` the log start is a safe floor and stays the fallback).
+
+**A quiet run still records where it started.** A run that reads nothing (an empty topic, or `latest` on an idle one) ends with a bookmark-only page when its bookmark differs from the one it started with, so the next run starts from the same position instead of the then-current tip.
+
+**Rebalances during a run.** A partition that was revoked and re-assigned before it delivered anything resumes where it first started in this cycle (its first-assignment floor is kept across a revoke and cleared when a new durable position is applied or the stream ends normally), never at the then-current tip. Outside cluster member mode nothing is committed to the consumer group, so a rebalance after the first one (another consumer joining the same `group_id`, a session-timeout rejoin) re-seeks each re-assigned partition from the start bookmark advanced by what this run already delivered, instead of restarting it at `auto_offset_reset`.
 
 **Transient broker errors.** Broker transport failures, "all brokers down", coordinator moves, request timeouts and a `max.poll.interval.ms` overrun are logged and the consumer keeps polling (librdkafka reconnects / rejoins on its own); any other consumer error fails the run. A page write plus flush that regularly outlasts `max.poll.interval.ms` (librdkafka default 300 s) costs a rejoin each time — raise it through `extra_client_config` (`max.poll.interval.ms: "900000"`) for slow sinks.
 
@@ -406,6 +411,9 @@ A complete working example ships at [`cli/examples/kafka_to_jsonl.yaml`](https:/
 
 ## Library usage
 
+A `KafkaSource` reused after a stream that was dropped or failed, or given a new start bookmark with `apply_start_bookmark`, leaves and rejoins the consumer group on its next read so the rebalance path seeds it afresh: its in-memory position, past data nobody checkpointed, never carries on. A cancelled or `--limit`ed run leaves the source in that state, so reusing it costs a rebalance; in cluster member mode offsets not yet committed are dropped by the rejoin, which re-reads (at-least-once), never loses.
+
+
 ```rust
 use faucet_core::Source;
 use faucet_source_kafka::{KafkaSource, KafkaSourceConfig, KafkaValueFormat, OffsetReset};
@@ -422,6 +430,7 @@ let cfg = KafkaSourceConfig {
     max_messages: Some(10_000),
     idle_timeout: Some(std::time::Duration::from_secs(30)),
     poll_timeout: std::time::Duration::from_secs(1),
+    start_offset_lookup_secs: std::time::Duration::from_secs(15),
     session_timeout: std::time::Duration::from_secs(30),
     on_decode_error: Default::default(),      // fail
     extra_client_config: Default::default(),

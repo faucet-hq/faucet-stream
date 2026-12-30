@@ -41,8 +41,12 @@ pub(crate) struct PageBuilder {
     prepared: BTreeMap<XaId, Vec<Value>>,
     /// When each prepared XA transaction was seen.
     prepared_at: BTreeMap<XaId, Instant>,
-    /// Transactions committed while an XA transaction was undecided.
-    held: Vec<(Vec<Value>, Bookmark)>,
+    /// Rows of transactions committed while an XA transaction was undecided,
+    /// in commit order. No bookmark is kept for them: they are released with
+    /// the deciding event's bookmark, which follows every held commit in the
+    /// binlog, so metadata stays O(1) however many (possibly empty)
+    /// transactions commit behind the XA transaction.
+    held_rows: Vec<Value>,
     max_records: Option<usize>,
     /// Set when holding a transaction would exceed `max_records`.
     error: Option<String>,
@@ -60,7 +64,7 @@ impl PageBuilder {
             progress_since: None,
             prepared: BTreeMap::new(),
             prepared_at: BTreeMap::new(),
-            held: Vec::new(),
+            held_rows: Vec::new(),
             max_records,
             error: None,
         }
@@ -71,7 +75,7 @@ impl PageBuilder {
     /// behind anything (the in-progress buffer cap bounds them).
     fn held_len(&self) -> usize {
         let blocker = self.oldest_undecided();
-        self.held.iter().map(|(r, _)| r.len()).sum::<usize>()
+        self.held_rows.len()
             + self
                 .prepared
                 .iter()
@@ -104,13 +108,24 @@ impl PageBuilder {
         now: Instant,
     ) -> Vec<ReadyPage> {
         if !self.prepared.is_empty() {
-            if let Err(e) = self.check_capacity(rows.len()) {
-                self.error.get_or_insert(e);
-            }
-            self.held.push((rows, bookmark));
+            self.hold(rows);
             return Vec::new();
         }
         self.add(rows, bookmark, now)
+    }
+
+    /// Hold a transaction's rows behind the undecided XA transaction(s).
+    fn hold(&mut self, rows: Vec<Value>) {
+        if let Err(e) = self.check_capacity(rows.len()) {
+            self.error.get_or_insert(e);
+        }
+        self.held_rows.extend(rows);
+    }
+
+    /// Rows currently held behind an undecided XA transaction.
+    #[cfg(test)]
+    pub(crate) fn held_rows_len(&self) -> usize {
+        self.held_rows.len()
     }
 
     /// The capacity error a [`Self::commit`] recorded, if any.
@@ -181,15 +196,22 @@ impl PageBuilder {
             Vec::new()
         };
         if !self.prepared.is_empty() {
-            self.held.push((rows, bookmark));
+            self.hold(rows);
             return (known, Vec::new());
         }
-        let mut pages = Vec::new();
-        for (held_rows, held_bm) in std::mem::take(&mut self.held) {
-            pages.extend(self.add(held_rows, held_bm, now));
-        }
-        pages.extend(self.add(rows, bookmark, now));
-        (known, pages)
+        // Every undecided XA transaction is decided: release the held commits
+        // and this one together, as ONE atomic step. Nothing is emitted at an
+        // intermediate bookmark, so a bookmark never passes rows of an XA
+        // transaction whose outcome was still unknown (R31).
+        let mut release = std::mem::take(&mut self.held_rows);
+        release.extend(rows);
+        (known, self.add_atomic(release, bookmark, now))
+    }
+
+    /// Add `rows` and move the bookmark to `bookmark`, cutting the page only
+    /// after the whole release is in (the page may exceed `batch_size`).
+    fn add_atomic(&mut self, rows: Vec<Value>, bookmark: Bookmark, now: Instant) -> Vec<ReadyPage> {
+        self.add(rows, bookmark, now)
     }
 
     /// When the pending page falls due: `max_age` after its oldest records,
@@ -340,9 +362,81 @@ mod tests {
         assert!(b.commit(vec![json!("t1")], bm(30), now).is_empty());
         let (known, pages) = b.decide(&xid("a"), true, bm(40), now);
         assert!(known);
-        let recs: Vec<_> = pages.iter().map(|p| p.records.clone()).collect();
-        assert_eq!(recs, vec![vec![json!("t1")], vec![json!("xa")]]);
-        assert_eq!(pages[1].bookmark, bm(40));
+        // One page: a page at the held commit's own bookmark (30) would cross
+        // the XA prepare before its rows are in any page.
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].records, vec![json!("t1"), json!("xa")]);
+        assert_eq!(pages[0].bookmark, bm(40));
+    }
+
+    #[test]
+    fn overlapping_prepares_and_a_rotation_release_one_page_at_the_last_bookmark() {
+        let now = Instant::now();
+        let mut b = PageBuilder::new(1, Duration::from_secs(1), None);
+        b.prepare(xid("a"), vec![json!("a")], now).unwrap();
+        b.prepare(xid("b"), vec![json!("b")], now + Duration::from_secs(1))
+            .unwrap();
+        let rotated = Bookmark::FilePos {
+            file: "b.000002".into(),
+            pos: 4,
+        };
+        assert!(b.commit(vec![json!("t1")], bm(30), now).is_empty());
+        assert!(b.commit(vec![json!("t2")], rotated.clone(), now).is_empty());
+        let (known, pages) = b.decide(&xid("a"), true, bm(40), now);
+        assert!(known && pages.is_empty(), "b is still undecided");
+        let (_, pages) = b.decide(&xid("b"), true, rotated.clone(), now);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].records,
+            vec![json!("t1"), json!("t2"), json!("a"), json!("b")]
+        );
+        assert_eq!(pages[0].bookmark, rotated);
+    }
+
+    #[test]
+    fn a_rollback_still_releases_the_held_commits_as_one_page() {
+        let now = Instant::now();
+        let mut b = PageBuilder::new(1, Duration::from_secs(1), None);
+        b.prepare(xid("a"), vec![json!("a")], now).unwrap();
+        b.commit(vec![json!("t1")], bm(30), now);
+        b.commit(vec![json!("t2")], bm(31), now);
+        let (known, pages) = b.decide(&xid("a"), false, bm(40), now);
+        assert!(known);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].records, vec![json!("t1"), json!("t2")]);
+        assert_eq!(pages[0].bookmark, bm(40));
+    }
+
+    #[test]
+    fn empty_commits_behind_an_xa_keep_metadata_constant_and_release_the_bookmark() {
+        let now = Instant::now();
+        let mut b = PageBuilder::new(10, Duration::from_secs(1), Some(1));
+        b.prepare(xid("a"), vec![json!("a")], now).unwrap();
+        for i in 0..100_000u64 {
+            assert!(b.commit(Vec::new(), bm(i), now).is_empty());
+        }
+        assert!(b.take_error().is_none());
+        assert_eq!(b.held_rows_len(), 0);
+        let (known, pages) = b.decide(&xid("a"), true, bm(200_000), now);
+        assert!(known && pages.is_empty(), "below batch_size");
+        let page = b.take().unwrap();
+        assert_eq!(page.records, vec![json!("a")]);
+        assert_eq!(page.bookmark, bm(200_000));
+    }
+
+    #[test]
+    fn a_decided_xa_behind_another_is_held_and_counted_against_the_cap() {
+        let now = Instant::now();
+        let mut b = PageBuilder::new(10, Duration::from_secs(1), Some(2));
+        b.prepare(xid("a"), vec![json!("a")], now).unwrap();
+        b.prepare(xid("b"), vec![json!("b1")], now + Duration::from_secs(1))
+            .unwrap();
+        let (known, pages) = b.decide(&xid("b"), true, bm(5), now);
+        assert!(known && pages.is_empty());
+        assert_eq!(b.held_rows_len(), 1, "b's rows wait behind a");
+        assert!(b.take_error().is_none());
+        b.commit(vec![json!(1), json!(2)], bm(6), now);
+        assert!(b.take_error().is_some(), "3 held rows exceed the cap of 2");
     }
 
     #[test]

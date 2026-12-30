@@ -76,6 +76,13 @@ The state key is `postgres-cdc:<slot>`. Use a durable backend (`redis` /
   drop it. `temporary` is refused at config load — a temporary slot is dropped
   with the session that creates it, before replication starts. For an
   experiment, use a permanent slot and drop it afterwards.
+- A run that resumes from a durable bookmark refuses a **missing** slot or one
+  whose `confirmed_flush_lsn` is **ahead** of the bookmark (the changes between
+  cannot be replayed from it): `on_slot_mismatch: fail` (the default) stops with
+  an error naming the slot and both positions. Re-snapshot the destination if
+  the slot was dropped or replaced; set `on_slot_mismatch: warn` only after
+  restoring the state store from a backup while the destination and slot are
+  intact. A first run and a `start_lsn` override are unaffected.
 - `tcp_keepalive` is accepted but has no effect: a dead replication connection
   is detected through `status_update_interval` and the server's
   `wal_sender_timeout`.

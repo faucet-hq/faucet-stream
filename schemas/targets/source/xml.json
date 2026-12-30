@@ -70,7 +70,7 @@
       "minimum": 0
     },
     "allow_repeated_pages": {
-      "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+      "description": "Page past repeated pages instead of failing the run — for feeds whose\npages can legitimately repeat. Requires `max_pages`, which then bounds\na server that cycles pages. For `Offset` paging it covers a page\nidentical to the one just before it (otherwise an error) and one\nidentical to an earlier, non-adjacent page. It accepts duplicate rows:\na server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. It has no effect on\n`PageNumber` paging's adjacent echo (a repeat of the previous page\nstill ends paging, with a warning and a\n`faucet_source_page_echo_stops_total` count, because a server that\nignores the page parameter looks the same as a clamp), and a body\ncursor that repeats an earlier one always fails.",
       "type": "boolean"
     },
     "allow_missing_records_path": {

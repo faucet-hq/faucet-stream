@@ -36,6 +36,10 @@ fn default_lag_warning_secs() -> u64 {
     300
 }
 
+fn default_stalled_send_secs() -> u64 {
+    30
+}
+
 fn default_include() -> Vec<String> {
     vec!["*".to_string()]
 }
@@ -117,6 +121,20 @@ pub struct TablesSpec {
     #[serde(default = "default_lag_warning_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub lag_warning_secs: u64,
+    /// The **no-progress window** (seconds) after which a table whose feed is
+    /// full is dropped from the current stream cycle. It is not a limit on one
+    /// page's processing time: a table stalls only when its pipeline has
+    /// confirmed no page for this long while its queue is full, so a slow but
+    /// advancing destination never stalls. A stalled table is retried from its
+    /// own committed position after an exponential backoff (30 s, doubling to
+    /// 10 min) and never counts toward `max_table_failures`, so a slow sink
+    /// does not pause into a re-snapshot. Keep it below the source's own
+    /// keepalive limit (PostgreSQL's `wal_sender_timeout` defaults to 60 s) and
+    /// raise it per source for destinations that load in long batches. Must be
+    /// at least 1.
+    #[serde(default = "default_stalled_send_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub stalled_send_secs: u64,
 }
 
 /// `mirror.tables.new_tables`.
@@ -244,5 +262,13 @@ snapshot: { source: { type: postgres, config: {} } }
 bogus: true
 "#;
         assert!(crate::yaml::from_str::<ReplicationSpec>(yaml).is_err());
+    }
+
+    #[test]
+    fn the_stall_window_defaults_to_thirty_seconds() {
+        let spec: TablesSpec = crate::yaml::from_str("{}").unwrap();
+        assert_eq!(spec.stalled_send_secs, 30);
+        let spec: TablesSpec = crate::yaml::from_str("stalled_send_secs: 90").unwrap();
+        assert_eq!(spec.stalled_send_secs, 90);
     }
 }

@@ -179,11 +179,14 @@ async fn an_offset_ignoring_server_with_changing_metadata_still_stops() {
             }),
     )
     .unwrap();
-    let records = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
+    // #1168 R284: the repeat is detected despite the changing metadata (the
+    // fingerprint covers the records) and is now an error, not a quiet stop.
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
         .await
         .expect("must terminate")
-        .unwrap();
-    assert_eq!(records.len(), 2);
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("identical to the previous page"), "{err}");
     assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -223,19 +226,15 @@ async fn test_offset_pagination_terminates_when_server_ignores_offset() {
     .unwrap();
 
     // Bounded by the future timeout: proves termination (no infinite loop).
-    let records = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
         .await
         .expect("offset pagination must terminate, not loop forever")
-        .unwrap();
+        .unwrap_err()
+        .to_string();
 
-    // #321 L1: only the legitimate first page is emitted. The second, identical
-    // page is detected by the content-stagnation guard and DROPPED rather than
-    // emitted a second time (previously it leaked 4 records = 2 duplicate pages).
-    assert_eq!(
-        records.len(),
-        2,
-        "the duplicate page must be dropped, not emitted again"
-    );
+    // #1168 R284: the identical page is an error, not a quiet green stop that
+    // could leave rows unread; the duplicate is still never emitted.
+    assert!(err.contains("identical to the previous page"), "{err}");
 }
 
 #[tokio::test]
@@ -739,6 +738,7 @@ async fn test_fetch_all_incremental_returns_bookmark() {
     let stream = RestStream::new(
         RestStreamConfig::new(&server.uri(), "/api/events")
             .records_path("$.items[*]")
+            .replication_method(ReplicationMethod::Incremental)
             .replication_key("updated_at"),
     )
     .unwrap();

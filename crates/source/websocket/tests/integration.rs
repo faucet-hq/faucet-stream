@@ -921,3 +921,94 @@ async fn dataset_uri_drops_url_credentials() {
     assert!(!uri.contains("s3cret"), "{uri}");
     assert!(uri.contains("127.0.0.1:9/feed"), "{uri}");
 }
+
+/// A server that sends `frames`, drops the connection and then stops
+/// listening, so every replacement handshake is refused.
+async fn spawn_send_drop_then_vanish(frames: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for m in frames {
+                let _ = ws.send(Message::Text(m.into())).await;
+            }
+            let _ = ws.flush().await;
+        }
+        drop(listener);
+    });
+    format!("ws://{addr}")
+}
+
+/// The records buffered before a reconnect gap are delivered, and the later
+/// connect failure ends the read with an error (R92).
+#[tokio::test]
+async fn partial_page_is_delivered_before_a_failed_reconnect() {
+    let url = spawn_send_drop_then_vanish(vec![r#"{"id":1}"#.into(), r#"{"id":2}"#.into()]).await;
+    let mut cfg = base_config(&url);
+    cfg.reconnect = true;
+    cfg.reconnect_backoff = Duration::from_millis(10);
+    cfg.max_reconnect_attempts = Some(1);
+    cfg.idle_timeout = Some(Duration::from_secs(30));
+    let src = WebsocketSource::new(cfg).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let mut pages = src.stream_pages(&ctx, 1000);
+    let mut got = Vec::new();
+    let mut failed = false;
+    while let Some(page) = tokio::time::timeout(Duration::from_secs(20), pages.next())
+        .await
+        .expect("the read ends")
+    {
+        match page {
+            Ok(p) => got.extend(p.records),
+            Err(_) => failed = true,
+        }
+    }
+    assert_eq!(got.len(), 2, "the buffered tail survives: {got:?}");
+    assert!(failed, "the exhausted reconnect is still an error");
+}
+
+/// With `reconnect: false` the closing error still follows the flushed tail.
+#[tokio::test]
+async fn reconnect_false_terminal_error_still_flushes() {
+    let url = spawn_send_drop_then_vanish(vec![r#"{"id":1}"#.into()]).await;
+    let mut cfg = base_config(&url);
+    cfg.reconnect = false;
+    cfg.idle_timeout = Some(Duration::from_secs(30));
+    let src = WebsocketSource::new(cfg).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let mut pages = src.stream_pages(&ctx, 1000);
+    let mut got = 0;
+    let mut failed = false;
+    while let Some(page) = tokio::time::timeout(Duration::from_secs(20), pages.next())
+        .await
+        .expect("the read ends")
+    {
+        match page {
+            Ok(p) => got += p.records.len(),
+            Err(_) => failed = true,
+        }
+    }
+    assert_eq!(got, 1);
+    assert!(failed);
+}
+
+/// The tail is flushed at the gap, before the backoff sleep, so a cancel that
+/// lands during the backoff cannot lose it.
+#[tokio::test]
+async fn partial_page_is_flushed_before_reconnect_backoff() {
+    let url = spawn_send_drop_then_vanish(vec![r#"{"id":1}"#.into()]).await;
+    let mut cfg = base_config(&url);
+    cfg.reconnect = true;
+    cfg.reconnect_backoff = Duration::from_secs(60);
+    cfg.idle_timeout = Some(Duration::from_secs(600));
+    let src = WebsocketSource::new(cfg).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let mut pages = src.stream_pages(&ctx, 1000);
+    let first = tokio::time::timeout(Duration::from_secs(10), pages.next())
+        .await
+        .expect("the tail arrives without waiting out the backoff")
+        .expect("a page")
+        .expect("ok");
+    assert_eq!(first.records.len(), 1);
+}
