@@ -10,10 +10,10 @@ use crate::executor::{RunSummary, build_state_key};
 use crate::expand::{ExpandedNode, expand};
 use crate::registry::build_source;
 use crate::replication::compiled::{CompiledReplication, CompiledTables};
-use crate::replication::feed::{self, LiveStats};
+use crate::replication::feed::{self, DemuxOptions, LiveStats};
 use crate::replication::multi_state::{
-    self, FailureAction, MirrorState, TablePhase, due_for_snapshot, reconcile_discovery,
-    resume_paused,
+    self, DiscoveryDiff, FailureAction, MirrorState, TablePhase, UriChange, due_for_snapshot,
+    reconcile_discovery, resume_paused,
 };
 use crate::replication::orchestrator::{
     ReplicationOptions, build_snapshot_node, make_opts, spawn_cancel_on_signal,
@@ -23,6 +23,7 @@ use crate::replication::state::marker_key;
 use crate::replication::tables::{self, Resolution, Router, TablePlan};
 use chrono::Utc;
 use faucet_core::{DeliveryMode, Source, StateStore};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -49,6 +50,10 @@ struct Shared {
     store: Arc<dyn StateStore>,
     marker_key: String,
     state: tokio::sync::Mutex<MirrorState>,
+    /// Marker writes go through this gate, so two writers (the progress
+    /// ticker, a phase change) cannot finish out of order and let an older
+    /// marker overwrite a newer one (R174).
+    persist_gate: tokio::sync::Mutex<()>,
     plans: std::sync::Mutex<BTreeMap<String, TablePlan>>,
     live: LiveStats,
 }
@@ -66,25 +71,27 @@ impl Shared {
         build_state_key(&self.opts.pipeline_name, &plan.id, None)
     }
 
-    /// Fold live counters into the marker and write it.
+    /// Fold live counters into the marker and write it. The write order is the
+    /// serialisation order: the gate is taken first and held until the value
+    /// is stored (R174).
     async fn persist(&self) -> CliResult<()> {
-        let mut state = self.state.lock().await;
-        let deltas = self
-            .live
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        for (table, delta) in deltas {
-            if let Some(t) = state.tables.get_mut(&table) {
-                t.changes += delta.changes;
-                if delta.last_applied_at > t.last_applied_at {
-                    t.last_applied_at = delta.last_applied_at;
+        let _gate = self.persist_gate.lock().await;
+        let value = {
+            let mut state = self.state.lock().await;
+            if let Ok(mut live) = self.live.lock() {
+                for (table, l) in live.iter_mut() {
+                    let changes = std::mem::take(&mut l.changes);
+                    if let Some(t) = state.tables.get_mut(table) {
+                        t.changes += changes;
+                        if l.last_applied_at > t.last_applied_at {
+                            t.last_applied_at = l.last_applied_at;
+                        }
+                    }
                 }
             }
-        }
-        state.updated_at = Utc::now();
-        let value = state.to_value()?;
-        drop(state);
+            state.updated_at = Utc::now();
+            state.to_value()?
+        };
         self.store.put(&self.marker_key, &value).await?;
         Ok(())
     }
@@ -109,12 +116,28 @@ impl Shared {
         Ok(node)
     }
 
-    fn snapshot_node(&self, plan: &TablePlan, cdc_node: &ExpandedNode) -> ExpandedNode {
+    /// The snapshot node of one snapshot attempt. Its id carries the epoch, so
+    /// its state key (a resumable source's bookmark) belongs to this snapshot
+    /// alone: a new snapshot never reads the previous one's (R219).
+    fn snapshot_node(&self, plan: &TablePlan, cdc_node: &ExpandedNode, epoch: u64) -> ExpandedNode {
         let mut spec = self.snapshot.clone();
         spec.config = plan.snapshot_config.clone();
         let mut node = build_snapshot_node(cdc_node, spec);
-        node.id = format!("{}::snapshot", plan.id);
+        node.id = snapshot_node_id(&plan.id, epoch);
         node
+    }
+
+    /// Remove the per-attempt state of one snapshot epoch (and the unversioned
+    /// key earlier releases used). Best effort: leftovers are inert, since a
+    /// new epoch is never given a key an old one wrote.
+    async fn clear_snapshot_state(&self, plan: &TablePlan, epoch: u64) {
+        crate::replication::state::clear_snapshot_keys(
+            self.store.as_ref(),
+            &self.opts.pipeline_name,
+            &format!("{}::snapshot", plan.id),
+            epoch,
+        )
+        .await;
     }
 
     /// Whether a snapshot replaces the destination atomically (so a redo or a
@@ -129,7 +152,21 @@ impl Shared {
         let sink =
             crate::registry::build_sink(&self.sink_kind, plan.sink_config.clone(), &self.opts.auth)
                 .await?;
-        Ok(sink.current_schema().await?.is_some())
+        if sink.current_schema().await?.is_some() {
+            return Ok(true);
+        }
+        // A schemaless destination (a file, an object store) reports no
+        // schema; where the sink offers a read-back, a first page that holds
+        // rows shows it is populated.
+        if let Some((kind, config)) = sink.readback_source() {
+            let source = build_source(&kind, config, &self.opts.auth, None).await?;
+            let ctx = HashMap::new();
+            let mut pages = source.stream_pages(&ctx, 1);
+            if let Some(page) = futures::StreamExt::next(&mut pages).await {
+                return Ok(!page?.records.is_empty());
+            }
+        }
+        Ok(false)
     }
 
     /// Tables currently sharing the change stream with `table` (for scoping
@@ -246,7 +283,10 @@ async fn discover(shared: &Shared) -> CliResult<BTreeMap<String, Resolution>> {
             }
         }
     }
+    // The cache is replaced, not extended: a table that is refused or gone
+    // keeps no stale plan (a running snapshot holds its own clone) (R220).
     if let Ok(mut p) = shared.plans.lock() {
+        p.retain(|name, _| accepted.contains_key(name));
         p.extend(accepted);
     }
     Ok(out)
@@ -297,26 +337,124 @@ fn summary_error(summary: &RunSummary) -> Option<String> {
     })
 }
 
-/// Snapshot one table. `Ok(true)` = done and active, `Ok(false)` = interrupted
-/// by shutdown (redone on the next run).
+/// What one prepared snapshot runs with.
+struct Prepared {
+    shards: Vec<ShardRun>,
+    /// The snapshot epoch its state key belongs to.
+    epoch: u64,
+}
+
+/// Whether a snapshot source can pick an interrupted read up where it stopped
+/// (an incremental bookmark, or a DynamoDB scan's per-segment bookmarks). Only
+/// such a source keeps its epoch across a crash redo.
+fn snapshot_resumes_midway(kind: &str, config: &Value) -> bool {
+    crate::registry::source_resumes_from_bookmark(kind, config)
+        || (kind == "dynamodb"
+            && matches!(
+                config.get("mode").and_then(Value::as_str),
+                None | Some("scan")
+            ))
+}
+
+/// How many ranges a table's snapshot is read in. A replacing sink replaces
+/// the destination atomically only through one overwrite; clearing it first
+/// and writing ranges afterwards leaves it empty or partial on a failure. So a
+/// replacing destination that already holds (or held) data is read whole, and
+/// `snapshot.shards` applies only where there is nothing to lose (R171).
+fn effective_shards(replaces: bool, served: bool, exists: bool, requested: usize) -> usize {
+    if replaces && (served || exists) {
+        1
+    } else {
+        requested
+    }
+}
+
+/// Whether a table's destination was served by an earlier snapshot or stream.
+fn served_before(t: &multi_state::TableState) -> bool {
+    t.snapshot.finished_at.is_some()
+        || t.last_applied_at.is_some()
+        || matches!(t.phase, TablePhase::Active | TablePhase::Paused)
+}
+
 /// Capture the stream position `table` will join from and record it. Runs in
 /// the driver while no stream cycle is open, so the position is part of the
 /// next cycle's resume floor before any cycle can move the stream past it.
-async fn prepare_snapshot(shared: &Shared, table: &str) -> CliResult<Vec<ShardRun>> {
+///
+/// A snapshot that was interrupted mid-way and whose source can resume keeps
+/// its epoch and its original join position (a later re-captured position
+/// would miss changes to the segments already read); every other snapshot is
+/// a new one, with a new epoch and a freshly captured position (R219).
+async fn prepare_snapshot(shared: &Shared, table: &str) -> CliResult<Prepared> {
     let plan = shared.plan(table)?;
-    let mates = shared.stream_mates(table).await;
-    let cdc = shared.build_cdc(&mates).await?;
-    let position = cdc.capture_resume_position().await?.ok_or_else(|| {
-        CliError::Config(format!(
-            "mirror: source '{}' does not support position capture",
-            shared.cdc.kind
-        ))
-    })?;
-    seed_position(shared, &plan, cdc.as_ref(), &position).await?;
-    drop(cdc);
+    let resumable = snapshot_resumes_midway(&shared.snapshot.kind, &plan.snapshot_config);
+    let (epoch, resumed, previous, stored_position, served) = {
+        let mut state = shared.state.lock().await;
+        let (epoch, resumed, previous) =
+            multi_state::begin_snapshot_epoch(&mut state, table, resumable).ok_or_else(|| {
+                CliError::Internal(format!("mirror: no state for table '{table}'"))
+            })?;
+        let t = &state.tables[table];
+        (
+            epoch,
+            resumed,
+            previous,
+            t.position.clone(),
+            served_before(t),
+        )
+    };
+    let position = match (resumed, stored_position) {
+        (true, Some(position)) => {
+            tracing::info!(
+                pipeline = %shared.opts.pipeline_name,
+                table = %table,
+                epoch,
+                "mirror: resuming the interrupted snapshot at its original join position"
+            );
+            position
+        }
+        _ => {
+            // A new snapshot: the previous epoch's state is dropped, and so is
+            // anything left under the new epoch's id.
+            if previous > 0 {
+                shared.clear_snapshot_state(&plan, previous).await;
+            }
+            shared.clear_snapshot_state(&plan, epoch).await;
+            let mates = shared.stream_mates(table).await;
+            let cdc = shared.build_cdc(&mates).await?;
+            let position = cdc.capture_resume_position().await?.ok_or_else(|| {
+                CliError::Config(format!(
+                    "mirror: source '{}' does not support position capture",
+                    shared.cdc.kind
+                ))
+            })?;
+            seed_position(shared, &plan, cdc.as_ref(), &position).await?;
+            drop(cdc);
+            position
+        }
+    };
     let cdc_node = shared.table_node(&plan)?;
-    let snap = shared.snapshot_node(&plan, &cdc_node);
-    let shards = plan_shards(shared, &plan, &snap).await?;
+    let snap = shared.snapshot_node(&plan, &cdc_node, epoch);
+    let replaces = shared.snapshot_replaces();
+    let mut requested = shared.tables.shards;
+    if replaces && requested > 1 {
+        let exists = if served {
+            true
+        } else {
+            // When the check itself fails, the safe reading is "populated".
+            shared.destination_exists(&plan).await.unwrap_or(true)
+        };
+        let effective = effective_shards(replaces, served, exists, requested);
+        if effective != requested {
+            tracing::info!(
+                pipeline = %shared.opts.pipeline_name,
+                table = %table,
+                "mirror: snapshot.shards ignored: replacing an existing destination runs as one \
+                 atomic overwrite"
+            );
+        }
+        requested = effective;
+    }
+    let shards = plan_shards(shared, &plan, &snap, requested).await?;
     {
         let mut state = shared.state.lock().await;
         multi_state::mark_snapshot_started(
@@ -337,12 +475,14 @@ async fn prepare_snapshot(shared: &Shared, table: &str) -> CliResult<Vec<ShardRu
                 table = %table,
                 sink = %shared.sink_kind,
                 "mirror: re-snapshotting into a destination this sink cannot replace — rows \
-                 deleted at the source meanwhile may remain; see `faucet mirror status`"
+                 deleted at the source meanwhile may remain, and an append destination receives \
+                 rows it already holds again unless the source resumes the snapshot; see \
+                 `faucet mirror status`"
             );
         }
     }
     shared.persist().await?;
-    Ok(shards)
+    Ok(Prepared { shards, epoch })
 }
 
 /// Snapshot one prepared table. `Ok(true)` = done and active, `Ok(false)` =
@@ -350,12 +490,13 @@ async fn prepare_snapshot(shared: &Shared, table: &str) -> CliResult<Vec<ShardRu
 async fn snapshot_table(
     shared: Arc<Shared>,
     table: String,
-    shards: Vec<ShardRun>,
+    prepared: Prepared,
     cancel: CancellationToken,
 ) -> CliResult<bool> {
+    let Prepared { shards, epoch } = prepared;
     let plan = shared.plan(&table)?;
     let cdc_node = shared.table_node(&plan)?;
-    let snap = shared.snapshot_node(&plan, &cdc_node);
+    let snap = shared.snapshot_node(&plan, &cdc_node, epoch);
     tracing::info!(pipeline = %shared.opts.pipeline_name, table = %table, shards = shards.len(), "mirror: snapshotting table");
 
     let missing = !plan.key.is_empty()
@@ -449,8 +590,16 @@ async fn snapshot_table(
         multi_state::mark_snapshot_done(&mut state, &table, Utc::now());
     }
     shared.persist().await?;
+    // The snapshot is complete: its per-attempt state has served its purpose.
+    shared.clear_snapshot_state(&plan, epoch).await;
     tracing::info!(pipeline = %shared.opts.pipeline_name, table = %table, "mirror: snapshot complete; table joins the stream");
     Ok(true)
+}
+
+/// The node id of one snapshot attempt of a table: its state key is
+/// `{mirror}::{id}::snapshot::{epoch}`.
+pub(crate) fn snapshot_node_id(plan_id: &str, epoch: u64) -> String {
+    format!("{plan_id}::snapshot::{epoch}")
 }
 
 /// The snapshot node rewritten to replace the destination (`write_mode:
@@ -466,7 +615,8 @@ fn snapshot_as_overwrite(snap: &ExpandedNode, empty: bool) -> ExpandedNode {
     node.schema = None;
     if empty {
         node.id = format!("{}::clear", node.id);
-        let (feed, source) = feed::channel(&node.id, Arc::new(feed::EmptySource));
+        let (feed, source) =
+            feed::channel(&node.id, Arc::new(feed::EmptySource), Default::default());
         drop(feed);
         node.source_override = Some(crate::dlq_replay::reader::SourceOverride::new(Box::new(
             source,
@@ -523,8 +673,9 @@ async fn plan_shards(
     shared: &Shared,
     plan: &TablePlan,
     snap: &ExpandedNode,
+    requested: usize,
 ) -> CliResult<Vec<ShardRun>> {
-    if shared.tables.shards <= 1 || plan.key.len() != 1 {
+    if requested <= 1 || plan.key.len() != 1 {
         return Ok(vec![None]);
     }
     let mut config = snap.source.config.clone();
@@ -535,7 +686,7 @@ async fn plan_shards(
     if !source.is_shardable() {
         return Ok(vec![None]);
     }
-    let specs = source.enumerate_shards(shared.tables.shards).await?;
+    let specs = source.enumerate_shards(requested).await?;
     Ok(specs
         .into_iter()
         .map(|s| Some((config.clone(), s)))
@@ -554,12 +705,20 @@ struct CycleResult {
     /// Tables the stream could not resume (no committed position it can
     /// start from): they go back to snapshot, with the reason.
     resnapshot: BTreeMap<String, String>,
+    /// Tables dropped from the cycle because their pipeline made no progress
+    /// with a full queue, with the reason. They back off, and never count
+    /// toward `max_table_failures`.
+    stalled: BTreeMap<String, String>,
+    /// Tables that finished the cycle having received the stream's final
+    /// position: only these have applied it.
+    confirmed: BTreeSet<String>,
 }
 
 /// Stream every active table for one cycle (one shared stream per group).
 async fn run_cycle(
     shared: &Arc<Shared>,
     active: Vec<String>,
+    hold: BTreeSet<String>,
     cancel: CancellationToken,
 ) -> CycleResult {
     let (known, floors) = {
@@ -584,7 +743,8 @@ async fn run_cycle(
         let known = known.clone();
         let cancel = cancel.clone();
         let floors = floors.clone();
-        runs.spawn(async move { run_group(shared, group, known, floors, cancel).await });
+        let hold = hold.clone();
+        runs.spawn(async move { run_group(shared, group, known, floors, hold, cancel).await });
     }
     let mut out = CycleResult::default();
     while let Some(joined) = runs.join_next().await {
@@ -593,6 +753,8 @@ async fn run_cycle(
                 out.tables.extend(group.tables);
                 out.new_tables.extend(group.new_tables);
                 out.resnapshot.extend(group.resnapshot);
+                out.stalled.extend(group.stalled);
+                out.confirmed.extend(group.confirmed);
                 out.lease_held = out.lease_held.or(group.lease_held);
                 if group.source_error.is_some() {
                     out.source_error = group.source_error;
@@ -609,6 +771,7 @@ async fn run_group(
     group: Vec<String>,
     known: BTreeSet<String>,
     floors: Vec<Value>,
+    hold: BTreeSet<String>,
     cancel: CancellationToken,
 ) -> CycleResult {
     let mut out = CycleResult::default();
@@ -632,8 +795,22 @@ async fn run_group(
     let mut floors = floors;
     let mut feeds = Vec::new();
     let mut runs: JoinSet<(String, Result<(), String>, Option<String>)> = JoinSet::new();
+    // Each table pipeline has its own token and handle, so a table that
+    // stalls can be stopped (then aborted when it will not) without touching
+    // the others.
+    let mut tokens: BTreeMap<String, CancellationToken> = BTreeMap::new();
+    let mut handles: BTreeMap<String, tokio::task::AbortHandle> = BTreeMap::new();
     let mut streamed = Vec::new();
     for table in &group {
+        if hold.contains(table) {
+            // In stall backoff: not streamed this cycle, but the stream is
+            // held at its committed position so what it still has to apply is
+            // not recycled at the source.
+            if let Some(position) = committed.get(table) {
+                floors.push(position.clone());
+            }
+            continue;
+        }
         let node = shared.plan(table).and_then(|plan| shared.table_node(&plan));
         let mut node = match node {
             Ok(n) => n,
@@ -645,15 +822,17 @@ async fn run_group(
                 continue;
             }
         };
-        let (feed, channel) = feed::channel(table, source.clone());
+        let (feed, channel) = feed::channel(table, source.clone(), shared.live.clone());
         node.source_override = Some(crate::dlq_replay::reader::SourceOverride::new(Box::new(
             channel,
         )));
         feeds.push(feed);
         streamed.push(table.clone());
-        let opts = make_opts(&shared.opts, None);
+        let table_cancel = CancellationToken::new();
+        tokens.insert(table.clone(), table_cancel.clone());
+        let opts = make_opts(&shared.opts, Some(table_cancel));
         let name = table.clone();
-        runs.spawn(async move {
+        let handle = runs.spawn(async move {
             let (result, held) = match crate::runtime::run_local(vec![node], opts).await {
                 Ok(summary) => (
                     summary_error(&summary).map_or(Ok(()), Err),
@@ -664,8 +843,13 @@ async fn run_group(
             };
             (name, result, held)
         });
+        handles.insert(table.clone(), handle);
     }
     let router = shared.router(&streamed, known);
+    let options = DemuxOptions {
+        stalled_send: Duration::from_secs(shared.tables.spec.stalled_send_secs),
+        pipeline: shared.opts.pipeline_name.clone(),
+    };
     let demux = feed::run_demux(
         source,
         feeds,
@@ -674,14 +858,46 @@ async fn run_group(
         committed,
         cancel,
         shared.live.clone(),
+        &options,
     )
     .await;
-    while let Some(joined) = runs.join_next().await {
+    let stalled: BTreeSet<String> = demux
+        .as_ref()
+        .map(|d| d.stalled.keys().cloned().collect())
+        .unwrap_or_default();
+    // A stalled table is stopped at its next page boundary; a sink that is
+    // stuck inside a write ignores that, so its task is aborted once the grace
+    // passes rather than holding the join forever.
+    for table in &stalled {
+        if let Some(token) = tokens.get(table) {
+            token.cancel();
+        }
+    }
+    let mut grace = (!stalled.is_empty()).then(|| tokio::time::Instant::now() + CYCLE_STOP_GRACE);
+    loop {
+        let joined = match grace {
+            Some(at) => match tokio::time::timeout_at(at, runs.join_next()).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    for table in &stalled {
+                        if let Some(handle) = handles.get(table) {
+                            handle.abort();
+                        }
+                    }
+                    grace = None;
+                    continue;
+                }
+            },
+            None => runs.join_next().await,
+        };
+        let Some(joined) = joined else { break };
         match joined {
             Ok((table, result, held)) => {
                 out.tables.insert(table, result);
                 out.lease_held = out.lease_held.or(held);
             }
+            // Only a stalled table's task is ever aborted.
+            Err(e) if e.is_cancelled() => {}
             Err(e) => out.source_error = Some(format!("table task: {e}")),
         }
     }
@@ -700,6 +916,17 @@ async fn run_group(
                     .entry(table)
                     .or_insert_with(|| Err("the table's pipeline stopped".into()));
             }
+            // A stalled table's pipeline ended only because its feed was
+            // closed: that is not a clean cycle, it is recorded as a stall.
+            for table in d.stalled.keys() {
+                out.tables.remove(table);
+            }
+            out.stalled = d.stalled;
+            out.confirmed = d
+                .reached_final
+                .into_iter()
+                .filter(|t| matches!(out.tables.get(t), Some(Ok(()))))
+                .collect();
         }
         Err(e) => out.source_error = Some(e.to_string()),
     }
@@ -793,9 +1020,11 @@ pub async fn run_multi(
         store,
         marker_key,
         state: tokio::sync::Mutex::new(state),
+        persist_gate: tokio::sync::Mutex::new(()),
         plans: Default::default(),
         live: Default::default(),
     });
+    feed::describe();
     let cancel = marker_lease.lost().child_token();
     spawn_cancel_on_signal(cancel.clone());
     drive(shared, cancel).await
@@ -811,6 +1040,11 @@ struct Driver {
     warned_lag: BTreeSet<String>,
     /// Tables whose latest snapshot or stream cycle this run failed.
     failed: BTreeMap<String, String>,
+    /// Whether a discovery has succeeded in this process. Until it has, a
+    /// failing discovery is fatal: there is no table set to keep (R177).
+    discovered_this_process: bool,
+    /// Tables in stall backoff until the given instant (R173).
+    stall_hold: BTreeMap<String, Instant>,
 }
 
 impl Driver {
@@ -822,9 +1056,18 @@ impl Driver {
             .tables
             .concurrency
             .saturating_sub(self.running.len());
+        let planned: BTreeSet<String> = self
+            .shared
+            .plans
+            .lock()
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default();
         due.iter()
             .filter(|t| {
-                !self.running.contains(*t) && self.retry_at.get(*t).is_none_or(|at| *at <= now)
+                // A table with no plan (a discovery refused it) waits quietly.
+                planned.contains(*t)
+                    && !self.running.contains(*t)
+                    && self.retry_at.get(*t).is_none_or(|at| *at <= now)
             })
             .take(room)
             .cloned()
@@ -835,8 +1078,8 @@ impl Driver {
     /// while no stream cycle is open (see [`prepare_snapshot`]).
     async fn spawn_due(&mut self, due: Vec<String>) -> CliResult<()> {
         for table in self.startable(&due) {
-            let shards = match prepare_snapshot(&self.shared, &table).await {
-                Ok(shards) => shards,
+            let prepared = match prepare_snapshot(&self.shared, &table).await {
+                Ok(prepared) => prepared,
                 Err(e) => {
                     self.on_snapshot(table, Err(e)).await?;
                     continue;
@@ -846,7 +1089,7 @@ impl Driver {
             let shared = self.shared.clone();
             let cancel = self.cancel.clone();
             self.snapshots.spawn(async move {
-                let r = snapshot_table(shared, table.clone(), shards, cancel).await;
+                let r = snapshot_table(shared, table.clone(), prepared, cancel).await;
                 (table, r)
             });
         }
@@ -917,38 +1160,142 @@ impl Driver {
         Ok(())
     }
 
-    async fn rediscover(&mut self) -> CliResult<()> {
-        match discover(&self.shared).await {
-            Ok(resolved) => {
-                let follow = self.shared.tables.spec.new_tables == NewTables::Follow;
-                let diff = {
-                    let mut state = self.shared.state.lock().await;
-                    reconcile_discovery(&mut state, &resolved, follow, Utc::now())
-                };
-                for t in &diff.added {
-                    tracing::info!(pipeline = %self.shared.opts.pipeline_name, table = %t, "mirror: table added");
-                }
-                for t in diff.dropped.iter().chain(&diff.refused) {
-                    self.failed.remove(t);
-                    self.retry_at.remove(t);
-                }
-                for t in &diff.dropped {
-                    tracing::warn!(pipeline = %self.shared.opts.pipeline_name, table = %t, "mirror: table dropped at the source; no longer routed (destination left untouched)");
-                }
-                for t in &diff.refused {
-                    let reason = match resolved.get(t) {
-                        Some(Resolution::Refused(r)) => r.clone(),
-                        _ => String::new(),
-                    };
-                    tracing::error!(pipeline = %self.shared.opts.pipeline_name, table = %t, reason = %reason, "mirror: table refused");
-                }
-                self.shared.persist().await
-            }
-            Err(e) if self.shared.state.lock().await.discovered_at.is_none() => Err(e),
+    async fn rediscover(&mut self) -> CliResult<DiscoveryDiff> {
+        let result = discover(&self.shared).await;
+        self.apply_discovery(result).await
+    }
+
+    /// Fold a discovery result in. A failing discovery keeps the current table
+    /// set only once one discovery has succeeded in this process: at start
+    /// there is nothing to keep (the plan cache is empty), so the mirror stops
+    /// with the error instead of running on with no plans (R177).
+    async fn apply_discovery(
+        &mut self,
+        result: CliResult<BTreeMap<String, Resolution>>,
+    ) -> CliResult<DiscoveryDiff> {
+        let resolved = match result {
+            Ok(resolved) => resolved,
+            Err(e) if !self.discovered_this_process => return Err(e),
             Err(e) => {
                 tracing::warn!(pipeline = %self.shared.opts.pipeline_name, error = %e, "mirror: discovery failed; keeping the current table set");
-                Ok(())
+                return Ok(DiscoveryDiff::default());
             }
+        };
+        let first = !self.discovered_this_process;
+        self.discovered_this_process = true;
+        let follow = self.shared.tables.spec.new_tables == NewTables::Follow;
+        let diff = {
+            let mut state = self.shared.state.lock().await;
+            reconcile_discovery(&mut state, &resolved, follow, Utc::now())
+        };
+        for t in &diff.added {
+            tracing::info!(pipeline = %self.shared.opts.pipeline_name, table = %t, "mirror: table added");
+        }
+        for t in diff
+            .dropped
+            .iter()
+            .chain(&diff.refused)
+            .chain(&diff.paused)
+            .chain(&diff.resnapshotted)
+        {
+            self.failed.remove(t);
+            self.retry_at.remove(t);
+        }
+        for t in &diff.dropped {
+            tracing::warn!(pipeline = %self.shared.opts.pipeline_name, table = %t, "mirror: table dropped at the source; no longer routed (destination left untouched)");
+        }
+        for t in diff.refused.iter().chain(&diff.paused) {
+            let reason = match resolved.get(t) {
+                Some(Resolution::Refused(r)) => r.clone(),
+                _ => String::new(),
+            };
+            tracing::error!(pipeline = %self.shared.opts.pipeline_name, table = %t, reason = %reason, "mirror: table refused");
+        }
+        for t in &diff.resnapshotted {
+            tracing::warn!(pipeline = %self.shared.opts.pipeline_name, table = %t, "mirror: destination changed; the table is snapshotted again into its new destination (the old one is left untouched)");
+        }
+        self.shared.persist().await?;
+        if first {
+            self.note_destination_uris().await;
+        }
+        Ok(diff)
+    }
+
+    /// Record each live table's redacted destination uri (its sink's
+    /// `dataset_uri()`) and warn when it differs from the one recorded: a
+    /// moved destination host or a restore onto a new one. Built once per
+    /// process, one sink per active table with the snapshot concurrency and a
+    /// timeout each; a failure only logs, since sink configuration is static
+    /// within a process and later discoveries compare only the keys.
+    async fn note_destination_uris(&self) {
+        let targets: Vec<(String, TablePlan)> = {
+            let state = self.shared.state.lock().await;
+            let active = state.in_phase(TablePhase::Active);
+            active
+                .into_iter()
+                .filter_map(|t| self.shared.plan(&t).ok().map(|p| (t, p)))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let uris: Vec<(String, Option<String>)> = futures::stream::iter(targets)
+            .map(|(table, plan)| {
+                let shared = shared.clone();
+                async move {
+                    let built = tokio::time::timeout(
+                        DESTINATION_URI_TIMEOUT,
+                        crate::registry::build_sink(
+                            &shared.sink_kind,
+                            plan.sink_config.clone(),
+                            &shared.opts.auth,
+                        ),
+                    )
+                    .await;
+                    let uri = match built {
+                        Ok(Ok(sink)) => {
+                            Some(faucet_core::redact_uri_credentials(&sink.dataset_uri()))
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(table = %table, error = %e, "mirror: could not read the destination uri");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!(table = %table, "mirror: reading the destination uri timed out");
+                            None
+                        }
+                    };
+                    (table, uri)
+                }
+            })
+            .buffer_unordered(self.shared.tables.concurrency.max(1))
+            .collect()
+            .await;
+        let mut changed = false;
+        {
+            let mut state = self.shared.state.lock().await;
+            for (table, uri) in uris {
+                let Some(uri) = uri else { continue };
+                if let UriChange::Changed { was } =
+                    multi_state::note_destination_uri(&mut state, &table, &uri)
+                {
+                    changed = true;
+                    tracing::warn!(
+                        pipeline = %self.shared.opts.pipeline_name,
+                        table = %table,
+                        was = %was,
+                        now = %uri,
+                        "mirror: the destination's uri changed; the table is not re-snapshotted (a \
+                         DNS cutover or a restore moves a uri without changing where the data \
+                         belongs). To sync the new location, change the destination keys or \
+                         re-snapshot the table"
+                    );
+                }
+            }
+        }
+        if changed && let Err(e) = self.shared.persist().await {
+            tracing::warn!(error = %e, "mirror: recording the destination uri failed");
         }
     }
 
@@ -985,15 +1332,40 @@ impl Driver {
                     }
                 }
             }
+            // A stall is not a failure: it backs the table off and never
+            // counts toward `max_table_failures`, so a slow destination does
+            // not pause into a re-snapshot.
+            for (table, msg) in &result.stalled {
+                let stalls = multi_state::record_stall(&mut state, table, msg, now);
+                if self.shared.continuous {
+                    let wait = multi_state::stall_backoff(stalls);
+                    self.stall_hold.insert(table.clone(), Instant::now() + wait);
+                    tracing::warn!(pipeline = %self.shared.opts.pipeline_name, table = %table, stalls, backoff_secs = wait.as_secs(), "mirror: table stalled; it is retried from its committed position after the backoff");
+                } else {
+                    self.failed.insert(table.clone(), msg.clone());
+                }
+            }
+            // Only a table whose pipeline received the stream's final position
+            // and finished cleanly has applied it.
+            multi_state::confirm_tables(&mut state, &result.confirmed, now);
+            for table in &result.confirmed {
+                self.stall_hold.remove(table);
+            }
         }
         self.shared.persist().await?;
         for (table, action, msg) in failures {
             tracing::warn!(pipeline = %self.shared.opts.pipeline_name, table = %table, error = %msg, "mirror: table cycle failed");
             self.check_fail(&table, action, &msg)?;
         }
+        let live: BTreeMap<String, feed::TableLive> = self
+            .shared
+            .live
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let lagging = {
             let state = self.shared.state.lock().await;
-            multi_state::lagging(&state, self.shared.tables.spec.lag_warning_secs, now)
+            multi_state::lagging(&state, &live, self.shared.tables.spec.lag_warning_secs)
         };
         let lagging_names: BTreeSet<String> = lagging.iter().map(|(n, _)| n.clone()).collect();
         for (table, secs) in lagging {
@@ -1004,6 +1376,37 @@ impl Driver {
         self.warned_lag.retain(|t| lagging_names.contains(t));
         Ok(ok)
     }
+
+    /// Tables currently in stall backoff (expired holds are dropped).
+    fn held(&mut self) -> BTreeSet<String> {
+        let now = Instant::now();
+        self.stall_hold.retain(|_, until| *until > now);
+        self.stall_hold.keys().cloned().collect()
+    }
+}
+
+/// Whether a stream cycle counts as failed for backoff: its source failed, any
+/// table failed or stalled, or no table succeeded. The surviving tables then
+/// reconnect from their committed positions after the backoff instead of the
+/// stream restarting at once into the same failure.
+fn cycle_failed(cycle: &CycleResult, ok: usize) -> bool {
+    cycle.source_error.is_some()
+        || (ok == 0 && !cycle.tables.is_empty())
+        || cycle.tables.values().any(Result::is_err)
+        || !cycle.stalled.is_empty()
+}
+
+/// Whether a discovery changed a table the open stream cycle is routing: its
+/// pipeline would keep running for a table that is dropped, refused, paused or
+/// sent back to snapshot, so the cycle is cancelled once and the next one
+/// recomputes its tables from the marker (R175).
+fn cycle_must_restart(diff: &DiscoveryDiff, active: &BTreeSet<String>) -> bool {
+    diff.dropped
+        .iter()
+        .chain(&diff.refused)
+        .chain(&diff.paused)
+        .chain(&diff.resnapshotted)
+        .any(|t| active.contains(t))
 }
 
 /// Aborts a helper task when the cycle (or the whole mirror future) ends.
@@ -1018,6 +1421,9 @@ impl<T> Drop for AbortOnDrop<T> {
 /// How long a stream cycle gets to stop at a page boundary and flush before
 /// the driver gives up on it.
 const CYCLE_STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// How long building one destination sink to read its uri may take.
+const DESTINATION_URI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stop a running stream cycle cooperatively before the driver propagates an
 /// error: cancel its token and wait (bounded) for the table pipelines to
@@ -1038,6 +1444,8 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
         retry_at: HashMap::new(),
         warned_lag: BTreeSet::new(),
         failed: BTreeMap::new(),
+        discovered_this_process: false,
+        stall_hold: BTreeMap::new(),
     };
     {
         let resumed = resume_paused(&mut *d.shared.state.lock().await, Utc::now());
@@ -1064,7 +1472,7 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
                 break;
             }
             if rediscover || (interval > 0 && Instant::now() >= next_discovery) {
-                d.rediscover().await?;
+                let _ = d.rediscover().await?;
                 rediscover = false;
                 next_discovery = Instant::now() + Duration::from_secs(interval.max(1));
             }
@@ -1095,7 +1503,10 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
             }
 
             let active = d.shared.state.lock().await.in_phase(TablePhase::Active);
-            if !active.is_empty() {
+            let hold = d.held();
+            let streamable = active.iter().filter(|t| !hold.contains(*t)).count();
+            if streamable > 0 {
+                let active_names: BTreeSet<String> = active.iter().cloned().collect();
                 let cycle_cancel = d.cancel.child_token();
                 let ticker = {
                     let shared = d.shared.clone();
@@ -1112,7 +1523,7 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
                 let mut cycle_task = AbortOnDrop({
                     let shared = d.shared.clone();
                     let token = cycle_cancel.clone();
-                    tokio::spawn(async move { run_cycle(&shared, active, token).await })
+                    tokio::spawn(async move { run_cycle(&shared, active, hold, token).await })
                 });
                 // While the stream runs the driver keeps discovering and
                 // snapshotting; a table whose snapshot completes ends the cycle
@@ -1145,9 +1556,17 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
                         }
                         _ = async { tokio::time::sleep_until(tick.unwrap_or_else(tokio::time::Instant::now)).await }, if tick.is_some() => {
                             if interval > 0 && Instant::now() >= next_discovery {
-                                if let Err(e) = d.rediscover().await {
-                                    stop_cycle(&cycle_cancel, &mut cycle_task).await;
-                                    return Err(e);
+                                match d.rediscover().await {
+                                    Ok(diff) => {
+                                        if cycle_must_restart(&diff, &active_names) {
+                                            tracing::info!(pipeline = %d.shared.opts.pipeline_name, "mirror: a table the open stream cycle routes was dropped, refused, paused or sent back to snapshot; restarting the stream without it");
+                                            cycle_cancel.cancel();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        stop_cycle(&cycle_cancel, &mut cycle_task).await;
+                                        return Err(e);
+                                    }
                                 }
                                 next_discovery = Instant::now() + Duration::from_secs(interval.max(1));
                             }
@@ -1168,7 +1587,11 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
                     tracing::info!(pipeline = %d.shared.opts.pipeline_name, tables = ?cycle.new_tables, "mirror: new tables seen on the stream; re-discovering");
                     rediscover = true;
                 }
-                let failed = cycle.source_error.is_some() || (ok == 0 && !cycle.tables.is_empty());
+                // Any table that failed or stalled makes the cycle a failure
+                // for backoff: the survivors reconnect from their committed
+                // positions after it (no loss), instead of the stream
+                // restarting at once into the same failure.
+                let failed = cycle_failed(&cycle, ok);
                 if let Some(e) = &cycle.source_error {
                     if !continuous {
                         return Err(CliError::Internal(format!("mirror CDC phase failed: {e}")));
@@ -1193,6 +1616,21 @@ async fn drive(shared: Arc<Shared>, cancel: CancellationToken) -> CliResult<()> 
                     if due.is_empty() {
                         break;
                     }
+                }
+            } else if !active.is_empty() {
+                // Every active table is in stall backoff: wait for the first to
+                // come out of it (or for anything else that needs the driver).
+                let wait = d
+                    .stall_hold
+                    .values()
+                    .min()
+                    .map(|at| at.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_secs(1));
+                tokio::select! {
+                    biased;
+                    _ = d.cancel.cancelled() => break,
+                    _ = d.joined.notified() => {}
+                    _ = tokio::time::sleep(wait.max(Duration::from_millis(100))) => {}
                 }
             } else if !d.snapshots.is_empty() {
                 tokio::select! {
@@ -1251,6 +1689,297 @@ fn one_shot_outcome(failed: &BTreeMap<String, String>) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replication::compiled::CompiledReplication;
+    use faucet_core::MemoryStateStore;
+
+    const MIRROR: &str = r#"
+version: 1
+name: m
+pipeline:
+  source: { type: postgres-cdc, config: { connection_url: "postgres://x", slot_name: s, publication_name: p } }
+  sink:   { type: postgres, config: { connection_url: "postgres://y", table_name: t, column_mapping: auto_map, write_mode: upsert, key: [id] } }
+  state:  { type: file, config: { path: ./st } }
+replication:
+  mode: snapshot_then_cdc
+  snapshot:
+    source: { type: postgres, config: { connection_url: "postgres://x", query: "SELECT 1" } }
+  tables:
+    include: ["*"]
+"#;
+
+    fn shared_over(store: Arc<dyn StateStore>) -> Arc<Shared> {
+        let cfg = crate::config::parse_with_extension(MIRROR, "yaml").unwrap();
+        let compiled =
+            CompiledReplication::compile(cfg.replication.as_ref().unwrap(), &cfg).unwrap();
+        let opts = ReplicationOptions {
+            pipeline_name: "m".into(),
+            execution: None,
+            auth: Default::default(),
+            clock: Utc::now().fixed_offset(),
+            resilience: None,
+            sla: None,
+            reconcile: None,
+            verify: None,
+            rollback: None,
+            usage: crate::usage::UsageOptions::from_spec(None, None).unwrap(),
+            budget: None,
+            #[cfg(feature = "notify")]
+            notifier: None,
+            #[cfg(feature = "catalog")]
+            catalog: None,
+        };
+        Arc::new(Shared {
+            cdc: cfg.pipeline.source.clone().unwrap(),
+            snapshot: compiled.snapshot_source.clone(),
+            tables: compiled.tables.clone().unwrap(),
+            sink_kind: "postgres".into(),
+            continuous: true,
+            cfg,
+            opts,
+            store,
+            marker_key: marker_key("m"),
+            state: tokio::sync::Mutex::new(MirrorState::new(Utc::now())),
+            persist_gate: tokio::sync::Mutex::new(()),
+            plans: Default::default(),
+            live: Default::default(),
+        })
+    }
+
+    fn driver_over(shared: Arc<Shared>) -> Driver {
+        Driver {
+            shared,
+            cancel: CancellationToken::new(),
+            joined: Arc::new(Notify::new()),
+            snapshots: JoinSet::new(),
+            running: BTreeSet::new(),
+            retry_at: HashMap::new(),
+            warned_lag: BTreeSet::new(),
+            failed: BTreeMap::new(),
+            discovered_this_process: false,
+            stall_hold: BTreeMap::new(),
+        }
+    }
+
+    fn plan_of(name: &str) -> Resolution {
+        Resolution::Mirror(Box::new(TablePlan {
+            name: name.into(),
+            id: name.into(),
+            key: vec!["id".into()],
+            write_mode: "upsert".into(),
+            sink_config: json!({"table_name": name}),
+            snapshot_config: json!({}),
+            schema_drift: None,
+            estimated_rows: None,
+            destination: tables::DestinationId::of("postgres", &json!({"table_name": name})),
+        }))
+    }
+
+    /// R177: the first discovery of a process that fails is fatal (there is no
+    /// table set to keep); after one success a failure keeps the set.
+    #[tokio::test]
+    async fn a_failed_first_discovery_is_fatal_and_a_later_one_keeps_the_set() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let shared = shared_over(store);
+        // A marker that already recorded a discovery (an earlier process).
+        shared.state.lock().await.discovered_at = Some(Utc::now());
+        let mut d = driver_over(shared.clone());
+        let err = d
+            .apply_discovery(Err(CliError::Internal("catalog down".into())))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("catalog down"), "{err}");
+        assert!(!d.discovered_this_process);
+
+        let resolved: BTreeMap<String, Resolution> = [("a".to_string(), plan_of("a"))].into();
+        let diff = d.apply_discovery(Ok(resolved)).await.unwrap();
+        assert_eq!(diff.added, vec!["a".to_string()], "followed as a new table");
+        assert!(d.discovered_this_process);
+
+        // R220: a discovery that fails afterwards changes no table's phase.
+        if let Some(t) = shared.state.lock().await.tables.get_mut("a") {
+            t.phase = TablePhase::Active;
+        }
+        let before = shared.state.lock().await.tables.clone();
+        let diff = d
+            .apply_discovery(Err(CliError::Internal("blip".into())))
+            .await
+            .unwrap();
+        assert_eq!(diff, DiscoveryDiff::default());
+        assert_eq!(shared.state.lock().await.tables, before);
+    }
+
+    /// R220: the plan cache holds only what the latest discovery accepted, and
+    /// a table with no plan is never started.
+    #[tokio::test]
+    async fn a_table_with_no_plan_is_not_started() {
+        let shared = shared_over(Arc::new(MemoryStateStore::new()));
+        {
+            let mut plans = shared.plans.lock().unwrap();
+            if let Resolution::Mirror(p) = plan_of("a") {
+                plans.insert("a".into(), *p);
+            }
+        }
+        let d = driver_over(shared.clone());
+        let due = vec!["a".to_string(), "refused".to_string()];
+        assert_eq!(d.startable(&due), vec!["a".to_string()]);
+    }
+
+    /// R219: only a source that can resume an interrupted read keeps its epoch.
+    #[test]
+    fn snapshot_sources_that_resume_midway_are_recognised() {
+        assert!(!snapshot_resumes_midway(
+            "postgres",
+            &json!({"query": "SELECT 1"})
+        ));
+        assert!(snapshot_resumes_midway(
+            "postgres",
+            &json!({"query": "SELECT 1", "replication": {"type": "incremental", "column": "id"}})
+        ));
+        assert!(snapshot_resumes_midway(
+            "dynamodb",
+            &json!({"table_name": "t"})
+        ));
+        assert!(snapshot_resumes_midway(
+            "dynamodb",
+            &json!({"mode": "scan"})
+        ));
+        assert!(!snapshot_resumes_midway(
+            "dynamodb",
+            &json!({"mode": "query"})
+        ));
+        assert_eq!(snapshot_node_id("orders", 3), "orders::snapshot::3");
+    }
+
+    /// R171: a replacing destination that holds (or held) data is read whole.
+    #[test]
+    fn a_served_replacing_destination_is_snapshotted_as_one_overwrite() {
+        // requested 4 ranges:
+        assert_eq!(effective_shards(true, true, false, 4), 1, "served before");
+        assert_eq!(
+            effective_shards(true, false, true, 4),
+            1,
+            "already populated"
+        );
+        assert_eq!(
+            effective_shards(true, false, false, 4),
+            4,
+            "nothing to lose"
+        );
+        assert_eq!(
+            effective_shards(false, true, true, 4),
+            4,
+            "append / upsert sinks shard"
+        );
+    }
+
+    /// R175: only a change to a table the open cycle routes restarts it.
+    #[test]
+    fn a_cycle_restarts_only_for_a_change_to_a_table_it_routes() {
+        let active: BTreeSet<String> = ["a".to_string(), "b".to_string()].into();
+        let mut diff = DiscoveryDiff::default();
+        assert!(!cycle_must_restart(&diff, &active));
+        diff.dropped = vec!["zz".into()];
+        assert!(!cycle_must_restart(&diff, &active));
+        for field in 0..4 {
+            let mut diff = DiscoveryDiff::default();
+            let names = vec!["b".to_string()];
+            match field {
+                0 => diff.dropped = names,
+                1 => diff.refused = names,
+                2 => diff.paused = names,
+                _ => diff.resnapshotted = names,
+            }
+            assert!(cycle_must_restart(&diff, &active), "field {field}");
+        }
+        // A table that was only added never restarts the cycle.
+        let added = DiscoveryDiff {
+            added: vec!["a".into()],
+            ..Default::default()
+        };
+        assert!(!cycle_must_restart(&added, &active));
+    }
+
+    /// R173: a failed or stalled table makes the cycle a failure for backoff.
+    #[test]
+    fn a_cycle_with_any_failed_or_stalled_table_backs_off() {
+        let mut cycle = CycleResult::default();
+        assert!(!cycle_failed(&cycle, 0));
+        cycle.tables.insert("a".into(), Ok(()));
+        assert!(!cycle_failed(&cycle, 1));
+        cycle.tables.insert("b".into(), Err("boom".into()));
+        assert!(cycle_failed(&cycle, 1), "one table failed, one succeeded");
+        cycle.tables.remove("b");
+        cycle.stalled.insert("c".into(), "no progress".into());
+        assert!(cycle_failed(&cycle, 1), "a stall backs off too");
+        cycle.stalled.clear();
+        cycle.source_error = Some("stream broke".into());
+        assert!(cycle_failed(&cycle, 1));
+    }
+
+    /// R174: two marker writes cannot finish out of order: the second waits for
+    /// the first, so the stored marker is always the newest one.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a real short delay stands in for a slow store
+    async fn marker_writes_are_stored_in_the_order_they_were_serialised() {
+        struct SlowFirst {
+            inner: MemoryStateStore,
+            puts: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl StateStore for SlowFirst {
+            async fn get(&self, key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+                self.inner.get(key).await
+            }
+            async fn put(&self, key: &str, value: &Value) -> Result<(), faucet_core::FaucetError> {
+                if self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                self.inner.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+                self.inner.delete(key).await
+            }
+        }
+        let store = Arc::new(SlowFirst {
+            inner: MemoryStateStore::new(),
+            puts: Default::default(),
+        });
+        let shared = shared_over(store.clone());
+        shared.state.lock().await.tables.insert(
+            "a".into(),
+            crate::replication::multi_state::TableState::new_for_tests(TablePhase::Pending),
+        );
+        let first = {
+            let shared = shared.clone();
+            tokio::spawn(async move { shared.persist().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shared.state.lock().await.tables.get_mut("a").unwrap().phase = TablePhase::Active;
+        shared.persist().await.unwrap();
+        first.await.unwrap().unwrap();
+        let stored =
+            MirrorState::from_value(store.get(&shared.marker_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            stored.tables["a"].phase,
+            TablePhase::Active,
+            "the newest marker wins"
+        );
+    }
+
+    /// R174: a marker write after the lease was lost is refused.
+    #[tokio::test]
+    async fn a_lost_lease_refuses_the_marker_write() {
+        let lost = CancellationToken::new();
+        let store: Arc<dyn StateStore> = Arc::new(crate::executor::LeaseCheckedStateStore {
+            inner: Arc::new(MemoryStateStore::new()),
+            lost: lost.clone(),
+        });
+        let shared = shared_over(store);
+        shared.persist().await.unwrap();
+        lost.cancel();
+        let err = shared.persist().await.unwrap_err();
+        assert!(err.to_string().contains("lease"), "{err}");
+    }
 
     #[test]
     fn snapshots_replace_the_destination_and_clearing_reads_nothing() {

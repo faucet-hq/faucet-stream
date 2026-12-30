@@ -21,6 +21,15 @@ pub struct ReplicationState {
     pub snapshot_done: bool,
     /// CDC start position captured at bootstrap (a CDC bookmark `Value`).
     pub position: Value,
+    /// Which snapshot the per-attempt snapshot state belongs to (R219): `1`
+    /// from the bootstrap of this marker, absent (`0`) in a marker an older
+    /// release wrote. An older binary that rewrites the marker drops it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub epoch: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ReplicationState {
@@ -45,6 +54,41 @@ pub fn marker_key(pipeline_name: &str) -> String {
 /// a root node whose id is `cdc`: `{name}::cdc`).
 pub fn cdc_state_key(pipeline_name: &str) -> String {
     crate::executor::build_state_key(pipeline_name, "cdc", None)
+}
+
+/// Remove one snapshot epoch's per-attempt state keys: the snapshot node's
+/// own key (`{pipeline}::{base_id}::{epoch}`) and everything under it (a
+/// sharded run's per-shard keys), through [`faucet_core::StateKey`] so the
+/// rendering matches the executor's. The trailing separator of the children
+/// prefix keeps a sibling (`orders` against `orders_archive`, epoch `1` against
+/// `10`) out of the sweep. The unversioned key earlier releases used
+/// (`{pipeline}::{base_id}`) is deleted too, exactly and alone. Best effort:
+/// a failure is logged, because a leftover key is inert — no later epoch is
+/// ever given a key an earlier one wrote.
+pub async fn clear_snapshot_keys(
+    store: &dyn faucet_core::StateStore,
+    pipeline: &str,
+    base_id: &str,
+    epoch: u64,
+) {
+    let epoch_key = faucet_core::StateKey::invocation(pipeline, format!("{base_id}::{epoch}"));
+    let mut keys = vec![epoch_key.render()];
+    if store.supports_list() {
+        match store.list(&epoch_key.children_prefix()).await {
+            Ok(children) => keys.extend(children),
+            Err(e) => tracing::warn!(
+                pipeline,
+                error = %e,
+                "mirror: listing the snapshot state to clear failed"
+            ),
+        }
+    }
+    keys.push(faucet_core::StateKey::invocation(pipeline, base_id).render());
+    for key in keys {
+        if let Err(e) = store.delete(&key).await {
+            tracing::warn!(pipeline, key = %key, error = %e, "mirror: clearing a snapshot state key failed");
+        }
+    }
 }
 
 /// What the orchestrator should do given the loaded marker (`None` = fresh).
@@ -79,9 +123,56 @@ mod tests {
             phase: Phase::Cdc,
             snapshot_done: true,
             position: json!({ "last_lsn": "0/16A4F88" }),
+            epoch: 3,
         };
         let back = ReplicationState::from_value(s.to_value().unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    /// R219 (single-table marker): the epoch is stored, absent in an older
+    /// marker (0), and round-trips.
+    #[test]
+    fn the_marker_epoch_defaults_to_zero_and_round_trips() {
+        let old: ReplicationState = ReplicationState::from_value(json!({
+            "phase": "snapshot", "snapshot_done": false, "position": "p"
+        }))
+        .unwrap();
+        assert_eq!(old.epoch, 0);
+        assert!(old.to_value().unwrap().get("epoch").is_none());
+        let mut next = old;
+        next.epoch = 1;
+        let back = ReplicationState::from_value(next.to_value().unwrap()).unwrap();
+        assert_eq!(back.epoch, 1);
+    }
+
+    /// R219: clearing an epoch removes its key, its children and the
+    /// unversioned key of earlier releases, and nothing of a sibling table or
+    /// a later epoch.
+    #[tokio::test]
+    async fn clearing_a_snapshot_epoch_leaves_siblings_and_later_epochs_alone() {
+        use faucet_core::StateStore as _;
+        let store = faucet_core::MemoryStateStore::new();
+        let key = |id: &str| faucet_core::StateKey::invocation("m", id.to_string()).render();
+        let put = |k: String| {
+            let store = &store;
+            async move { store.put(&k, &json!(1)).await.unwrap() }
+        };
+        put(key("orders::snapshot")).await;
+        put(key("orders::snapshot::1")).await;
+        put(format!("{}::s0", key("orders::snapshot::1"))).await;
+        put(key("orders::snapshot::10")).await;
+        put(key("orders_archive::snapshot::1")).await;
+        put(key("orders::snapshot::2")).await;
+        clear_snapshot_keys(&store, "m", "orders::snapshot", 1).await;
+        let left = store.list("m::").await.unwrap();
+        assert_eq!(
+            left,
+            vec![
+                key("orders::snapshot::10"),
+                key("orders::snapshot::2"),
+                key("orders_archive::snapshot::1"),
+            ]
+        );
     }
 
     #[test]
@@ -97,12 +188,14 @@ mod tests {
             phase: Phase::Snapshot,
             snapshot_done: false,
             position: json!(null),
+            epoch: 0,
         };
         assert_eq!(plan_from_marker(Some(&snap)), Plan::ResumeSnapshot);
         let done = ReplicationState {
             phase: Phase::Cdc,
             snapshot_done: true,
             position: json!(null),
+            epoch: 0,
         };
         assert_eq!(plan_from_marker(Some(&done)), Plan::ResumeCdc);
     }

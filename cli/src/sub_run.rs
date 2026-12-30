@@ -118,7 +118,9 @@ impl SubRun {
 /// scoped cleanup (its read is not the complete set), no SLA or profiling
 /// (their baselines describe the forward sync), at-least-once delivery (the
 /// keyed-upsert guarantee stays), no pre-built source; state kept only for
-/// backfill and mirror snapshots. Everything else is copied for the caller to
+/// backfill and mirror snapshots (a mirror snapshot under a per-attempt id,
+/// `{id}::snapshot::{epoch}`, so a new snapshot never reads the previous one's
+/// bookmark). Everything else is copied for the caller to
 /// adjust.
 pub(crate) fn derive(node: &ExpandedNode, purpose: SubRun, id: String) -> ExpandedNode {
     debug_assert!(

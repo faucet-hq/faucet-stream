@@ -8,6 +8,77 @@ use faucet_core::DatasetDescriptor;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Where a table's rows go, as far as a change to it invalidates the table's
+/// snapshot: the sink kind and a digest of **only** the per-table destination
+/// values (the rendered `mirror.tables.destination`, or the sink kind's default
+/// destination field, plus `per_table.<t>.sink`). Connection URLs, credentials,
+/// TLS, batch sizes, connection pools and every other tuning value are excluded
+/// by construction, so editing them never changes the identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DestinationId {
+    /// The sink connector kind.
+    pub kind: String,
+    /// Digest of the canonical JSON of the per-table destination values.
+    pub keys: String,
+}
+
+impl DestinationId {
+    /// The identity of `values` (the effective destination patch of one
+    /// table, placeholders already rendered) at a sink of `kind`.
+    pub fn of(kind: &str, values: &Value) -> Self {
+        let mut canonical = String::new();
+        canonical_json(values, &mut canonical);
+        Self {
+            kind: kind.to_string(),
+            keys: fingerprint(canonical.as_bytes()),
+        }
+    }
+}
+
+/// JSON with object keys sorted at every depth, so equal values digest equal
+/// whatever the map implementation keeps its keys in.
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical_json(&map[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// FNV-1a over 128 bits, as 32 hex digits: a stable fingerprint, not a secret.
+fn fingerprint(bytes: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for b in bytes {
+        hash ^= u128::from(*b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
 /// Everything needed to mirror one table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TablePlan {
@@ -27,6 +98,8 @@ pub struct TablePlan {
     pub schema_drift: Option<faucet_core::SchemaDriftSpec>,
     /// Catalog row estimate, for snapshot progress.
     pub estimated_rows: Option<u64>,
+    /// The destination identity: a change re-snapshots the table.
+    pub destination: DestinationId,
 }
 
 /// The outcome of resolving one discovered table against the config.
@@ -148,9 +221,14 @@ pub fn resolve(
     if !sink.is_object() {
         sink = Value::Object(Map::new());
     }
-    crate::merge::merge_value(&mut sink, render_placeholders(&destination, table));
+    // The per-table destination values, kept apart so the plan's identity
+    // covers exactly them.
+    let mut destination_values = render_placeholders(&destination, table);
+    crate::merge::merge_value(&mut sink, destination_values.clone());
     if let Some(extra) = over.and_then(|o| o.sink.as_ref()) {
-        crate::merge::merge_value(&mut sink, render_placeholders(extra, table));
+        let extra = render_placeholders(extra, table);
+        crate::merge::merge_value(&mut destination_values, extra.clone());
+        crate::merge::merge_value(&mut sink, extra);
     }
 
     let template_mode = sink_template
@@ -209,6 +287,7 @@ pub fn resolve(
         snapshot_config: snapshot,
         schema_drift: over.and_then(|o| o.schema_drift.clone()),
         estimated_rows: descriptor.estimated_rows,
+        destination: DestinationId::of(sink_kind, &destination_values),
     }))
 }
 
@@ -458,6 +537,77 @@ mod tests {
         assert_eq!(render_placeholders(&json!("{schema}"), "orders"), json!(""));
     }
 
+    fn identity(
+        over: Option<&TableOverride>,
+        spec: &TablesSpec,
+        sink: &Value,
+        name: &str,
+    ) -> DestinationId {
+        let Resolution::Mirror(p) = resolve(
+            spec,
+            "postgres",
+            sink,
+            &json!({}),
+            true,
+            over,
+            &desc(name, &["id"]),
+        ) else {
+            panic!("expected a plan")
+        };
+        p.destination
+    }
+
+    /// R170: the identity covers the per-table destination values and nothing
+    /// else, so credentials and tuning edits never move it.
+    #[test]
+    fn the_destination_identity_ignores_credentials_and_tuning() {
+        let spec = spec();
+        let sink = json!({"connection_url": "postgres://u:one@d/db", "batch_size": 100, "max_connections": 4});
+        let base = identity(None, &spec, &sink, "public.orders");
+        let rotated = json!({"connection_url": "postgres://u:two@d/db", "batch_size": 500, "max_connections": 9});
+        assert_eq!(identity(None, &spec, &rotated, "public.orders"), base);
+        assert_eq!(base.kind, "postgres");
+        assert_eq!(base.keys.len(), 32);
+        // The table-name field is what an edit of the destination changes.
+        let renamed: TablesSpec = crate::yaml::from_str(
+            "include: [\"public.*\"]\ndestination: { table_name: \"{schema}_{table_name}\" }",
+        )
+        .unwrap();
+        assert_ne!(
+            identity(None, &renamed, &sink, "public.orders").keys,
+            base.keys
+        );
+        // Unconfigured, the sink kind's default destination field counts.
+        let default = DestinationId::of("postgres", &json!({"table_name": "orders"}));
+        assert_eq!(base, default);
+        // A per-table sink patch counts; tables differ from one another.
+        let patch = TableOverride {
+            sink: Some(json!({"table_name": "orders_v2"})),
+            ..Default::default()
+        };
+        assert_ne!(
+            identity(Some(&patch), &spec, &sink, "public.orders").keys,
+            base.keys
+        );
+        assert_ne!(identity(None, &spec, &sink, "public.items").keys, base.keys);
+        // The sink kind is part of it.
+        assert_ne!(
+            DestinationId::of("mysql", &json!({"table_name": "orders"})).kind,
+            base.kind
+        );
+    }
+
+    #[test]
+    fn the_canonical_form_ignores_key_order_and_digests_nested_values() {
+        let a = json!({"a": 1, "b": {"y": [1, 2], "x": "z"}});
+        let b = json!({"b": {"x": "z", "y": [1, 2]}, "a": 1});
+        assert_eq!(DestinationId::of("k", &a), DestinationId::of("k", &b));
+        assert_ne!(
+            DestinationId::of("k", &a),
+            DestinationId::of("k", &json!({"a": 1, "b": {"y": [2, 1], "x": "z"}}))
+        );
+    }
+
     #[test]
     fn default_destinations_cover_keyed_sinks() {
         assert_eq!(
@@ -618,6 +768,7 @@ mod tests {
             snapshot_config: json!({}),
             schema_drift: None,
             estimated_rows: None,
+            destination: DestinationId::default(),
         };
         let (kept, refused) = refuse_collisions(
             vec![
@@ -648,6 +799,7 @@ mod tests {
             snapshot_config: json!({}),
             schema_drift: None,
             estimated_rows: None,
+            destination: DestinationId::default(),
         };
         let incumbents = BTreeSet::from(["public.users".to_string()]);
         let (kept, refused) =

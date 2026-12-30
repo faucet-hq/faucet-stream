@@ -151,6 +151,7 @@ async fn bootstrap_marker(
         phase: Phase::Snapshot,
         snapshot_done: false,
         position: position.clone(),
+        epoch: 1,
     }
     .to_value()?;
     if !store.compare_and_put(marker_k, None, &marker).await? {
@@ -189,6 +190,7 @@ async fn hand_off_to_cdc(
         },
         snapshot_done: false,
         position: marker.position.clone(),
+        epoch: marker.epoch,
     }
     .to_value()?;
     if !store.compare_and_put(marker_k, marker_raw, &claim).await? {
@@ -199,6 +201,7 @@ async fn hand_off_to_cdc(
         phase: Phase::Cdc,
         snapshot_done: true,
         position: marker.position.clone(),
+        epoch: marker.epoch,
     }
     .to_value()?;
     if !store.compare_and_put(marker_k, Some(&claim), &done).await? {
@@ -227,7 +230,7 @@ pub async fn run_replication(
         .next()
         .ok_or_else(|| CliError::Internal("mirror: expand produced no node".into()))?;
     cdc_node.id = "cdc".to_string();
-    let snapshot_node = build_snapshot_node(&cdc_node, compiled.snapshot_source.clone());
+    let mut snapshot_node = build_snapshot_node(&cdc_node, compiled.snapshot_source.clone());
 
     let state_spec = cfg
         .pipeline
@@ -272,6 +275,15 @@ pub async fn run_replication(
             ))
         })?;
         if bootstrap_marker(store.as_ref(), &marker_k, &cdc_k, &position).await? {
+            // A new marker is a new snapshot: whatever per-attempt state an
+            // earlier snapshot of this mirror left must not be read by it.
+            crate::replication::state::clear_snapshot_keys(
+                store.as_ref(),
+                &opts.pipeline_name,
+                "snapshot",
+                1,
+            )
+            .await;
             tracing::info!(pipeline = %opts.pipeline_name, "mirror bootstrap: captured CDC position, seeded bookmark");
         } else {
             tracing::warn!(pipeline = %opts.pipeline_name, "mirror bootstrap: another mirror process bootstrapped first; using its position");
@@ -288,6 +300,11 @@ pub async fn run_replication(
             ));
         }
     };
+
+    // The snapshot's state key belongs to this marker's epoch (a marker an
+    // older release wrote has none: it resumes as epoch 1).
+    let epoch = marker.epoch.max(1);
+    snapshot_node.id = format!("snapshot::{epoch}");
 
     // Install graceful-shutdown handling UP FRONT — before the snapshot phase
     // — so a SIGTERM / Ctrl-C during a long snapshot cancels cooperatively and
@@ -332,6 +349,14 @@ pub async fn run_replication(
             marker_raw.as_ref(),
         )
         .await?;
+        // Complete: the snapshot's per-attempt state has served its purpose.
+        crate::replication::state::clear_snapshot_keys(
+            store.as_ref(),
+            &opts.pipeline_name,
+            "snapshot",
+            epoch,
+        )
+        .await;
         tracing::info!(pipeline = %opts.pipeline_name, "mirror: snapshot complete; handing off to CDC");
     }
 
@@ -475,6 +500,7 @@ mod tests {
             phase: Phase::Cdc,
             snapshot_done: false,
             position: serde_json::json!("0/100"),
+            epoch: 1,
         };
         store.put(m, &pending.to_value().unwrap()).await.unwrap();
         assert_eq!(

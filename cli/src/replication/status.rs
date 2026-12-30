@@ -39,6 +39,19 @@ pub struct TableStatus {
     /// into a sink that cannot replace it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resync_required: Option<String>,
+    /// The destination's redacted uri differs from the one recorded: the table
+    /// was not re-snapshotted (change the destination keys or re-snapshot it
+    /// to sync the new location).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub destination_uri_changed: bool,
+    /// Times in a row the table was dropped from the stream for making no
+    /// progress (it retries from its committed position after a backoff).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub stalls: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Snapshot progress of one table.
@@ -63,6 +76,8 @@ pub struct StatusSummary {
     pub lagging: usize,
     /// Tables whose destination may hold rows the source deleted.
     pub resync_required: usize,
+    /// Tables currently dropped from the stream for making no progress.
+    pub stalled: usize,
 }
 
 /// The whole status view.
@@ -117,6 +132,9 @@ pub fn multi_status(
             if t.resync_required.is_some() {
                 summary.resync_required += 1;
             }
+            if t.stalls > 0 {
+                summary.stalled += 1;
+            }
             TableStatus {
                 table: table.clone(),
                 phase: t.phase.as_str().to_string(),
@@ -140,6 +158,8 @@ pub fn multi_status(
                 key: t.key.clone(),
                 write_mode: (!t.write_mode.is_empty()).then(|| t.write_mode.clone()),
                 resync_required: t.resync_required.clone(),
+                destination_uri_changed: t.destination_uri_changed,
+                stalls: t.stalls,
             }
         })
         .collect();
@@ -193,6 +213,8 @@ pub fn single_status(
             key: Vec::new(),
             write_mode: None,
             resync_required: None,
+            destination_uri_changed: false,
+            stalls: 0,
         }],
     }
 }
@@ -313,6 +335,16 @@ pub fn render_human(status: &MirrorStatus) -> String {
                 .trim_end_matches("; ")
                 .to_string();
         }
+        if t.stalls > 0 {
+            note = format!("stalled x{}; {note}", t.stalls)
+                .trim_end_matches("; ")
+                .to_string();
+        }
+        if t.destination_uri_changed {
+            note = format!("destination uri changed; {note}")
+                .trim_end_matches("; ")
+                .to_string();
+        }
         out.push_str(&format!(
             "  {:<width$}  {:<12}  {:>9}  {:>10}  {:>6}  {}\n",
             t.table,
@@ -362,6 +394,7 @@ mod tests {
                 snapshot_config: json!({}),
                 schema_drift: None,
                 estimated_rows: est,
+                destination: Default::default(),
             }))
         };
         let mut s = MirrorState::new(t0());
@@ -471,6 +504,7 @@ mod tests {
             phase: crate::replication::state::Phase::Cdc,
             snapshot_done: true,
             position: json!(null),
+            epoch: 0,
         };
         let st = single_status("orders", &m, Some(json!({"last_lsn": "0/1"})));
         assert_eq!(st.mode, "single");
@@ -506,6 +540,7 @@ mod tests {
             phase: crate::replication::state::Phase::Cdc,
             snapshot_done: true,
             position: json!(null),
+            epoch: 0,
         };
         let store = faucet_core::FileStateStore::new(&st);
         store
