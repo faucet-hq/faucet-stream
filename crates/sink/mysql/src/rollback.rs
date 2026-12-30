@@ -566,7 +566,7 @@ impl MysqlDriver {
             return Ok(RollbackOutcome {
                 restored,
                 applied: false,
-                note: Some("dry run".into()),
+                note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
                 ..Default::default()
             });
         }

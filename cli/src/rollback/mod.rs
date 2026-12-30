@@ -221,6 +221,9 @@ fn current_requester() -> Option<String> {
 /// the scope stays fenced until a person retries (`faucet rollback --resume`).
 pub const MAX_AUTO_ATTEMPTS: u32 = 5;
 
+/// How long an interrupted rollback stays eligible for automatic completion.
+const MAX_AUTO_AGE: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
 /// Inputs to [`rollback`].
 pub struct RollbackInputs {
     pub run_id: String,
@@ -384,8 +387,17 @@ fn manual_only(node: &ExpandedNode, scope: &str, marker: &RunMarker) -> Option<S
     let Some(request) = &marker.undo_request else {
         return Some("no recorded request to complete".into());
     };
-    if request.requested_at.is_none() {
+    let Some(requested_at) = request.requested_at else {
         return Some("no recorded request to complete".into());
+    };
+    // An undo somebody abandoned long ago is not finished (rows deleted) by
+    // whatever run happens to start next.
+    if Utc::now() - requested_at > MAX_AUTO_AGE {
+        return Some(format!(
+            "the rollback was requested more than {} days ago; check it and finish it with \
+             `faucet rollback --resume`",
+            MAX_AUTO_AGE.num_days()
+        ));
     }
     if request.attempt >= MAX_AUTO_ATTEMPTS {
         return Some(format!(
@@ -789,7 +801,14 @@ async fn rollback_with_sink(
                         };
                         let untouched = matches!(
                             sink.rollback_run(&marker.run_id, &probe).await,
-                            Ok(o) if !nothing_undone(&o)
+                            // An answer from a tombstone, or from an undo that
+                            // already swapped its table, means the undo
+                            // committed and only its acknowledgement was lost:
+                            // never untouched. The fence stays and the retry
+                            // (or the next run's auto-resume) finishes the
+                            // rewind.
+                            Ok(o) if !faucet_core::rollback::shows_committed_undo(&o)
+                                && !nothing_undone(&o)
                                 && before == Some((o.deleted, o.restored, o.conflicts))
                         );
                         if untouched {
@@ -957,6 +976,25 @@ pub async fn locate(
     )))
 }
 
+/// Whether a failed rollback of `inputs.run_id` may have left an undo partly
+/// applied: its marker records an undo in progress, or the marker could not be
+/// read for a reason other than there being none. A missing or foreign marker
+/// (a config error) is definitively untouched.
+pub async fn undo_may_be_partial(nodes: &[ExpandedNode], inputs: &RollbackInputs) -> bool {
+    match locate(
+        nodes,
+        &inputs.pipeline_name,
+        &inputs.run_id,
+        inputs.row.as_deref(),
+    )
+    .await
+    {
+        Ok((_, _, marker)) => marker.undo.is_some(),
+        Err(CliError::Config(_)) => false,
+        Err(_) => true,
+    }
+}
+
 /// The undoable runs of every root row (newest first per row).
 pub async fn list(
     cfg: &PipelineConfig,
@@ -1030,7 +1068,6 @@ pub fn sink_digest(
     config: &Value,
     clock: DateTime<FixedOffset>,
 ) -> String {
-    use sha2::{Digest, Sha256};
     let mut cfg = config.clone();
     let _ = crate::executor::resolve_now_inplace(&mut cfg, clock);
     let field = |k: &str| {
@@ -1047,10 +1084,7 @@ pub fn sink_digest(
         field("scope"),
     ]
     .join("\u{0}");
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    faucet_core::idempotency::scope_key(&text, 0)
 }
 
 #[cfg(test)]
@@ -1229,7 +1263,13 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             let found = |applied| {
                 if self.undone.load(SeqCst) {
-                    RollbackOutcome::nothing("no rows carry this run id")
+                    if self.commits {
+                        // A real sink answers a repeat of a committed undo
+                        // from its tombstone, dry run or not.
+                        faucet_core::rollback::already_undone(4, 0)
+                    } else {
+                        RollbackOutcome::nothing("no rows carry this run id")
+                    }
                 } else {
                     RollbackOutcome {
                         deleted: 4,
@@ -1356,6 +1396,75 @@ mod tests {
             self.0.store(2, SeqCst);
             Err(faucet_core::FaucetError::Sink("failed half way".into()))
         }
+    }
+
+    /// A sink whose undo swapped its table and then lost the connection: a dry
+    /// run answers "swap done, clean-up left" with the same restore count the
+    /// preview had.
+    struct SwappedUndo(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Sink for SwappedUndo {
+        async fn write_batch(&self, _r: &[Value]) -> Result<usize, faucet_core::FaucetError> {
+            Ok(0)
+        }
+        fn config_schema(&self) -> Value {
+            json!({})
+        }
+        fn dataset_uri(&self) -> String {
+            "fake://t".into()
+        }
+        fn supports_rollback(&self) -> bool {
+            true
+        }
+        async fn rollback_run(
+            &self,
+            _run_id: &str,
+            opts: &RollbackOptions,
+        ) -> Result<RollbackOutcome, faucet_core::FaucetError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if opts.dry_run {
+                return Ok(RollbackOutcome {
+                    restored: 3,
+                    note: self
+                        .0
+                        .load(SeqCst)
+                        .then(|| faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.to_string()),
+                    ..Default::default()
+                });
+            }
+            self.0.store(true, SeqCst);
+            Err(faucet_core::FaucetError::Sink("lost after the swap".into()))
+        }
+    }
+
+    /// An undo that swapped and then failed keeps its pending record: the dry
+    /// run counts what the preview counted but says the swap is done.
+    #[tokio::test]
+    async fn a_swapped_undo_whose_answer_was_lost_keeps_its_pending_record() {
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let sink = SwappedUndo(false.into());
+        let (node, marker, inputs) = flaky_case();
+        store
+            .put(
+                &state::marker_key("p::row", "r"),
+                &marker_value(&marker).unwrap(),
+            )
+            .await
+            .unwrap();
+        rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
+            .await
+            .expect_err("the connection dropped after the swap");
+        assert!(stored_marker(store.as_ref()).await.undo.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_rollback_with_no_marker_is_definitively_untouched() {
+        let (node, _, inputs) = flaky_case();
+        assert!(!undo_may_be_partial(std::slice::from_ref(&node), &inputs).await);
+        let mut no_root = inputs;
+        no_root.row = Some("missing".into());
+        assert!(!undo_may_be_partial(&[node], &no_root).await);
     }
 
     /// A partly applied undo keeps its pending record: the probe counts fewer
@@ -1645,6 +1754,12 @@ mod tests {
                 .unwrap()
                 .contains("no recorded request")
         );
+        let mut m = marker.clone();
+        m.undo_request = Some(UndoRequest {
+            requested_at: Some(Utc::now() - chrono::TimeDelta::days(8)),
+            ..request.clone()
+        });
+        assert!(manual_only(&node, scope, &m).unwrap().contains("days ago"));
         let mut m = marker.clone();
         m.undo_request = Some(UndoRequest {
             attempt: MAX_AUTO_ATTEMPTS,

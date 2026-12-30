@@ -30,25 +30,27 @@ async fn intents_are_recorded_listed_oldest_first_and_cleared() {
         ["a", "b"]
     );
     assert_eq!(report(&state).await, 2);
-    clear(&state, "a").await;
-    assert_eq!(open_ids(&state).await, vec!["b".to_string()]);
+    clear(&state, "a", "inv-a").await;
+    assert_eq!(open_ids(&state).await, vec!["b:inv-b".to_string()]);
     assert!(
         state
             .history()
-            .meta_get(&intent_key("a"))
+            .meta_get(&intent_key("a:inv-a"))
             .await
             .unwrap()
             .is_none()
     );
     // Clearing what is not there is a no-op.
-    clear(&state, "nope").await;
+    clear(&state, "nope", "x").await;
     assert_eq!(open(&state).await.len(), 1);
 }
 
 #[tokio::test]
 async fn a_full_list_refuses_a_new_rollback_and_never_evicts_one() {
     let state = crate::serve::test_support::test_state();
-    let ids: Vec<String> = (0..MAX_OPEN_INTENTS).map(|i| format!("r{i}")).collect();
+    let ids: Vec<String> = (0..MAX_OPEN_INTENTS)
+        .map(|i| format!("r{i}:inv-r{i}"))
+        .collect();
     state
         .history()
         .meta_put(INDEX_KEY, &serde_json::to_string(&ids).unwrap())
@@ -70,7 +72,7 @@ async fn a_full_list_refuses_a_new_rollback_and_never_evicts_one() {
     assert!(
         state
             .history()
-            .meta_get(&intent_key("one-more"))
+            .meta_get(&intent_key("one-more:inv-one-more"))
             .await
             .unwrap()
             .is_none(),
@@ -87,6 +89,23 @@ fn completed(run: &str, config: Option<&str>) -> RunRecord {
     rec
 }
 
+/// Two invocations of one run have two intents: clearing one leaves the other.
+#[tokio::test]
+async fn two_invocations_of_one_run_keep_separate_intents() {
+    let state = crate::serve::test_support::test_state();
+    let mut first = intent("run");
+    first.invocation_id = "inv-1".into();
+    let mut second = intent("run");
+    second.invocation_id = "inv-2".into();
+    record(&state, &first).await.unwrap();
+    record(&state, &second).await.unwrap();
+    assert_eq!(open_ids(&state).await.len(), 2);
+    clear(&state, "run", "inv-2").await;
+    let left = open(&state).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].invocation_id, "inv-1");
+}
+
 /// A single server stores no config body, so it only reports: the intent
 /// stays open for `resume` with a config, or `faucet rollback --resume`.
 #[tokio::test]
@@ -99,7 +118,7 @@ async fn a_single_server_reports_and_does_not_resume() {
         .unwrap();
     record(&state, &intent("run-1")).await.unwrap();
     resume_open(&state).await;
-    assert_eq!(open_ids(&state).await, vec!["run-1".to_string()]);
+    assert_eq!(open_ids(&state).await, vec!["run-1:inv-run-1".to_string()]);
 }
 
 #[tokio::test]
@@ -128,7 +147,13 @@ async fn a_clustered_server_reaps_an_intent_whose_run_is_gone_and_keeps_one_it_c
     resume_open(&state).await;
     let mut left = open_ids(&state).await;
     left.sort();
-    assert_eq!(left, vec!["no-body".to_string(), "sealed".to_string()]);
+    assert_eq!(
+        left,
+        vec![
+            "no-body:inv-no-body".to_string(),
+            "sealed:inv-sealed".to_string()
+        ]
+    );
 }
 
 /// The whole path on a clustered server: a rollback committed its undo in the

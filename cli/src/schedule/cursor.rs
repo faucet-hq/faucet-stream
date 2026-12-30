@@ -480,6 +480,9 @@ where
     }
 }
 
+/// The state store kinds whose `compare_and_put` is atomic.
+const CAS_STORE_KINDS: [&str; 3] = ["file", "redis", "postgres"];
+
 /// `schedule.catch_up` needs a durable store, the same one for every row, and
 /// is refused otherwise (#1168 R345): started without one it could not know
 /// what was missed.
@@ -503,6 +506,15 @@ pub fn check_catch_up(cfg: &crate::config::PipelineConfig) -> CliResult<()> {
              restart, which is exactly when ticks are missed (use file, redis or postgres)"
                 .into(),
         ));
+    }
+    // Refused here, at load and in `faucet validate`, not only when the store
+    // is first used: the built-in stores with an atomic compare-and-put.
+    if !CAS_STORE_KINDS.contains(&state.kind.as_str()) {
+        return Err(CliError::Config(format!(
+            "schedule.catch_up needs a state store with atomic compare-and-put ({}); `{}` has none",
+            CAS_STORE_KINDS.join(", "),
+            state.kind
+        )));
     }
     let same = |a: &crate::config::StateStoreSpec, b: &crate::config::StateStoreSpec| {
         a.kind == b.kind && a.config == b.config

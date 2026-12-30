@@ -162,6 +162,19 @@ pub const TOMBSTONE_TABLE: &str = "__faucet_tombstone__";
 /// carries it is a finished undo, not "nothing was found".
 pub const ALREADY_UNDONE_NOTE: &str = "already undone (tombstone)";
 
+/// The note of a dry-run answer from a destination whose undo already
+/// committed its swap and only has its clean-up and tombstone left (MySQL
+/// overwrite). Like [`ALREADY_UNDONE_NOTE`], it means the undo took effect.
+pub const UNDO_IN_PROGRESS_NOTE: &str = "an earlier undo already swapped the table";
+
+/// Whether a dry-run answer shows the undo it probes already took effect.
+pub fn shows_committed_undo(outcome: &RollbackOutcome) -> bool {
+    matches!(
+        outcome.note.as_deref(),
+        Some(ALREADY_UNDONE_NOTE | UNDO_IN_PROGRESS_NOTE)
+    )
+}
+
 /// The longest destination name written into a tombstone's `key_json` as is;
 /// a longer one is replaced by its SHA-256 (the key columns are bounded).
 const TOMBSTONE_NAME_LIMIT: usize = 200;

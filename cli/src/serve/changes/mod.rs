@@ -1515,6 +1515,11 @@ pub(crate) fn approver_verdict(
     }
     let kinds = approval_kinds(state, change.kind, &change.payload);
     let policy = state.approvals();
+    if kinds.is_empty() {
+        return Err(Refusal::Forbidden(
+            "this change names no approval rule to satisfy".into(),
+        ));
+    }
     if rules_met_independently(change.kind) {
         let reasons: Vec<String> = kinds
             .iter()

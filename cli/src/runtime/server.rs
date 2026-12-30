@@ -1549,8 +1549,15 @@ pub async fn rollback(
         // Whatever the rollback answered, nothing is left in flight unless it
         // failed: a failure may have left its marker, which the intent keeps
         // findable.
-        if !dry_run && outcome.is_ok() {
-            crate::serve::rollback_intents::clear(&audit_state, &run_id).await;
+        // A failure that left no partly applied undo (an unknown or unreadable
+        // marker, a live run holding the lease, a changed sink) also closes
+        // it, or stale intents would fill the cap and keep the alert up.
+        if !dry_run {
+            let settled =
+                outcome.is_ok() || !crate::rollback::undo_may_be_partial(&nodes, &inputs).await;
+            if settled {
+                crate::serve::rollback_intents::clear(&audit_state, &run_id, &inputs.run_id).await;
+            }
         }
         match &outcome {
             Ok(report) => {

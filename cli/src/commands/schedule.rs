@@ -233,10 +233,28 @@ impl CatchUp {
         let store = crate::state::build_state_store(spec).await?;
         let key = crate::schedule::cursor::cursor_key(pipeline);
         let owner = uuid::Uuid::new_v4().to_string();
-        let settled = crate::schedule::cursor::retry_window(window.0, window.1, window.2, || {
-            crate::schedule::cursor::settle_store(&*store, &key, compiled, Utc::now(), &owner)
-        })
-        .await?;
+        // At `max_runs` the scheduler idles: settling would claim (and so
+        // consume) a catch-up tick that is then never run.
+        if let Some(max) = compiled.max_runs {
+            let done = crate::schedule::cursor::retry_window(window.0, window.1, window.2, || {
+                crate::schedule::cursor::stored_successes(&*store, &key)
+            })
+            .await?;
+            if done >= max {
+                return Ok(Self {
+                    store,
+                    key,
+                    owner,
+                    first_tick: None,
+                    successes: done,
+                });
+            }
+        }
+        let mut settled =
+            crate::schedule::cursor::retry_window(window.0, window.1, window.2, || {
+                crate::schedule::cursor::settle_store(&*store, &key, compiled, Utc::now(), &owner)
+            })
+            .await?;
         if let Some(why) = settled.reset {
             tracing::warn!(pipeline = %pipeline, ?why, "the schedule's cron or timezone changed since its cursor was written; starting afresh without catching up");
         }
@@ -245,6 +263,33 @@ impl CatchUp {
         }
         if settled.lookback_failed {
             tracing::warn!(pipeline = %pipeline, "could not find the latest missed tick within 8 years; skipping catch-up");
+        }
+        // `start_immediately` with the cursor runs a real occurrence, claimed
+        // like any tick: the latest one at or before now. A made-up "now" tick
+        // would let two processes started seconds apart both win it. When that
+        // occurrence is already claimed, nothing runs immediately.
+        if compiled.start_immediately
+            && settled.dispatch.is_none()
+            && !settled.clock_back
+            && !settled.lookback_failed
+            && let Ok(Some(latest)) = compiled.latest_tick_at_or_before(Utc::now())
+        {
+            match crate::schedule::cursor::claim_tick(
+                &*store,
+                &key,
+                compiled,
+                latest,
+                &owner,
+                Utc::now(),
+            )
+            .await
+            {
+                Ok(crate::schedule::cursor::Claim::Won) => settled.dispatch = Some(latest),
+                Ok(crate::schedule::cursor::Claim::Peer) => {
+                    tracing::info!(pipeline = %pipeline, "the immediate run's occurrence was already taken; waiting for the next tick");
+                }
+                Err(e) => return Err(e),
+            }
         }
         match (&settled.dispatch, &settled.missed) {
             (Some(tick), Some(range)) => {
@@ -741,7 +786,7 @@ async fn run_loop(
         // it stands in for `start_immediately`'s run, so there is only one.
         claimed_tick = Some(t);
         t
-    } else if compiled.start_immediately {
+    } else if compiled.start_immediately && catch.is_none() {
         Utc::now()
     } else {
         match compiled.try_next_after(Utc::now()) {
@@ -983,16 +1028,34 @@ async fn run_loop(
                     ),
                 }
 
-                let after = state.on_run_finished(finished.outcome);
+                let mut after = state.on_run_finished(finished.outcome);
                 if let Some(c) = &catch
                     && finished.outcome == RunOutcome::Success
-                    && let Err(e) = crate::schedule::cursor::record_success(
+                {
+                    match crate::schedule::cursor::record_success(
                         &*c.store, &c.key, &compiled, done_at,
                     )
                     .await
-                {
-                    m::state_error(&pipeline_name, "success");
-                    tracing::warn!(pipeline = %pipeline_name, error = %e, "could not record the successful run in the state store");
+                    {
+                        Ok(total) => {
+                            // Count from the cursor, so processes sharing it
+                            // agree on how many runs there have been.
+                            state.set_successful_runs(total);
+                            if compiled.max_runs.is_some_and(|max| total >= max) {
+                                idle = true;
+                                m::exhausted(&pipeline_name, true);
+                                tracing::info!(pipeline = %pipeline_name, runs = total, "max_runs reached; idling (remove the `__schedule__` state key to reset)");
+                                if matches!(after, AfterRun::ExitOk) {
+                                    // Idle, never exit into a restart loop.
+                                    after = AfterRun::Continue { dispatch_pending: false };
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            m::state_error(&pipeline_name, "success");
+                            tracing::warn!(pipeline = %pipeline_name, error = %e, "could not record the successful run in the state store");
+                        }
+                    }
                 }
                 m::consecutive_failures(&pipeline_name, state.consecutive_failures());
                 match after {
@@ -1062,6 +1125,15 @@ async fn run_loop(
                 // recompute the next tick; the scheduler's run counters and any
                 // in-flight run are untouched. On failure, keep the old config.
                 match reload_bundle(&path, profile.as_deref()).await {
+                    Ok(b) if b.compiled.catch_up != compiled.catch_up => {
+                        // The cursor is opened at start; a reload cannot add or
+                        // drop it half way, so refuse rather than ignore.
+                        m::reload(&pipeline_name, "error");
+                        tracing::error!(
+                            pipeline = %pipeline_name,
+                            "config reload refused: `schedule.catch_up` cannot be changed by a reload; restart the scheduler to change it (keeping the previous config)"
+                        );
+                    }
                     Ok(b) => {
                         compiled = b.compiled;
                         // The policies come from the reloaded schedule; the

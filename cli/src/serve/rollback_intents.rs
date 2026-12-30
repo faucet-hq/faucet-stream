@@ -47,8 +47,14 @@ pub struct RollbackIntent {
     pub force: bool,
 }
 
-fn intent_key(run_id: &str) -> String {
-    format!("rollback_intent:{run_id}")
+/// An intent's identity: the serve run and the invocation being undone, so
+/// two invocations of one multi-row run never share (or hide) one.
+fn intent_id(run_id: &str, invocation_id: &str) -> String {
+    format!("{run_id}:{invocation_id}")
+}
+
+fn intent_key(id: &str) -> String {
+    format!("rollback_intent:{id}")
 }
 
 fn unavailable(e: impl std::fmt::Display) -> ServeError {
@@ -119,10 +125,13 @@ pub async fn record(state: &ServerState, intent: &RollbackIntent) -> Result<(), 
     let text = serde_json::to_string(intent).map_err(|e| ServeError::Internal(e.to_string()))?;
     state
         .history()
-        .meta_put(&intent_key(&intent.run_id), &text)
+        .meta_put(
+            &intent_key(&intent_id(&intent.run_id, &intent.invocation_id)),
+            &text,
+        )
         .await
         .map_err(unavailable)?;
-    let id = intent.run_id.clone();
+    let id = intent_id(&intent.run_id, &intent.invocation_id);
     let result = update_index(state, |ids| {
         if ids.contains(&id) {
             return Ok(false);
@@ -142,23 +151,27 @@ pub async fn record(state: &ServerState, intent: &RollbackIntent) -> Result<(), 
     if result.is_err() {
         let _ = state
             .history()
-            .meta_delete(&intent_key(&intent.run_id))
+            .meta_delete(&intent_key(&intent_id(
+                &intent.run_id,
+                &intent.invocation_id,
+            )))
             .await;
     }
     result
 }
 
-/// Forget the intent of `run_id` (its rollback finished, was blocked, or its
-/// marker is gone). Best effort: a failure leaves it for the next reap.
-pub async fn clear(state: &ServerState, run_id: &str) {
-    let id = run_id.to_string();
+/// Forget the intent of one invocation of `run_id` (its rollback finished, was
+/// blocked, failed without leaving a partly applied undo, or its marker is
+/// gone). Best effort: a failure leaves it for the next reap.
+pub async fn clear(state: &ServerState, run_id: &str, invocation_id: &str) {
+    let id = intent_id(run_id, invocation_id);
     let _ = update_index(state, |ids| {
         let before = ids.len();
         ids.retain(|i| *i != id);
         Ok(ids.len() != before)
     })
     .await;
-    let _ = state.history().meta_delete(&intent_key(run_id)).await;
+    let _ = state.history().meta_delete(&intent_key(&id)).await;
 }
 
 /// Publish the open count (the gauge, and the figure `/readyz` shows).
@@ -170,7 +183,8 @@ pub async fn report(state: &ServerState) -> usize {
 
 /// Finish the open intents a clustered server can finish (#1168 O3): each one
 /// whose run stored its config is completed through the runtime's rollback
-/// with `resume`, as the system, under the run's tenant. A completion that
+/// with `resume` (which itself clears an intent whose failure left no partly
+/// applied undo), as the system, under the run's tenant. A completion that
 /// fails stays open and is tried again at the next tick; one whose marker is
 /// gone (a person finished it) is reaped once it is older than
 /// [`STALE_GRACE`]. A single server only reports.
@@ -184,7 +198,7 @@ pub async fn resume_open(state: &ServerState) {
         let rec = match state.history().get(&intent.run_id).await {
             Ok(Some(rec)) => rec,
             Ok(None) => {
-                clear(state, &intent.run_id).await;
+                clear(state, &intent.run_id, &intent.invocation_id).await;
                 continue;
             }
             Err(_) => continue,
@@ -218,7 +232,7 @@ pub async fn resume_open(state: &ServerState) {
         // a "not applied" answer for an intent past its grace means no marker
         // is left to complete.
         if outcome == "stale" && Utc::now() - intent.requested_at > STALE_GRACE {
-            clear(state, &intent.run_id).await;
+            clear(state, &intent.run_id, &intent.invocation_id).await;
         }
     }
 }

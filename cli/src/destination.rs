@@ -472,8 +472,18 @@ pub fn declared_destination(
     let mut parts = Vec::new();
     let mut fields = Vec::new();
     let mut any_object = false;
+    // An unset `schema` is the dialect's default one, so `schema: public` and
+    // no schema name the same table.
+    let default_schema = default_schema(kind).map(|s| Value::String(s.into()));
     for f in &annotated {
-        let Some(v) = set(&f.name) else { continue };
+        let v = match set(&f.name) {
+            Some(v) => v,
+            None if f.name == "schema" => match &default_schema {
+                Some(d) => d,
+                None => continue,
+            },
+            None => continue,
+        };
         if has_runtime_token(v) {
             return None;
         }
@@ -492,6 +502,17 @@ pub fn declared_destination(
     })
 }
 
+/// The schema a SQL dialect uses when a config names none.
+fn default_schema(kind: &str) -> Option<&'static str> {
+    match kind {
+        "postgres" | "redshift" => Some("public"),
+        "mssql" => Some("dbo"),
+        "snowflake" => Some("PUBLIC"),
+        "databricks" => Some("default"),
+        _ => None,
+    }
+}
+
 /// Two streams of one composed template that write one destination once the
 /// template's parameters are bound (#1168 R240). `doc` is the bound document a
 /// composition produced (`pipeline.sinks.<ref>` templates + one `matrix` row
@@ -507,13 +528,20 @@ pub fn bound_template_collision(doc: &Value) -> Option<String> {
     let mut seen: HashMap<String, String> = HashMap::new();
     for row in rows {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
-        let sink = row.get("sink")?;
+        let Some(sink) = row.get("sink") else {
+            continue;
+        };
         let reference = sink.get("ref").and_then(Value::as_str).unwrap_or("default");
         let template = sinks.and_then(|s| s.get(reference));
-        let kind = sink
-            .get("kind")
-            .or_else(|| template.and_then(|t| t.get("kind")))
-            .and_then(Value::as_str)?;
+        // A composed document names a connector `type` (`kind` is the older
+        // spelling): a stream whose kind cannot be read is skipped, never the
+        // whole check.
+        let kind = ["type", "kind"].iter().find_map(|key| {
+            sink.get(key)
+                .or_else(|| template.and_then(|t| t.get(key)))
+                .and_then(Value::as_str)
+        });
+        let Some(kind) = kind else { continue };
         let mut config = template
             .and_then(|t| t.get("config"))
             .cloned()
@@ -843,7 +871,7 @@ mod tests {
     fn bound(rows: Vec<Value>) -> Value {
         json!({
             "pipeline": {"sinks": {"default": {
-                "kind": "postgres",
+                "type": "postgres",
                 "config": {"connection_url": "postgres://secret-host/db"}
             }}},
             "matrix": rows
@@ -852,6 +880,30 @@ mod tests {
 
     fn row(id: &str, table: &str) -> Value {
         json!({"id": id, "sink": {"ref": "default", "config": {"table_name": table}}})
+    }
+
+    #[test]
+    fn an_unset_schema_is_the_dialects_default_schema() {
+        let mut doc = bound(vec![row("a", "t"), row("b", "t")]);
+        doc["matrix"][1]["sink"]["config"]["schema"] = json!("public");
+        assert!(bound_template_collision(&doc).is_some());
+        doc["matrix"][1]["sink"]["config"]["schema"] = json!("other");
+        assert!(bound_template_collision(&doc).is_none());
+        assert_eq!(default_schema("mssql"), Some("dbo"));
+        assert_eq!(default_schema("kafka"), None);
+    }
+
+    #[test]
+    fn the_older_kind_spelling_and_a_row_without_a_sink_are_handled() {
+        let mut doc = bound(vec![json!({"id": "x"}), row("a", "t"), row("b", "t")]);
+        doc["pipeline"]["sinks"]["default"] = json!({
+            "kind": "postgres",
+            "config": {"connection_url": "postgres://h/db"}
+        });
+        assert!(bound_template_collision(&doc).is_some());
+        // No readable kind: that stream is skipped, the others still compared.
+        doc["pipeline"]["sinks"]["default"] = json!({"config": {}});
+        assert!(bound_template_collision(&doc).is_none());
     }
 
     #[test]

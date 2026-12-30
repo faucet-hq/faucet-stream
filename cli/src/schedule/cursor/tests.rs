@@ -480,6 +480,15 @@ fn catch_up_needs_one_durable_state_store() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("memory"), "{err}");
+    // A kind with no atomic compare-and-put is refused at load.
+    let odd = "  state: { type: plugin-store, config: {} }\n";
+    let err = check_catch_up(&config_with(on, odd, ""))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("compare-and-put") && err.contains("plugin-store"),
+        "{err}"
+    );
     let same = "matrix:\n  - id: a\n    state: { type: file, config: { path: /tmp/faucet-cursor-test } }\n";
     assert!(check_catch_up(&config_with(on, file, same)).is_ok());
     let other = "matrix:\n  - id: a\n    state: { type: file, config: { path: /tmp/elsewhere } }\n";
