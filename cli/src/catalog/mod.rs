@@ -107,7 +107,12 @@ pub async fn connect_from_spec(spec: &CatalogSpec) -> CliResult<CatalogHandle> {
 /// The refusal text for a catalog store that is in its in-memory fallback.
 fn unavailable_message(url: Option<&str>, since: Option<chrono::DateTime<chrono::Utc>>) -> String {
     let store = url
-        .map(|u| format!(" `{}`", crate::secrets::registry::redact(u)))
+        .map(|u| {
+            format!(
+                " `{}`",
+                crate::secrets::registry::redact(&faucet_core::util::redact_uri_credentials(u))
+            )
+        })
         .unwrap_or_default();
     let since = since
         .map(|t| format!(" since {}", t.to_rfc3339()))
