@@ -107,6 +107,56 @@ fn advance_skips_positions_at_or_behind_the_slot() {
 }
 
 #[test]
+fn a_mismatched_slot_on_a_durable_resume_follows_the_policy() {
+    use crate::config::OnSlotMismatch::{Fail, Warn};
+    // Not resuming from a bookmark: nothing to protect.
+    assert_eq!(
+        slot_resume_verdict(None, None, Some(5)),
+        SlotVerdict::Proceed
+    );
+    assert_eq!(
+        slot_resume_verdict(None, Some(9), Some(5)),
+        SlotVerdict::Proceed
+    );
+    // Missing slot.
+    assert!(matches!(
+        slot_resume_verdict(Some(Fail), None, Some(5)),
+        SlotVerdict::Refuse(w) if w == "does not exist"
+    ));
+    assert!(matches!(
+        slot_resume_verdict(Some(Warn), None, Some(5)),
+        SlotVerdict::Warn(_)
+    ));
+    // Slot ahead of the bookmark.
+    let ahead = slot_resume_verdict(Some(Fail), Some(0x20), Some(0x10));
+    assert!(
+        matches!(&ahead, SlotVerdict::Refuse(w) if w.contains("0/20") && w.contains("0/10")),
+        "{ahead:?}"
+    );
+    assert!(matches!(
+        slot_resume_verdict(Some(Warn), Some(0x20), Some(0x10)),
+        SlotVerdict::Warn(_)
+    ));
+    // At or behind the bookmark is the normal resume.
+    assert_eq!(
+        slot_resume_verdict(Some(Fail), Some(0x10), Some(0x10)),
+        SlotVerdict::Proceed
+    );
+    assert_eq!(
+        slot_resume_verdict(Some(Fail), Some(0x08), Some(0x10)),
+        SlotVerdict::Proceed
+    );
+}
+
+#[test]
+fn the_mismatch_text_names_the_slot_and_both_remedies() {
+    let text = slot_mismatch_error("my_slot", "does not exist");
+    assert!(text.contains("'my_slot' does not exist"), "{text}");
+    assert!(text.contains("re-snapshot"), "{text}");
+    assert!(text.contains("on_slot_mismatch: warn"), "{text}");
+}
+
+#[test]
 fn pgwire_server_errors_keep_their_sqlstate() {
     let err = pgwire_err(
         "postgres-cdc start_replication",

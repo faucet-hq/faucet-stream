@@ -552,17 +552,22 @@ impl PostgresCdcSource {
                 max_buffered_bytes: self.config.max_buffered_bytes,
             };
             let calls = self.calls.get();
+            // Only a run that resumes from a durable bookmark treats a missing
+            // or advanced slot as a mismatch (R32); a `start_lsn` override or a
+            // first run has no bookmark to protect.
+            let resume_policy = pending.as_ref().map(|_| self.config.on_slot_mismatch);
             let client = calls.call_once("connect", replication::connect(&params)).await?;
             calls
                 .call_once(
                     "slot",
-                    replication::ensure_slot(
+                    replication::ensure_slot_resuming(
                         &client,
                         &self.config.connection_url,
                         &self.config.slot_name,
                         self.config.create_slot_if_missing,
                         self.config.slot_type,
                         &self.config.tls,
+                        resume_policy,
                     ),
                 )
                 .await?;
@@ -583,11 +588,12 @@ impl PostgresCdcSource {
                 // have released it yet ("slot is active"). Retry with bounded
                 // backoff instead of failing the whole run (#146 M12).
                 replication::retry_on_slot_active_in(&calls, "slot", self.config.slot_acquire_retries, || {
-                    replication::advance_slot(
+                    replication::advance_slot_resuming(
                         &self.config.connection_url,
                         &self.config.slot_name,
                         lsn,
                         &self.config.tls,
+                        resume_policy,
                     )
                 })
                 .await?;
@@ -666,7 +672,12 @@ impl PostgresCdcSource {
                     })?;
                 }
                 let idle_deadline = last_message_at + idle_timeout;
-                let deadline = batch.deadline(flush_after).map_or(idle_deadline, |d| d.min(idle_deadline));
+                // The cycle bound wakes a quiet read too, but only outside a
+                // transaction (inside one it is re-evaluated by the next event,
+                // and a zero budget would spin) (R396).
+                let cycle_deadline = (!max_cycle.is_zero() && !state.in_txn)
+                    .then(|| cycle_started + max_cycle);
+                let deadline = next_wake(idle_deadline, batch.deadline(flush_after), cycle_deadline);
                 let budget = deadline
                     .checked_duration_since(Instant::now())
                     .unwrap_or(Duration::ZERO);
@@ -1190,6 +1201,21 @@ fn schema_table(record: &Value) -> Option<String> {
     Some(format!("{schema}.{table}"))
 }
 
+/// When the read next wakes without an event: the earliest of the idle
+/// deadline, the pending page's flush deadline and (outside a transaction) the
+/// cycle bound.
+fn next_wake(
+    idle_deadline: Instant,
+    batch_deadline: Option<Instant>,
+    cycle_deadline: Option<Instant>,
+) -> Instant {
+    [Some(idle_deadline), batch_deadline, cycle_deadline]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(idle_deadline)
+}
+
 /// Whether a fetch cycle that has run for `elapsed` should end now: only
 /// outside a transaction, and never when the bound is `0`.
 fn cycle_ended(max_cycle: Duration, elapsed: Duration, in_txn: bool) -> bool {
@@ -1387,6 +1413,18 @@ mod tests {
     #[test]
     fn a_cycle_ends_at_its_bound_only_outside_a_transaction() {
         let five = Duration::from_secs(5);
+        let t0 = Instant::now();
+        let idle = t0 + Duration::from_secs(30);
+        let cycle = Some(t0 + Duration::from_secs(5));
+        // The cycle bound wakes a quiet read before the idle deadline.
+        assert_eq!(next_wake(idle, None, cycle), t0 + Duration::from_secs(5));
+        // A pending page's flush deadline still wins when it is earlier.
+        assert_eq!(
+            next_wake(idle, Some(t0 + Duration::from_secs(1)), cycle),
+            t0 + Duration::from_secs(1)
+        );
+        // In a transaction (no cycle deadline) or with a zero bound: idle only.
+        assert_eq!(next_wake(idle, None, None), idle);
         assert!(!cycle_ended(five, Duration::from_secs(4), false));
         assert!(cycle_ended(five, Duration::from_secs(5), false));
         assert!(!cycle_ended(five, Duration::from_secs(9), true));

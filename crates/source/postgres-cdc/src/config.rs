@@ -221,6 +221,35 @@ pub struct PostgresCdcSourceConfig {
     /// initial-snapshot style runs.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+
+    /// What to do when a run that resumes from a **durable bookmark** finds
+    /// the replication slot missing, or its `confirmed_flush_lsn` ahead of the
+    /// bookmark: the changes in between cannot be replayed from that slot.
+    ///
+    /// - `fail` (default): the run fails with an error naming the slot and
+    ///   both positions. Re-snapshot the destination if the slot was dropped
+    ///   or replaced.
+    /// - `warn`: log the mismatch and continue from the slot (a missing slot
+    ///   is recreated at the current position). Use it only after restoring
+    ///   the state store from a backup while the destination and the slot
+    ///   are intact.
+    ///
+    /// Does not apply to a run with no bookmark (a first run, or `start_lsn`
+    /// override), nor to `faucet mirror`'s position capture, which creates the
+    /// slot.
+    #[serde(default)]
+    pub on_slot_mismatch: OnSlotMismatch,
+}
+
+/// What a resume does about a missing or advanced replication slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OnSlotMismatch {
+    /// Fail the run with an error naming the slot and both positions. Default.
+    #[default]
+    Fail,
+    /// Log the mismatch and continue from the slot.
+    Warn,
 }
 
 /// Lifetime of a newly-created replication slot.
@@ -284,6 +313,7 @@ impl std::fmt::Debug for PostgresCdcSourceConfig {
             .field("tcp_keepalive", &self.tcp_keepalive)
             .field("batch_size", &self.batch_size)
             .field("slot_acquire_retries", &self.slot_acquire_retries)
+            .field("on_slot_mismatch", &self.on_slot_mismatch)
             .finish()
     }
 }
@@ -511,6 +541,7 @@ mod tests {
             tcp_keepalive: std::time::Duration::from_secs(60),
             batch_size: DEFAULT_BATCH_SIZE,
             slot_acquire_retries: default_slot_acquire_retries(),
+            on_slot_mismatch: OnSlotMismatch::default(),
         }
     }
 
