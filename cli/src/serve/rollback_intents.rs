@@ -204,6 +204,13 @@ pub async fn resume_open(state: &ServerState) {
             Err(_) => continue,
         };
         if rec.config_body.is_none() {
+            tracing::warn!(run_id = %intent.run_id, "an interrupted rollback cannot be finished by the server: the run's config is not stored; use `faucet rollback --resume`");
+            continue;
+        }
+        // The same rule as at run start: an undo requested long ago is not
+        // finished automatically; a person checks it and resumes it.
+        if Utc::now() - intent.requested_at > crate::rollback::MAX_AUTO_AGE {
+            tracing::warn!(run_id = %intent.run_id, requested_at = %intent.requested_at, "an interrupted rollback is older than the automatic-completion limit; finish it with `faucet rollback --resume`");
             continue;
         }
         let principal = crate::runtime::Principal::new(

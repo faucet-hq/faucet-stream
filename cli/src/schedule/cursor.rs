@@ -118,6 +118,24 @@ impl ScheduleCursor {
         }
     }
 
+    /// The cursor of a schedule that has no stored one (a first start, or a
+    /// reset by a changed cron or time zone). With `start_immediately` it is
+    /// seeded one nanosecond below the latest occurrence at or before `now`,
+    /// so claiming that occurrence (the immediate run) can win; otherwise it
+    /// starts counting at `now` and nothing is missed.
+    pub fn for_start(
+        compiled: &CompiledSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<Self, NextTickError> {
+        let mut cursor = Self::fresh(compiled, now);
+        if compiled.start_immediately
+            && let Some(latest) = compiled.latest_tick_at_or_before(now)?
+        {
+            cursor.last_tick = latest - chrono::Duration::nanoseconds(1);
+        }
+        Ok(cursor)
+    }
+
     /// Decode a stored value. A cursor written by a newer release, or one that
     /// does not parse, is an error: it is never guessed at.
     pub fn from_value(v: &Value) -> CliResult<Self> {
@@ -201,13 +219,13 @@ pub fn settle(
         peer: false,
     };
     let Some(stored) = stored else {
-        return Ok(none(ScheduleCursor::fresh(compiled, now)));
+        return Ok(none(ScheduleCursor::for_start(compiled, now)?));
     };
     let fresh = ScheduleCursor::fresh(compiled, now);
     if stored.cron_hash != fresh.cron_hash || stored.timezone != fresh.timezone {
         return Ok(Settled {
             reset: Some(ResetReason::ScheduleChanged),
-            ..none(fresh)
+            ..none(ScheduleCursor::for_start(compiled, now)?)
         });
     }
     if stored.last_tick > now {

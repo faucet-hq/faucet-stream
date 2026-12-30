@@ -622,11 +622,27 @@ impl CompiledExplode {
         self.apply_with_limit(rec, 0, crate::MAX_BATCH_SIZE)
     }
 
+    #[cfg(test)]
     fn apply_with_limit(
         &self,
         rec: Value,
         produced: usize,
         limit: usize,
+    ) -> Result<Vec<Value>, FaucetError> {
+        self.apply_with_budget(rec, produced, limit, &mut 0, u64::MAX)
+    }
+
+    /// [`apply_with_limit`](Self::apply_with_limit) that also counts the
+    /// estimated JSON bytes of each row as it is made, into `bytes`, and stops
+    /// at the first row that takes the page past `max_bytes`: the bound holds
+    /// while one record explodes, not after.
+    fn apply_with_budget(
+        &self,
+        rec: Value,
+        produced: usize,
+        limit: usize,
+        bytes: &mut u64,
+        max_bytes: u64,
     ) -> Result<Vec<Value>, FaucetError> {
         let elements_count = match self.path.resolve(&rec)? {
             Some(Value::Array(elements)) if !elements.is_empty() => Some(elements.len()),
@@ -656,6 +672,14 @@ impl CompiledExplode {
         for element in elements {
             let mut child = rec.clone();
             self.merge_one(&mut child, &parent_segments, &leaf, element)?;
+            *bytes = bytes.saturating_add(crate::usage::estimate_json_bytes(&child));
+            if *bytes > max_bytes {
+                return Err(FaucetError::BudgetExceeded {
+                    budget: "explode output bytes".into(),
+                    limit: max_bytes,
+                    actual: *bytes,
+                });
+            }
             out.push(child);
         }
         Ok(out)
@@ -1347,17 +1371,7 @@ fn explode_page(
     let mut out = Vec::new();
     let mut bytes = 0u64;
     for record in records {
-        let exploded = e.apply_with_limit(record, out.len(), limit)?;
-        bytes = exploded.iter().fold(bytes, |sum, value| {
-            sum.saturating_add(crate::usage::estimate_json_bytes(value))
-        });
-        if bytes > max_bytes {
-            return Err(FaucetError::BudgetExceeded {
-                budget: "explode output bytes".into(),
-                limit: max_bytes,
-                actual: bytes,
-            });
-        }
+        let exploded = e.apply_with_budget(record, out.len(), limit, &mut bytes, max_bytes)?;
         out.extend(exploded);
     }
     Ok(out)

@@ -237,15 +237,10 @@ fn rename_durably(
     to: &Path,
     mut sync: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), FaucetError> {
-    match std::fs::File::open(from).and_then(|f| f.sync_all()) {
-        Ok(()) => {
-            std::fs::rename(from, to).map_err(|e| io_err("renaming into place", to, e))?;
-        }
-        // Another finisher (or an earlier attempt whose directory barrier
-        // failed) already moved it: only the barriers are left to run.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && to.exists() => {}
-        Err(e) => return Err(io_err("syncing", from, e)),
-    }
+    std::fs::File::open(from)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io_err("syncing", from, e))?;
+    std::fs::rename(from, to).map_err(|e| io_err("renaming into place", to, e))?;
     let destination = parent(to);
     let source = parent(from);
     let mut post_rename = || {
@@ -1010,19 +1005,10 @@ mod tests {
             }
             assert_eq!(std::fs::read(&to).unwrap(), b"intended");
             assert!(!from.exists());
-            // A retry from the visible destination (the source is gone) only
-            // re-runs the barriers and succeeds.
-            let mut barriers = 0;
-            rename_durably(&from, &to, |_| {
-                barriers += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(barriers, 2);
-            assert_eq!(std::fs::read(&to).unwrap(), b"intended");
-            // With neither file present it is a real error.
-            std::fs::remove_file(&to).unwrap();
-            let err = rename_durably(&from, &to, |_| panic!("no barrier")).unwrap_err();
+            // A retry from the visible destination finds the source gone: an
+            // error here; the writer decides from its own record whether the
+            // file was moved.
+            let err = rename_durably(&from, &to, |_| panic!("no rename")).unwrap_err();
             assert!(!rename_outcome_uncertain(&err));
         }
     }

@@ -422,6 +422,13 @@ impl StateStore for PostgresStateStore {
         }
         let err = |e: sqlx::Error| FaucetError::State(format!("Postgres batch UPSERT failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(err)?;
+        // Per transaction, so it holds under a pooler in transaction mode too.
+        sqlx::query(&format!(
+            "SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
         let sql = &self.sql.upsert;
         for (key, value) in entries {
             let stored = wrap_nul(value)?;

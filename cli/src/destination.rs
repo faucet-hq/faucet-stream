@@ -474,7 +474,7 @@ pub fn declared_destination(
     let mut any_object = false;
     // An unset `schema` is the dialect's default one, so `schema: public` and
     // no schema name the same table.
-    let default_schema = default_schema(kind).map(|s| Value::String(s.into()));
+    let default_schema = default_schema(kind, config).map(|s| Value::String(s.into()));
     for f in &annotated {
         let v = match set(&f.name) {
             Some(v) => v,
@@ -502,13 +502,17 @@ pub fn declared_destination(
     })
 }
 
-/// The schema a SQL dialect uses when a config names none.
-fn default_schema(kind: &str) -> Option<&'static str> {
+/// The schema a SQL sink uses when its config names none, where that can be
+/// known from the config: PostgreSQL and Redshift resolve an unqualified name
+/// through `search_path`, whose default is `public` unless the connection sets
+/// one (a `search_path` anywhere in the config makes it unknown). Anything the
+/// server or the login decides (a SQL Server user's default schema, a
+/// Snowflake or Databricks session default) is not known here, so it is not
+/// normalised: a missed collision is preferred to refusing a valid config.
+/// Set `schema` explicitly where two streams could meet.
+fn default_schema(kind: &str, config: &Value) -> Option<&'static str> {
     match kind {
-        "postgres" | "redshift" => Some("public"),
-        "mssql" => Some("dbo"),
-        "snowflake" => Some("PUBLIC"),
-        "databricks" => Some("default"),
+        "postgres" | "redshift" if !config.to_string().contains("search_path") => Some("public"),
         _ => None,
     }
 }
@@ -889,8 +893,13 @@ mod tests {
         assert!(bound_template_collision(&doc).is_some());
         doc["matrix"][1]["sink"]["config"]["schema"] = json!("other");
         assert!(bound_template_collision(&doc).is_none());
-        assert_eq!(default_schema("mssql"), Some("dbo"));
-        assert_eq!(default_schema("kafka"), None);
+        // Not knowable from the config: not normalised.
+        assert_eq!(default_schema("mssql", &json!({})), None);
+        assert_eq!(default_schema("kafka", &json!({})), None);
+        assert_eq!(default_schema("postgres", &json!({})), Some("public"));
+        // A connection that sets its search_path has an unknown default.
+        let url = json!({"connection_url": "postgres://h/db?options=-csearch_path%3Dapp"});
+        assert_eq!(default_schema("postgres", &url), None);
     }
 
     #[test]

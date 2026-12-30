@@ -1192,6 +1192,50 @@ async fn a_fence_mode_writer_and_a_lease_only_writer_exclude_each_other() {
     fenced.abort_overwrite().await.unwrap();
 }
 
+/// The moving records are JSON, so any name round-trips, one file per batch;
+/// and they are removed when the marker they belong to is dropped.
+#[tokio::test]
+async fn moving_records_round_trip_any_name_and_go_with_their_marker() {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    let names: Vec<String> = vec!["line\nbreak".into(), "tab\tname".into(), "cr\rname".into()];
+    w.backend
+        .write_side_file("moving-5-0", &serde_json::to_string(&names[..2]).unwrap())
+        .await
+        .unwrap();
+    w.backend
+        .write_side_file("moving-5-1", &serde_json::to_string(&names[2..]).unwrap())
+        .await
+        .unwrap();
+    w.backend
+        .write_side_file("moving-5-2", "not json")
+        .await
+        .unwrap();
+    let read = w.read_moving(5).await.unwrap();
+    assert_eq!(read, names.iter().cloned().collect());
+    assert!(w.read_moving(6).await.unwrap().is_empty());
+    w.drop_moving(5, None).await;
+    assert!(w.read_moving(5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_promotion_is_taken_as_moved_only_when_the_staged_file_is_gone_and_the_new_one_is_in_place()
+ {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    w.write_rows(&rows(1)).await.unwrap();
+    w.flush().await.unwrap();
+    let name = "part-00001.jsonl";
+    // Still staged: not moved.
+    assert!(!w.moved_despite_error(None, true, name).await);
+    w.backend.promote(name).await.unwrap();
+    assert!(w.moved_despite_error(None, true, name).await);
+    // Neither staged nor placed: not moved.
+    assert!(!w.moved_despite_error(None, true, "part-00009.jsonl").await);
+}
+
 #[tokio::test]
 async fn a_nested_object_in_the_swap_area_does_not_block_the_run() {
     let mem = Arc::new(Mem::default());

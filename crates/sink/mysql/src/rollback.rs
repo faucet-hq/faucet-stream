@@ -420,11 +420,23 @@ impl MysqlDriver {
                 .acquire()
                 .await
                 .map_err(|e| sink_err("acquire", e))?;
-            if let Some((_, restored)) = tomb.undoing
-                && !self.table_exists(&self.previous_table_name()).await?
-            {
-                // The swap ran before the failure: finish what is left.
-                return self.finish_undoing(&mut conn, run_id, restored, opts).await;
+            if let Some((_, restored)) = tomb.undoing {
+                if !self.table_exists(&self.previous_table_name()).await? {
+                    // The swap ran before the failure: finish what is left.
+                    return self.finish_undoing(&mut conn, run_id, restored, opts).await;
+                }
+                if opts.dry_run {
+                    // The `undoing` marker is written before the undo's first
+                    // statement, so an undo is in progress, possibly with its
+                    // in-place rows already replaced: a dry run says so, and a
+                    // caller never reads the counts as "untouched".
+                    return Ok(RollbackOutcome {
+                        restored,
+                        applied: false,
+                        note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
+                        ..Default::default()
+                    });
+                }
             }
             return self.rollback_overwrite(&mut conn, run_id, opts).await;
         }

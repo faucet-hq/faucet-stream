@@ -106,6 +106,26 @@ async fn two_invocations_of_one_run_keep_separate_intents() {
     assert_eq!(left[0].invocation_id, "inv-1");
 }
 
+/// An intent older than the automatic-completion limit is left to a person,
+/// even on a clustered server that holds the run's config.
+#[tokio::test]
+async fn an_old_intent_is_not_finished_automatically() {
+    let state = crate::serve::test_support::test_state_clustered();
+    state
+        .history()
+        .upsert(&completed("old-run", Some("{}")))
+        .await
+        .unwrap();
+    let mut old = intent("old-run");
+    old.requested_at = Utc::now() - crate::rollback::MAX_AUTO_AGE - chrono::Duration::hours(1);
+    record(&state, &old).await.unwrap();
+    resume_open(&state).await;
+    assert_eq!(
+        open_ids(&state).await,
+        vec!["old-run:inv-old-run".to_string()]
+    );
+}
+
 /// A single server stores no config body, so it only reports: the intent
 /// stays open for `resume` with a config, or `faucet rollback --resume`.
 #[tokio::test]

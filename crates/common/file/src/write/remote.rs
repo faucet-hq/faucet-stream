@@ -451,24 +451,6 @@ impl RemoteBackend {
         format!("{}{}/", self.base, self.template.commit_ledger_dir_name())
     }
 
-    /// Move `from` to `to`. A move whose answer was lost (a copy that landed
-    /// and a delete that did not report, or another finisher's move) leaves
-    /// the source gone and the destination present: that is a finished move.
-    async fn rename_or_accept_moved(&self, from: &str, to: &str) -> Result<(), FaucetError> {
-        match self.client.rename(from, to).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                if !self.client.exists(from).await.unwrap_or(true)
-                    && self.client.exists(to).await.unwrap_or(false)
-                {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }
-        }
-    }
-
     /// List the direct children of the swap prefix `prefix` as names.
     async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let mut names = Vec::new();
@@ -696,7 +678,8 @@ impl StorageBackend for RemoteBackend {
         name: &str,
     ) -> Result<(), FaucetError> {
         let from = format!("{}{name}", self.run_prefix(run));
-        self.rename_or_accept_moved(&from, &self.key(Area::Destination, name))
+        self.client
+            .rename(&from, &self.key(Area::Destination, name))
             .await
     }
 
@@ -745,11 +728,12 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn promote(&self, name: &str) -> Result<(), FaucetError> {
-        self.rename_or_accept_moved(
-            &self.key(Area::Swap, name),
-            &self.key(Area::Destination, name),
-        )
-        .await
+        self.client
+            .rename(
+                &self.key(Area::Swap, name),
+                &self.key(Area::Destination, name),
+            )
+            .await
     }
 
     fn part_size(&self) -> Option<usize> {

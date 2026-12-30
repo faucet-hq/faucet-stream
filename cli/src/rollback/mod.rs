@@ -222,7 +222,7 @@ fn current_requester() -> Option<String> {
 pub const MAX_AUTO_ATTEMPTS: u32 = 5;
 
 /// How long an interrupted rollback stays eligible for automatic completion.
-const MAX_AUTO_AGE: chrono::TimeDelta = chrono::TimeDelta::days(7);
+pub(crate) const MAX_AUTO_AGE: chrono::TimeDelta = chrono::TimeDelta::days(7);
 
 /// Inputs to [`rollback`].
 pub struct RollbackInputs {

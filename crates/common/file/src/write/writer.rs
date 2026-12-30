@@ -20,6 +20,9 @@ pub const SWAP_MARKER: &str = ".faucet-swap";
 pub const COMMIT_MARKER: &str = ".faucet-commit";
 const COMMIT_HEADER: &str = "#faucet-commit ";
 const MANIFEST_HEADER: &str = "#faucet-commit-v1";
+/// A manifest that records `replaced`; an older release reads neither header
+/// as a marker it knows how to finish and refuses it by name.
+const MANIFEST_HEADER_V2: &str = "#faucet-commit-v2";
 const COMPLETION_RECEIPT: &str = "overwrite-receipt";
 /// Side file `moving-<seq>`: the names a commit started moving into place.
 const MOVING_PREFIX: &str = "moving-";
@@ -1864,6 +1867,7 @@ impl FileWriter {
             self.record_completion(receipt, g).await?;
             self.drop_commit_area(entry.run.as_deref(), entry.own, g)
                 .await?;
+            self.drop_moving(receipt.seq, g).await;
         }
         Ok(())
     }
@@ -1889,6 +1893,7 @@ impl FileWriter {
             let seq = entry.marker.seq;
             if last.is_some_and(|seq_done| seq_done > seq) {
                 self.drop_commit_area(run, entry.own, g).await?;
+                self.drop_moving(seq, g).await;
                 if entry.own {
                     own = OwnMove::Superseded;
                 }
@@ -1936,13 +1941,7 @@ impl FileWriter {
         // recorded that it started moving it (the `moving-<seq>` side file,
         // written before each batch), so an old file is never taken for the
         // new one.
-        let moving_name = format!("{MOVING_PREFIX}{}", marker.seq);
-        let mut moving: HashSet<String> = self
-            .backend
-            .read_side_file(&moving_name)
-            .await?
-            .map(|text| text.lines().map(str::to_owned).collect())
-            .unwrap_or_default();
+        let mut moving: HashSet<String> = self.read_moving(marker.seq).await?;
         let replaced: HashSet<&str> = marker
             .replaced
             .iter()
@@ -1965,16 +1964,21 @@ impl FileWriter {
         verify(g).await?;
         let (staged, placed) = (&staged, &placed);
         let mut moves: Vec<Result<(), FaucetError>> = Vec::new();
-        for batch in marker.names.chunks(SWAP_CONCURRENCY) {
+        for (batch_index, batch) in marker.names.chunks(SWAP_CONCURRENCY).enumerate() {
             let to_move: Vec<&String> = batch.iter().filter(|n| staged.contains(*n)).collect();
             if !to_move.is_empty() && marker.replaced.is_some() {
+                // One small file per batch (a JSON array, so any name
+                // round-trips): the total written is linear in the files.
                 moving.extend(to_move.iter().map(|n| (*n).clone()));
-                let mut text: Vec<&str> = moving.iter().map(String::as_str).collect();
-                text.sort_unstable();
+                let text = serde_json::to_string(&to_move)
+                    .map_err(|_| overwrite_metadata("could not encode the moving record"))?;
                 verify(g).await?;
                 fenced(
                     g,
-                    self.backend.write_side_file(&moving_name, &text.join("\n")),
+                    self.backend.write_side_file(
+                        &format!("{MOVING_PREFIX}{}-{batch_index}", marker.seq),
+                        &text,
+                    ),
                 )
                 .await?;
             }
@@ -1990,10 +1994,21 @@ impl FileWriter {
                             ))
                         };
                     }
-                    if own {
+                    let promoted = if own {
                         fenced(g, self.backend.promote(name)).await
                     } else {
                         fenced(g, self.backend.promote_from_swap_run(run, name)).await
+                    };
+                    match promoted {
+                        Ok(()) => Ok(()),
+                        // The move was recorded as started just above; an answer
+                        // lost after it took effect leaves the staged file gone
+                        // and the new one in place.
+                        Err(e) if self.moved_despite_error(run, own, name).await => {
+                            tracing::debug!(error = %e, "file sink: a promotion reported an error after taking effect");
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
                     }
                 })
                 .buffer_unordered(SWAP_CONCURRENCY)
@@ -2014,9 +2029,58 @@ impl FileWriter {
             names: marker.names.clone(),
         };
         self.record_completion(&receipt, g).await?;
-        // Best effort: it only matters while this commit is unfinished.
-        let _ = fenced(g, self.backend.delete_side_file(&moving_name)).await;
+        self.drop_moving(marker.seq, g).await;
         Ok(())
+    }
+
+    /// Whether `name` was moved although its promotion reported an error: it
+    /// is no longer staged and is in the destination.
+    async fn moved_despite_error(&self, run: Option<&str>, own: bool, name: &str) -> bool {
+        let staged = if own {
+            self.backend.exists(Area::Swap, name).await
+        } else {
+            self.backend
+                .list_swap_run(run)
+                .await
+                .map(|names| names.iter().any(|n| n == name))
+        };
+        matches!(staged, Ok(false))
+            && matches!(self.backend.exists(Area::Destination, name).await, Ok(true))
+    }
+
+    /// The names the commit of `seq` recorded as started moving.
+    async fn read_moving(&self, seq: u128) -> Result<HashSet<String>, FaucetError> {
+        let mut moving = HashSet::new();
+        for file in self
+            .backend
+            .list_side_files(&format!("{MOVING_PREFIX}{seq}-"))
+            .await?
+        {
+            if let Some(text) = self.backend.read_side_file(&file).await? {
+                match serde_json::from_str::<Vec<String>>(&text) {
+                    Ok(names) => moving.extend(names),
+                    Err(_) => {
+                        tracing::warn!(file = %file, "file sink: ignoring an unreadable moving record")
+                    }
+                }
+            }
+        }
+        Ok(moving)
+    }
+
+    /// Delete the moving records of `seq` (best effort: they only matter while
+    /// that commit is unfinished).
+    async fn drop_moving(&self, seq: u128, g: Option<&LockGuard>) {
+        let Ok(files) = self
+            .backend
+            .list_side_files(&format!("{MOVING_PREFIX}{seq}-"))
+            .await
+        else {
+            return;
+        };
+        for file in files {
+            let _ = fenced(g, self.backend.delete_side_file(&file)).await;
+        }
     }
 
     async fn record_completion(
@@ -2230,7 +2294,7 @@ impl CommitMarker {
     fn parse(text: &str, run: Option<&str>, template: &str) -> Result<Self, FaucetError> {
         let invalid = || overwrite_metadata("invalid commit marker");
         let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-        if first == MANIFEST_HEADER {
+        if first == MANIFEST_HEADER || first == MANIFEST_HEADER_V2 {
             let body = rest.strip_suffix('\n').ok_or_else(invalid)?;
             if body.contains(['\r', '\n']) {
                 return Err(invalid());
@@ -2290,7 +2354,12 @@ impl CommitMarker {
         };
         let body = serde_json::to_string(&manifest)
             .map_err(|_| overwrite_metadata("could not encode commit marker"))?;
-        Ok(format!("{MANIFEST_HEADER}\n{body}\n"))
+        let header = if self.replaced.is_some() {
+            MANIFEST_HEADER_V2
+        } else {
+            MANIFEST_HEADER
+        };
+        Ok(format!("{header}\n{body}\n"))
     }
 
     fn owner_alive(&self, now: u64) -> bool {

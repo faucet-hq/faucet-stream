@@ -504,3 +504,50 @@ fn catch_up_needs_one_durable_state_store() {
     .unwrap();
     assert!(check_catch_up(&no_sched).is_ok());
 }
+
+/// `start_immediately` with the cursor: a first start (and a start after a
+/// reset) runs the latest occurrence once; across processes exactly one wins.
+#[tokio::test]
+async fn start_immediately_runs_once_on_a_first_start_and_after_a_reset() {
+    let c = compiled("cron: \"0 9 * * *\"\nstart_immediately: true");
+    let now = at(2026, 12, 1, 15, 0, 0);
+    let latest = at(2026, 12, 1, 9, 0, 0);
+    // The fresh cursor sits just below the immediate occurrence.
+    let s = settle(None, &c, now, "me").unwrap();
+    assert!(s.dispatch.is_none());
+    assert_eq!(
+        s.cursor.last_tick,
+        latest - chrono::Duration::nanoseconds(1)
+    );
+    // Without start_immediately a first start counts from now.
+    let plain = compiled("cron: \"0 9 * * *\"");
+    assert_eq!(
+        settle(None, &plain, now, "me").unwrap().cursor.last_tick,
+        now
+    );
+    // After a cron change the cursor restarts the same way.
+    let other = compiled("cron: \"0 8 * * *\"\nstart_immediately: true");
+    let stored = cursor(&other, at(2026, 11, 30, 0, 0, 0));
+    let reset = settle(Some(&stored), &c, now, "me").unwrap();
+    assert!(reset.reset.is_some());
+    assert_eq!(
+        reset.cursor.last_tick,
+        latest - chrono::Duration::nanoseconds(1)
+    );
+
+    // Two processes on one store: one claims the occurrence, the other loses.
+    let store = MemoryStateStore::new();
+    let key = cursor_key("p");
+    let first = settle_store(&store, &key, &c, now, "p1").await.unwrap();
+    assert!(first.dispatch.is_none());
+    let won = claim_tick(&store, &key, &c, latest, "p1", now)
+        .await
+        .unwrap();
+    assert_eq!(won, Claim::Won);
+    let second = settle_store(&store, &key, &c, now, "p2").await.unwrap();
+    assert!(second.dispatch.is_none());
+    let lost = claim_tick(&store, &key, &c, latest, "p2", now)
+        .await
+        .unwrap();
+    assert_eq!(lost, Claim::Peer);
+}

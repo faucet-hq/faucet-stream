@@ -128,18 +128,13 @@ pub fn encode(
     }
     let mut w = quick_xml::Writer::new(Vec::new());
     // A prefixed name needs its prefix bound to a namespace to be
-    // namespace-well-formed; the record element reuses the root's binding.
-    let root_prefix = root_element.split_once(':').map(|(p, _)| p);
-    w.write_event(Event::Start(element_start(root_element)))
+    // namespace-well-formed: both prefixes are declared once, on the root, so
+    // no record carries (and decodes back as) a namespace attribute.
+    w.write_event(Event::Start(root_start(root_element, record_element)))
         .map_err(err)?;
     for (index, r) in records.iter().enumerate() {
-        let mut record = BytesStart::new(record_element);
-        if let Some((prefix, _)) = record_element.split_once(':')
-            && Some(prefix) != root_prefix
-        {
-            record = element_start(record_element);
-        }
-        w.write_event(Event::Start(record)).map_err(err)?;
+        w.write_event(Event::Start(BytesStart::new(record_element)))
+            .map_err(err)?;
         write_value(&mut w, r, record_element, index + 1)?;
         w.write_event(Event::End(BytesEnd::new(record_element)))
             .map_err(err)?;
@@ -206,16 +201,22 @@ fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
 }
 
-/// An element start for `name`, declaring its prefix (`m:rows` gets
-/// `xmlns:m="urn:faucet-stream:m"`) so the output is namespace-well-formed;
-/// [`decode`] reads elements back by local name, so the URN never matters.
-fn element_start(name: &str) -> BytesStart<'static> {
-    let mut start = BytesStart::new(name.to_owned());
-    if let Some((prefix, _)) = name.split_once(':') {
-        start.push_attribute((
-            format!("xmlns:{prefix}").as_str(),
-            format!("urn:faucet-stream:{prefix}").as_str(),
-        ));
+/// The root element's start, declaring each distinct prefix of the root and
+/// record names (`m:rows` gets `xmlns:m="urn:faucet-stream:m"`); [`decode`]
+/// reads elements back by local name, so the URN never matters.
+fn root_start(root: &str, record: &str) -> BytesStart<'static> {
+    let mut start = BytesStart::new(root.to_owned());
+    let mut declared: Vec<&str> = Vec::new();
+    for name in [root, record] {
+        if let Some((prefix, _)) = name.split_once(':')
+            && !declared.contains(&prefix)
+        {
+            declared.push(prefix);
+            start.push_attribute((
+                format!("xmlns:{prefix}").as_str(),
+                format!("urn:faucet-stream:{prefix}").as_str(),
+            ));
+        }
     }
     start
 }
@@ -420,6 +421,8 @@ fn parse(
     let mut records = Vec::new();
     let mut selected_depth = None;
     let mut root_has_children = false;
+    // The `@name` keys of the root's own namespace declarations: not data.
+    let mut root_ns: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut root_nonempty = None;
     let mut root_matches = false;
     let mut root_seen = false;
@@ -449,6 +452,16 @@ fn parse(
                     root_has_children |= depth == 2;
                     if depth > 1 && selected_depth.is_none() && selector == Some(name.as_str()) {
                         selected_depth = Some(depth);
+                    }
+                }
+                if depth == 1 && selector.is_some() {
+                    for a in e.attributes().flatten() {
+                        let key = a.key.as_ref().to_string();
+                        if key == "xmlns" {
+                            root_ns.insert("@xmlns".into());
+                        } else if key.starts_with("xmlns:") {
+                            root_ns.insert(format!("@{}", local(&key)));
+                        }
                     }
                 }
                 let obj = attrs(&e)?;
@@ -508,9 +521,15 @@ fn parse(
                         // attribute-only root is logged, since an error reply
                         // (`<Error code="17"/>`) has the same shape.
                         let attributes_name_the_record = selector.is_some_and(|record| {
-                            obj.keys().any(|k| k.strip_prefix('@') == Some(record))
+                            obj.keys().any(|k| {
+                                !root_ns.contains(k) && k.strip_prefix('@') == Some(record)
+                            })
                         });
-                        if !root_has_children && obj.keys().any(|k| k.starts_with('@')) {
+                        if !root_has_children
+                            && obj
+                                .keys()
+                                .any(|k| k.starts_with('@') && !root_ns.contains(k))
+                        {
                             tracing::warn!(
                                 "xml: the document element has attributes and no children; \
                                  reading it as an empty export"
@@ -976,6 +995,24 @@ mod tests {
             "<m:rows xmlns:m=\"urn:faucet-stream:m\"><m:row><id>1</id></m:row></m:rows>"
         );
         assert_eq!(decode(&bytes, "row").unwrap(), [json!({"id": "1"})]);
+        // Different prefixes are each declared once, on the root, and no
+        // record decodes with a namespace field.
+        let bytes = encode(&[json!({"id": 1})], "a:rows", "b:row").unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            text.starts_with(
+                "<a:rows xmlns:a=\"urn:faucet-stream:a\" xmlns:b=\"urn:faucet-stream:b\">"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("xmlns").count(), 2, "{text}");
+        assert_eq!(decode(&bytes, "row").unwrap(), [json!({"id": "1"})]);
+        // An empty prefixed export is empty, with nothing to warn about.
+        assert!(
+            decode(b"<m:rows xmlns:m=\"urn:x\"/>", "row")
+                .unwrap()
+                .is_empty()
+        );
         for bad in ["a:b:c", ":a", "a:", "1a", "a b", ""] {
             assert!(encode(&[], bad, "row").is_err(), "{bad:?}");
             assert!(encode(&[], "rows", bad).is_err(), "{bad:?}");

@@ -272,24 +272,36 @@ impl CatchUp {
             && settled.dispatch.is_none()
             && !settled.clock_back
             && !settled.lookback_failed
-            && let Ok(Some(latest)) = compiled.latest_tick_at_or_before(Utc::now())
         {
-            match crate::schedule::cursor::claim_tick(
-                &*store,
-                &key,
-                compiled,
-                latest,
-                &owner,
-                Utc::now(),
-            )
-            .await
-            {
-                Ok(crate::schedule::cursor::Claim::Won) => settled.dispatch = Some(latest),
-                Ok(crate::schedule::cursor::Claim::Peer) => {
-                    tracing::info!(pipeline = %pipeline, "the immediate run's occurrence was already taken; waiting for the next tick");
+            match compiled.latest_tick_at_or_before(Utc::now()) {
+                Ok(Some(latest)) => {
+                    match crate::schedule::cursor::claim_tick(
+                        &*store,
+                        &key,
+                        compiled,
+                        latest,
+                        &owner,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        Ok(crate::schedule::cursor::Claim::Won) => settled.dispatch = Some(latest),
+                        Ok(crate::schedule::cursor::Claim::Peer) => {
+                            tracing::info!(pipeline = %pipeline, "the immediate run's occurrence was already taken; waiting for the next tick");
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
+                Ok(None) | Err(_) => {
+                    // No occurrence to run now (none within the look-back, or
+                    // the cron cannot be evaluated): say so, never skip silently.
+                    m::catchup_run(pipeline, "lookback_failed");
+                    tracing::warn!(pipeline = %pipeline, "`start_immediately` found no scheduled occurrence within the 8-year look-back; nothing runs immediately");
+                }
             }
+        }
+        if settled.lookback_failed {
+            m::catchup_run(pipeline, "lookback_failed");
         }
         match (&settled.dispatch, &settled.missed) {
             (Some(tick), Some(range)) => {

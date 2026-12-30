@@ -230,3 +230,7 @@ fixed sqlx release is in use.
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+## Statement timeout behind a connection pooler
+
+Every statement is bounded by a 30 s `statement_timeout`, set on each pooled connection after it connects (a startup parameter would be refused by PgBouncer before 1.20). Behind a pooler in **transaction** mode a session setting is not guaranteed to be on the server connection that runs a given statement, so the single-statement operations (`get`, `put`, `delete`, `compare_*`) may run without it there; `put_batch` uses `SET LOCAL` inside its transaction and is always bounded. Use session pooling, or set `statement_timeout` on the database role (`ALTER ROLE ... SET statement_timeout`), when the bound must hold in transaction mode.
