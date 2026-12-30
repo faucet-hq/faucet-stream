@@ -66,12 +66,7 @@
 {{- if and .Values.serve.enabled (lt (int .Values.serve.preview.maxRows) 0) -}}
 {{- fail (printf "serve.preview.maxRows must be 0 (no ceiling) or a positive number of rows (got %v)." .Values.serve.preview.maxRows) -}}
 {{- end -}}
-{{- /* #789 SUPPLY-08: replicas share nothing unless the history is Postgres —
-       memory and per-pod SQLite give each pod its own runs and idempotency keys. */ -}}
 {{- $multi := or (gt (int .Values.serve.replicaCount) 1) .Values.serve.autoscaling.enabled -}}
-{{- if and .Values.serve.enabled $multi (ne (include "faucet-stream.historyBackend" $) "postgres") -}}
-{{- fail "serve.replicaCount > 1 or serve.autoscaling.enabled requires serve.history.backend=postgres (a shared history): with memory or a per-pod SQLite file each replica has its own run records and idempotency keys, so GET/cancel 404 on the other pods and a retried keyed submission can run twice." -}}
-{{- end -}}
 {{- /* #1168 R301: the server picks its history from the inline url, so an
        explicit backend that names another one satisfies the checks while the pods
        start on what the url says. */ -}}
@@ -83,6 +78,11 @@
 {{- end -}}
 {{- if and .Values.serve.enabled (or $multi .Values.serve.cluster.enabled) .Values.serve.history.url (ne $urlBackend "postgres") -}}
 {{- fail (printf "a clustered or multi-replica serve needs serve.history.url to be a postgres:// (or postgresql://) url, but it names %s: replicas on a per-pod history never share runs or idempotency keys. (An url in serve.history.existingSecret cannot be checked at render time; it must be postgres:// too.)" (default "a history the server does not accept" $urlBackend)) -}}
+{{- end -}}
+{{- /* #789 SUPPLY-08: replicas share nothing unless the history is Postgres —
+       memory and per-pod SQLite give each pod its own runs and idempotency keys. */ -}}
+{{- if and .Values.serve.enabled $multi (ne (include "faucet-stream.historyBackend" $) "postgres") -}}
+{{- fail "serve.replicaCount > 1 or serve.autoscaling.enabled requires serve.history.backend=postgres (a shared history): with memory or a per-pod SQLite file each replica has its own run records and idempotency keys, so GET/cancel 404 on the other pods and a retried keyed submission can run twice." -}}
 {{- end -}}
 {{- if and .Values.serve.enabled $multi (not .Values.serve.cluster.enabled) -}}
 {{- fail "serve.replicaCount > 1 or serve.autoscaling.enabled requires serve.cluster.enabled=true, so runs are claimed and failed over across replicas instead of running only on the pod that received them." -}}

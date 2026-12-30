@@ -3057,7 +3057,10 @@ async fn a_v9_database_gains_the_v10_table_and_column() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-    assert_eq!(version, "11");
+    assert_eq!(
+        version,
+        faucet_cli::serve::history::sql::SCHEMA_VERSION.to_string()
+    );
     let (readable,): (String,) =
         sqlx::query_as("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
             .fetch_one(&mut conn)

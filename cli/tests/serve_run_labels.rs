@@ -292,8 +292,9 @@ mod sqlite {
         );
     }
 
-    /// The label backfill reads each run once: a reconnect scans only runs
-    /// submitted since the previous pass (less its margin).
+    /// The label backfill reads each run once: a run already marked complete
+    /// (`labels_v`) is not read again on a reconnect; only unmarked runs are.
+    /// (R440 replaced the old date watermark with this per-run marker.)
     #[tokio::test]
     async fn the_label_backfill_does_not_rescan_old_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -302,29 +303,18 @@ mod sqlite {
         let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
             .await
             .unwrap();
-        let (mark,): (String,) = sqlx::query_as(
-            "SELECT version FROM faucet_serve_schema WHERE id='run_labels_backfill_from'",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        for (r, at) in [
-            (
-                rec("old", &[("team", "data")], 0),
-                "2026-01-01T00:00:00.000000000Z".to_string(),
-            ),
-            (
-                rec("peer", &[("team", "data")], 0),
-                faucet_cli::serve::history::sql::fmt_ts(Utc::now()),
-            ),
+        for (r, marked) in [
+            (rec("old", &[("team", "data")], 0), Some("1")),
+            (rec("peer", &[("team", "data")], 0), None),
         ] {
             sqlx::query(
-                "INSERT INTO faucet_serve_runs (run_id, name, status, submitted_at, body) \
-                 VALUES (?, 'labelled', 'completed', ?, ?)",
+                "INSERT INTO faucet_serve_runs (run_id, name, status, submitted_at, body, labels_v) \
+                 VALUES (?, 'labelled', 'completed', ?, ?, ?)",
             )
             .bind(&r.run_id)
-            .bind(at)
+            .bind(faucet_cli::serve::history::sql::fmt_ts(Utc::now()))
             .bind(serde_json::to_string(&r).unwrap())
+            .bind(marked)
             .execute(&mut conn)
             .await
             .unwrap();
@@ -335,14 +325,17 @@ mod sqlite {
                 .fetch_all(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(got, [("peer".to_string(),)], "only the recent run is read");
-        let (later,): (String,) = sqlx::query_as(
-            "SELECT version FROM faucet_serve_schema WHERE id='run_labels_backfill_from'",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert!(later >= mark, "{later} < {mark}");
+        assert_eq!(
+            got,
+            [("peer".to_string(),)],
+            "only the unmarked run is read"
+        );
+        let (marked,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM faucet_serve_runs WHERE labels_v IS NULL")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(marked, 0, "every run ends up marked complete");
         drop(h);
     }
 

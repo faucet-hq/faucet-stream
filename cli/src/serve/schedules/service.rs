@@ -1903,6 +1903,22 @@ mod tests {
     #[tokio::test]
     async fn an_approved_change_never_overwrites_an_edit_made_after_its_plan() {
         let state = crate::serve::test_support::test_state();
+        // A change is validated against the registry before it is applied, so
+        // the schedule's template must exist.
+        crate::templates::register(
+            &state.history(),
+            crate::templates::store::RegisterRequest {
+                id: Some("t".into()),
+                body: "version: 1\nkind: pipeline\nname: t\npipeline:\n  source: { type: csv, config: { path: in.csv } }\n  sink: { type: stdout }\ntests:\n  suite:\n    auto: { defaults_baseline: true }\n".into(),
+                format: crate::serve::load::ConfigFormat::Yaml,
+                description: None,
+                tags: Vec::new(),
+                launch: true,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
         let op = actor(Role::Operator, None);
         store(
             &state,
