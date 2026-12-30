@@ -511,7 +511,7 @@ otel = [
 
 # Built-in cron scheduler (`faucet schedule` + the `schedule:` config block).
 # Pulls a cron parser + IANA timezone db; opt out of it for slim builds.
-schedule = ["dep:croner"]
+schedule = ["dep:croner", "dep:sha2"]
 
 # HTTP control plane (`faucet serve`). Pulls axum + an in-process run registry.
 # Enables `observability` (serve renders /metrics on its own port). Gates the
