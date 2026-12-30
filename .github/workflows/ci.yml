@@ -1168,6 +1168,8 @@ jobs:
         run: scripts/retry-on-image-pull.sh cargo test -p faucet-sink-kafka --test integration -- --test-threads=1
       - name: Run kafka schema-registry-enabled tests
         run: scripts/retry-on-image-pull.sh cargo test -p faucet-common-kafka --all-features
+      - name: Run kafka lineage transport tests
+        run: scripts/retry-on-image-pull.sh cargo test -p faucet-lineage --features transport-kafka --test kafka_keying -- --test-threads=1
       - name: Run faucet-common-elasticsearch tests
         run: scripts/retry-on-image-pull.sh cargo test -p faucet-common-elasticsearch
 

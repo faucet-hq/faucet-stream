@@ -68,12 +68,18 @@ impl LineageEmitter {
     /// `emit_on` is not a failure: it is counted in
     /// `faucet_lineage_events_skipped_total` instead.
     pub async fn emit(&self, ev: EventType, ctx: &RunLifecycle) {
+        self.emit_with(ev, ctx, true).await;
+    }
+
+    /// [`emit`](Self::emit); `running_stats = false` leaves `outputStatistics`
+    /// off a RUNNING event (a liveness beat that has no count to report).
+    async fn emit_with(&self, ev: EventType, ctx: &RunLifecycle, running_stats: bool) {
         if !self.enabled(ev) {
             counter!("faucet_lineage_events_skipped_total", "event_type" => event_label(ev))
                 .increment(1);
             return;
         }
-        let event = self.build(ev, ctx);
+        let event = self.build_with(ev, ctx, running_stats);
         let body = match serde_json::to_vec(&event) {
             Ok(b) => b,
             Err(e) => {
@@ -85,7 +91,8 @@ impl LineageEmitter {
         };
         let label = event_label(ev);
         let start = std::time::Instant::now();
-        let result = self.transport.send(body).await;
+        // Keyed by the run id: one run's events stay together and in order.
+        let result = self.transport.send_keyed(&ctx.run_id, body).await;
         histogram!("faucet_lineage_emit_duration_seconds", "event_type" => label)
             .record(start.elapsed().as_secs_f64());
         match result {
@@ -103,7 +110,12 @@ impl LineageEmitter {
         }
     }
 
+    #[cfg(test)]
     fn build(&self, ev: EventType, ctx: &RunLifecycle) -> RunEvent {
+        self.build_with(ev, ctx, true)
+    }
+
+    fn build_with(&self, ev: EventType, ctx: &RunLifecycle, running_stats: bool) -> RunEvent {
         let terminal = matches!(ev, EventType::Complete | EventType::Abort | EventType::Fail);
 
         // Run facets.
@@ -169,7 +181,7 @@ impl LineageEmitter {
         {
             output.facets.schema = Some(schema_facet(s));
         }
-        if terminal || matches!(ev, EventType::Running) {
+        if terminal || (matches!(ev, EventType::Running) && running_stats) {
             output.output_facets.output_statistics = Some(OutputStatisticsFacet::new(ctx.records));
         }
         // Column lineage references a single input's fields, and the derivation
@@ -240,7 +252,8 @@ impl Drop for HeartbeatGuard {
 impl LineageEmitter {
     /// Emit a RUNNING event every `interval` (skipping the first, immediate
     /// tick) until the returned guard is dropped. `records` is read before each
-    /// beat to refresh the record count.
+    /// beat to refresh the record count; a beat for which it returns `None` has
+    /// no `outputStatistics` (a count that is not known is not reported as 0).
     pub fn spawn_heartbeat(
         self: &Arc<Self>,
         interval: std::time::Duration,
@@ -253,12 +266,24 @@ impl LineageEmitter {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if let Some(n) = records() {
+                let known = records();
+                if let Some(n) = known {
                     ctx.records = n;
                 }
-                em.emit(EventType::Running, &ctx).await;
+                em.emit_with(EventType::Running, &ctx, known.is_some())
+                    .await;
             }
         }))
+    }
+
+    /// A RUNNING heartbeat that only proves the run is alive: every beat omits
+    /// `outputStatistics`. For a run with no live record counter (a topology).
+    pub fn spawn_heartbeat_liveness(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+        ctx: RunLifecycle,
+    ) -> HeartbeatGuard {
+        self.spawn_heartbeat(interval, ctx, || None)
     }
 }
 
@@ -625,5 +650,132 @@ mod tests {
         let path = blocker.join("ol.jsonl"); // parent is a regular file → mkdir fails
         let em = LineageEmitter::new(cfg(path)).unwrap();
         em.emit(EventType::Start, &lifecycle()).await; // must not panic / must return
+    }
+
+    // ── #1168 R308, R309 ─────────────────────────────────────────────────
+
+    /// A transport that records the key of every event it is sent.
+    #[derive(Default)]
+    struct Recording {
+        keyed: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        unkeyed: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportTrait for Recording {
+        async fn send(&self, event_json: Vec<u8>) -> Result<(), FaucetError> {
+            self.unkeyed
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&event_json).unwrap());
+            Ok(())
+        }
+        async fn send_keyed(&self, key: &str, event_json: Vec<u8>) -> Result<(), FaucetError> {
+            self.keyed.lock().unwrap().push((
+                key.to_string(),
+                serde_json::from_slice(&event_json).unwrap(),
+            ));
+            Ok(())
+        }
+    }
+
+    /// A transport that implements only `send`.
+    #[derive(Default)]
+    struct SendOnly(std::sync::Mutex<usize>);
+
+    #[async_trait::async_trait]
+    impl TransportTrait for SendOnly {
+        async fn send(&self, _event_json: Vec<u8>) -> Result<(), FaucetError> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    fn emitter_over(t: Arc<dyn TransportTrait>) -> LineageEmitter {
+        let mut c = cfg(PathBuf::from("unused"));
+        c.emit_on.running = true;
+        LineageEmitter {
+            cfg: c,
+            transport: t,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_event_of_a_run_is_sent_keyed_by_the_run_id() {
+        let rec = Arc::new(Recording::default());
+        let em = emitter_over(rec.clone());
+        let ctx = lifecycle();
+        for ev in [EventType::Start, EventType::Running, EventType::Complete] {
+            em.emit(ev, &ctx).await;
+        }
+        let keyed = rec.keyed.lock().unwrap();
+        assert_eq!(keyed.len(), 3);
+        assert!(keyed.iter().all(|(k, _)| k == "r1"), "{keyed:?}");
+        assert!(rec.unkeyed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transport_implementing_only_send_still_receives_events() {
+        let t = Arc::new(SendOnly::default());
+        let em = emitter_over(t.clone());
+        em.emit(EventType::Start, &lifecycle()).await;
+        assert_eq!(*t.0.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_running_event_with_an_unknown_count_has_no_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let em = LineageEmitter::new(cfg(dir.path().join("ol.jsonl"))).unwrap();
+        let ctx = lifecycle();
+        let unknown = serde_json::to_value(em.build_with(EventType::Running, &ctx, false)).unwrap();
+        assert!(
+            unknown["outputs"][0].get("outputFacets").is_none(),
+            "{unknown}"
+        );
+        let known = serde_json::to_value(em.build_with(EventType::Running, &ctx, true)).unwrap();
+        assert_eq!(
+            known["outputs"][0]["outputFacets"]["outputStatistics"]["rowCount"],
+            0
+        );
+        // A terminal event always reports its count.
+        let done = serde_json::to_value(em.build_with(EventType::Complete, &ctx, false)).unwrap();
+        assert!(done["outputs"][0]["outputFacets"]["outputStatistics"].is_object());
+    }
+
+    #[tokio::test]
+    async fn the_liveness_heartbeat_beats_without_statistics() {
+        let rec = Arc::new(Recording::default());
+        let em = Arc::new(emitter_over(rec.clone()));
+        let guard = em.spawn_heartbeat_liveness(std::time::Duration::from_millis(10), lifecycle());
+        for _ in 0..200 {
+            if rec.keyed.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(guard);
+        let keyed = rec.keyed.lock().unwrap();
+        assert!(keyed.len() >= 2, "{keyed:?}");
+        for (key, ev) in keyed.iter() {
+            assert_eq!(key, "r1");
+            assert_eq!(ev["eventType"], "RUNNING");
+            assert!(ev["outputs"][0].get("outputFacets").is_none(), "{ev}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_whose_counter_has_nothing_reports_no_statistics() {
+        let rec = Arc::new(Recording::default());
+        let em = Arc::new(emitter_over(rec.clone()));
+        let guard = em.spawn_heartbeat(std::time::Duration::from_millis(10), lifecycle(), || None);
+        for _ in 0..200 {
+            if !rec.keyed.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(guard);
+        let keyed = rec.keyed.lock().unwrap();
+        assert!(keyed[0].1["outputs"][0].get("outputFacets").is_none());
     }
 }

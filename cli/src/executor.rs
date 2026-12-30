@@ -4487,6 +4487,14 @@ async fn run_one_invocation(
         crate::rollback::finish_boxed(store.as_ref(), key, *retain).await;
     }
 
+    // The terminal lineage event is emitted after the profiling verdict below,
+    // so it reports the run's final outcome (#1168 R168); its finish time and
+    // facets are fixed here, before profiling I/O.
+    #[cfg(feature = "lineage")]
+    let mut lineage_terminal: Option<(
+        std::sync::Arc<faucet_lineage::LineageEmitter>,
+        faucet_lineage::RunLifecycle,
+    )> = None;
     #[cfg(feature = "lineage")]
     if let Some((em, mut ctx, hb)) = lineage_ctx {
         drop(hb);
@@ -4530,15 +4538,7 @@ async fn run_one_invocation(
                 ctx.input_schemas = vec![Some(in_schema)];
             }
         }
-        let ev = match &result {
-            Err(e) => {
-                ctx.error = Some(e.to_string());
-                faucet_lineage::EventType::Fail
-            }
-            Ok(_) if cancel.is_cancelled() => faucet_lineage::EventType::Abort,
-            Ok(_) => faucet_lineage::EventType::Complete,
-        };
-        em.emit(ev, &ctx).await;
+        lineage_terminal = Some((em, ctx));
     }
 
     // ── SLA post-run evaluation (#202) ───────────────────────────────────────
@@ -4618,6 +4618,20 @@ async fn run_one_invocation(
         (Some(o), Some(spec)) if o.fails_run(spec) => Err(o.error()),
         _ => result,
     };
+
+    // ── OpenLineage terminal event, from the final result ────────────────────
+    #[cfg(feature = "lineage")]
+    if let Some((em, mut ctx)) = lineage_terminal {
+        let ev = match &result {
+            Err(e) => {
+                ctx.error = Some(e.to_string());
+                faucet_lineage::EventType::Fail
+            }
+            Ok(_) if cancel.is_cancelled() => faucet_lineage::EventType::Abort,
+            Ok(_) => faucet_lineage::EventType::Complete,
+        };
+        em.emit(ev, &ctx).await;
+    }
 
     // ── Notifications (#280) ─────────────────────────────────────────────────
     // Fan run success/failure, SLA breach, circuit-open, contract-abort, and

@@ -99,6 +99,11 @@ fn bucketed_builder(idle_timeout: Option<std::time::Duration>) -> PrometheusBuil
 #[cfg(feature = "otel")]
 fn install_otel_traces(otel: &faucet_core::OtelConfig) {
     if !otel.exports(faucet_core::OtelSignal::Traces) {
+        // Metrics only: no trace layer carries the export-error counter, so
+        // put it alone in the slot (#1168 R304).
+        if otel.exports(faucet_core::OtelSignal::Metrics) {
+            faucet_core::observability::otel::install_export_error_counter();
+        }
         return;
     }
     let cfg = faucet_core::ObservabilityConfig {

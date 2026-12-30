@@ -23,6 +23,8 @@ pub async fn run(args: VerifyArgs) -> CliResult<()> {
     };
     let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     crate::obs::install(&cfg)?;
+    // Flushes OTLP once on every exit path, error returns included.
+    let _otel = crate::obs::flush_on_exit();
 
     let pipeline_name = cfg.name.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -54,8 +56,6 @@ pub async fn run(args: VerifyArgs) -> CliResult<()> {
         },
     )
     .await?;
-
-    faucet_core::shutdown_otel();
 
     if args.json {
         println!(
