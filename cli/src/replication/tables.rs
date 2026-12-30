@@ -576,7 +576,7 @@ mod tests {
         let rotated = json!({"connection_url": "postgres://u:two@d/db", "batch_size": 500, "max_connections": 9});
         assert_eq!(identity(None, &spec, &rotated, "public.orders"), base);
         assert_eq!(base.kind, "postgres");
-        assert_eq!(base.keys.len(), 32);
+        assert_eq!(base.keys.len(), 64, "a hex SHA-256");
         // The table-name field is what an edit of the destination changes.
         let renamed: TablesSpec = crate::yaml::from_str(
             "include: [\"public.*\"]\ndestination: { table_name: \"{schema}_{table_name}\" }",

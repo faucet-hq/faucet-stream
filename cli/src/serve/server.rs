@@ -2950,8 +2950,7 @@ mod tests {
             let (state, double) = stalling_state(false);
             double.repaired.store(repaired, Ordering::SeqCst);
             double.fail_repair.store(fail, Ordering::SeqCst);
-            let mut health = LeaseHealth::new(std::time::Instant::now());
-            maintain_leases(&state, &mut health, Duration::from_secs(5)).await;
+            lease_upkeep_pass(state.clone(), Duration::from_secs(5)).await;
             assert_eq!(
                 double.repair_calls.load(Ordering::SeqCst),
                 1,

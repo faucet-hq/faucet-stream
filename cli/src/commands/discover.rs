@@ -948,8 +948,10 @@ mod tests {
     #[test]
     fn identical_names_keep_the_older_eight_hex_digest_as_a_legacy_id() {
         let set = [
-            ds("t", "table", json!({"p": 1})),
-            ds("t", "table", json!({"p": 2})),
+            // Keys out of sorted order: the older digest hashed the patch as
+            // written, the current id hashes it canonically, so the two differ.
+            ds("t", "table", json!({"z": 1, "a": 1})),
+            ds("t", "table", json!({"z": 1, "a": 2})),
         ];
         let legacy = legacy_row_ids(&set).unwrap();
         for ids in &legacy {

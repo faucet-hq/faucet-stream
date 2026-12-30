@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeat_undo_that_finds_the_run_gone_is_applied_with_nothing_to_do() {
+    async fn a_repeat_undo_that_finds_the_run_gone_is_not_applied_and_changes_no_progress() {
         let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
         let sink = FlakyUndo {
             commits: false,
@@ -1930,6 +1930,18 @@ mod tests {
         let again = rollback_with_sink(&node, store, marker, &inputs, None, &sink)
             .await
             .unwrap();
-        assert!(again.outcome.applied, "{again:?}");
+        // The destination holds nothing of the run any more: the repeat is a
+        // no-op that says so, and rewinds neither the bookmark nor the token.
+        assert!(!again.outcome.applied, "{again:?}");
+        assert!(
+            again
+                .outcome
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("nothing of this run was found"),
+            "{again:?}"
+        );
+        assert!(!again.bookmark_rewound && !again.token_rewound);
     }
 }
