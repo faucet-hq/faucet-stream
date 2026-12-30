@@ -619,6 +619,9 @@ pub fn apply_observation(
         ds.roles.sort();
     }
     ds.kind = obs.kind.clone();
+    // Every observation rewrites the stored text with the full redaction, so a
+    // row stored by an older matcher heals (the id is unchanged).
+    ds.uri = display_uri(&obs.uri);
     ds.last_seen = now;
     ds.last_success = now;
     ds.last_run_id = run_id.to_string();
@@ -679,6 +682,8 @@ pub fn apply_edge(
             column_lineage: None,
         },
     };
+    edge.src_uri = display_uri(&source.uri);
+    edge.dst_uri = display_uri(&update.sink.uri);
     edge.pipeline = update.pipeline.clone();
     edge.row = update.row.clone();
     edge.last_seen = update.recorded_at;
@@ -1242,5 +1247,26 @@ mod display_uri_tests {
         // The id is a pure function of the identity text, as before.
         assert_eq!(dataset_id(identity), dataset_id(identity));
         assert_ne!(dataset_id(&display_uri(identity)), dataset_id(identity));
+    }
+
+    /// A re-observation replaces a stored uri that an older matcher left
+    /// showing a secret; the id does not move.
+    #[test]
+    fn a_re_observation_heals_the_stored_uri() {
+        let uri = "https://h/x?api.key=hunter2";
+        let o = DatasetObservation {
+            uri: uri.into(),
+            kind: "rest".into(),
+            role: DatasetRole::Source,
+            schema: None,
+            records: 1,
+        };
+        let now = Utc::now();
+        let (first, _) = apply_observation(None, &o, "r1", "p", "default", now);
+        let mut stale = first.clone();
+        stale.uri = uri.into();
+        let (healed, _) = apply_observation(Some(&stale), &o, "r2", "p", "default", now);
+        assert!(!healed.uri.contains("hunter2"), "{}", healed.uri);
+        assert_eq!(healed.id, first.id);
     }
 }

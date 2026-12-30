@@ -411,10 +411,12 @@ async fn compare_and_repair(
     let source_uri = printable_uri(&source.dataset_uri());
     let source = shape_source(source, node, inputs)?;
     let dest = build_source(&dest_kind, dest_cfg, &inputs.auth, None).await?;
+    // Shown in messages: the full redaction (the connectors hand out the
+    // identity form).
     let dest_uri = if spec.destination.is_some() {
-        dest.dataset_uri()
+        printable_uri(&dest.dataset_uri())
     } else {
-        sink_uri
+        printable_uri(&sink_uri)
     };
 
     let mut session = Session {

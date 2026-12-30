@@ -4076,7 +4076,9 @@ async fn run_one_invocation(
             node,
             &effective_state_key,
             opts.clock,
-            sink.dataset_uri(),
+            // State keeps the fully redacted text; a rollback compares
+            // through redaction, so older markers still match.
+            faucet_core::redact_uri_credentials(&sink.dataset_uri()),
             run_id_column.clone(),
         );
         if let Err(e) =

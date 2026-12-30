@@ -1918,7 +1918,7 @@ fn lineage_ctx(
             let ident = identities.get(src)?;
             Some(faucet_lineage::DatasetRef {
                 namespace: lc.namespace.clone(),
-                name: ident.dataset_uri.clone(),
+                name: faucet_core::redact_uri_credentials(&ident.dataset_uri),
             })
         })
         .collect();
@@ -1935,7 +1935,7 @@ fn lineage_ctx(
         inputs,
         output: faucet_lineage::DatasetRef {
             namespace: lc.namespace.clone(),
-            name: sink.dataset_uri.clone(),
+            name: faucet_core::redact_uri_credentials(&sink.dataset_uri),
         },
         started_at: chrono::Utc::now(),
         finished_at: None,
