@@ -2468,6 +2468,46 @@ fn version_results(
 
 #[cfg(test)]
 mod tests {
+    /// #1168 R169: the memory backend updates the dataset and its schema
+    /// timeline under one lock, so they can never disagree.
+    #[tokio::test]
+    async fn a_catalog_record_updates_the_dataset_and_its_timeline_together() {
+        use super::MemoryHistory;
+        use crate::serve::history::RunHistory;
+        use crate::serve::history::catalog::{
+            CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+        };
+        use std::time::Duration;
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let obs = |uri: &str, role, schema| DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema,
+            records: 1,
+        };
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+        h.catalog_record(&CatalogUpdate {
+            run_id: "r".into(),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: chrono::Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source, None)],
+            sink: obs("csv://sink", DatasetRole::Sink, Some(schema)),
+            column_lineage: None,
+        })
+        .await
+        .unwrap();
+        let d = h
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.dataset.schema_versions as usize, d.schema_timeline.len());
+        assert_eq!(d.schema_timeline[0].version, 1);
+    }
+
     #[tokio::test]
     async fn settings_are_deleted_and_budgets_of_purged_runs_dropped() {
         use super::MemoryHistory;

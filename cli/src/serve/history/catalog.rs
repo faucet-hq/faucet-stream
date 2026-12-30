@@ -154,7 +154,7 @@ pub struct TransformSnapshot {
 }
 
 /// One catalogued dataset — the list element and the head of the detail view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogDataset {
     /// Stable id: 16 hex chars of sha256(uri). Used in URLs and edge keys.
     pub id: String,
@@ -271,7 +271,7 @@ pub fn apply_annotation(ds: &mut CatalogDataset, ann: &CatalogAnnotation) {
 
 /// One schema-timeline entry. Appended only when the observed schema's content
 /// hash differs from the previous entry, so the timeline stays compact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogSchemaVersion {
     pub dataset_id: String,
     /// 1-based, monotonically increasing per dataset.
@@ -593,25 +593,7 @@ pub fn apply_observation(
     let id = dataset_id(&obs.uri);
     let mut ds = match existing {
         Some(prev) => prev.clone(),
-        None => CatalogDataset {
-            id: id.clone(),
-            uri: display_uri(&obs.uri),
-            kind: obs.kind.clone(),
-            roles: Vec::new(),
-            first_seen: now,
-            last_seen: now,
-            last_success: now,
-            last_run_id: run_id.to_string(),
-            pipeline: pipeline.to_string(),
-            last_records: 0,
-            total_records: 0,
-            runs: 0,
-            schema_versions: 0,
-            current_schema: None,
-            current_schema_hash: None,
-            owners: Vec::new(),
-            consumers: Vec::new(),
-        },
+        None => skeleton(obs, run_id, pipeline, now),
     };
     let role = obs.role.as_str().to_string();
     if !ds.roles.contains(&role) {
@@ -657,6 +639,60 @@ pub fn apply_observation(
         None => None,
     };
     (ds, new_version)
+}
+
+/// A dataset with nothing recorded yet: what a first observation starts from.
+/// The SQL backends insert it inside the observation's transaction (never
+/// visible outside it) so concurrent first observers serialise on its row;
+/// [`apply_observation`] on it equals [`apply_observation`] on `None`.
+pub fn skeleton(
+    obs: &DatasetObservation,
+    run_id: &str,
+    pipeline: &str,
+    now: DateTime<Utc>,
+) -> CatalogDataset {
+    CatalogDataset {
+        id: dataset_id(&obs.uri),
+        uri: display_uri(&obs.uri),
+        kind: obs.kind.clone(),
+        roles: Vec::new(),
+        first_seen: now,
+        last_seen: now,
+        last_success: now,
+        last_run_id: run_id.to_string(),
+        pipeline: pipeline.to_string(),
+        last_records: 0,
+        total_records: 0,
+        runs: 0,
+        schema_versions: 0,
+        current_schema: None,
+        current_schema_hash: None,
+        owners: Vec::new(),
+        consumers: Vec::new(),
+    }
+}
+
+/// The latest schema-timeline entry of `ds`, rebuilt from the dataset's own
+/// current schema: what repairs a gap the older two-step write could leave
+/// (the dataset body committed, its timeline row not). `None` when the dataset
+/// has no schema yet. The diff is not recoverable and stays absent; earlier
+/// versions lost their schema when a newer one superseded them and cannot be
+/// rebuilt.
+pub fn heal_version(ds: &CatalogDataset) -> Option<CatalogSchemaVersion> {
+    if ds.schema_versions == 0 {
+        return None;
+    }
+    let schema = ds.current_schema.clone()?;
+    let hash = ds.current_schema_hash.clone()?;
+    Some(CatalogSchemaVersion {
+        dataset_id: ds.id.clone(),
+        version: ds.schema_versions,
+        recorded_at: ds.last_seen,
+        run_id: ds.last_run_id.clone(),
+        schema,
+        schema_hash: hash,
+        diff: None,
+    })
 }
 
 /// Fold one run's traversal into the (possibly absent) existing lineage edge.
@@ -842,6 +878,49 @@ mod tests {
 
     fn schema_b() -> Value {
         json!({"type": "object", "properties": {"id": {"type": "integer"}, "name": {"type": "string"}, "email": {"type": "string"}}})
+    }
+
+    /// R169: observing a zero-version skeleton equals observing nothing, so
+    /// the creating transaction's own skeleton changes no result.
+    #[test]
+    fn observing_a_skeleton_equals_observing_nothing() {
+        let now = chrono::Utc::now();
+        let o = obs("csv://a", DatasetRole::Sink, Some(schema_a()), 5);
+        let sk = skeleton(&o, "r1", "p", now);
+        assert_eq!(sk.schema_versions, 0);
+        assert_eq!(sk.runs, 0);
+        assert_eq!(
+            apply_observation(Some(&sk), &o, "r1", "p", "row", now),
+            apply_observation(None, &o, "r1", "p", "row", now)
+        );
+        // It is a valid dataset body.
+        let round: CatalogDataset =
+            serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+        assert_eq!(round, sk);
+    }
+
+    /// R169: the heal rebuilds only the latest version, from the dataset's own
+    /// schema, and only when there is one.
+    #[test]
+    fn heal_version_rebuilds_the_latest_entry_from_the_dataset() {
+        let now = chrono::Utc::now();
+        let o = obs("csv://a", DatasetRole::Sink, Some(schema_a()), 5);
+        let (ds, _) = apply_observation(None, &o, "r1", "p", "row", now);
+        let v = heal_version(&ds).expect("a dataset with a schema heals");
+        assert_eq!(v.version, 1);
+        assert_eq!(v.dataset_id, ds.id);
+        assert_eq!(v.schema, schema_a());
+        assert_eq!(
+            Some(v.schema_hash.as_str()),
+            ds.current_schema_hash.as_deref()
+        );
+        assert_eq!(v.recorded_at, ds.last_seen);
+        assert_eq!(v.run_id, "r1");
+        assert!(v.diff.is_none());
+        // Nothing to heal without a schema or a version.
+        let none = obs("csv://b", DatasetRole::Sink, None, 1);
+        let (bare, _) = apply_observation(None, &none, "r1", "p", "row", now);
+        assert!(heal_version(&bare).is_none());
     }
 
     #[test]

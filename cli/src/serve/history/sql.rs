@@ -1708,6 +1708,14 @@ pub struct Stmts {
     /// Append one schema-timeline entry; `ON CONFLICT DO NOTHING` so a cluster
     /// replay of the same (dataset, version) is idempotent.
     pub catalog_insert_schema_version: String,
+    /// Insert a dataset row only when none exists (a first observation's
+    /// skeleton, inside its transaction). Params as `catalog_upsert_dataset`.
+    pub catalog_insert_dataset_skeleton: String,
+    /// One schema-timeline entry's body. Params: dataset_id, version.
+    pub catalog_select_schema_version: String,
+    /// Replace one entry's recorded_at and body (heal only). Params:
+    /// recorded_at, body, dataset_id, version.
+    pub catalog_replace_schema_version: String,
     /// A dataset's schema timeline, oldest first.
     pub catalog_select_schema_versions: String,
     /// Upsert one lineage edge. Params: src_id, dst_id, last_seen, body.
@@ -2931,6 +2939,16 @@ impl Stmts {
                 (dataset_id, version, recorded_at, body) VALUES ($1,$2,$3,$4) \
                 ON CONFLICT (dataset_id, version) DO NOTHING"
                 .into(),
+            catalog_insert_dataset_skeleton: "INSERT INTO faucet_catalog_datasets \
+                (id, uri, kind, last_seen, body) VALUES ($1,$2,$3,$4,$5) \
+                ON CONFLICT (id) DO NOTHING"
+                .into(),
+            catalog_select_schema_version: "SELECT body FROM faucet_catalog_schema_versions \
+                WHERE dataset_id=$1 AND version=$2"
+                .into(),
+            catalog_replace_schema_version: "UPDATE faucet_catalog_schema_versions \
+                SET recorded_at=$1, body=$2 WHERE dataset_id=$3 AND version=$4"
+                .into(),
             catalog_select_schema_versions: format!(
                 "SELECT body FROM faucet_catalog_schema_versions \
                  WHERE dataset_id=$1 ORDER BY {} ASC",
@@ -3765,6 +3783,16 @@ impl Stmts {
             catalog_insert_schema_version: "INSERT INTO faucet_catalog_schema_versions \
                 (dataset_id, version, recorded_at, body) VALUES (?,?,?,?) \
                 ON CONFLICT (dataset_id, version) DO NOTHING"
+                .into(),
+            catalog_insert_dataset_skeleton: "INSERT INTO faucet_catalog_datasets \
+                (id, uri, kind, last_seen, body) VALUES (?,?,?,?,?) \
+                ON CONFLICT (id) DO NOTHING"
+                .into(),
+            catalog_select_schema_version: "SELECT body FROM faucet_catalog_schema_versions \
+                WHERE dataset_id=? AND version=?"
+                .into(),
+            catalog_replace_schema_version: "UPDATE faucet_catalog_schema_versions \
+                SET recorded_at=?, body=? WHERE dataset_id=? AND version=?"
                 .into(),
             catalog_select_schema_versions: format!(
                 "SELECT body FROM faucet_catalog_schema_versions \
@@ -8302,6 +8330,25 @@ macro_rules! impl_sql_history {
                     // annotation (owners / consumers live in the same body) is
                     // never overwritten by a body computed before it.
                     let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                    // A first observation inserts a skeleton row first: the lock
+                    // below locks nothing when the row does not exist yet, so two
+                    // instances observing a new dataset together would both
+                    // compute version 1. The skeleton lives inside this
+                    // transaction (no reader sees it; a rollback removes it) and
+                    // a concurrent first observer's insert waits on it, then
+                    // reads the committed full body.
+                    let skeleton = catalog::skeleton(obs, &update.run_id, &update.pipeline, update.recorded_at);
+                    let created = sqlx::query(&self.stmts.catalog_insert_dataset_skeleton)
+                        .bind(&skeleton.id)
+                        .bind(&skeleton.uri)
+                        .bind(&skeleton.kind)
+                        .bind(&now_s)
+                        .bind(sql::encode_json(&skeleton, "catalog dataset")?)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .rows_affected()
+                        == 1;
                     sqlx::query(&self.stmts.catalog_lock_dataset)
                         .bind(&id)
                         .execute(&mut *tx)
@@ -8319,6 +8366,9 @@ macro_rules! impl_sql_history {
                             sql::decode_json::<catalog::CatalogDataset>(&b, "catalog dataset")
                         })
                         .transpose()?;
+                    // The creator treats its own skeleton as absent, so
+                    // `first_seen`, `roles` and `runs` are what they always were.
+                    let existing = if created { None } else { existing };
                     let (ds, new_version) = catalog::apply_observation(
                         existing.as_ref(),
                         obs,
@@ -8336,17 +8386,72 @@ macro_rules! impl_sql_history {
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
-                    tx.commit().await.map_err(backend)?;
-                    if let Some(v) = new_version {
+                    // The timeline row commits with the dataset body, or neither
+                    // does: a failure here rolls the whole observation back.
+                    if let Some(v) = &new_version {
                         sqlx::query(&self.stmts.catalog_insert_schema_version)
                             .bind(&v.dataset_id)
                             .bind(v.version.to_string())
                             .bind(sql::fmt_ts(v.recorded_at))
-                            .bind(sql::encode_json(&v, "catalog schema version")?)
-                            .execute(&self.pool)
+                            .bind(sql::encode_json(v, "catalog schema version")?)
+                            .execute(&mut *tx)
                             .await
                             .map_err(backend)?;
+                    } else if let Some(v) = existing.as_ref().and_then(catalog::heal_version) {
+                        // Repair the gap the older two-step write could leave:
+                        // the latest version's timeline row missing (or holding
+                        // another schema than the dataset's own).
+                        let inserted = sqlx::query(&self.stmts.catalog_insert_schema_version)
+                            .bind(&v.dataset_id)
+                            .bind(v.version.to_string())
+                            .bind(sql::fmt_ts(v.recorded_at))
+                            .bind(sql::encode_json(&v, "catalog schema version")?)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?
+                            .rows_affected()
+                            == 1;
+                        if inserted {
+                            tracing::debug!(
+                                dataset = %v.dataset_id,
+                                version = v.version,
+                                "healed a missing catalog schema version"
+                            );
+                        } else {
+                            let stored = sqlx::query(&self.stmts.catalog_select_schema_version)
+                                .bind(&v.dataset_id)
+                                .bind(v.version.to_string())
+                                .fetch_optional(&mut *tx)
+                                .await
+                                .map_err(backend)?
+                                .map(|r| r.try_get::<String, _>("body"))
+                                .transpose()
+                                .map_err(backend)?
+                                .map(|b| {
+                                    sql::decode_json::<catalog::CatalogSchemaVersion>(
+                                        &b,
+                                        "catalog schema version",
+                                    )
+                                })
+                                .transpose()?;
+                            if stored.is_some_and(|s| s.schema_hash != v.schema_hash) {
+                                sqlx::query(&self.stmts.catalog_replace_schema_version)
+                                    .bind(sql::fmt_ts(v.recorded_at))
+                                    .bind(sql::encode_json(&v, "catalog schema version")?)
+                                    .bind(&v.dataset_id)
+                                    .bind(v.version.to_string())
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(backend)?;
+                                tracing::debug!(
+                                    dataset = %v.dataset_id,
+                                    version = v.version,
+                                    "replaced a catalog schema version that disagreed with its dataset"
+                                );
+                            }
+                        }
                     }
+                    tx.commit().await.map_err(backend)?;
                     sqlx::query(&self.stmts.catalog_insert_stat)
                         .bind(&id)
                         .bind(&now_s)

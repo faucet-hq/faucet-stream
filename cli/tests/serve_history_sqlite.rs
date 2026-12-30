@@ -3805,3 +3805,154 @@ async fn a_migration_step_retries_only_a_lock_timeout_by_code() {
     assert!(err.to_string().contains("syntax error"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+// ── #1168 R169: the schema-version row commits with its dataset ──────────────
+
+mod catalog_timeline {
+    use super::*;
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    use sqlx::Connection as _;
+
+    fn update(run: &str, schema: serde_json::Value) -> CatalogUpdate {
+        let obs = |uri: &str, role, schema| DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema,
+            records: 3,
+        };
+        CatalogUpdate {
+            run_id: run.into(),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source, None)],
+            sink: obs("csv://sink", DatasetRole::Sink, Some(schema)),
+            column_lineage: None,
+        }
+    }
+
+    fn schema_a() -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"id": {"type": "integer"}}})
+    }
+
+    async fn sql(path: &std::path::Path, statement: &str) -> u64 {
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .unwrap()
+            .rows_affected()
+    }
+
+    async fn timeline(s: &SqliteHistory) -> Vec<(u32, String)> {
+        s.catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .map(|d| {
+                d.schema_timeline
+                    .iter()
+                    .map(|v| (v.version, v.schema_hash.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A failing timeline insert rolls the whole observation back (no dataset
+    /// pointing at a missing version); once it works, the next run records
+    /// version 1.
+    #[tokio::test]
+    async fn a_failed_timeline_insert_rolls_the_dataset_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "timeline.db").await;
+        let db = dir.path().join("timeline.db");
+        sql(
+            &db,
+            "CREATE TRIGGER fail_sv BEFORE INSERT ON faucet_catalog_schema_versions \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .await;
+        assert!(s.catalog_record(&update("r1", schema_a())).await.is_err());
+        assert!(
+            s.catalog_get_dataset(&dataset_id("csv://sink"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the dataset (and its skeleton) rolled back with the failed insert"
+        );
+        sql(&db, "DROP TRIGGER fail_sv").await;
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        let detail = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.dataset.schema_versions, 1);
+        assert_eq!(detail.dataset.runs, 1, "a first observation counts once");
+        assert_eq!(timeline(&s).await.len(), 1);
+    }
+
+    /// A dataset left pointing at a version the old two-step write never
+    /// stored gets its latest timeline row back on the next observation.
+    #[tokio::test]
+    async fn the_latest_missing_version_is_healed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "heal.db").await;
+        let db = dir.path().join("heal.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let before = timeline(&s).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            sql(&db, "DELETE FROM faucet_catalog_schema_versions").await,
+            1
+        );
+        assert!(timeline(&s).await.is_empty(), "the damage is in place");
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, before, "version 1 is restored");
+        // A second observation changes nothing.
+        s.catalog_record(&update("r3", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, before);
+    }
+
+    /// A timeline row that disagrees with its dataset's own schema hash is
+    /// replaced by the dataset's.
+    #[tokio::test]
+    async fn a_timeline_row_with_another_hash_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "mismatch.db").await;
+        let db = dir.path().join("mismatch.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let good = timeline(&s).await;
+        let hash = good[0].1.clone();
+        sql(
+            &db,
+            &format!(
+                "UPDATE faucet_catalog_schema_versions \
+                 SET body = REPLACE(body, '{hash}', 'not-the-datasets-hash')"
+            ),
+        )
+        .await;
+        assert_eq!(timeline(&s).await[0].1, "not-the-datasets-hash");
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, good);
+    }
+
+    /// A changed schema adds version 2 beside version 1, in one write.
+    #[tokio::test]
+    async fn a_changed_schema_appends_the_next_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "next.db").await;
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let b = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}
+        });
+        s.catalog_record(&update("r2", b)).await.unwrap();
+        let versions: Vec<u32> = timeline(&s).await.iter().map(|v| v.0).collect();
+        assert_eq!(versions, [1, 2]);
+    }
+}

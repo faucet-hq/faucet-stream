@@ -1800,3 +1800,122 @@ async fn the_migration_never_queues_a_table_lock_for_long() {
     );
     sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
 }
+
+/// #1168 R169: the timeline row commits with its dataset (a failing insert
+/// rolls the whole observation back), and two instances observing a new
+/// dataset together end with one version row that matches the dataset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_catalog_timeline_is_atomic_and_first_observations_serialise() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    use sqlx::Connection as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let connect = |instance: &str| {
+        let url = url.clone();
+        let instance = instance.to_string();
+        async move {
+            PostgresHistory::connect(
+                &url,
+                Duration::from_secs(3600),
+                Duration::from_secs(60),
+                instance,
+            )
+            .await
+            .expect("connect postgres history")
+        }
+    };
+    let a = std::sync::Arc::new(connect("a").await);
+    let b = std::sync::Arc::new(connect("b").await);
+    let p = format!("cat-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let sink_uri = format!("csv://{p}/sink");
+    let update = |run: &str, schema: serde_json::Value| CatalogUpdate {
+        run_id: run.into(),
+        pipeline: "p".into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![DatasetObservation {
+            uri: format!("csv://{p}/src"),
+            kind: "csv".into(),
+            role: DatasetRole::Source,
+            schema: None,
+            records: 1,
+        }],
+        sink: DatasetObservation {
+            uri: sink_uri.clone(),
+            kind: "csv".into(),
+            role: DatasetRole::Sink,
+            schema: Some(schema),
+            records: 1,
+        },
+        column_lineage: None,
+    };
+    let schema = serde_json::json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+
+    // Two first observations at once.
+    let (ra, rb) = tokio::join!(
+        {
+            let a = a.clone();
+            let u = update("r-a", schema.clone());
+            async move { a.catalog_record(&u).await }
+        },
+        {
+            let b = b.clone();
+            let u = update("r-b", schema.clone());
+            async move { b.catalog_record(&u).await }
+        },
+    );
+    ra.unwrap();
+    rb.unwrap();
+    let detail = a
+        .catalog_get_dataset(&dataset_id(&sink_uri))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.dataset.schema_versions, 1);
+    assert_eq!(detail.schema_timeline.len(), 1);
+    assert_eq!(
+        Some(detail.schema_timeline[0].schema_hash.as_str()),
+        detail.dataset.current_schema_hash.as_deref()
+    );
+
+    // A failing timeline insert (a CHECK that rejects every new row) rolls the
+    // observation back: the dataset keeps its version count.
+    let changed = serde_json::json!({
+        "type": "object",
+        "properties": {"id": {"type": "integer"}, "n": {"type": "string"}}
+    });
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "ALTER TABLE faucet_catalog_schema_versions \
+         ADD CONSTRAINT no_new_versions CHECK (false) NOT VALID",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let failed = a.catalog_record(&update("r-c", changed.clone())).await;
+    sqlx::query("ALTER TABLE faucet_catalog_schema_versions DROP CONSTRAINT no_new_versions")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    let detail = a
+        .catalog_get_dataset(&dataset_id(&sink_uri))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.dataset.schema_versions, 1,
+        "rolled back with the failed insert"
+    );
+    a.catalog_record(&update("r-d", changed)).await.unwrap();
+    let detail = a
+        .catalog_get_dataset(&dataset_id(&sink_uri))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.dataset.schema_versions, 2);
+    assert_eq!(detail.schema_timeline.len(), 2);
+}
