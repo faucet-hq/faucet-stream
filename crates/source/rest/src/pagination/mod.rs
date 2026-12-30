@@ -870,8 +870,6 @@ impl PaginationStyle {
         records
     }
 
-    /// Whether [`advance`](Self::advance) can compare this page's content
-    /// fingerprint (the content-stagnation guards).
     /// The configured `rows_path`, for the styles that have one.
     pub(crate) fn rows_path(&self) -> Option<&str> {
         match self {
@@ -881,6 +879,8 @@ impl PaginationStyle {
         }
     }
 
+    /// Whether [`advance`](Self::advance) can compare this page's content
+    /// fingerprint (the content-stagnation guards).
     pub(crate) fn reads_page_fingerprint(&self) -> bool {
         match self {
             PaginationStyle::PageNumber { .. } | PaginationStyle::OffsetInBody { .. } => true,

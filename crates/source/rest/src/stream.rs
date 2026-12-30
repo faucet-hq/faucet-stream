@@ -644,10 +644,23 @@ enum LocatorStep {
     Capped,
 }
 
+/// 128-bit digest of a locator: two independently seeded SipHash passes.
+fn locator_digest(locator: &str) -> u128 {
+    use std::hash::Hasher;
+    let pass = |seed: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write_u8(seed);
+        h.write(locator.as_bytes());
+        h.finish()
+    };
+    (u128::from(pass(1)) << 64) | u128::from(pass(2))
+}
+
 /// Loop guard for the locator walk of an async-job fetch, shared by the row,
 /// native and Arrow loops.
 struct LocatorWalk {
-    seen: std::collections::HashSet<String>,
+    /// 128-bit digests, so a long opaque locator costs 16 bytes, not its length.
+    seen: std::collections::HashSet<u128>,
     pages: usize,
     max_pages: Option<usize>,
     echo_is_end: bool,
@@ -681,7 +694,8 @@ impl LocatorWalk {
                 LocatorStep::Echoed
             });
         }
-        if self.seen.contains(&next) {
+        let digest = locator_digest(&next);
+        if self.seen.contains(&digest) {
             return Err(FaucetError::Source(format!(
                 "rest: async_job locator repeated an earlier locator ({}), so the result went \
                  round a loop and the pages behind it were never read; stopping rather than \
@@ -698,7 +712,7 @@ impl LocatorWalk {
                  rather than forgetting one, which would hide a locator cycle"
             )));
         }
-        self.seen.insert(next.clone());
+        self.seen.insert(digest);
         Ok(LocatorStep::Next(next))
     }
 }
@@ -858,10 +872,15 @@ impl RestStream {
     }
 
     /// Fetch all records in incremental mode, returning the records along with
-    /// the maximum value of `replication_key` observed across those records.
+    /// the stream's bookmark. Its shape depends on the config: the largest
+    /// `replication_key` value for a plain incremental read, the window end for
+    /// a windowed one, the terminal cursor under `persist_cursor`, an
+    /// `advance_from` value, or the per-entry `{"requests": ...}` object for a
+    /// `requests:` source.
     ///
-    /// The returned bookmark should be persisted by the caller and passed back
-    /// as `start_replication_value` on the next run.
+    /// The caller persists the bookmark and feeds it back through
+    /// `apply_start_bookmark` (the state path), not through the
+    /// `start_replication_value` config field, which binds a plain scalar.
     ///
     /// If no `replication_key` is configured, this behaves identically to
     /// [`fetch_all`](Self::fetch_all) and the bookmark is `None`.
@@ -1170,9 +1189,10 @@ impl RestDriver {
                 "rest: {} pagination returned a page identical to the previous page and \
                  stopped, so the pages behind it may never have been read; a server that \
                  ignores the page parameter looks the same as one that clamps to its last \
-                 page. Its bookmark cannot advance over rows that may be unread: set \
-                 persist_cursor, or assume_ordered together with a replication_bind when the \
-                 feed is sorted by the replication key",
+                 page. Its bookmark cannot advance over rows that may be unread: when the \
+                 feed is sorted by the replication key set assume_ordered together with a \
+                 replication_bind, or use a paging style the server honours (total_path, \
+                 allow_repeated_pages where it applies)",
                 self.config.pagination.style_name()
             )),
             _ => FaucetError::Source(format!(
@@ -1312,6 +1332,7 @@ impl RestDriver {
     fn classify_retry_response(
         &self,
         status: u16,
+        url: &str,
         headers: &HeaderMap,
         body: &str,
     ) -> Option<FaucetError> {
@@ -1336,9 +1357,19 @@ impl RestDriver {
                 status,
                 "retry_on_response matched {hits} consecutive time(s); retries exhausted"
             );
-            return Some(FaucetError::Source(format!(
-                "rest: HTTP {status} still matched retry_on_response after {hits} retries"
-            )));
+            let url = faucet_core::redact_uri_credentials(url);
+            let shown = truncated_body(body);
+            return Some(FaucetError::Source(if hits == 0 {
+                format!(
+                    "rest: HTTP {status} from {url} matched retry_on_response; not retried: \
+                     {shown}"
+                )
+            } else {
+                format!(
+                    "rest: HTTP {status} from {url} still matched retry_on_response after \
+                     {hits} retries: {shown}"
+                )
+            }));
         }
         let retry_after = headers
             .contains_key(reqwest::header::RETRY_AFTER)
@@ -1369,6 +1400,7 @@ impl RestDriver {
     fn classify_success_response(
         &self,
         status: u16,
+        url: &str,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<FaucetError> {
@@ -1382,16 +1414,8 @@ impl RestDriver {
             self.reset_matcher_hits();
             return None;
         }
-        Some(
-            self.classify_retry_response(status, headers, &text)
-                .unwrap_or_else(|| {
-                    FaucetError::Source(format!(
-                        "rest: HTTP {status} response still matched retry_on_response after \
-                         {} retries",
-                        self.retry_policy.max_attempts.saturating_sub(1)
-                    ))
-                }),
-        )
+        // A rule matched just above, so `classify_retry_response` always answers.
+        self.classify_retry_response(status, url, headers, &text)
     }
 
     /// Count one `retry_on_response` match for the current backend call and
@@ -2607,7 +2631,9 @@ impl RestDriver {
                     let status = resp.status().as_u16();
                     let resp_headers = resp.headers().clone();
                     let bytes = self.client.bytes(resp).await?;
-                    if let Some(e) = self.classify_success_response(status, &resp_headers, &bytes) {
+                    if let Some(e) =
+                        self.classify_success_response(status, url, &resp_headers, &bytes)
+                    {
                         return Err(e);
                     }
                     Ok((bytes, resp_headers))
@@ -2703,7 +2729,7 @@ impl RestDriver {
         if !status.is_success() && !self.config.retry_on_response.is_empty() {
             let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            if let Some(e) = self.classify_retry_response(status.as_u16(), &headers, &text) {
+            if let Some(e) = self.classify_retry_response(status.as_u16(), url, &headers, &text) {
                 return Err(e);
             }
             return Err(FaucetError::HttpStatus {
@@ -3576,7 +3602,9 @@ impl RestDriver {
             let headers = resp.headers().clone();
             let resp_url = redact_error_url(resp.url(), &self.config.auth);
             let text = resp.text().await.unwrap_or_default();
-            if let Some(e) = self.classify_retry_response(status.as_u16(), &headers, &text) {
+            if let Some(e) =
+                self.classify_retry_response(status.as_u16(), &resp_url, &headers, &text)
+            {
                 return Err(e);
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -3627,6 +3655,7 @@ impl RestDriver {
             self.reset_matcher_hits();
         }
 
+        let ok_url = redact_error_url(resp.url(), &self.config.auth);
         let mut resp_headers = resp.headers().clone();
         if let Ok(v) = reqwest::header::HeaderValue::from_str(resp.url().as_str()) {
             resp_headers.insert(crate::url_util::REQUEST_URL_HEADER, v);
@@ -3638,7 +3667,9 @@ impl RestDriver {
         // the run; treat it as an empty page ("no data") instead (#146 M10). A
         // non-empty body that isn't valid JSON still surfaces as a parse error.
         let bytes = self.client.bytes(resp).await?;
-        if let Some(e) = self.classify_success_response(status.as_u16(), &resp_headers, &bytes) {
+        if let Some(e) =
+            self.classify_success_response(status.as_u16(), &ok_url, &resp_headers, &bytes)
+        {
             return Err(e);
         }
         if status == reqwest::StatusCode::NO_CONTENT {
@@ -3730,12 +3761,21 @@ fn redact_error_url(url: &reqwest::Url, auth: &AuthSpec<Auth>) -> String {
 /// logs bounded.
 fn http_status_error(status: u16, url: String, body: String) -> FaucetError {
     let body = if body.len() > 1024 {
-        let end = body.floor_char_boundary(1024);
-        format!("{}...(truncated)", &body[..end])
+        truncated_body(&body)
     } else {
         body
     };
     FaucetError::HttpStatus { status, url, body }
+}
+
+/// A response body cut to 1 KiB on a character boundary, for error text.
+fn truncated_body(body: &str) -> String {
+    if body.len() > 1024 {
+        let end = body.floor_char_boundary(1024);
+        format!("{}...(truncated)", &body[..end])
+    } else {
+        body.to_string()
+    }
 }
 
 /// A plain 429: its `Retry-After` (60 s when absent), failing the run above
@@ -4429,7 +4469,9 @@ impl RestDriver {
             let resp_headers = resp.headers().clone();
             if !self.config.retry_on_response.is_empty() {
                 let text = resp.text().await.unwrap_or_default();
-                if let Some(e) = self.classify_retry_response(code, &resp_headers, &text) {
+                if let Some(e) =
+                    self.classify_retry_response(code, &final_url, &resp_headers, &text)
+                {
                     return Err(e);
                 }
             }
@@ -4454,9 +4496,12 @@ impl RestDriver {
             .text()
             .await
             .map_err(|e| FaucetError::Source(format!("rest: reading {what} failed: {e}")))?;
-        if let Some(e) =
-            self.classify_success_response(status.as_u16(), &resp_headers, text.as_bytes())
-        {
+        if let Some(e) = self.classify_success_response(
+            status.as_u16(),
+            &final_url,
+            &resp_headers,
+            text.as_bytes(),
+        ) {
             return Err(e);
         }
         self.reset_matcher_hits();
@@ -4831,6 +4876,32 @@ mod tests {
             LocatorStep::Capped
         );
         assert_eq!(walk.step(Some("a"), None).unwrap(), LocatorStep::Done);
+    }
+
+    #[test]
+    fn locator_walk_remembers_long_locators_by_digest() {
+        let job: crate::async_job::AsyncJobConfig = serde_json::from_value(serde_json::json!({
+            "submit": { "url": "/s" },
+            "job_id": "$.id",
+            "poll": { "url": "/p" },
+            "status": { "path": "$.s", "success": ["ok"] },
+            "fetch": { "url": "/f", "locator_header": "X", "locator_param": "l" }
+        }))
+        .unwrap();
+        let long_a = "a".repeat(64 * 1024);
+        let long_b = format!("{}b", "a".repeat(64 * 1024 - 1));
+        let mut walk = LocatorWalk::new(&job, None);
+        assert_eq!(
+            walk.step(None, Some(long_a.clone())).unwrap(),
+            LocatorStep::Next(long_a.clone())
+        );
+        assert_eq!(
+            walk.step(Some(&long_a), Some(long_b.clone())).unwrap(),
+            LocatorStep::Next(long_b.clone()),
+            "a locator differing in its last byte is not a repeat"
+        );
+        assert!(walk.seen.len() == 2, "one 16-byte digest per locator");
+        assert!(walk.step(Some(&long_b), Some(long_a)).is_err());
     }
 
     #[tokio::test]

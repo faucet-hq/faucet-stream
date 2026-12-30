@@ -136,6 +136,30 @@ async fn persistent_matches_stop_after_max_retries_with_a_terminal_error() {
         err.to_string().contains("still matched retry_on_response"),
         "{err}"
     );
+    assert!(err.to_string().contains("limit"), "the body is kept: {err}");
+    assert!(
+        err.to_string().contains(&server.uri()),
+        "the URL is kept: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_match_with_no_retry_budget_says_it_was_not_retried() {
+    let server = MockServer::start().await;
+    let calls = mount(
+        &server,
+        100,
+        json!({"error": {"code": 17, "message": "limit"}}),
+    )
+    .await;
+    let mut c = config(&server.uri());
+    c.max_retries = 0;
+    let err = RestStream::new(c).unwrap().fetch_all().await.unwrap_err();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let text = err.to_string();
+    assert!(text.contains("not retried"), "{text}");
+    assert!(!text.contains("after 0 retries"), "{text}");
+    assert!(text.contains("limit"), "{text}");
 }
 
 #[tokio::test]
