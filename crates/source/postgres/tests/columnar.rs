@@ -115,3 +115,162 @@ async fn columnar_is_off_by_default() {
     .expect("config");
     assert!(!config.columnar, "columnar is opt-in");
 }
+
+/// The `faucet_source_scalar_fallback_total` counts, by `reason`, for the
+/// recorder labelled with `row`.
+fn fallback_counts(
+    snapshotter: &metrics_util::debugging::Snapshotter,
+    row: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    use metrics_util::debugging::DebugValue;
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(k, ..)| {
+            k.key().name() == "faucet_source_scalar_fallback_total"
+                && k.key()
+                    .labels()
+                    .any(|l| l.key() == "row" && l.value() == row)
+        })
+        .filter_map(|(k, _, _, v)| {
+            let reason = k.key().labels().find(|l| l.key() == "reason")?.value();
+            match v {
+                DebugValue::Counter(c) => Some((reason.to_string(), c)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn with_recorder(src: &PostgresSource, row: &'static str) {
+    src.set_roundtrip_recorder(std::sync::Arc::new(
+        faucet_core::observability::RoundtripRecorder::new(
+            faucet_core::observability::RoundtripSide::Source,
+            "pipe",
+            row,
+            "postgres",
+        ),
+    ));
+}
+
+async fn read_all(src: &PostgresSource) -> Vec<ScalarReadPage> {
+    let ctx = std::collections::HashMap::new();
+    faucet_core::columnar::collect_scalar_read(
+        src.stream_scalar_pages(&ctx, 0).expect("scalar read"),
+    )
+    .await
+    .expect("read")
+}
+
+/// Every reason a `columnar: true` read is served on rows is counted, once,
+/// under its own `reason` label: the metric is how an operator learns the
+/// opt-in is not taking effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_fallback_is_counted_under_its_reason() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    recorder.install().expect("global metrics recorder");
+
+    let (_c, url) = start_postgres().await;
+    corpus(&url).await;
+    let ctx = std::collections::HashMap::new();
+
+    // A jsonb column: the whole statement is read on rows.
+    let src = source(
+        &url,
+        "SELECT id, '{\"a\":1}'::jsonb AS j FROM corpus ORDER BY id",
+        2,
+        true,
+    )
+    .await;
+    with_recorder(&src, "unsupported");
+    read_all(&src).await;
+    assert_eq!(
+        fallback_counts(&snapshotter, "unsupported"),
+        [("unsupported_type".to_string(), 1)].into()
+    );
+
+    // An incremental read keeps a bookmark: no scalar read is offered.
+    let src = PostgresSource::new({
+        let mut c = PostgresSourceConfig::new(&url, "SELECT * FROM corpus ORDER BY id")
+            .with_batch_size(2)
+            .incremental("id", serde_json::json!(0));
+        c.columnar = true;
+        c
+    })
+    .await
+    .expect("source");
+    with_recorder(&src, "incremental");
+    assert!(src.stream_scalar_pages(&ctx, 0).is_none());
+    assert_eq!(
+        fallback_counts(&snapshotter, "incremental"),
+        [("incremental".to_string(), 1)].into()
+    );
+
+    // `batch_size: 0` asks for one page, which a batch cannot bound.
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 0, true).await;
+    with_recorder(&src, "zero");
+    assert!(src.stream_scalar_pages(&ctx, 0).is_none());
+    assert_eq!(
+        fallback_counts(&snapshotter, "zero"),
+        [("batch_size_zero".to_string(), 1)].into()
+    );
+
+    // `columnar` off: nothing to report.
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, false).await;
+    with_recorder(&src, "off");
+    assert!(src.stream_scalar_pages(&ctx, 0).is_none());
+    assert!(fallback_counts(&snapshotter, "off").is_empty());
+
+    // A clean scalar read reports nothing either.
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true).await;
+    with_recorder(&src, "clean");
+    read_all(&src).await;
+    assert!(fallback_counts(&snapshotter, "clean").is_empty());
+
+    // A read demoted after a full batch page is counted as one demotion.
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+        .await
+        .demote_scalar_read_after_rows(3);
+    with_recorder(&src, "demoted");
+    read_all(&src).await;
+    assert_eq!(
+        fallback_counts(&snapshotter, "demoted"),
+        [("cell_surprise".to_string(), 1)].into()
+    );
+}
+
+/// A statement demoted to rows after a batch page continues on the row
+/// decoder, and the whole read still equals the row read value for value:
+/// batch pages first, then rows pages, never the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_demoted_after_a_batch_page_equals_the_row_read() {
+    let (_c, url) = start_postgres().await;
+    corpus(&url).await;
+    // Demote at row 2 (a page boundary), row 3 (inside page two) and row 5
+    // (inside the last page); page size 2 over six rows.
+    for after in [2, 3, 5] {
+        let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+            .await
+            .demote_scalar_read_after_rows(after);
+        let pages = read_all(&src).await;
+        let kinds: Vec<bool> = pages
+            .iter()
+            .map(|p| matches!(p, ScalarReadPage::Batch(_)))
+            .collect();
+        assert!(kinds[0], "demoted after {after}: the first page is a batch");
+        assert!(
+            kinds.iter().any(|batch| !batch) || after >= 6,
+            "demoted after {after}: a rows page follows"
+        );
+        let first_rows = kinds.iter().position(|batch| !batch);
+        if let Some(at) = first_rows {
+            assert!(
+                kinds[at..].iter().all(|batch| !batch),
+                "demoted after {after}: a batch page follows a rows page: {kinds:?}"
+            );
+        }
+        faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+    }
+}

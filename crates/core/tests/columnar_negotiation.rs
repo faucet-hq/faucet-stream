@@ -1797,3 +1797,108 @@ fn a_wrapper_with_its_own_row_entry_is_never_offered_scalar_batches() {
     assert!(!CountingWrapper(ScalarSink::default()).accepts_scalar_batches());
     assert!(!ReportedWrapper(ScalarSink::default()).accepts_scalar_batches());
 }
+
+/// A scalar source whose read is whatever `make` builds: lets a test script the
+/// first page (an error, nothing at all, a read that never answers).
+struct ScriptedScalarSource(fn() -> faucet_core::columnar::ScalarRead<'static>);
+
+#[async_trait]
+impl Source for ScriptedScalarSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Err(FaucetError::Source("the scalar read must be used".into()))
+    }
+
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        _: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        Some((self.0)())
+    }
+}
+
+/// A scalar-accepting sink that counts its flushes.
+#[derive(Default)]
+struct ScalarFlushSink {
+    inner: ScalarSink,
+    flushes: AtomicUsize,
+}
+
+#[async_trait]
+impl Sink for ScalarFlushSink {
+    fn accepts_scalar_batches(&self) -> bool {
+        true
+    }
+
+    async fn write_batch(&self, rows: &[Value]) -> Result<usize, FaucetError> {
+        self.inner.write_batch(rows).await
+    }
+
+    async fn write_batch_columnar(
+        &self,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
+        self.inner.write_batch_columnar(batch).await
+    }
+
+    async fn flush(&self) -> Result<(), FaucetError> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_scalar_read_whose_first_page_fails_reports_that_error_and_writes_nothing() {
+    let source = ScriptedScalarSource(|| {
+        Box::pin(futures::stream::iter([Err(FaucetError::Source(
+            "first page refused".into(),
+        ))]))
+    });
+    let sink = ScalarFlushSink::default();
+    let err = Pipeline::new(&source, &sink).run().await.unwrap_err();
+    assert!(
+        matches!(&err, FaucetError::Source(m) if m == "first page refused"),
+        "{err}"
+    );
+    assert!(sink.inner.rows.lock().unwrap().is_empty());
+    assert_eq!(sink.inner.batches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_scalar_read_with_no_pages_ends_ok_with_nothing_written() {
+    let source = ScriptedScalarSource(|| Box::pin(futures::stream::empty()));
+    let sink = ScalarFlushSink::default();
+    let result = Pipeline::new(&source, &sink).run().await.unwrap();
+    assert_eq!(result.records_written, 0);
+    assert!(sink.inner.rows.lock().unwrap().is_empty());
+    assert!(
+        sink.flushes.load(Ordering::SeqCst) >= 1,
+        "the sink is still flushed at the end of an empty read"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_first_scalar_page_is_in_flight_ends_the_run_ok_and_flushes() {
+    let source = ScriptedScalarSource(|| Box::pin(futures::stream::pending()));
+    let sink = ScalarFlushSink::default();
+    let cancel = faucet_core::CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        #[allow(clippy::disallowed_methods)] // a test paces its own cancel
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Pipeline::new(&source, &sink).with_cancel(cancel).run(),
+    )
+    .await
+    .expect("a cancel must end a read stuck on its first page")
+    .unwrap();
+    assert_eq!(result.records_written, 0);
+    assert!(sink.inner.rows.lock().unwrap().is_empty());
+    assert!(sink.flushes.load(Ordering::SeqCst) >= 1);
+}

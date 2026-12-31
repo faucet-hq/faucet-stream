@@ -533,6 +533,67 @@ mod tests {
     }
 
     #[test]
+    fn scalar_fallback_counts_once_per_call_with_its_reason_label() {
+        use crate::observability::decorator::source_tests::{LOCK, snapshotter};
+        use metrics_util::debugging::DebugValue;
+
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = snapshotter();
+        let slot = RecorderSlot::new();
+        // No recorder installed: a no-op, never a panic.
+        slot.scalar_fallback("unsupported_type");
+        slot.install(Arc::new(RoundtripRecorder::new(
+            RoundtripSide::Source,
+            "pipe",
+            "rowSF",
+            "postgres",
+        )));
+        slot.scalar_fallback("unsupported_type");
+        slot.scalar_fallback("unsupported_type");
+        slot.scalar_fallback("incremental");
+
+        let mut counts: Vec<(String, u64)> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| {
+                k.key().name() == "faucet_source_scalar_fallback_total"
+                    && k.key().labels().any(|l| l.value() == "rowSF")
+            })
+            .filter_map(|(k, _, _, v)| {
+                let labels: Vec<_> = k.key().labels().collect();
+                for (name, value) in [
+                    ("pipeline", "pipe"),
+                    ("row", "rowSF"),
+                    ("connector", "postgres"),
+                ] {
+                    assert!(
+                        labels.iter().any(|l| l.key() == name && l.value() == value),
+                        "{name} label missing"
+                    );
+                }
+                let reason = labels
+                    .iter()
+                    .find(|l| l.key() == "reason")?
+                    .value()
+                    .to_string();
+                match v {
+                    DebugValue::Counter(c) => Some((reason, c)),
+                    _ => None,
+                }
+            })
+            .collect();
+        counts.sort();
+        assert_eq!(
+            counts,
+            vec![
+                ("incremental".to_string(), 1),
+                ("unsupported_type".to_string(), 2)
+            ]
+        );
+    }
+
+    #[test]
     fn replication_key_missing_counts_through_the_slot() {
         use crate::observability::decorator::source_tests::{LOCK, snapshotter};
         use metrics_util::debugging::DebugValue;

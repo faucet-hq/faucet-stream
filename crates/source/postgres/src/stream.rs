@@ -41,6 +41,10 @@ pub struct PostgresSource {
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// recorder. `read_timeout_secs` stays the per-read bound.
     calls: CallSlot,
+    /// Test seam: demote a scalar read to rows after this many rows, as a cell
+    /// the batch cannot hold exactly would (see [`Self::demote_scalar_read_after_rows`]).
+    #[cfg(feature = "arrow")]
+    demote_after_rows: Option<usize>,
 }
 
 enum ReadPage {
@@ -117,7 +121,20 @@ impl PostgresSource {
             start_bookmark: Mutex::new(None),
             described: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         })
+    }
+
+    /// Force a `columnar: true` read to demote to rows after `rows` rows of the
+    /// statement, exactly as a cell outside its column's scalar kind does.
+    /// For tests of the demoted read; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some(rows);
+        self
     }
 
     /// Run one server read as a backend call named `op`.
@@ -254,6 +271,8 @@ impl PostgresSource {
             let mut scalar: Option<(faucet_core::columnar::scalar::ScalarPager, crate::plan::DecodePlan)> = None;
             #[cfg(feature = "arrow")]
             let mut decide_format = scalar_batches && tracker.is_none();
+            #[cfg(feature = "arrow")]
+            let mut fed_rows = 0usize;
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
@@ -274,6 +293,13 @@ impl PostgresSource {
                         }
                     }
                     if let Some((pager, scalar_plan)) = scalar.as_mut() {
+                        if pager.is_scalar() && self.demote_after_rows == Some(fed_rows) {
+                            let demotion = pager.demote_at_row_boundary(
+                                faucet_core::columnar::scalar::Reason::CellSurprise,
+                            )?;
+                            note_demotion(&calls, demotion);
+                        }
+                        fed_rows += 1;
                         if pager.is_scalar() && !scalar_plan.matches(&row) {
                             // The statement's columns changed under the plan:
                             // read the rest as rows, as the row path re-plans.
@@ -2407,6 +2433,8 @@ mod tests {
             described: Mutex::new(None),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         }
     }
 
