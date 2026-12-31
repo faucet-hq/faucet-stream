@@ -458,6 +458,31 @@ groups:
             The run history refused the confirmation write for a queue_depth
             crossing, so the watcher fails its polls and re-fires the crossing
             as a replay until it lands. Check FaucetServeHistoryDegraded.
+      - alert: FaucetServeDatasetTriggerBacklog
+        expr: min_over_time(faucet_serve_trigger_event_backlog[30m]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} has had updates waiting for 30 minutes"
+          description: >-
+            Qualifying dataset updates have been waiting to fire for at least
+            30 minutes. An `all` trigger waits for every dataset, so check
+            GET /v1/triggers for the trigger's `never_seen` references and
+            `held` state; a `quiet_secs` / `max_wait_secs` longer than the
+            window also reads this way.
+      - alert: FaucetServeDatasetEventsLost
+        expr: increase(faucet_serve_dataset_events_skipped_total{reason="unknown"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "a sharded run finalized by an older release left no dataset events"
+          description: >-
+            A sharded run had a shard finalized by a release that does not
+            record dataset events (a rolling upgrade), so its datasets cannot
+            be recovered and no dataset_updated trigger fires for it. The
+            server log names the run at ERROR. Re-run it if a downstream
+            pipeline depends on it.
       - alert: FaucetServeTriggerListingTimingOut
         expr: increase(faucet_serve_trigger_listing_timeouts_total[1h]) >= 3
         labels:

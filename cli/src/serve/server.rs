@@ -1214,11 +1214,32 @@ async fn lease_upkeep_pass(state: ServerState, member_ttl: Duration) {
         }
     })
     .await;
+    // Completions a release without dataset events finalized get theirs here,
+    // so a rolling upgrade loses none (#1184). A history that is down skips
+    // the pass.
+    with_call_bound(bound, async {
+        match state
+            .history()
+            .reconcile_dataset_events(DATASET_EVENT_SWEEP_PER_TICK)
+            .await
+        {
+            Ok(n) if n > 0 => tracing::info!(
+                runs = n,
+                "run history: recorded the dataset events of runs a peer finalized without them"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "dataset-event sweep skipped"),
+        }
+    })
+    .await;
     with_call_bound(bound, clear_settled_forgotten(state)).await;
 }
 
 /// Runs whose labels one lease tick indexes at most.
 const LABEL_REPAIR_PER_TICK: usize = 200;
+
+/// Runs whose dataset events one lease tick settles at most (#1184).
+const DATASET_EVENT_SWEEP_PER_TICK: usize = 500;
 
 /// Failover reclaim, the sealed-param purge and the flagged-shard cancel.
 async fn cluster_reclaim(state: &ServerState, cluster: &crate::serve::cluster::ClusterHandle) {
@@ -1553,6 +1574,14 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         }
         None => None,
     };
+    // A loop between `dataset_updated` triggers, seen through what each
+    // target pipeline last wrote (#1184).
+    #[cfg(all(feature = "triggers", feature = "catalog"))]
+    if let Some(c) = &triggers {
+        crate::serve::triggers::cycles::check(&*history, c)
+            .await
+            .map_err(CliError::Serve)?;
+    }
     #[cfg(feature = "triggers")]
     let triggers_handle = match &triggers {
         Some(c) => crate::serve::triggers::health::TriggersHandle::from_compiled(&c.triggers),

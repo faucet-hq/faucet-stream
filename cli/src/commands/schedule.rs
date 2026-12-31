@@ -1455,6 +1455,7 @@ mod tests {
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             });
         }
         RunSummary { invocations }
@@ -1517,6 +1518,7 @@ mod tests {
             metrics: None,
             usage: None,
             policy_denial: None,
+            dataset: None,
         }]
     }
 

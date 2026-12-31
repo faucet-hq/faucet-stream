@@ -524,6 +524,9 @@ pub struct InvocationOutcome {
     /// The policy rule that refused this invocation at run time, typed, so
     /// serve's `policy.denied` audit entry never parses `error` (#1051).
     pub policy_denial: Option<PolicyDenial>,
+    /// The dataset this invocation wrote, when its outcome carries no usage
+    /// record to derive it from (a topology sink node, #1184).
+    pub dataset: Option<crate::dataset_uri::DatasetWrite>,
 }
 
 /// A data-flow policy's run-time refusal of one invocation (#702, #1051).
@@ -1641,6 +1644,7 @@ async fn run_expanded_unredacted(
                         metrics: None,
                         usage: None,
                         policy_denial: None,
+                        dataset: None,
                     }
                 }
             };
@@ -2993,6 +2997,7 @@ async fn run_unit(
                 }),
                 usage: Some(usage),
                 policy_denial: None,
+                dataset: None,
             }
         }
         Err(e) => {
@@ -3015,6 +3020,7 @@ async fn run_unit(
                 metrics: Some(base_metrics()),
                 usage: Some(usage),
                 policy_denial: PolicyDenial::from_error(&e, node),
+                dataset: None,
             }
         }
     }
@@ -3034,11 +3040,13 @@ async fn build_usage_record(
     failed: bool,
     sink_dataset_uri: Option<&str>,
 ) -> crate::usage::UsageRecord {
-    #[cfg(feature = "catalog")]
+    // The dataset identity is filled in every serve build, not only the
+    // `catalog` ones: a dataset-update event is derived from it (#1184).
+    #[cfg(feature = "serve")]
     let (dataset_id, dataset_uri) = match sink_dataset_uri {
         Some(uri) => {
             let canonical =
-                crate::catalog::model::canonicalize_uri(uri, &node.sink.config, opts.clock);
+                crate::dataset_uri::canonicalize_uri(uri, &node.sink.config, opts.clock);
             (
                 Some(crate::serve::history::catalog::dataset_id(&canonical)),
                 Some(crate::serve::history::catalog::display_uri(&canonical)),
@@ -3046,7 +3054,7 @@ async fn build_usage_record(
         }
         None => (None, None),
     };
-    #[cfg(not(feature = "catalog"))]
+    #[cfg(not(feature = "serve"))]
     let (dataset_id, dataset_uri) = (None, sink_dataset_uri.map(str::to_owned));
     let mut record = crate::usage::build_record(
         crate::usage::RecordIdentity {
@@ -3350,6 +3358,7 @@ async fn run_discovery(
                 metrics: Some(metrics(n)),
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }
         }
         Err(e) => {
@@ -3371,6 +3380,7 @@ async fn run_discovery(
                 metrics: Some(metrics(0)),
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }
         }
     }
@@ -3457,6 +3467,7 @@ fn synthetic_outcome(
         metrics: None,
         usage: None,
         policy_denial: None,
+        dataset: None,
     }
 }
 
@@ -6712,6 +6723,7 @@ mod tests {
             metrics: None,
             usage: None,
             policy_denial: None,
+            dataset: None,
         }
     }
 
@@ -7103,6 +7115,50 @@ mod tests {
         let mut not_object = json!(null);
         inject_singer_defaults(&single[0], "x", None, clock, &mut not_object);
         assert_eq!(not_object, json!(null));
+    }
+
+    /// Every succeeded invocation names the dataset it wrote, in every serve
+    /// build and not only the `catalog` ones: a dataset-update event is derived
+    /// from it (#1184). Two rows writing two files are two datasets.
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn a_succeeded_invocation_names_its_dataset_without_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.csv"), "name\nalice\nbob\n").unwrap();
+        let yaml = format!(
+            "version: 1\npipeline:\n  source: {{ type: csv, config: {{ path: '{a}' }} }}\n  \
+             sink: {{ type: jsonl, config: {{ path: '{o1}' }} }}\nmatrix:\n  - id: one\n  - id: two\n    \
+             sink: {{ config: {{ path: '{o2}' }} }}\n",
+            a = dir.path().join("a.csv").display(),
+            o1 = dir.path().join("one.jsonl").display(),
+            o2 = dir.path().join("two.jsonl").display(),
+        );
+        let summary = run_yaml(&yaml, &dir.path().join("p.yaml")).await;
+        assert!(!summary.had_failures(), "{summary:?}");
+        let writes: Vec<_> = summary
+            .invocations
+            .iter()
+            .map(|i| {
+                crate::serve::history::InvocationRecord::from(i)
+                    .dataset_write()
+                    .expect("a succeeded invocation names its dataset")
+            })
+            .collect();
+        assert_eq!(writes.len(), 2);
+        // Rows run concurrently, so the summary's order is not fixed: find
+        // each write by the file it names.
+        let one = writes
+            .iter()
+            .find(|w| w.dataset_uri.contains("one.jsonl"))
+            .unwrap_or_else(|| panic!("row one names one.jsonl: {writes:?}"));
+        let two = writes
+            .iter()
+            .find(|w| w.dataset_uri.contains("two.jsonl"))
+            .unwrap_or_else(|| panic!("row two names two.jsonl: {writes:?}"));
+        assert_eq!(one.records, 2);
+        assert_eq!(two.records, 2);
+        assert_ne!(one.dataset_id, two.dataset_id);
+        assert_eq!(one.quarantined, 0);
     }
 
     async fn run_yaml(yaml: &str, path: &Path) -> RunSummary {

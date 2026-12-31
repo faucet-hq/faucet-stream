@@ -239,6 +239,107 @@
             "queue"
           ],
           "description": "Fires once each time a queue's depth rises to the threshold, and not\nagain until the depth has dropped below it."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "dataset_updated"
+            },
+            "datasets": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The datasets to watch, each a catalog dataset id (16 hex\ncharacters) or the URI in the form the catalog lists it (hashed\nas written; a `${now.*}` path is not folded, so use the id or the\ntoken form the catalog shows). Must not be empty or repeat a\ndataset."
+            },
+            "wait_for": {
+              "$ref": "#/$defs/WaitFor",
+              "description": "Whether one updated dataset starts a run (`any`) or every watched\ndataset must have an update first (`all`, the default).",
+              "default": "all"
+            },
+            "within_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "With `wait_for: all`, how recent each dataset's update must be.\nDefault: 86400 (24 hours).",
+              "default": 86400,
+              "x-faucet-unit": "seconds"
+            },
+            "quiet_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Wait until the updates have stopped for this long before firing,\nso a burst of updates starts one run. Default: 60.",
+              "default": 60,
+              "x-faucet-unit": "seconds"
+            },
+            "max_wait_secs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Never wait longer than this after the first pending update, even\nwhen updates keep arriving. Default: 10 times `quiet_secs`.",
+              "x-faucet-unit": "seconds"
+            },
+            "min_records": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "An update that wrote fewer records than this does not count.\nDefault 1; 0 lets a run that wrote nothing new fire.",
+              "default": 1
+            },
+            "max_quarantined": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "An update whose run sent more rows than this to the dead-letter\nqueue does not count. Default 0.",
+              "default": 0
+            },
+            "require_completed_run": {
+              "type": "boolean",
+              "description": "Count only updates of runs that ended `completed` (the default).\nWith `false`, an invocation that committed its write counts even\nwhen a sibling row of its run failed.",
+              "default": true
+            },
+            "max_chain_depth": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "description": "Refuse a fire that would be this many `dataset_updated` hops\ndownstream of the first run in a chain, which stops a loop.\nDefault 8.",
+              "default": 8
+            },
+            "start_at": {
+              "$ref": "#/$defs/StartAt",
+              "description": "Whether updates recorded before the trigger first starts are\nfired (`beginning`) or only later ones (`now`, the default).",
+              "default": "now"
+            },
+            "poll_interval_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Seconds between checks of the run history. Default 15.",
+              "default": 15,
+              "x-faucet-unit": "seconds"
+            },
+            "poll_timeout_secs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Longest one check may take before it counts as failed. Default:\n`max(poll_interval_secs, 60)`.",
+              "x-faucet-unit": "seconds"
+            }
+          },
+          "required": [
+            "type",
+            "datasets"
+          ],
+          "description": "Fires when the datasets it watches have been written by completed\nruns: one run per update (`wait_for: any`) or one run once every\ndataset has an update (`wait_for: all`), after the updates have gone\nquiet. The runs it watches are this server's own, recorded in the\nrun history, so it needs no connection to the datasets."
         }
       ],
       "description": "One configured trigger."
@@ -666,6 +767,21 @@
         "list",
         "stream"
       ]
+    },
+    "WaitFor": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "all",
+          "description": "Fire once every watched dataset has an update."
+        },
+        {
+          "type": "string",
+          "const": "any",
+          "description": "Fire for the datasets that have an update, without waiting for the\nrest."
+        }
+      ],
+      "description": "Whether one updated dataset fires a `dataset_updated` trigger, or all of\nthem must be updated first."
     }
   }
 }

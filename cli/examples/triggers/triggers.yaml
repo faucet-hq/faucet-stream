@@ -55,3 +55,25 @@ triggers:
       kind: list
     threshold: 1
     poll_interval_secs: 15
+
+  # 4. Run a downstream pipeline once two upstream datasets have both been
+  #    updated by completed runs of this server (#1184). Every run that writes
+  #    a dataset records an event in the run history; this trigger reads them,
+  #    so it needs no connection to the datasets. A dataset is a catalog id
+  #    (`faucet catalog datasets`) or a URI as the catalog lists it.
+  #
+  #    wait_for: all  fires once every dataset has an update newer than
+  #    `within_secs`, after updates have been quiet for `quiet_secs` (or
+  #    `max_wait_secs` after the pair is complete, however busy they are).
+  #    Updates from runs that sent rows to the DLQ, wrote nothing or did not
+  #    complete do not count. `wait_for: any` fires for each dataset instead.
+  - name: orders-rollup
+    type: dataset_updated
+    config: ../csv_to_jsonl.yaml
+    datasets:
+      - 3f9a1c0b7d2e4a61
+      - bigquery://my-project/warehouse/customers
+    wait_for: all
+    within_secs: 43200
+    quiet_secs: 120
+    max_wait_secs: 1800

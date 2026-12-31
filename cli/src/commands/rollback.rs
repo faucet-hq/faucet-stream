@@ -245,6 +245,7 @@ mod tests {
             bookmark_rewound: true,
             token_rewound: false,
             later_runs: vec![],
+            downstream_runs: vec![],
         }
     }
 

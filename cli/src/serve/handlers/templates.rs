@@ -1471,10 +1471,23 @@ pub struct TriggerBody {
     /// range the run's `feed` source reads.
     #[serde(skip)]
     pub feed: Option<crate::serve::history::feeds::RunFeedBinding>,
+    /// Set (never from the wire) by a `dataset_updated` trigger fire (#1184):
+    /// the run is a downstream run of these upstream runs, so the
+    /// `trigger_*` provenance labels are kept.
+    #[serde(skip)]
+    pub dataset_event: Option<DatasetEventRun>,
     /// Set (never from the wire) by the feed scheduler: appended to the
     /// config's pipeline name when it is loaded.
     #[serde(skip)]
     pub pipeline_name_suffix: Option<String>,
+}
+
+/// The upstream runs a `dataset_updated` fire consumed (#1184); set by the
+/// server only, so a caller cannot claim the provenance labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatasetEventRun {
+    /// The upstream runs, newest update first.
+    pub upstream_runs: Vec<String>,
 }
 
 /// A trigger's `overlay`: a registered deployment id, or an inline document.
@@ -1612,10 +1625,13 @@ mod tests {
             "feed",
             "feed_delivery",
             "feed_claim",
+            "trigger_upstream_run",
+            "trigger_upstream_dataset",
+            "trigger_depth",
         ] {
             assert!(super::RESERVED_LABELS.contains(&k), "{k}");
         }
-        assert_eq!(super::RESERVED_LABELS.len(), 15);
+        assert_eq!(super::RESERVED_LABELS.len(), 18);
     }
 
     /// The pre-#703 handler shape the tests were written against: a run, as

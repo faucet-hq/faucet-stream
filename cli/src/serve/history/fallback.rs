@@ -564,11 +564,12 @@ impl RunHistory for FallbackHistory {
         finished_at: DateTime<Utc>,
         error: Option<String>,
         fence: super::Fence<'_>,
+        datasets: &[super::DatasetWrite],
     ) -> Result<Option<RunRecord>, HistoryError> {
         strict!(
             self,
-            p => p.finalize_status_owned(run_id, status, finished_at, error.clone(), fence),
-            f => f.finalize_status_owned(run_id, status, finished_at, error.clone(), fence)
+            p => p.finalize_status_owned(run_id, status, finished_at, error.clone(), fence, datasets),
+            f => f.finalize_status_owned(run_id, status, finished_at, error.clone(), fence, datasets)
         )
     }
 
@@ -600,6 +601,13 @@ impl RunHistory for FallbackHistory {
     }
     async fn finalize_owned(&self, rec: &RunRecord) -> Result<bool, HistoryError> {
         strict!(self, p => p.finalize_owned(rec), f => f.finalize_owned(rec))
+    }
+    async fn finalize_owned_with(
+        &self,
+        rec: &RunRecord,
+        datasets: &[super::DatasetWrite],
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.finalize_owned_with(rec, datasets), f => f.finalize_owned_with(rec, datasets))
     }
     async fn finalize_sharded_parent(
         &self,
@@ -709,6 +717,52 @@ impl RunHistory for FallbackHistory {
         fence: super::Fence<'_>,
     ) -> Result<bool, HistoryError> {
         strict!(self, p => p.finalize_shard(run_id, shard_id, outcome, fence), f => f.finalize_shard(run_id, shard_id, outcome, fence))
+    }
+    async fn finalize_shard_with(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        outcome: super::ShardOutcome,
+        fence: super::Fence<'_>,
+        datasets: &[super::DatasetWrite],
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.finalize_shard_with(run_id, shard_id, outcome, fence, datasets), f => f.finalize_shard_with(run_id, shard_id, outcome, fence, datasets))
+    }
+
+    // ── Dataset-update events (#1184) ────────────────────────────────────────
+
+    async fn dataset_events_after(
+        &self,
+        datasets: &[String],
+        scope: &super::EventScope,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
+        strict!(self, p => p.dataset_events_after(datasets, scope, after, limit), f => f.dataset_events_after(datasets, scope, after, limit))
+    }
+    async fn dataset_events_newest(
+        &self,
+        query: &super::NewestEvents,
+    ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
+        strict!(self, p => p.dataset_events_newest(query), f => f.dataset_events_newest(query))
+    }
+    async fn dataset_events_unused(
+        &self,
+        query: &super::NewestEvents,
+    ) -> Result<Vec<super::UnusedEvents>, HistoryError> {
+        strict!(self, p => p.dataset_events_unused(query), f => f.dataset_events_unused(query))
+    }
+    async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
+        strict!(self, p => p.dataset_events_newest_seq(), f => f.dataset_events_newest_seq())
+    }
+    async fn dataset_events_oldest_seq(&self) -> Result<Option<i64>, HistoryError> {
+        strict!(self, p => p.dataset_events_oldest_seq(), f => f.dataset_events_oldest_seq())
+    }
+    async fn mark_run_rolled_back(&self, run_id: &str) -> Result<usize, HistoryError> {
+        strict!(self, p => p.mark_run_rolled_back(run_id), f => f.mark_run_rolled_back(run_id))
+    }
+    async fn reconcile_dataset_events(&self, limit: usize) -> Result<usize, HistoryError> {
+        strict!(self, p => p.reconcile_dataset_events(limit), f => f.reconcile_dataset_events(limit))
     }
 
     async fn start_shard(
@@ -1784,6 +1838,109 @@ mod tests {
         assert!(healthy.connection_upsert_in_tenant(&conn).await.is_err());
     }
 
+    /// Every dataset-event method (#1184) goes to the primary while it is
+    /// healthy and fails while the history is degraded: none falls through to
+    /// the in-memory store's inert default, which would drop an event or make a
+    /// trigger read an empty log. The list is the parity check: a method added
+    /// to the trait without a `strict!` forward is missing here.
+    #[tokio::test]
+    async fn dataset_event_methods_reach_the_primary_and_wait_for_a_degraded_one() {
+        use crate::serve::history::{DatasetWrite, EventScope, Fence, NewestEvents, ShardOutcome};
+        let healthy = FallbackHistory::healthy(
+            Box::new(MemoryHistory::new(Duration::from_secs(60))),
+            Duration::from_secs(60),
+            "test",
+        );
+        let mut rec = RunRecord::queued("r".into(), None, Default::default(), None, Utc::now());
+        rec.status = RunStatus::Completed;
+        rec.finished_at = Some(Utc::now());
+        let w = DatasetWrite {
+            dataset_id: "0123456789abcdef".into(),
+            dataset_uri: "file://x".into(),
+            records: 3,
+            quarantined: 0,
+        };
+        let scope = EventScope {
+            server: true,
+            tenants: Vec::new(),
+        };
+        let ids = vec![w.dataset_id.clone()];
+        let newest = NewestEvents {
+            datasets: vec![(w.dataset_id.clone(), 0)],
+            scope: scope.clone(),
+            ..Default::default()
+        };
+
+        assert!(
+            healthy
+                .finalize_owned_with(&rec, std::slice::from_ref(&w))
+                .await
+                .unwrap()
+        );
+        let events = healthy
+            .dataset_events_after(&ids, &scope, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1, "the event reached the primary");
+        assert_eq!(
+            healthy.dataset_events_newest(&newest).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            healthy.dataset_events_unused(&newest).await.unwrap().len(),
+            1
+        );
+        assert_eq!(healthy.dataset_events_newest_seq().await.unwrap(), 1);
+        assert_eq!(healthy.dataset_events_oldest_seq().await.unwrap(), Some(1));
+        assert_eq!(healthy.mark_run_rolled_back("r").await.unwrap(), 1);
+        assert_eq!(healthy.reconcile_dataset_events(10).await.unwrap(), 0);
+
+        healthy.degraded.store(true, Ordering::Release);
+        assert!(
+            healthy
+                .finalize_owned_with(&rec, std::slice::from_ref(&w))
+                .await
+                .is_err()
+        );
+        assert!(
+            healthy
+                .finalize_status_owned(
+                    "r",
+                    RunStatus::Failed,
+                    Utc::now(),
+                    None,
+                    Fence::Unclaimed,
+                    std::slice::from_ref(&w)
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            healthy
+                .finalize_shard_with(
+                    "r",
+                    "0",
+                    ShardOutcome::Completed,
+                    Fence::Unclaimed,
+                    std::slice::from_ref(&w)
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            healthy
+                .dataset_events_after(&ids, &scope, 0, 10)
+                .await
+                .is_err()
+        );
+        assert!(healthy.dataset_events_newest(&newest).await.is_err());
+        assert!(healthy.dataset_events_unused(&newest).await.is_err());
+        assert!(healthy.dataset_events_newest_seq().await.is_err());
+        assert!(healthy.dataset_events_oldest_seq().await.is_err());
+        assert!(healthy.mark_run_rolled_back("r").await.is_err());
+        assert!(healthy.reconcile_dataset_events(10).await.is_err());
+    }
+
     #[tokio::test]
     async fn feeds_reach_the_primary_and_wait_for_a_degraded_one() {
         use crate::serve::history::feeds::{FeedRecord, FeedSpec, FeedTokenRecord};
@@ -2313,6 +2470,7 @@ mod tests {
                 Utc::now(),
                 Some("lost".into()),
                 super::super::Fence::Unclaimed,
+                &[],
             )
             .await
             .unwrap()
@@ -2325,7 +2483,8 @@ mod tests {
                 RunStatus::Completed,
                 Utc::now(),
                 None,
-                super::super::Fence::Unclaimed
+                super::super::Fence::Unclaimed,
+                &[],
             )
             .await
             .unwrap()
@@ -2338,7 +2497,8 @@ mod tests {
                 RunStatus::Failed,
                 Utc::now(),
                 None,
-                super::super::Fence::Unclaimed
+                super::super::Fence::Unclaimed,
+                &[],
             )
             .await
             .unwrap()

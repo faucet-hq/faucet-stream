@@ -133,6 +133,11 @@ pub struct InvocationRecord {
     /// source said so: the scheduler acts on this, never on the error text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_error: Option<FeedFailure>,
+    /// The dataset this invocation wrote, when it has no usage record that
+    /// names it (a topology sink node, #1184). Other invocations derive it
+    /// from `usage`; see [`InvocationRecord::dataset_write`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<DatasetWrite>,
 }
 
 /// A `feed` source failure the feed scheduler acts on.
@@ -193,8 +198,150 @@ impl From<&InvocationOutcome> for InvocationRecord {
                 }
                 _ => None,
             },
+            dataset: o.dataset.clone(),
         }
     }
+}
+
+pub use crate::dataset_uri::DatasetWrite;
+
+impl InvocationRecord {
+    /// Whether the invocation ran to a success (an older record without a
+    /// `status` is judged by `error` / `skipped`).
+    fn succeeded(&self) -> bool {
+        match self.status {
+            Some(status) => status == InvocationStatus::Succeeded,
+            None => self.error.is_none() && !self.skipped,
+        }
+    }
+
+    /// The dataset a succeeded invocation wrote: the recorded one, else the
+    /// sink dataset its usage record names. `None` for a failed or skipped
+    /// invocation and for one with no dataset URI (#1184).
+    pub fn dataset_write(&self) -> Option<DatasetWrite> {
+        if !self.succeeded() {
+            return None;
+        }
+        if let Some(d) = &self.dataset {
+            return (!d.dataset_uri.is_empty() && !d.dataset_id.is_empty()).then(|| d.clone());
+        }
+        let usage = self.usage.as_ref()?;
+        let uri = usage.dataset_uri.as_deref().filter(|u| !u.is_empty())?;
+        let id = usage
+            .dataset_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| catalog::dataset_id(uri));
+        Some(DatasetWrite {
+            dataset_id: id,
+            dataset_uri: uri.to_string(),
+            records: self.records_written as u64,
+            quarantined: usage.usage.dlq_records_written,
+        })
+    }
+}
+
+/// The datasets a run's invocations wrote, summed per dataset in first-seen
+/// order (#1184). A matrix run that writes one dataset from several rows is
+/// one write of it.
+pub fn dataset_writes_of(invocations: &[InvocationRecord]) -> Vec<DatasetWrite> {
+    merge_dataset_writes(
+        invocations
+            .iter()
+            .filter_map(InvocationRecord::dataset_write),
+    )
+}
+
+/// Sum writes per dataset id, keeping first-seen order and the first URI.
+pub fn merge_dataset_writes(writes: impl IntoIterator<Item = DatasetWrite>) -> Vec<DatasetWrite> {
+    let mut out: Vec<DatasetWrite> = Vec::new();
+    for w in writes {
+        match out.iter_mut().find(|o| o.dataset_id == w.dataset_id) {
+            Some(o) => {
+                o.records = o.records.saturating_add(w.records);
+                o.quarantined = o.quarantined.saturating_add(w.quarantined);
+            }
+            None => out.push(w),
+        }
+    }
+    out
+}
+
+/// Succeeded invocations that carry a usage record but no dataset URI (a
+/// journal recovery, #1184): they leave no event, and are counted.
+pub fn invocations_without_dataset(invocations: &[InvocationRecord]) -> usize {
+    invocations
+        .iter()
+        .filter(|i| i.succeeded() && i.dataset.is_none() && i.dataset_write().is_none())
+        .filter(|i| i.usage.is_some())
+        .count()
+}
+
+/// Which runs' dataset events a reader wants (#1184): server runs
+/// (`tenant IS NULL`) and/or these tenants'.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventScope {
+    /// Include runs that belong to no tenant.
+    pub server: bool,
+    /// Include these tenants' runs.
+    pub tenants: Vec<String>,
+}
+
+/// One dataset-update event: a run wrote a dataset (#1184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetEvent {
+    /// Commit-ordered sequence number.
+    pub seq: i64,
+    pub run_id: String,
+    pub tenant: Option<String>,
+    pub dataset_id: String,
+    pub dataset_uri: String,
+    pub records: u64,
+    pub quarantined: u64,
+    /// The writing run's terminal status.
+    pub run_status: RunStatus,
+    /// When the history recorded the event, by the database's clock.
+    pub finished_at: DateTime<Utc>,
+    /// The writing run's `trigger_depth` label (0 when absent).
+    pub depth: u32,
+    /// The writing run was rolled back after the event was recorded.
+    pub rolled_back: bool,
+}
+
+/// The newest-qualifying-event query a dataset trigger asks (#1184).
+#[derive(Debug, Clone, Default)]
+pub struct NewestEvents {
+    /// `(dataset id, last used seq)`: only events past it count.
+    pub datasets: Vec<(String, i64)>,
+    pub scope: EventScope,
+    /// Events that wrote fewer records than this do not qualify.
+    pub min_records: u64,
+    /// Events that quarantined more rows than this do not qualify.
+    pub max_quarantined: u64,
+    /// Only events of a run that ended `Completed`.
+    pub completed_only: bool,
+    /// Only events recorded at or after this instant (the database's clock):
+    /// a trigger started with `start_at: now` ignores what predates it.
+    pub not_before: Option<DateTime<Utc>>,
+}
+
+/// One dataset's unused qualifying updates, as a trigger needs them (#1184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedEvents {
+    /// The newest qualifying event past the dataset's `used` seq.
+    pub newest: DatasetEvent,
+    /// When the oldest qualifying event past `used` was recorded.
+    pub oldest_at: DateTime<Utc>,
+    /// How many qualifying events wait, counted up to 1,000.
+    pub waiting: u64,
+}
+
+/// The `trigger_depth` label of a run, `0` when absent or unreadable.
+pub fn trigger_depth(labels: &BTreeMap<String, String>) -> u32 {
+    labels
+        .get("trigger_depth")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// How long sealed secret params may outlive a missing run record before the
@@ -325,6 +472,12 @@ pub struct RunRecord {
     /// state key (#1034). Set by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_name_suffix: Option<String>,
+    /// The upstream runs a `dataset_updated` trigger consumed to start this
+    /// run, newest update first, complete (the `trigger_upstream_run` label
+    /// holds only the newest). Set by the server; a rollback of any of them
+    /// finds this run through it (#1184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_runs: Vec<String>,
     /// What a policy change's impact needs of the run's config, and nothing
     /// else (#1051): no connector settings, no masking keys, no values from
     /// secret references. Stored only while the server keeps its policy in
@@ -492,6 +645,7 @@ impl RunRecord {
             policy_pin: None,
             feed: None,
             pipeline_name_suffix: None,
+            upstream_runs: Vec::new(),
             policy_projection: None,
             tzdata: Some(faucet_core::time::TZDATA_VERSION.to_string()),
             claim: None,
@@ -512,6 +666,11 @@ impl RunRecord {
             .map(String::as_str)
             .or(self.name.as_deref())
             .unwrap_or("")
+    }
+
+    /// Whether a `dataset_updated` trigger started this run from `run_id`.
+    pub fn has_upstream_run(&self, run_id: &str) -> bool {
+        self.upstream_runs.iter().any(|u| u == run_id)
     }
 
     /// Whether any invocation of this run read or wrote the catalog dataset
@@ -601,6 +760,10 @@ pub struct InstanceHeartbeat {
     pub clock_offset_ms: Option<i64>,
 }
 
+/// A member records a dataset-update event with every terminal run write
+/// (#1184); a member without it finalizes runs without one, and the upgrade
+/// sweep recovers them.
+pub const CAP_DATASET_EVENTS: &str = "dataset_events";
 /// A member enforces the policy versions a run was admitted under (#1051).
 pub const CAP_POLICY_PIN: &str = "policy_pin";
 /// A member keeps a tenant connection's generation when it rewrites the
@@ -674,6 +837,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_REFERENCE_KINDS_V2,
     CAP_DYNAMIC_ROWS_PIN,
     CAP_TRIGGER_KEYS_V2,
+    CAP_DATASET_EVENTS,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];
@@ -758,6 +922,9 @@ pub struct ListFilter {
     /// Only runs one of whose invocations names this catalog dataset in its
     /// usage record (#998). Must pass [`is_dataset_id`].
     pub dataset_id: Option<String>,
+    /// Only runs a `dataset_updated` trigger started from this upstream run
+    /// (#1184): the id appears in the run's `upstream_runs`.
+    pub upstream_run: Option<String>,
     /// Only runs whose title contains this text, case-sensitively (#998):
     /// the run's name, or its `pipeline` label when it has no name.
     pub name_contains: Option<String>,
@@ -800,6 +967,10 @@ impl ListFilter {
                 .dataset_id
                 .as_deref()
                 .is_none_or(|d| rec.touches_dataset(d))
+            && self
+                .upstream_run
+                .as_deref()
+                .is_none_or(|u| rec.has_upstream_run(u))
             && labels::matches_all(&self.labels, &rec.labels)
     }
 }
@@ -1057,6 +1228,23 @@ pub enum ShardOutcome {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// How one shard ended and what it wrote (#1184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardResult {
+    pub outcome: ShardOutcome,
+    /// The datasets the shard wrote, summed per dataset.
+    pub datasets: Vec<DatasetWrite>,
+}
+
+impl From<ShardOutcome> for ShardResult {
+    fn from(outcome: ShardOutcome) -> Self {
+        Self {
+            outcome,
+            datasets: Vec::new(),
+        }
+    }
 }
 
 impl ShardOutcome {
@@ -1458,6 +1646,9 @@ pub trait RunHistory: Send + Sync {
     /// stored record, fenced like [`finalize_owned`](Self::finalize_owned).
     /// Returns the record as written; `None` when the run is not stored, is
     /// already terminal, or is another instance's (#1050).
+    ///
+    /// `datasets` are the datasets the run wrote: it carries them so a record
+    /// held without its invocations still leaves its dataset events (#1184).
     async fn finalize_status_owned(
         &self,
         run_id: &str,
@@ -1465,6 +1656,7 @@ pub trait RunHistory: Send + Sync {
         finished_at: DateTime<Utc>,
         error: Option<String>,
         fence: Fence<'_>,
+        datasets: &[DatasetWrite],
     ) -> Result<Option<RunRecord>, HistoryError> {
         let Some(mut rec) = self.get(run_id).await? else {
             return Ok(None);
@@ -1487,7 +1679,10 @@ pub trait RunHistory: Send + Sync {
                 .ok()
                 .map(|d| d.as_secs_f64());
         }
-        Ok(self.finalize_owned(&rec).await?.then_some(rec))
+        Ok(self
+            .finalize_owned_with(&rec, datasets)
+            .await?
+            .then_some(rec))
     }
 
     /// Atomically claim up to `limit` oldest `Pending` runs for *this* instance,
@@ -1553,6 +1748,18 @@ pub trait RunHistory: Send + Sync {
 
     async fn finalize_owned(&self, rec: &RunRecord) -> Result<bool, HistoryError> {
         self.upsert(rec).await.map(|_| true)
+    }
+
+    /// [`finalize_owned`](Self::finalize_owned) that records `datasets` as the
+    /// run's dataset-update events in the same write (#1184). A backend that
+    /// records no events (the default) ignores them.
+    async fn finalize_owned_with(
+        &self,
+        rec: &RunRecord,
+        datasets: &[DatasetWrite],
+    ) -> Result<bool, HistoryError> {
+        let _ = datasets;
+        self.finalize_owned(rec).await
     }
 
     /// Start a claimed run: write its record and renew its lease only while
@@ -1737,6 +1944,83 @@ pub trait RunHistory: Send + Sync {
     ) -> Result<bool, HistoryError> {
         let _ = (run_id, shard_id, outcome, fence);
         Ok(false)
+    }
+
+    /// [`finalize_shard`](Self::finalize_shard) that also stores the datasets
+    /// the shard wrote (possibly none), so the parent's finalize can emit the
+    /// union (#1184). Default: [`finalize_shard`](Self::finalize_shard).
+    async fn finalize_shard_with(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        outcome: ShardOutcome,
+        fence: Fence<'_>,
+        datasets: &[DatasetWrite],
+    ) -> Result<bool, HistoryError> {
+        let _ = datasets;
+        self.finalize_shard(run_id, shard_id, outcome, fence).await
+    }
+
+    // ── Dataset-update events (#1184) ───────────────────────────────────────
+
+    /// Dataset events with `seq > after` for `datasets` and `scope`, oldest
+    /// first, at most `limit`. Default: none.
+    async fn dataset_events_after(
+        &self,
+        datasets: &[String],
+        scope: &EventScope,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<DatasetEvent>, HistoryError> {
+        let _ = (datasets, scope, after, limit);
+        Ok(Vec::new())
+    }
+
+    /// For each dataset of `query`, its newest qualifying event past the
+    /// dataset's `used` seq (at most one per dataset). Default: none.
+    async fn dataset_events_newest(
+        &self,
+        query: &NewestEvents,
+    ) -> Result<Vec<DatasetEvent>, HistoryError> {
+        let _ = query;
+        Ok(Vec::new())
+    }
+
+    /// For each dataset of `query`, its newest and oldest qualifying event
+    /// past the dataset's `used` seq and how many wait, found by the
+    /// qualifying filters in the query itself, so the oldest is the oldest
+    /// that qualifies however many events that do not precede it. A dataset
+    /// with none is left out. Default: none.
+    async fn dataset_events_unused(
+        &self,
+        query: &NewestEvents,
+    ) -> Result<Vec<UnusedEvents>, HistoryError> {
+        let _ = query;
+        Ok(Vec::new())
+    }
+
+    /// The highest event `seq` assigned so far (`0`: none). Default: `0`.
+    async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
+        Ok(0)
+    }
+
+    /// The lowest `seq` still retained, `None` when no event is. Default: none.
+    async fn dataset_events_oldest_seq(&self) -> Result<Option<i64>, HistoryError> {
+        Ok(None)
+    }
+
+    /// Mark every event of `run_id` rolled back; returns how many. Default: 0.
+    async fn mark_run_rolled_back(&self, run_id: &str) -> Result<usize, HistoryError> {
+        let _ = run_id;
+        Ok(0)
+    }
+
+    /// Record the events of up to `limit` completed runs a release without
+    /// [`CAP_DATASET_EVENTS`] finalized, so no completion since the upgrade is
+    /// missed. Returns the runs settled. Default: none.
+    async fn reconcile_dataset_events(&self, limit: usize) -> Result<usize, HistoryError> {
+        let _ = limit;
+        Ok(0)
     }
 
     /// A claimed shard begins executing: owner, claim and status fenced, and
@@ -3605,6 +3889,7 @@ pub(crate) async fn assert_list_filters_agree(h: &dyn RunHistory) {
                 skipped: false,
                 status: None,
                 feed_error: None,
+                dataset: None,
             });
             h.upsert(&rec).await.unwrap();
         };
@@ -4377,6 +4662,7 @@ mod tests {
             }),
             usage: None,
             policy_denial: None,
+            dataset: None,
         };
         assert_eq!(InvocationRecord::from(&o).duration_ms, 1_910_000);
         // A record serialized before `duration_ms` existed must still deserialize
@@ -4621,5 +4907,158 @@ mod connect_retry_tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.get(), CONNECT_ATTEMPTS);
+    }
+
+    /// A bare succeeded invocation, for the dataset derivation tests.
+    fn invocation(row: &str) -> InvocationRecord {
+        InvocationRecord {
+            row_id: row.into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: 5,
+            duration_ms: 0,
+            error: None,
+            usage: None,
+            batches: None,
+            source_lag: None,
+            rows: None,
+            skipped: false,
+            status: Some(InvocationStatus::Succeeded),
+            feed_error: None,
+            dataset: None,
+        }
+    }
+
+    fn named(id: &str, uri: &str, records: u64, quarantined: u64) -> DatasetWrite {
+        DatasetWrite {
+            dataset_id: id.into(),
+            dataset_uri: uri.into(),
+            records,
+            quarantined,
+        }
+    }
+
+    /// A recorded dataset is the invocation's dataset; one with no URI or id,
+    /// and a failed or skipped invocation, name none (#1184).
+    #[test]
+    fn an_invocation_names_the_dataset_it_recorded_when_it_succeeded() {
+        let mut inv = invocation("a");
+        inv.dataset = Some(named("d", "file://d", 5, 1));
+        assert_eq!(inv.dataset_write(), Some(named("d", "file://d", 5, 1)));
+
+        inv.dataset = Some(named("d", "", 5, 0));
+        assert_eq!(inv.dataset_write(), None, "no URI, no event");
+        inv.dataset = Some(named("", "file://d", 5, 0));
+        assert_eq!(inv.dataset_write(), None, "no id, no event");
+
+        inv.dataset = Some(named("d", "file://d", 5, 0));
+        inv.status = Some(InvocationStatus::Failed);
+        assert_eq!(inv.dataset_write(), None);
+        inv.status = Some(InvocationStatus::Skipped);
+        assert_eq!(inv.dataset_write(), None);
+        // A record written before `status` existed is judged by its error.
+        inv.status = None;
+        assert!(inv.dataset_write().is_some());
+        inv.error = Some("boom".into());
+        assert_eq!(inv.dataset_write(), None);
+        inv.error = None;
+        inv.skipped = true;
+        assert_eq!(inv.dataset_write(), None);
+    }
+
+    /// An invocation with no recorded dataset derives it from its usage
+    /// record (what every release before dataset events stored).
+    #[test]
+    fn an_invocation_without_a_recorded_dataset_derives_it_from_usage() {
+        use crate::usage::{PricingSpec, RecordIdentity, build_record};
+        let usage = |id: Option<&str>, uri: Option<&str>| {
+            build_record(
+                RecordIdentity {
+                    run_id: "r",
+                    pipeline: "p",
+                    row: "a",
+                    source_kind: "csv",
+                    sink_kind: "jsonl",
+                    dataset_id: id.map(str::to_string),
+                    dataset_uri: uri.map(str::to_string),
+                },
+                faucet_core::usage::UsageSnapshot {
+                    dlq_records_written: 2,
+                    ..Default::default()
+                },
+                1,
+                false,
+                &PricingSpec::default(),
+                Utc::now(),
+            )
+        };
+        let mut inv = invocation("a");
+        inv.usage = Some(usage(Some("abc"), Some("file://x")));
+        assert_eq!(inv.dataset_write(), Some(named("abc", "file://x", 5, 2)));
+        // An id missing from the record is derived from the URI.
+        inv.usage = Some(usage(None, Some("file://x")));
+        assert_eq!(
+            inv.dataset_write().map(|d| d.dataset_id),
+            Some(catalog::dataset_id("file://x"))
+        );
+        inv.usage = Some(usage(Some("abc"), None));
+        assert_eq!(inv.dataset_write(), None);
+        inv.usage = Some(usage(Some("abc"), Some("")));
+        assert_eq!(inv.dataset_write(), None);
+        // The URI-less succeeded invocation with usage is the one counted.
+        assert_eq!(invocations_without_dataset(&[inv.clone()]), 1);
+        inv.usage = None;
+        assert_eq!(
+            invocations_without_dataset(&[inv]),
+            0,
+            "no usage record: a discovery row, not a lost write"
+        );
+    }
+
+    #[test]
+    fn writes_sum_per_dataset_in_first_seen_order() {
+        let mut a = invocation("a");
+        a.dataset = Some(named("x", "file://x", 3, 1));
+        let mut b = invocation("b");
+        b.dataset = Some(named("y", "file://y", 1, 0));
+        let mut c = invocation("c");
+        c.dataset = Some(named("x", "file://x-again", 4, 2));
+        let got = dataset_writes_of(&[a, b, c]);
+        assert_eq!(
+            got,
+            vec![named("x", "file://x", 7, 3), named("y", "file://y", 1, 0)]
+        );
+        assert!(dataset_writes_of(&[]).is_empty());
+        let big =
+            merge_dataset_writes([named("z", "u", u64::MAX, 0), named("z", "u", 1, u64::MAX)]);
+        assert_eq!((big[0].records, big[0].quarantined), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn the_trigger_depth_label_reads_zero_unless_it_is_a_number() {
+        let mut labels = BTreeMap::new();
+        assert_eq!(trigger_depth(&labels), 0);
+        labels.insert("trigger_depth".to_string(), "3".to_string());
+        assert_eq!(trigger_depth(&labels), 3);
+        labels.insert("trigger_depth".to_string(), "many".to_string());
+        assert_eq!(trigger_depth(&labels), 0);
+    }
+
+    #[test]
+    fn this_build_advertises_dataset_events() {
+        assert!(INSTANCE_CAPABILITIES.contains(&CAP_DATASET_EVENTS));
+        assert!(
+            instance_capabilities()
+                .iter()
+                .any(|c| c == CAP_DATASET_EVENTS)
+        );
+    }
+
+    /// A shard result built from an outcome carries no datasets.
+    #[test]
+    fn a_shard_outcome_alone_wrote_nothing() {
+        let r = ShardResult::from(ShardOutcome::Failed);
+        assert_eq!(r.outcome, ShardOutcome::Failed);
+        assert!(r.datasets.is_empty());
     }
 }

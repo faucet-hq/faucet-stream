@@ -49,6 +49,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
             skipped: false,
             status: None,
             feed_error: None,
+            dataset: None,
         }],
         error: None,
         idempotency_key: None,
@@ -75,6 +76,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
         tzdata: None,
         feed: None,
         pipeline_name_suffix: None,
+        upstream_runs: Vec::new(),
         claim: None,
         default_base_digest: None,
     }

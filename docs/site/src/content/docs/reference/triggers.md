@@ -44,7 +44,7 @@ triggers:
       timeout_secs: null    # per-run timeout in seconds
       selection: null       # optional: run only some rows / streams (see below)
       pool: null            # optional: execution pool for the fired runs (#957); wins over the config's `pool:`
-    type: <trigger type>    # required; one of object_arrival, webhook, queue_depth
+    type: <trigger type>    # required; one of object_arrival, webhook, queue_depth, dataset_updated
     # … type-specific fields below
 ```
 
@@ -418,6 +418,176 @@ replay. After the idempotency window has passed, that re-fire starts a second
 run for the crossing. With the in-memory history the edge is
 per-process, like the idempotency claims it pairs with.
 
+### `dataset_updated`
+
+Fires when completed runs have written the datasets it watches. Every run that
+writes a dataset records a **dataset event** in the run history in the same
+write that finishes the run, so the trigger needs no connection to the
+datasets: it reads the history. It needs `serve` and `triggers`; the `catalog`
+feature adds a load-time loop check and a second place a typo can be found.
+
+```yaml
+type: dataset_updated
+datasets:                      # catalog dataset ids, or URIs in the form the catalog lists them
+  - 3f9a1c0b7d2e4a61
+  - bigquery://proj/warehouse/customers
+wait_for: all                  # all (default) | any
+within_secs: 86400             # all: each update must be newer than this (default 86400)
+quiet_secs: 60                 # wait until updates stop for this long (default 60)
+max_wait_secs: 600             # ... but never longer than this after the first update (default 10 x quiet_secs)
+min_records: 1                 # an update that wrote fewer records does not count (default 1)
+max_quarantined: 0             # an update whose run sent more rows to the DLQ does not count (default 0)
+require_completed_run: true    # count only runs that ended `completed` (default true)
+max_chain_depth: 8             # refuse a fire this many dataset_updated hops from the first run (default 8)
+start_at: now                  # now (default) | beginning
+poll_interval_secs: 15         # seconds between checks of the history (default 15)
+poll_timeout_secs: 60          # a check taking longer counts as failed (default max(poll_interval_secs, 60))
+```
+
+**Dataset references.** An entry is a catalog dataset id (16 lowercase hex
+characters, as `GET /v1/catalog/datasets` and `faucet catalog datasets` show
+them) or a URI, hashed **as written** with the catalog's id function. A URI is
+not canonicalised: a dated `${now.*}` path is hashed as you wrote it, so use
+the id, or the token form the catalog lists. Two entries that name one dataset
+(an id and its URI) are refused. A reference that no event and (with the
+`catalog` feature) no catalog dataset has ever named marks the trigger
+unhealthy, naming the reference, and is looked for again every 10 minutes, so
+a typo is visible instead of silent. With a short run-history retention a
+dataset whose last update was purged reads the same way.
+
+**What counts as an update.** A run records one event per dataset it wrote
+(rows of one run writing one dataset are summed). Events are written for every
+*succeeded invocation* of a run that reached a terminal status, each carrying
+the run's status; the trigger counts those of runs that ended `completed`
+unless `require_completed_run: false`, which lets a matrix row that committed
+count even when a sibling row failed. An update does not count when it wrote
+fewer than `min_records` records, when its run sent more than
+`max_quarantined` rows to the dead-letter queue (a run whose rows went to the
+DLQ is still `completed`), or when its run was rolled back. DLQ replays are not
+dataset updates.
+
+**When it fires.**
+
+- `wait_for: any` — each watched dataset with an unused qualifying update is
+  ready when its newest update is `quiet_secs` old, or when its oldest unused
+  update is `max_wait_secs` old (updates that never pause cannot hold the fire
+  forever). All ready datasets go in one fire; the run gets their list.
+- `wait_for: all` — every watched dataset needs an unused qualifying update
+  newer than `within_secs`. The fire goes when all of them are `quiet_secs`
+  old, or `max_wait_secs` after the join became complete (the last dataset's
+  first unused update). An early update of one dataset is found when the other
+  arrives hours later: the decision is a query over unused updates, not a
+  cursor that has moved past it.
+- Every time compared is the **database's** clock, so replica clock skew cannot
+  change a decision.
+- A fire consumes the newest qualifying update of each dataset it covers; older
+  ones are consumed with them. `start_at: now` marks everything recorded before
+  the trigger first runs as used; `beginning` leaves nothing used. After a state
+  reset (below) `beginning` can re-run updates older than the idempotency
+  window, because their keys are no longer claimed.
+
+**Exactly one run per fire, on every replica.** The trigger's state lives in the
+run history (settings key `trigger_dataset:<name>`, one per tenant under
+`tenants:`) and is moved only by compare-and-set. A fire is *recorded as
+pending* (with its idempotency key `trig:<name>:<epoch>:<generation>`) before
+anything is submitted; only the replica whose write wins submits, and any
+replica that finds a pending fire submits it again with the stored key, so a
+crash after the write or after the submit loses nothing and starts nothing
+twice (the idempotency claim returns the one run). The `epoch` is a random id
+minted when the state is created or reset, so a reset, or deleting and
+re-adding a trigger of the same name, never reuses a claimed key. The state
+resets (a new epoch, `start_at` applied again) when the trigger's `datasets`,
+`wait_for`, `min_records` or `max_quarantined` change. Each pending fire is
+settled by what the submit answered:
+
+| Submit answered | The trigger |
+|-----------------|-------------|
+| a run started, or an earlier fire of the key had | clears the fire and moves on |
+| a refusal a retry cannot fix (deleted template, suspended tenant, a refused value) | clears the fire, moves **past** the consumed updates, reads unhealthy with the reason, counts `reason="failed"` |
+| the queue is full or the tenant is at its limit | keeps the fire and retries it next poll |
+| an error | keeps the fire and counts an attempt; after 5 it is dropped (`reason="error"`, ERROR log) |
+
+**While the run history is unreachable** the trigger holds: it reads and fires
+nothing, no error is counted, and it shows `held`; it continues from its stored
+state when the history is back.
+
+**Chains and loops.** Each run a trigger starts carries `trigger_depth`: 1 plus
+the deepest `trigger_depth` of the updates it consumed (an unlabelled run is
+depth 0). A fire past `max_chain_depth` is dropped with an ERROR naming the
+chain and counted `reason="chain_depth"`. The run-time guard counts only
+`dataset_updated` hops: a loop that passes through a webhook, schedule or feed
+resets the depth. With the `catalog` feature, the triggers file is also refused
+at load when a trigger's pipeline last wrote a dataset that, through other
+`dataset_updated` triggers, leads back to the datasets it watches (the cycle is
+named); a target whose name or last datasets are unknown passes.
+
+**Rollback.** Rolling a run back (`POST /v1/runs/{id}/rollback`) marks its
+dataset events, so no trigger fires for them; a fire recorded but not yet
+submitted is dropped (`reason="rolled_back"`). Runs the trigger had **already**
+started from that run are not undone: the rollback response lists them
+(`downstream_runs`: the runs whose record lists that id in `upstream_runs`, a
+complete list a label could not hold; `GET /v1/runs/{id}` shows it) and
+so does the `run.rollback` audit entry.
+
+**Tenants.** With no `tenants:`, only the server's own runs count. With
+`tenants:` the trigger is a *filter*, not a fan-out: an update by tenant `t`
+fires a run for `t` only, each tenant has its own state and keys
+(`trig:<name>:<epoch>:<generation>:<tenant>`), and one events query serves all
+of them.
+
+**Rolling upgrades.** A replica of an earlier release finalizes runs without
+recording events. New-release replicas reconcile those completions from the run
+history (500 runs per lease tick), so the trigger fires for them, late. While a
+live member lacks the capability the trigger keeps firing and shows
+`mixed_cluster: true`. The one miss is a **sharded** run whose shards ran on an
+older release during the upgrade: its datasets cannot be recovered, so it is
+counted in `faucet_serve_dataset_events_skipped_total{reason="unknown"}`, logged
+at ERROR naming the run, and alerted on.
+
+**Behaviour changes at upgrade.** Every `faucet serve` build (not only those with
+the `catalog` feature) now records a canonical `dataset_id` and a
+credential-redacted canonical `dataset_uri` in each run's usage record, so that
+every replica finalizes runs with their datasets known. A build without
+`catalog` used to leave them empty: `faucet usage --by dataset` buckets of runs
+made after the upgrade can differ from earlier ones. Recording events takes a
+single counter row, so finalizing runs that wrote datasets is serialized on it
+(bounded by a 5 s lock timeout on Postgres, retried by the finalize queue); runs
+that wrote no dataset take no lock. A recovered event (the upgrade sweep) is
+stamped with the run's own finish time, not the sweep's, and a trigger with
+`start_at: now` ignores updates recorded before its state was created. A
+completed run whose record cannot be decoded is marked decided with no events,
+logged at ERROR and counted in
+`faucet_serve_dataset_events_skipped_total{reason="undecodable"}`.
+
+**Idempotency window.** A key is claimed for the server's idempotency retention
+(24 hours by default). Re-firing an event older than that needs a state reset,
+which `start_at: now` skips.
+
+**`${trigger.*}` tokens:**
+
+| Token | Value |
+|-------|-------|
+| `${trigger.name}` / `${trigger.type}` / `${trigger.fired_at}` | as for every trigger; type is `dataset_updated` |
+| `${trigger.upstream_run}` | the newest upstream run whose update the fire consumed |
+| `${trigger.upstream_runs}` | every upstream run the fire consumed, comma-joined, newest first |
+| `${trigger.dataset_ids}` | the catalog ids the fire covers, comma-joined |
+| `${trigger.records}` | records the consumed updates wrote, summed |
+| `${trigger.depth}` | the fire's chain depth |
+| `${trigger.dataset_uri}` | the dataset's URI, only when the fire covers exactly one dataset (otherwise an unknown-token error). It is the **writer's** config text, so a splice into a longer string is screened like `object_key` |
+
+**Labels** on the started run (reserved: only the server sets them):
+`trigger_upstream_run` (the newest upstream run only), `trigger_upstream_dataset`
+(comma-joined, clamped to 256 characters), `trigger_depth`, besides
+`faucet.trigger.name` / `faucet.trigger.type`. A template target keeps them.
+
+**Idempotency key:** `trig:<name>:<epoch>:<generation>`, suffixed `:<tenant>`
+under `tenants:`.
+
+**Status.** `GET /v1/triggers` and `/readyz` show, per dataset trigger,
+`cursor` (the newest event seen when the state was created or last settled a
+fire), `backlog` (qualifying updates waiting, counted up to 1,000 per dataset),
+`held`, `mixed_cluster` and `never_seen`.
+
 ### Schedules moved
 
 Cron schedules are their own concept: see [Schedules](/faucet-stream/cookbook/schedules/)
@@ -433,9 +603,10 @@ Every trigger-fired run receives these automatic labels (visible in
 | Label | Value |
 |-------|-------|
 | `faucet.trigger.name` | Trigger name |
-| `faucet.trigger.type` | Trigger type (`object_arrival`, `webhook`, `queue_depth`) |
+| `faucet.trigger.type` | Trigger type (`object_arrival`, `webhook`, `queue_depth`, `dataset_updated`) |
 
-Additional labels can be added per trigger via `run.labels:`.
+A `dataset_updated` run also carries `trigger_upstream_run`,
+`trigger_upstream_dataset` and `trigger_depth`. Additional labels can be added per trigger via `run.labels:`.
 
 ## Running a subset of rows (`run.selection`)
 
@@ -499,7 +670,13 @@ faucet schema triggers     # print the JSON Schema for the triggers file
 | `faucet_serve_triggers_fired_total` | Counter | `trigger`, `type` | Total trigger fires |
 | `faucet_serve_trigger_runs_enqueued_total` | Counter | `trigger` | Runs successfully enqueued |
 | `faucet_serve_trigger_runs_coalesced_total` | Counter | `trigger` | Fires coalesced — webhook debounce, or an idempotency-conflict no-op |
-| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped because the run queue was full (`reason="queue_full"`) |
+| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`) |
+| `faucet_serve_trigger_upstream_lag_seconds` | Histogram | `trigger` | `dataset_updated`: seconds from the newest consumed update being recorded to the run being submitted |
+| `faucet_serve_trigger_event_backlog` | Gauge | `trigger` | `dataset_updated`: qualifying updates not yet fired for (up to 1,000 per dataset) |
+| `faucet_serve_trigger_polls_held_total` | Counter | `trigger` | `dataset_updated` polls skipped while the run history was unreachable |
+| `faucet_serve_dataset_events_total` | Counter | — | Dataset events recorded with terminal run writes |
+| `faucet_serve_dataset_events_skipped_total` | Counter | `reason` | Updates that could not be recorded: `unknown` (a sharded run with a shard finalized by an older release), `undecodable` (an unreadable record met by the sweep), `no_uri` |
+| `faucet_serve_dataset_events_reconciled_total` | Counter | — | Runs the upgrade sweep recorded events for |
 | `faucet_serve_trigger_errors_total` | Counter | `trigger`, `type` | Watcher errors (poll failures, etc.) |
 | `faucet_serve_trigger_tenant_failures_total` | Counter | `trigger`, `tenant` | Fan-out fires refused for one tenant, or skipped at its `max_concurrent_runs` limit, while the other tenants ran |
 

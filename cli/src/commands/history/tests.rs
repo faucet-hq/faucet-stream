@@ -56,6 +56,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
             skipped: false,
             status: None,
             feed_error: None,
+            dataset: None,
         }],
         error: (status == RunStatus::Failed).then(|| "boom".to_string()),
         idempotency_key: None,
@@ -84,6 +85,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         tzdata: None,
         feed: None,
         pipeline_name_suffix: None,
+        upstream_runs: Vec::new(),
         claim: None,
     }
 }

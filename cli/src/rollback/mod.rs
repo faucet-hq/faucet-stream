@@ -260,6 +260,11 @@ pub struct RollbackReport {
     /// put them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub later_runs: Vec<String>,
+    /// Runs a `dataset_updated` trigger started from this run's dataset
+    /// updates (labelled `trigger_upstream_run`). They are not undone by the
+    /// rollback; `faucet serve` lists them here so they can be (#1184).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub downstream_runs: Vec<String>,
 }
 
 impl RollbackReport {
@@ -678,6 +683,7 @@ async fn rollback_with_sink(
         bookmark_rewound: false,
         token_rewound: false,
         later_runs: later_runs.clone(),
+        downstream_runs: Vec::new(),
     };
     let rewind = marker
         .undo
@@ -1225,6 +1231,7 @@ mod tests {
             token_rewound: false,
             blocked: true,
             later_runs: vec![],
+            downstream_runs: vec![],
         };
         assert!(base.blocked());
         let ok = RollbackReport {

@@ -783,3 +783,114 @@ async fn cluster_rollback_uses_the_stored_config() {
         "the row it overwrote is restored"
     );
 }
+
+/// A router over a history the test also holds, so it can read what the
+/// server recorded and add a record the way a trigger's run would be stored.
+fn inline_router_over(
+    dir: &std::path::Path,
+) -> (
+    axum::Router,
+    std::sync::Arc<faucet_cli::serve::history::memory::MemoryHistory>,
+) {
+    use faucet_cli::serve::{self, history::memory::MemoryHistory, state::ServerState};
+    let auth_path = dir.join("auth.yaml");
+    std::fs::write(&auth_path, AUTH_CONFIG).unwrap();
+    let config = serve::ServeConfig::from_args(serve_args(0, auth_path)).unwrap();
+    let history = std::sync::Arc::new(MemoryHistory::new(config.idempotency_retention));
+    let state = ServerState::new(
+        &config,
+        None,
+        Default::default(),
+        history.clone(),
+        serve::logs::LogHub::new(),
+        None,
+        #[cfg(feature = "triggers")]
+        serve::triggers::health::TriggersHandle::empty(),
+    );
+    (
+        serve::server::build_router(state, &config, &Default::default()),
+        history,
+    )
+}
+
+/// Rolling a run back lists the runs a `dataset_updated` trigger started from
+/// its dataset updates (they are not undone), in the answer and in the audit
+/// record of the rollback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_lists_the_runs_triggered_by_the_undone_run() {
+    use faucet_cli::serve::history::{AuditFilter, RunHistory as _, RunRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = format!("sqlite://{}?mode=rwc", dir.path().join("src.db").display());
+    let dst = format!("sqlite://{}?mode=rwc", dir.path().join("dst.db").display());
+    exec(&src, "CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT)").await;
+    exec(&src, "INSERT INTO src VALUES (1, 'one'), (2, 'two')").await;
+    exec(
+        &dst,
+        "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+    )
+    .await;
+    let state = dir.path().join("state");
+    let cfg = config_yaml(&src, &dst, &state, "rollback: {}");
+    let (app, history) = inline_router_over(dir.path());
+
+    let (status, submitted) =
+        post_inline(&app, "/v1/runs", "op-tok", json!({ "config": cfg })).await;
+    assert_eq!(status, 202, "{submitted}");
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    let mut finished = false;
+    for _ in 0..400 {
+        if history
+            .get(&run_id)
+            .await
+            .unwrap()
+            .is_some_and(|r| r.status.is_terminal())
+        {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "the run finished");
+    assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 2);
+
+    // A run a trigger started from this run's update.
+    let mut downstream = RunRecord::queued(
+        "downstream-1".into(),
+        None,
+        Default::default(),
+        None,
+        chrono::Utc::now(),
+    );
+    downstream.upstream_runs = vec![run_id.clone()];
+    history.upsert(&downstream).await.unwrap();
+
+    let (status, report) = post_inline(
+        &app,
+        &format!("/v1/runs/{run_id}/rollback"),
+        "admin-tok",
+        json!({ "config": cfg }),
+    )
+    .await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["applied"], true, "{report}");
+    assert_eq!(report["downstream_runs"], json!(["downstream-1"]));
+    assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 0);
+
+    let audit = history
+        .list_audit(&AuditFilter {
+            action: Some("run.rollback".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let detail = audit
+        .iter()
+        .find_map(|a| a.detail.clone())
+        .expect("the rollback's audit record carries a detail");
+    assert!(
+        detail.contains("started by dataset_updated triggers") && detail.contains("downstream-1"),
+        "{detail}"
+    );
+}

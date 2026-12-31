@@ -1123,6 +1123,7 @@ mod tests {
             }),
             usage: None,
             policy_denial: None,
+            dataset: None,
         }
     }
 

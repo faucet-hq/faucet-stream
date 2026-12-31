@@ -150,6 +150,7 @@ fn unit_request(
         server_key: true,
         feed: None,
         pipeline_name_suffix: None,
+        upstream_runs: Vec::new(),
     }
 }
 

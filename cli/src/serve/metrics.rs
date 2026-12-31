@@ -242,6 +242,24 @@ pub fn record_finalize_drain(outcome: &'static str, n: u64) {
     metrics::counter!("faucet_serve_finalize_drain_total", "outcome" => outcome).increment(n);
 }
 
+/// Dataset-update events recorded with a terminal run write (#1184).
+pub fn record_dataset_events(n: u64) {
+    metrics::counter!("faucet_serve_dataset_events_total").increment(n);
+}
+
+/// Dataset-update events a terminal write could not record (#1184): `reason`
+/// is `unknown` (a sharded parent with a shard finalized by a release that
+/// records none) or `no_uri` (a succeeded invocation with no dataset URI).
+pub fn record_dataset_events_skipped(reason: &'static str, n: u64) {
+    metrics::counter!("faucet_serve_dataset_events_skipped_total", "reason" => reason).increment(n);
+}
+
+/// Runs the upgrade sweep settled (#1184): their events were recorded by it,
+/// because a release without them finalized the run.
+pub fn record_dataset_events_reconciled(n: u64) {
+    metrics::counter!("faucet_serve_dataset_events_reconciled_total").increment(n);
+}
+
 /// Terminal writes abandoned at shutdown (#1168, R29).
 pub fn record_pending_finalize_abandoned(n: u64) {
     metrics::counter!("faucet_serve_pending_finalize_abandoned_total").increment(n);
@@ -367,6 +385,9 @@ mod tests {
         super::record_claim_reload_timeout("run");
         super::record_finalize_drain("drained", 2);
         super::record_pending_finalize_abandoned(1);
+        super::record_dataset_events(1);
+        super::record_dataset_events_skipped("unknown", 1);
+        super::record_dataset_events_reconciled(1);
         super::set_sweep_blocked(3);
         super::record_idempotency_in_doubt("retry_later");
         super::record_shard_coordination("sharded");

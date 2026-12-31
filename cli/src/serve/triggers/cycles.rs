@@ -1,0 +1,222 @@
+//! Load-time cycle check for `dataset_updated` triggers (#1184, `catalog`
+//! feature). Best effort: it uses the datasets each target pipeline last
+//! wrote, as the catalog recorded them, so it sees a loop only once the
+//! pipelines have run. A target whose name or last datasets are unknown
+//! passes; the run-time `max_chain_depth` guard catches what this cannot.
+//!
+//! A trigger `T` leads to a trigger `U` when a dataset the target of `T`
+//! writes is one `U` watches. A cycle in that graph (including `T` leading
+//! to itself) would start runs forever, so it is refused at startup with the
+//! cycle named.
+
+use super::compiled::CompiledTriggers;
+use super::dataset_state::Params;
+use super::spec::PipelineRef;
+use crate::serve::history::RunHistory;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One `dataset_updated` trigger as the check sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub name: String,
+    /// The dataset ids it watches.
+    pub watches: BTreeSet<String>,
+    /// The name of the pipeline it runs, when known.
+    pub target: Option<String>,
+}
+
+/// The first cycle among `nodes`, as the trigger names around it (the first
+/// name repeated at the end), given each pipeline's last written datasets.
+/// `None` when there is none.
+pub fn find_cycle(
+    nodes: &[Node],
+    writes: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<Vec<String>> {
+    // Edges: i -> j when what i's target writes is watched by j.
+    let edges: Vec<Vec<usize>> = nodes
+        .iter()
+        .map(|from| {
+            let Some(out) = from.target.as_ref().and_then(|t| writes.get(t)) else {
+                return Vec::new();
+            };
+            nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, to)| to.watches.iter().any(|w| out.contains(w)))
+                .map(|(j, _)| j)
+                .collect()
+        })
+        .collect();
+    // Depth-first search with colours; a back edge closes a cycle.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Colour {
+        White,
+        Grey,
+        Black,
+    }
+    fn visit(
+        i: usize,
+        edges: &[Vec<usize>],
+        colour: &mut [Colour],
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        colour[i] = Colour::Grey;
+        path.push(i);
+        for &j in &edges[i] {
+            match colour[j] {
+                Colour::Grey => {
+                    let start = path.iter().position(|&p| p == j).unwrap_or(0);
+                    let mut cycle = path[start..].to_vec();
+                    cycle.push(j);
+                    return Some(cycle);
+                }
+                Colour::White => {
+                    if let Some(c) = visit(j, edges, colour, path) {
+                        return Some(c);
+                    }
+                }
+                Colour::Black => {}
+            }
+        }
+        path.pop();
+        colour[i] = Colour::Black;
+        None
+    }
+    let mut colour = vec![Colour::White; nodes.len()];
+    for i in 0..nodes.len() {
+        if colour[i] == Colour::White
+            && let Some(c) = visit(i, &edges, &mut colour, &mut Vec::new())
+        {
+            return Some(c.into_iter().map(|k| nodes[k].name.clone()).collect());
+        }
+    }
+    None
+}
+
+/// The pipeline name a trigger's config carries (`name:`), when it can be
+/// read cheaply: an inline document, or a config file. A template target is
+/// unknown here.
+fn target_name(spec: &super::spec::TriggerSpec) -> Option<String> {
+    let from_value =
+        |v: &serde_json::Value| v.get("name").and_then(|n| n.as_str()).map(str::to_string);
+    match spec.config.as_ref()? {
+        PipelineRef::Inline(v) => from_value(v),
+        PipelineRef::Path(p) => {
+            let text = std::fs::read_to_string(p).ok()?;
+            let doc: serde_json::Value = crate::yaml::from_str(&text).ok()?;
+            from_value(&doc)
+        }
+    }
+}
+
+/// The `dataset_updated` triggers of `compiled`, as [`Node`]s.
+pub fn nodes_of(compiled: &CompiledTriggers) -> Vec<Node> {
+    compiled
+        .triggers
+        .iter()
+        .filter(|t| t.spec.enabled)
+        .filter_map(|t| {
+            let p = Params::from_kind(&t.spec.kind)?;
+            Some(Node {
+                name: t.name().to_string(),
+                watches: p.datasets.into_iter().collect(),
+                target: target_name(&t.spec),
+            })
+        })
+        .collect()
+}
+
+/// Refuse a triggers file whose `dataset_updated` triggers lead back to
+/// themselves through the datasets their targets last wrote.
+pub async fn check(history: &dyn RunHistory, compiled: &CompiledTriggers) -> Result<(), String> {
+    let nodes = nodes_of(compiled);
+    if nodes.iter().all(|n| n.target.is_none()) || nodes.is_empty() {
+        return Ok(());
+    }
+    let edges = history
+        .catalog_lineage(None, 0)
+        .await
+        .map_err(|e| format!("triggers: reading the catalog for the cycle check: {e}"))?;
+    let mut writes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in edges {
+        writes
+            .entry(e.pipeline.clone())
+            .or_default()
+            .insert(e.dst_id.clone());
+        for w in &e.writers {
+            writes
+                .entry(w.pipeline.clone())
+                .or_default()
+                .insert(e.dst_id.clone());
+        }
+    }
+    match find_cycle(&nodes, &writes) {
+        None => Ok(()),
+        Some(cycle) => Err(format!(
+            "triggers: dataset_updated triggers form a loop: {} (each one's pipeline writes a \
+             dataset the next watches, so runs would start forever). Break the chain, or point \
+             one trigger at a dataset its own chain does not write",
+            cycle.join(" -> ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, watches: &[&str], target: Option<&str>) -> Node {
+        Node {
+            name: name.into(),
+            watches: watches.iter().map(|w| w.to_string()).collect(),
+            target: target.map(str::to_string),
+        }
+    }
+
+    fn writes(pairs: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+        pairs
+            .iter()
+            .map(|(p, ds)| (p.to_string(), ds.iter().map(|d| d.to_string()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_without_a_loop_passes() {
+        let nodes = [
+            node("a", &["raw"], Some("p_a")),
+            node("b", &["clean"], Some("p_b")),
+        ];
+        let w = writes(&[("p_a", &["clean"]), ("p_b", &["report"])]);
+        assert_eq!(find_cycle(&nodes, &w), None);
+    }
+
+    #[test]
+    fn a_trigger_that_writes_what_it_watches_is_a_loop() {
+        let nodes = [node("a", &["raw"], Some("p_a"))];
+        let w = writes(&[("p_a", &["raw"])]);
+        assert_eq!(find_cycle(&nodes, &w), Some(vec!["a".into(), "a".into()]));
+    }
+
+    #[test]
+    fn a_loop_through_two_triggers_is_named() {
+        let nodes = [
+            node("a", &["x"], Some("p_a")),
+            node("b", &["y"], Some("p_b")),
+            node("c", &["z"], Some("p_c")),
+        ];
+        let w = writes(&[("p_a", &["y"]), ("p_b", &["x"]), ("p_c", &["x"])]);
+        assert_eq!(
+            find_cycle(&nodes, &w),
+            Some(vec!["a".into(), "b".into(), "a".into()])
+        );
+    }
+
+    #[test]
+    fn an_unknown_target_or_unrecorded_pipeline_passes() {
+        let nodes = [
+            node("a", &["x"], None),
+            node("b", &["x"], Some("never_ran")),
+        ];
+        assert_eq!(find_cycle(&nodes, &writes(&[("other", &["x"])])), None);
+    }
+}

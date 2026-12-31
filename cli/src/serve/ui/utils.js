@@ -93,6 +93,7 @@ const PROVENANCE_LABELS = new Set([
   "template", "template_version", "allow_untested", "sink_template",
   "sink_template_version", "overlay", "overlay_version", "selection",
   "pipeline", "backfill", "backfill_unit", "dlq_replay",
+  "trigger_upstream_run", "trigger_upstream_dataset", "trigger_depth",
 ]);
 
 export function isProvenanceLabel(key) {

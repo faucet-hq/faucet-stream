@@ -28,6 +28,7 @@ fn invocation(ms: u64, rows: Option<faucet_core::RowAccountsSnapshot>) -> Invoca
         skipped: false,
         status: None,
         feed_error: None,
+        dataset: None,
     }
 }
 

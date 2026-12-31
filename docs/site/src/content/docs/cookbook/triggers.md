@@ -238,6 +238,80 @@ redis-cli RPUSH jobs '{"id":"1","task":"import"}'
 Within `poll_interval_secs` the watcher fires, the pipeline drains the list
 into SQLite, and `/v1/runs` shows the completed run.
 
+## Walkthrough 4 — A downstream pipeline when its inputs are fresh
+
+`dataset_updated` starts a run when the runs this server already made have
+written the datasets you name. The upstream pipelines do not have to know about
+it, and no connection to the datasets is needed: every run that writes a
+dataset records an event in the run history with the write that finishes it.
+
+Say `orders` and `customers` are loaded by two pipelines, and a rollup should
+run once **both** are fresh. Find the datasets' ids (they are in
+`faucet catalog datasets`, the console's **Datasets** page, and each run's
+`usage.dataset_id`):
+
+```yaml
+version: 1
+triggers:
+  - name: orders_rollup
+    type: dataset_updated
+    datasets:
+      - 3f9a1c0b7d2e4a61                          # orders, by catalog id
+      - bigquery://proj/warehouse/customers      # customers, by URI as the catalog lists it
+    wait_for: all          # both must have been updated ...
+    within_secs: 43200     # ... in the last 12 hours
+    quiet_secs: 120        # and nothing updated for 2 minutes (a burst is one fire)
+    max_wait_secs: 1800    # but fire after 30 minutes however busy they are
+    template: { id: orders_rollup }
+    run:
+      labels: { team: analytics }
+```
+
+What to expect:
+
+- The rollup fires **once** when the second dataset arrives and the pair has
+  been quiet for two minutes, whichever order they landed in and however many
+  hours apart (inside `within_secs`). A burst of updates is one fire.
+- It runs with `trigger_upstream_run` (the newest run consumed), `trigger_upstream_dataset`
+  and `trigger_depth` labels, every run consumed in the record's `upstream_runs`, and the template or config can read
+  `${trigger.upstream_run}`, `${trigger.upstream_runs}`, `${trigger.records}`, `${trigger.dataset_ids}` and
+  `${trigger.depth}`.
+- A run that sent rows to the dead-letter queue, wrote nothing, or ended
+  `failed` does not count (`max_quarantined: 0`, `min_records: 1`,
+  `require_completed_run: true`). Loosen those per trigger.
+- Use `wait_for: any` to run for **each** dataset's update instead of waiting
+  for the set.
+- Every replica of a cluster evaluates the trigger; the state lives in the
+  shared history and moves by compare-and-set, so one run starts per fire.
+  Restarting the server loses nothing; while the history is unreachable the
+  trigger waits and then continues.
+- Chains are bounded: a trigger whose pipeline writes a dataset another
+  `dataset_updated` trigger watches forms a chain, each hop one `trigger_depth`
+  deeper; past `max_chain_depth` (8) the fire is dropped with an ERROR. A chain
+  that loops back on itself is refused when the server starts (with the
+  `catalog` feature, once the pipelines have run) and always stopped by the
+  depth limit.
+- With `tenants: all` (or a list) the trigger runs for **the tenant whose run
+  updated the dataset**, per tenant, never as a fan-out across tenants.
+- If an upstream run is rolled back, no trigger fires for it, and the rollback
+  response lists the downstream runs already started from it so you can roll
+  those back too. They are not undone automatically.
+- **During a rolling upgrade** a replica of an older release finalizes runs
+  without recording events; the new replicas reconcile those completions, so
+  the trigger fires for them a little late. `/readyz` shows
+  `mixed_cluster: true` meanwhile. The one thing that cannot be recovered is a
+  *sharded* run whose shards ran on an older release: it is logged at ERROR,
+  counted in `faucet_serve_dataset_events_skipped_total{reason="unknown"}`
+  and alerted on.
+- Idempotency keys are remembered for the idempotency retention (24 hours by
+  default). With `start_at: beginning` after you edit the trigger's datasets
+  (which resets its state), updates older than that window can run again.
+
+Watch it with `GET /v1/triggers` (cursor, backlog, held, never-seen references)
+and the `faucet_serve_trigger_event_backlog` and
+`faucet_serve_trigger_upstream_lag_seconds` metrics. A typo in `datasets:` shows
+as "dataset never seen" on the trigger.
+
 ## Running on a cron
 
 Triggers react to events. To run a template on a cron — nightly, hourly, on

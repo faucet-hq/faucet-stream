@@ -100,6 +100,13 @@ pub trait Watcher: Send + Sync {
     }
     /// Do one cycle. `Ok(true)` = something fired; `Ok(false)` = idle.
     async fn poll(&mut self, state: &ServerState) -> Result<bool, PollError>;
+    /// A problem that stands after a poll that otherwise succeeded (the last
+    /// fire was refused for good, a watched reference was never seen). The
+    /// trigger reads unhealthy with it until it clears; it does not back the
+    /// poll off. Default: none.
+    fn standing_problem(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Exponential backoff doubling from `base` (the poll interval) to `MAX_BACKOFF`.
@@ -149,7 +156,13 @@ pub async fn run_supervised<W: Watcher>(
                             metrics::last_fire(watcher.name(), chrono::Utc::now().timestamp());
                         }
                         health.record_ok(watcher.name(), stamp);
-                        metrics::healthy(watcher.name(), true);
+                        match watcher.standing_problem() {
+                            Some(problem) => {
+                                health.record_problem(watcher.name(), problem);
+                                metrics::healthy(watcher.name(), false);
+                            }
+                            None => metrics::healthy(watcher.name(), true),
+                        }
                     }
                     Err(e) => {
                         failures += 1;

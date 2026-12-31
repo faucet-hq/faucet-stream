@@ -400,6 +400,7 @@ pub async fn submit(
         server_key: true,
         feed: Some(RunFeedBinding::of(binding)),
         pipeline_name_suffix: Some(suffix),
+        upstream_runs: Vec::new(),
     };
     let principal = crate::runtime::Principal::new(actor(feed), crate::runtime::Origin::ServerFile);
     match crate::runtime::server::submit(
