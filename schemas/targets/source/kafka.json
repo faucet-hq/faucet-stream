@@ -403,6 +403,10 @@
           "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
@@ -411,10 +415,6 @@
               "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
               "$ref": "#/$defs/BytesText",
               "default": "base64"
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_avro"
             }
           },
           "required": [
@@ -426,13 +426,13 @@
           "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
           "type": "object",
           "properties": {
-            "schema_registry": {
-              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
-              "$ref": "#/$defs/SchemaRegistryConfig"
-            },
             "type": {
               "type": "string",
               "const": "confluent_protobuf"
+            },
+            "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
+              "$ref": "#/$defs/SchemaRegistryConfig"
             }
           },
           "required": [
@@ -444,6 +444,10 @@
           "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
@@ -452,10 +456,6 @@
               "description": "Source only: check each decoded value against its registered schema and\nfail the message when it does not match. Default `false`.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_json_schema"
             }
           },
           "required": [

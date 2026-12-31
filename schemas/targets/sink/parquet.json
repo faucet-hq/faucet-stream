@@ -73,14 +73,14 @@
           "description": "Local filesystem. `path` is either a file path ending in `.parquet`\n(single-file mode — only valid without rollover) or a directory; in\ndirectory mode each rolled-over file is named `<uuid>.parquet`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            },
             "path": {
               "description": "Local file ending in `.parquet`, or a directory that receives one\n`<uuid>.parquet` file per rollover.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "local_path"
             }
           },
           "required": [
@@ -92,6 +92,10 @@
           "description": "S3 bucket. Each written object is `<prefix><run id>-<part>.parquet`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
             "bucket": {
               "description": "S3 bucket name.",
               "type": "string"
@@ -129,10 +133,6 @@
               "description": "Accepted for compatibility: the S3 client takes an `http://`\n`endpoint_url` (e.g. for LocalStack) without it.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "s3"
             }
           },
           "additionalProperties": false,
@@ -300,14 +300,14 @@
           "description": "Infer from the first batch using up to `sample_size` records.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "inferred"
+            },
             "sample_size": {
               "type": "integer",
               "format": "uint",
               "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "inferred"
             }
           },
           "required": [

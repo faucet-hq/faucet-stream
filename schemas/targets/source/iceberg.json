@@ -96,6 +96,10 @@
           "description": "Apache Iceberg REST catalog. `uri` is the catalog endpoint; `credential`\nbecomes the REST bearer token.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "rest"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -152,10 +156,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "rest"
             }
           },
           "additionalProperties": false,
@@ -167,6 +167,10 @@
           "description": "AWS Glue catalog. `warehouse` is the S3 root; AWS credentials are\nsupplied via `properties` or the default AWS credential chain.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "glue"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -223,10 +227,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "glue"
             }
           },
           "additionalProperties": false,
@@ -238,6 +238,10 @@
           "description": "SQL-backed catalog (e.g. JDBC/postgres). `uri` is the connection string.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "sql"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -294,10 +298,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "sql"
             }
           },
           "additionalProperties": false,
@@ -309,6 +309,10 @@
           "description": "Hive Metastore catalog. `uri` is the Thrift endpoint\n(`thrift://hms:9083`).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "hms"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -365,10 +369,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "hms"
             }
           },
           "additionalProperties": false,

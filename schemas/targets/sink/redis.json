@@ -57,13 +57,13 @@
           "description": "Append records to a Redis list via `RPUSH`.",
           "type": "object",
           "properties": {
-            "key": {
-              "description": "The list key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "List"
+            },
+            "key": {
+              "description": "The list key.",
+              "type": "string"
             }
           },
           "required": [
@@ -75,13 +75,13 @@
           "description": "Add entries to a Redis stream via `XADD`.",
           "type": "object",
           "properties": {
-            "key": {
-              "description": "The stream key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "Stream"
+            },
+            "key": {
+              "description": "The stream key.",
+              "type": "string"
             }
           },
           "required": [
@@ -93,13 +93,13 @@
           "description": "Set individual keys via `SET`, using a field from each record as the key.",
           "type": "object",
           "properties": {
-            "key_field": {
-              "description": "The field name in each record whose value becomes the Redis key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "KeyValue"
+            },
+            "key_field": {
+              "description": "The field name in each record whose value becomes the Redis key.",
+              "type": "string"
             }
           },
           "required": [
