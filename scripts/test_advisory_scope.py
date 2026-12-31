@@ -60,15 +60,51 @@ def osv(*ids):
     return {"IgnoredVulns": [{"id": i, "reason": "x"} for i in ids]}
 
 
-class FuzzOsv(unittest.TestCase):
-    def test_fuzz_entries_present_in_the_root_pass(self):
-        self.assertEqual(asc.fuzz_only_ignores(osv("A", "B"), osv("B")), [])
+class NestedOsv(unittest.TestCase):
+    def test_nested_entries_present_in_the_root_pass(self):
+        self.assertEqual(asc.nested_only_ignores(osv("A", "B"), osv("B")), [])
 
-    def test_a_fuzz_only_entry_is_named(self):
-        self.assertEqual(asc.fuzz_only_ignores(osv("A"), osv("C", "A", "B")), ["B", "C"])
+    def test_a_nested_only_entry_is_named(self):
+        self.assertEqual(asc.nested_only_ignores(osv("A"), osv("C", "A", "B")), ["B", "C"])
 
     def test_empty_configs_pass(self):
-        self.assertEqual(asc.fuzz_only_ignores({}, {}), [])
+        self.assertEqual(asc.nested_only_ignores({}, {}), [])
+
+
+class LockfileConfigs(unittest.TestCase):
+    def test_every_lockfile_with_a_config_passes(self):
+        paths = ["Cargo.lock", "osv-scanner.toml", "a/b/Cargo.lock", "a/b/osv-scanner.toml", "README.md"]
+        self.assertEqual(asc.lockfiles_without_config(paths), [])
+
+    def test_a_lockfile_without_a_sibling_config_is_named(self):
+        paths = ["Cargo.lock", "osv-scanner.toml", "bench/x/Cargo.lock", "site/package-lock.json"]
+        self.assertEqual(asc.lockfiles_without_config(paths), ["bench/x/Cargo.lock", "site/package-lock.json"])
+
+    def test_a_parent_config_does_not_count(self):
+        paths = ["osv-scanner.toml", "Cargo.lock", "fuzz/Cargo.lock"]
+        self.assertEqual(asc.lockfiles_without_config(paths), ["fuzz/Cargo.lock"])
+
+    def test_the_root_lockfile_needs_the_root_config(self):
+        self.assertEqual(asc.lockfiles_without_config(["Cargo.lock"]), ["Cargo.lock"])
+
+
+def pkgs(*specs):
+    return {"package": [{"name": n, "version": "1.0.0", **({"source": "registry"} if s else {})} for n, s in specs]}
+
+
+class WorkspaceCrates(unittest.TestCase):
+    def test_a_lockfile_building_a_workspace_crate_by_path_is_shared(self):
+        root = pkgs(("faucet-core", False), ("serde", True))
+        bench = pkgs(("faucet-core", False), ("probe", False), ("serde", True))
+        self.assertTrue(asc.builds_workspace_crates(root, bench))
+
+    def test_a_registry_copy_of_a_workspace_crate_is_not_shared(self):
+        root = pkgs(("faucet-core", False))
+        other = pkgs(("faucet-core", True), ("example", False))
+        self.assertFalse(asc.builds_workspace_crates(root, other))
+
+    def test_a_standalone_lockfile_is_not_shared(self):
+        self.assertFalse(asc.builds_workspace_crates(pkgs(("faucet-core", False)), pkgs(("chrono-tz", False))))
 
 
 class Workspace(unittest.TestCase):

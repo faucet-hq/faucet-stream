@@ -1,0 +1,3 @@
+# Advisories accepted for this directory's Cargo.lock (osv-scanner reads the
+# config beside each lockfile, never a parent one). None today. Every entry
+# needs a dated reason.

@@ -104,3 +104,7 @@ reason = "humantime: no maintained release; only via object_store and deltalake-
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0620"
 reason = "5.x copy upgraded to 5.1.0; only curve25519-dalek 4.1.3 via async-nats -> nkeys remains (AVX-512 bug requires nightly build; workspace uses stable) (2026-12-10)"
+
+[[IgnoredVulns]]
+id = "GHSA-jx7g-767m-86hp"
+reason = "thrift 0.23.0, only via parquet 58.4.2 (the newest 58.x still requires ^0.23; parquet 59+ has no thrift). parquet 58 decodes footers and page headers with its own parser (parquet_thrift); the thrift crate's input protocol is used only by parquet's tests and its parquet-layout binary, and no faucet code calls thrift or parquet::format. Drop when the workspace leaves Arrow 58 (#981) (2026-12-31)"
