@@ -261,3 +261,23 @@ async fn a_read_demoted_mid_statement_equals_the_row_read() {
         faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
     }
 }
+
+/// A statement whose column shape changes mid-read (the plan no longer
+/// matches the row) is read on rows from there on, and the whole read equals
+/// the row read value for value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shape_change_mid_statement_demotes_to_rows_and_equals_the_row_read() {
+    let (_c, url) = start_mysql().await;
+    corpus(&url).await;
+    for after in [2, 3, 5] {
+        let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+            .await
+            .change_scalar_shape_after_rows(after);
+        let pages = scalar_pages(&src).await;
+        assert!(
+            pages.iter().any(|p| matches!(p, ScalarReadPage::Rows(_))),
+            "shape change after {after}: the rest is read on rows"
+        );
+        faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+    }
+}

@@ -35,6 +35,10 @@ pub struct MysqlSource {
     /// [`Self::demote_scalar_read_after_rows`]).
     #[cfg(feature = "arrow")]
     demote_after_rows: Option<usize>,
+    /// Test seam: treat the statement's shape as changed after this many rows
+    /// (see [`Self::change_scalar_shape_after_rows`]).
+    #[cfg(feature = "arrow")]
+    shape_change_after_rows: Option<usize>,
 }
 
 enum ReadPage {
@@ -140,6 +144,8 @@ impl MysqlSource {
             calls: CallSlot::new(CallContext::new().without_timeout()),
             #[cfg(feature = "arrow")]
             demote_after_rows: None,
+            #[cfg(feature = "arrow")]
+            shape_change_after_rows: None,
         })
     }
 
@@ -151,6 +157,17 @@ impl MysqlSource {
     #[must_use]
     pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
         self.demote_after_rows = Some(rows);
+        self
+    }
+
+    /// Make a `columnar: true` read see the statement's column shape change
+    /// after `rows` rows, so the plan no longer matches and the rest is read on
+    /// rows (the `Reason::Backend` demotion). For tests; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn change_scalar_shape_after_rows(mut self, rows: usize) -> Self {
+        self.shape_change_after_rows = Some(rows);
         self
     }
 
@@ -813,8 +830,9 @@ impl MysqlSource {
                             )?;
                             note_demotion(&calls, demotion);
                         }
+                        let shape_changed = self.shape_change_after_rows.is_some_and(|n| fed_rows >= n);
                         fed_rows += 1;
-                        if pager.is_scalar() && !scalar_plan.matches(&row) {
+                        if pager.is_scalar() && (shape_changed || !scalar_plan.matches(&row)) {
                             // The statement's columns changed under the plan:
                             // read the rest as rows, as the row path re-plans.
                             let demotion = pager.demote_at_row_boundary(
@@ -1967,6 +1985,8 @@ mod tests {
             calls: CallSlot::new(CallContext::new().without_timeout()),
             #[cfg(feature = "arrow")]
             demote_after_rows: None,
+            #[cfg(feature = "arrow")]
+            shape_change_after_rows: None,
         }
     }
 
