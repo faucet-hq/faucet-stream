@@ -190,8 +190,23 @@ pub fn build_submit_request(
     }
 }
 
+tokio::task_local! {
+    /// Set while a `dataset_updated` watcher submits a fire: the submission
+    /// counts nothing, because the watcher counts the outcome once, from the
+    /// replica whose state write settled it (#1184).
+    static QUIET: bool;
+}
+
+/// Whether the fire in progress counts nothing itself.
+fn quiet() -> bool {
+    QUIET.try_with(|q| *q).unwrap_or(false)
+}
+
 /// Count a failed fire in the metrics and the `GET /v1/triggers` tally.
 fn count_error(state: &ServerState, compiled: &CompiledTrigger, kind: &'static str) {
+    if quiet() {
+        return;
+    }
     metrics::error(compiled.name(), kind);
     state.triggers().note_error(compiled.name());
 }
@@ -237,8 +252,9 @@ pub async fn fire(
 /// Fire one event for one tenant (`Some`) or for the server (`None`), with no
 /// fan-out and no folding of the outcome: the caller decides what each
 /// outcome means. A `dataset_updated` trigger fires this way, because its
-/// `tenants:` selects which tenant's update runs for that tenant (#1184). A
-/// refusal for a tenant is still reported to that tenant.
+/// `tenants:` selects which tenant's update runs for that tenant (#1184). The
+/// submission counts nothing itself; see [`note_outcome`] and
+/// [`notify_refused`].
 pub fn fire_scoped<'a>(
     state: &'a ServerState,
     compiled: &'a CompiledTrigger,
@@ -248,15 +264,34 @@ pub fn fire_scoped<'a>(
 ) -> futures::future::BoxFuture<'a, FireOutcome> {
     // Boxed at this seam: the submit path below is a deep future, and the
     // watcher's `Send` proof must not recurse through it (runtime guidance).
-    Box::pin(async move {
-        metrics::fired(compiled.name(), compiled.kind_label());
-        state.triggers().note_fired(compiled.name());
-        let outcome = fire_one(state, compiled, event, fired_at, tenant).await;
-        if let (Some(t), FireOutcome::Failed(e) | FireOutcome::Refused(e)) = (tenant, &outcome) {
-            tenant_fire_failed(state, compiled.name(), t, e).await;
+    // Quiet: the caller counts the outcome with [`note_outcome`] once it has
+    // settled it, so replicas submitting the same pending key do not each
+    // count it.
+    Box::pin(QUIET.scope(true, async move {
+        fire_one(state, compiled, event, fired_at, tenant).await
+    }))
+}
+
+/// Count the outcome of a [`fire_scoped`] submission: the fire, and what it
+/// came to. A watcher calls this from the replica that settled the outcome.
+pub fn note_outcome(state: &ServerState, compiled: &CompiledTrigger, outcome: &FireOutcome) {
+    let name = compiled.name();
+    metrics::fired(name, compiled.kind_label());
+    state.triggers().note_fired(name);
+    match outcome {
+        FireOutcome::Enqueued(_) => metrics::enqueued(name),
+        FireOutcome::Coalesced => metrics::coalesced(name),
+        FireOutcome::Dropped(reason) => metrics::dropped(name, reason),
+        FireOutcome::Failed(_) | FireOutcome::Refused(_) | FireOutcome::Error(_) => {
+            count_error(state, compiled, compiled.kind_label());
         }
-        outcome
-    })
+    }
+}
+
+/// Tell the tenant a fire for it was refused for good (log, metric, its own
+/// notifications). A watcher calls this from the replica that settled it.
+pub async fn notify_refused(state: &ServerState, trigger: &str, tenant: &str, error: &str) {
+    tenant_fire_failed(state, trigger, tenant, error).await;
 }
 
 /// One tenant's outcome as the fan-out counts it, and the error to report for
@@ -456,7 +491,9 @@ async fn fire_one(
                         trigger = compiled.name(),
                         "an event already fired under its original key"
                     );
-                    metrics::coalesced(compiled.name());
+                    if !quiet() {
+                        metrics::coalesced(compiled.name());
+                    }
                     return FireOutcome::Coalesced;
                 }
             },
@@ -601,15 +638,21 @@ async fn fire_one_inner(
     // committed no-op so a polling watcher does not retry the same event.
     match result {
         Ok(run_id) => {
-            metrics::enqueued(compiled.name());
+            if !quiet() {
+                metrics::enqueued(compiled.name());
+            }
             FireOutcome::Enqueued(run_id)
         }
         Err(crate::serve::error::ServeError::QueueFull { .. }) => {
-            metrics::dropped(compiled.name(), "queue_full");
+            if !quiet() {
+                metrics::dropped(compiled.name(), "queue_full");
+            }
             FireOutcome::Dropped("queue_full")
         }
         Err(crate::serve::error::ServeError::TooManyRequests(_)) => {
-            metrics::dropped(compiled.name(), TENANT_LIMIT);
+            if !quiet() {
+                metrics::dropped(compiled.name(), TENANT_LIMIT);
+            }
             FireOutcome::Dropped(TENANT_LIMIT)
         }
         // Only the idempotency key naming a run (a receipt that this crossing
@@ -631,7 +674,9 @@ async fn fire_one_inner(
         }
         Err(crate::serve::error::ServeError::Conflict(m)) => {
             tracing::info!(trigger = compiled.name(), reason = %m, "trigger fire coalesced");
-            metrics::coalesced(compiled.name());
+            if !quiet() {
+                metrics::coalesced(compiled.name());
+            }
             FireOutcome::Coalesced
         }
         Err(e) => {

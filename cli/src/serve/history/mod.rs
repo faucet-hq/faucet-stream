@@ -320,6 +320,20 @@ pub struct NewestEvents {
     pub max_quarantined: u64,
     /// Only events of a run that ended `Completed`.
     pub completed_only: bool,
+    /// Only events recorded at or after this instant (the database's clock):
+    /// a trigger started with `start_at: now` ignores what predates it.
+    pub not_before: Option<DateTime<Utc>>,
+}
+
+/// One dataset's unused qualifying updates, as a trigger needs them (#1184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedEvents {
+    /// The newest qualifying event past the dataset's `used` seq.
+    pub newest: DatasetEvent,
+    /// When the oldest qualifying event past `used` was recorded.
+    pub oldest_at: DateTime<Utc>,
+    /// How many qualifying events wait, counted up to 1,000.
+    pub waiting: u64,
 }
 
 /// The `trigger_depth` label of a run, `0` when absent or unreadable.
@@ -1968,6 +1982,19 @@ pub trait RunHistory: Send + Sync {
         &self,
         query: &NewestEvents,
     ) -> Result<Vec<DatasetEvent>, HistoryError> {
+        let _ = query;
+        Ok(Vec::new())
+    }
+
+    /// For each dataset of `query`, its newest and oldest qualifying event
+    /// past the dataset's `used` seq and how many wait, found by the
+    /// qualifying filters in the query itself, so the oldest is the oldest
+    /// that qualifies however many events that do not precede it. A dataset
+    /// with none is left out. Default: none.
+    async fn dataset_events_unused(
+        &self,
+        query: &NewestEvents,
+    ) -> Result<Vec<UnusedEvents>, HistoryError> {
         let _ = query;
         Ok(Vec::new())
     }

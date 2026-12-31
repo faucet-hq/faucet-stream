@@ -544,6 +544,21 @@ older release during the upgrade: its datasets cannot be recovered, so it is
 counted in `faucet_serve_dataset_events_skipped_total{reason="unknown"}`, logged
 at ERROR naming the run, and alerted on.
 
+**Behaviour changes at upgrade.** Every `faucet serve` build (not only those with
+the `catalog` feature) now records a canonical `dataset_id` and a
+credential-redacted canonical `dataset_uri` in each run's usage record, so that
+every replica finalizes runs with their datasets known. A build without
+`catalog` used to leave them empty: `faucet usage --by dataset` buckets of runs
+made after the upgrade can differ from earlier ones. Recording events takes a
+single counter row, so finalizing runs that wrote datasets is serialized on it
+(bounded by a 5 s lock timeout on Postgres, retried by the finalize queue); runs
+that wrote no dataset take no lock. A recovered event (the upgrade sweep) is
+stamped with the run's own finish time, not the sweep's, and a trigger with
+`start_at: now` ignores updates recorded before its state was created. A
+completed run whose record cannot be decoded is marked decided with no events,
+logged at ERROR and counted in
+`faucet_serve_dataset_events_skipped_total{reason="undecodable"}`.
+
 **Idempotency window.** A key is claimed for the server's idempotency retention
 (24 hours by default). Re-firing an event older than that needs a state reset,
 which `start_at: now` skips.
@@ -660,7 +675,7 @@ faucet schema triggers     # print the JSON Schema for the triggers file
 | `faucet_serve_trigger_event_backlog` | Gauge | `trigger` | `dataset_updated`: qualifying updates not yet fired for (up to 1,000 per dataset) |
 | `faucet_serve_trigger_polls_held_total` | Counter | `trigger` | `dataset_updated` polls skipped while the run history was unreachable |
 | `faucet_serve_dataset_events_total` | Counter | — | Dataset events recorded with terminal run writes |
-| `faucet_serve_dataset_events_skipped_total` | Counter | `reason` | Updates that could not be recorded: `unknown` (a sharded run with a shard finalized by an older release), `no_uri` |
+| `faucet_serve_dataset_events_skipped_total` | Counter | `reason` | Updates that could not be recorded: `unknown` (a sharded run with a shard finalized by an older release), `undecodable` (an unreadable record met by the sweep), `no_uri` |
 | `faucet_serve_dataset_events_reconciled_total` | Counter | — | Runs the upgrade sweep recorded events for |
 | `faucet_serve_trigger_errors_total` | Counter | `trigger`, `type` | Watcher errors (poll failures, etc.) |
 | `faucet_serve_trigger_tenant_failures_total` | Counter | `trigger`, `tenant` | Fan-out fires refused for one tenant, or skipped at its `max_concurrent_runs` limit, while the other tenants ran |

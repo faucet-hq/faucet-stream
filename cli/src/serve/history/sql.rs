@@ -56,6 +56,22 @@ pub fn dataset_like(id: &str) -> String {
     format!("%\"dataset_id\":\"{id}\"%")
 }
 
+/// The `LIKE` pattern (with `ESCAPE '\\'`) matching a run body that holds the
+/// JSON string `id`, as an element of `upstream_runs` does (#1184): the id in
+/// its JSON form, with `LIKE` wildcards and the escape character escaped.
+pub fn upstream_like(id: &str) -> String {
+    let json = serde_json::to_string(id).unwrap_or_default();
+    let mut out = String::from("%");
+    for c in json.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 /// The schema version this binary writes (#789 SERVE-33 / SUPPLY-19), kept
 /// in `faucet_serve_schema`. A database stamped with a newer version is
 /// refused at startup instead of being written by code that does not know
@@ -1559,19 +1575,19 @@ impl DatasetStmts {
         )
     }
 
-    /// The newest event of one dataset past a `seq` that qualifies. Binds:
-    /// dataset id, used, min records, max quarantined, each tenant.
-    pub fn event_newest(
+    /// The filter of the events of one dataset past a `seq` that qualify.
+    /// Binds: dataset id, used, min records, max quarantined, then the
+    /// lower bound on `finished_at` when `not_before`, then each tenant.
+    fn event_filter(
         &self,
         scope: &crate::serve::history::EventScope,
         completed_only: bool,
+        not_before: bool,
     ) -> String {
-        let (clause, _) = self.scope_clause(5, scope);
+        let (clause, _) = self.scope_clause(if not_before { 6 } else { 5 }, scope);
         format!(
-            "SELECT {DATASET_EVENT_COLUMNS} FROM faucet_serve_dataset_events \
-             WHERE dataset_id = {} AND seq > {} AND rolled_back = 0 \
-             AND records >= {} AND quarantined <= {}{} AND {clause} \
-             ORDER BY seq DESC LIMIT 1",
+            "dataset_id = {} AND seq > {} AND rolled_back = 0 \
+             AND records >= {} AND quarantined <= {}{}{} AND {clause}",
             self.mark(1),
             self.mark(2),
             self.mark(3),
@@ -1581,9 +1597,86 @@ impl DatasetStmts {
             } else {
                 ""
             },
+            if not_before {
+                format!(" AND finished_at >= {}", self.mark(5))
+            } else {
+                String::new()
+            },
+        )
+    }
+
+    /// The newest event of one dataset past a `seq` that qualifies (binds:
+    /// see [`Self::event_filter`]).
+    pub fn event_newest(
+        &self,
+        scope: &crate::serve::history::EventScope,
+        completed_only: bool,
+        not_before: bool,
+    ) -> String {
+        format!(
+            "SELECT {DATASET_EVENT_COLUMNS} FROM faucet_serve_dataset_events \
+             WHERE {} ORDER BY seq DESC LIMIT 1",
+            self.event_filter(scope, completed_only, not_before)
+        )
+    }
+
+    /// The oldest qualifying event of one dataset past a `seq`: the first
+    /// unused update, found on the `(dataset_id, seq)` index however many
+    /// events that do not qualify precede it.
+    pub fn event_oldest(
+        &self,
+        scope: &crate::serve::history::EventScope,
+        completed_only: bool,
+        not_before: bool,
+    ) -> String {
+        format!(
+            "SELECT {DATASET_EVENT_COLUMNS} FROM faucet_serve_dataset_events \
+             WHERE {} ORDER BY seq ASC LIMIT 1",
+            self.event_filter(scope, completed_only, not_before)
+        )
+    }
+
+    /// How many qualifying events one dataset has past a `seq`, counted up
+    /// to [`UNUSED_COUNT_CAP`].
+    pub fn event_count(
+        &self,
+        scope: &crate::serve::history::EventScope,
+        completed_only: bool,
+        not_before: bool,
+    ) -> String {
+        format!(
+            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM faucet_serve_dataset_events \
+             WHERE {} LIMIT {UNUSED_COUNT_CAP}) capped",
+            self.event_filter(scope, completed_only, not_before)
         )
     }
 }
+
+/// Most unused qualifying events counted per dataset for a backlog figure.
+pub const UNUSED_COUNT_CAP: usize = 1000;
+
+/// Bind the parameters of [`DatasetStmts::event_filter`]-built statements:
+/// dataset, used, min records, max quarantined, the optional lower bound,
+/// then each tenant.
+macro_rules! bind_event_filter {
+    ($q:expr, $dataset:expr, $used:expr, $query:expr) => {{
+        let mut q = $q
+            .bind($dataset)
+            .bind($used)
+            .bind($crate::serve::history::sql::count_i64($query.min_records))
+            .bind($crate::serve::history::sql::count_i64(
+                $query.max_quarantined,
+            ));
+        if let Some(nb) = $query.not_before {
+            q = q.bind($crate::serve::history::sql::fmt_ts(nb));
+        }
+        for t in &$query.scope.tenants {
+            q = q.bind(t);
+        }
+        q
+    }};
+}
+pub(crate) use bind_event_filter;
 
 /// The raw columns of one `faucet_serve_dataset_events` row.
 pub struct DatasetEventColumns {
@@ -2418,14 +2511,15 @@ impl Stmts {
         // A run a `dataset_updated` trigger started from this upstream run:
         // an exact element of the body's `upstream_runs` (#1184).
         if let Some(id) = filter.upstream_run.as_deref() {
+            let like = next(&mut binds, upstream_like(id));
             let exact = next(&mut binds, id.to_string());
             let json = match self.dialect {
                 Dialect::Postgres => format!(
-                    "body::jsonb @> jsonb_build_object('upstream_runs', \
+                    "body LIKE {like} ESCAPE '\\' AND body::jsonb @> jsonb_build_object('upstream_runs', \
                      jsonb_build_array({exact}::text))"
                 ),
                 Dialect::Sqlite => format!(
-                    "EXISTS (SELECT 1 FROM json_each(body, '$.upstream_runs') \
+                    "body LIKE {like} ESCAPE '\\' AND EXISTS (SELECT 1 FROM json_each(body, '$.upstream_runs') \
                      WHERE value = {exact})"
                 ),
             };
@@ -7209,23 +7303,65 @@ macro_rules! impl_sql_history {
                 if !query.scope.server && query.scope.tenants.is_empty() {
                     return Ok(Vec::new());
                 }
+                let nb = query.not_before.is_some();
                 let stmt = self
                     .stmts
                     .datasets
-                    .event_newest(&query.scope, query.completed_only);
+                    .event_newest(&query.scope, query.completed_only, nb);
                 let mut out = Vec::new();
                 for (dataset, used) in &query.datasets {
-                    let mut q = sqlx::query(&stmt)
-                        .bind(dataset)
-                        .bind(*used)
-                        .bind(sql::count_i64(query.min_records))
-                        .bind(sql::count_i64(query.max_quarantined));
-                    for t in &query.scope.tenants {
-                        q = q.bind(t);
-                    }
+                    let q = $crate::serve::history::sql::bind_event_filter!(sqlx::query(&stmt), dataset, *used, query);
                     if let Some(row) = q.fetch_optional(&self.pool).await.map_err(backend)? {
                         out.push(self.decode_event(&row)?);
                     }
+                }
+                Ok(out)
+            }
+
+            async fn dataset_events_unused(
+                &self,
+                query: &$crate::serve::history::NewestEvents,
+            ) -> Result<Vec<$crate::serve::history::UnusedEvents>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                if !query.scope.server && query.scope.tenants.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let nb = query.not_before.is_some();
+                let d = &self.stmts.datasets;
+                let newest = d.event_newest(&query.scope, query.completed_only, nb);
+                let oldest = d.event_oldest(&query.scope, query.completed_only, nb);
+                let count = d.event_count(&query.scope, query.completed_only, nb);
+                let mut out = Vec::new();
+                for (dataset, used) in &query.datasets {
+                    let Some(newest_row) = $crate::serve::history::sql::bind_event_filter!(sqlx::query(&newest), dataset, *used, query)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(backend)?
+                    else {
+                        continue;
+                    };
+                    let newest = self.decode_event(&newest_row)?;
+                    let oldest = match $crate::serve::history::sql::bind_event_filter!(sqlx::query(&oldest), dataset, *used, query)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(backend)?
+                    {
+                        Some(r) => self.decode_event(&r)?,
+                        None => newest.clone(),
+                    };
+                    let waiting: i64 = $crate::serve::history::sql::bind_event_filter!(sqlx::query(&count), dataset, *used, query)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(backend)?
+                        .try_get("n")
+                        .map_err(backend)?;
+                    out.push($crate::serve::history::UnusedEvents {
+                        oldest_at: oldest.finished_at,
+                        newest,
+                        waiting: u64::try_from(waiting).unwrap_or(0),
+                    });
                 }
                 Ok(out)
             }
@@ -7294,7 +7430,27 @@ macro_rules! impl_sql_history {
                     let rec = match sql::decode_body(&body) {
                         Ok(rec) => rec,
                         Err(e) => {
-                            tracing::warn!(%run_id, error = %e, "dataset-event sweep: unreadable run record; skipped");
+                            // Decided with no events, so it never blocks the
+                            // window of runs a tick looks at.
+                            let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                            let at = self.tx_now(&mut tx).await?;
+                            let marked = sqlx::query(&self.stmts.datasets.mark_run_if_unset)
+                                .bind(&at)
+                                .bind(&run_id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(backend)?
+                                .rows_affected();
+                            tx.commit().await.map_err(backend)?;
+                            if marked == 1 {
+                                tracing::error!(
+                                    %run_id,
+                                    error = %e,
+                                    "dataset-event sweep: the run record cannot be decoded, so no dataset events \
+                                     are recorded for it; no dataset_updated trigger fires for it"
+                                );
+                                $crate::serve::metrics::record_dataset_events_skipped("undecodable", 1);
+                            }
                             continue;
                         }
                     };
@@ -7330,7 +7486,11 @@ macro_rules! impl_sql_history {
                                 self.shard_union(&run_id, &shards)?
                             }
                         };
-                    let written = self.write_dataset_events(&mut tx, &rec, &writes, &at).await?;
+                    // A recovered event carries the run's own finish time, not
+                    // the sweep's: a trigger must not read an update that
+                    // predates it as new.
+                    let event_at = rec.finished_at.map(sql::fmt_ts).unwrap_or_else(|| at.clone());
+                    let written = self.write_dataset_events(&mut tx, &rec, &writes, &event_at).await?;
                     tx.commit().await.map_err(backend)?;
                     if written > 0 {
                         $crate::serve::metrics::record_dataset_events(written as u64);

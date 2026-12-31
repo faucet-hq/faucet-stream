@@ -17,7 +17,9 @@ use faucet_cli::serve::config::{AuthMode, HistoryBackendSpec, ServeConfig};
 use faucet_cli::serve::history::fallback::FallbackHistory;
 use faucet_cli::serve::history::memory::MemoryHistory;
 use faucet_cli::serve::history::sqlite::SqliteHistory;
-use faucet_cli::serve::history::{DatasetWrite, ListFilter, RunHistory, RunRecord, RunStatus};
+use faucet_cli::serve::history::{
+    DatasetWrite, InvocationRecord, InvocationStatus, ListFilter, RunHistory, RunRecord, RunStatus,
+};
 use faucet_cli::serve::logs::LogHub;
 use faucet_cli::serve::state::ServerState;
 use faucet_cli::serve::triggers::compiled::CompiledTriggers;
@@ -491,7 +493,7 @@ async fn a_pending_fire_is_resubmitted_with_its_stored_key() {
         depth: 0,
         finished_at: Utc::now(),
     }];
-    let base = State::fresh(&params, "epoch-1".into(), 0);
+    let base = State::fresh(&params, "epoch-1".into(), 0, Utc::now());
     let crashed = base.with_pending(Pending {
         key: base.next_key("roll"),
         depth: fire_depth(&events),
@@ -625,7 +627,7 @@ async fn a_pending_fire_whose_upstream_was_rolled_back_is_dropped() {
         depth: 0,
         finished_at: Utc::now(),
     }];
-    let base = State::fresh(&params, "e".into(), 0);
+    let base = State::fresh(&params, "e".into(), 0, Utc::now());
     let pending = base.with_pending(Pending {
         key: base.next_key("roll"),
         depth: 1,
@@ -991,4 +993,169 @@ async fn a_fire_over_many_runs_lists_every_upstream_run_in_memory() {
 async fn a_fire_over_many_runs_lists_every_upstream_run_on_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     many_upstream_runs(sqlite(&dir, "i1").await).await;
+}
+
+/// An old-release completion: a succeeded invocation whose dataset only its
+/// usage record names, finished at `finished`.
+fn old_release_run(run: &str, dataset: &str, finished: chrono::DateTime<Utc>) -> RunRecord {
+    use faucet_cli::usage::{PricingSpec, RecordIdentity, build_record};
+    use faucet_core::usage::UsageSnapshot;
+    let usage = build_record(
+        RecordIdentity {
+            run_id: "x",
+            pipeline: "p",
+            row: "r",
+            source_kind: "csv",
+            sink_kind: "jsonl",
+            dataset_id: Some(dataset.into()),
+            dataset_uri: Some(format!("file:///{dataset}")),
+        },
+        UsageSnapshot {
+            records_written: 5,
+            ..Default::default()
+        },
+        5,
+        false,
+        &PricingSpec::default(),
+        Utc::now(),
+    );
+    let mut r = RunRecord::queued(run.into(), None, BTreeMap::new(), None, finished);
+    r.status = RunStatus::Completed;
+    r.finished_at = Some(finished);
+    r.invocations = vec![InvocationRecord {
+        row_id: "r".into(),
+        parent_record_key: None,
+        run_id: None,
+        records_written: 5,
+        duration_ms: 1,
+        error: None,
+        usage: Some(usage),
+        batches: None,
+        source_lag: None,
+        rows: None,
+        skipped: false,
+        status: Some(InvocationStatus::Succeeded),
+        feed_error: None,
+        dataset: None,
+    }];
+    r
+}
+
+/// A trigger does not fire for an update older than itself: an upgrade sweep
+/// recovers an old release's completion after the trigger's state exists,
+/// stamping it with the run's own finish time, so `start_at: now` skips it.
+#[tokio::test]
+async fn a_recovered_update_older_than_the_trigger_does_not_fire() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nstart_at: now");
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "i1").await;
+    let state = state_over(h.clone(), &compiled);
+    let mut w = watcher(&compiled);
+
+    // The completion an older release finalized, before the trigger exists.
+    h.upsert(&old_release_run("old", A, Utc::now()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!poll(&mut w, &state).await, "the state is created now");
+    assert_eq!(h.reconcile_dataset_events(10).await.unwrap(), 1);
+    let ev = h
+        .dataset_events_after(
+            &[A.to_string()],
+            &faucet_cli::serve::history::EventScope {
+                server: true,
+                tenants: vec![],
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1);
+    assert!(
+        ev[0].finished_at < Utc::now() - ChronoDuration::milliseconds(20),
+        "the event carries the run's own finish time"
+    );
+    assert!(!poll(&mut w, &state).await, "an older update is not new");
+    assert!(fired_runs(&state).await.is_empty());
+
+    // One that finishes after the trigger exists does fire.
+    h.upsert(&old_release_run("newer", A, Utc::now()))
+        .await
+        .unwrap();
+    assert_eq!(h.reconcile_dataset_events(10).await.unwrap(), 1);
+    assert!(poll(&mut w, &state).await);
+}
+
+/// `max_wait_secs` is measured from the oldest event that qualifies, however
+/// many that do not qualify precede it.
+async fn oldest_behind_many_non_qualifying(h: Arc<dyn RunHistory>, age: impl AsyncFn()) {
+    let down = Downstream::new();
+    let compiled = compile(
+        &down,
+        &[A],
+        "quiet_secs: 3600\nmax_wait_secs: 7200\nwait_for: any",
+    );
+    let state = state_over(h.clone(), &compiled);
+    let mut w = watcher(&compiled);
+    for i in 0..1100 {
+        let name = format!("empty-{i}");
+        let mut none = update(&name, A);
+        none.records = 0;
+        emit(&*h, none).await;
+    }
+    emit(&*h, update("first", A)).await;
+    age().await;
+    emit(&*h, update("fresh", A)).await;
+    assert!(
+        poll(&mut w, &state).await,
+        "the first qualifying update is past max_wait_secs"
+    );
+    wait_terminal(&state, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_wait_counts_from_the_oldest_qualifying_event_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "i1").await;
+    oldest_behind_many_non_qualifying(h, async || {
+        age_events(&dir, ChronoDuration::seconds(7300)).await
+    })
+    .await;
+}
+
+/// The refused fire of two replicas on one history is counted, and the
+/// tenant-visible failure raised, once.
+#[cfg(feature = "templates")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_fire_is_counted_once_across_replicas() {
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    template: { id: no-such-template }\n",
+    )
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h1 = sqlite(&dir, "i1").await;
+    let h2 = sqlite(&dir, "i2").await;
+    let s1 = state_over(h1.clone(), &compiled);
+    let s2 = state_over(h2.clone(), &compiled);
+    let (mut w1, mut w2) = (watcher(&compiled), watcher(&compiled));
+    emit(&*h1, update("u1", A)).await;
+    let (r1, r2) = tokio::join!(w1.poll(&s1), w2.poll(&s2));
+    r1.expect("replica 1");
+    r2.expect("replica 2");
+    let _ = w1.poll(&s1).await;
+    let _ = w2.poll(&s2).await;
+
+    let tally = |s: &ServerState| {
+        let t = s.triggers().list().remove(0);
+        (t.fired_total, t.errors_total)
+    };
+    let (a, b) = (tally(&s1), tally(&s2));
+    assert_eq!(a.0 + b.0, 1, "one replica counted the fire: {a:?} {b:?}");
+    assert_eq!(a.1 + b.1, 1, "one replica counted the refusal: {a:?} {b:?}");
+    let st = stored(&s1, None).await;
+    assert_eq!(st.generation, 1);
+    assert!(st.pending.is_none());
 }

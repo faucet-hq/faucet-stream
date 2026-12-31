@@ -12,9 +12,7 @@
 
 use super::compiled::CompiledTrigger;
 use super::context::TriggerEvent;
-use super::dataset_state::{
-    self as ds, Candidate, Decision, Params, Pending, Settle, State, qualifies,
-};
+use super::dataset_state::{self as ds, Candidate, Decision, Params, Pending, Settle, State};
 use super::enqueue::{self, FireOutcome};
 use super::health::DatasetTriggerStatus;
 use super::metrics;
@@ -161,6 +159,7 @@ impl DatasetUpdatedWatcher {
         &self,
         history: &dyn RunHistory,
         key: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<(State, String)>, PollError> {
         let stored = history
             .meta_get(key)
@@ -185,7 +184,7 @@ impl DatasetUpdatedWatcher {
             .dataset_events_newest_seq()
             .await
             .map_err(|e| format!("reading dataset events: {e}"))?;
-        let fresh = State::fresh(&self.params, uuid::Uuid::new_v4().to_string(), newest);
+        let fresh = State::fresh(&self.params, uuid::Uuid::new_v4().to_string(), newest, now);
         let (won, text) = Self::cas(history, key, stored.as_deref(), &fresh).await?;
         Ok(won.then_some((fresh, text)))
     }
@@ -208,15 +207,17 @@ impl DatasetUpdatedWatcher {
     }
 
     /// The newest qualifying update of each watched dataset past its `used`
-    /// seq, with when its oldest unused qualifying update was recorded.
+    /// seq, with when its oldest unused qualifying update was recorded, and
+    /// how many wait. The history applies the qualifying filters in the
+    /// query, so the oldest is the oldest that qualifies.
     async fn candidates(
         &self,
         history: &dyn RunHistory,
         st: &State,
         scope: &EventScope,
     ) -> Result<(Vec<Candidate>, u64), PollError> {
-        let newest = history
-            .dataset_events_newest(&NewestEvents {
+        let unused = history
+            .dataset_events_unused(&NewestEvents {
                 datasets: self
                     .params
                     .datasets
@@ -227,35 +228,18 @@ impl DatasetUpdatedWatcher {
                 min_records: self.params.min_records,
                 max_quarantined: self.params.max_quarantined,
                 completed_only: self.params.require_completed_run,
+                not_before: st.not_before(&self.params),
             })
             .await
             .map_err(|e| format!("reading dataset events: {e}"))?;
-        let mut out = Vec::with_capacity(newest.len());
-        let mut backlog = 0u64;
-        for e in newest {
-            let waiting = history
-                .dataset_events_after(
-                    std::slice::from_ref(&e.dataset_id),
-                    scope,
-                    st.used_of(&e.dataset_id),
-                    EVENT_PAGE,
-                )
-                .await
-                .map_err(|err| format!("reading dataset events: {err}"))?;
-            let qualifying: Vec<_> = waiting
-                .iter()
-                .filter(|w| qualifies(&self.params, w))
-                .collect();
-            backlog += qualifying.len().max(1) as u64;
-            let oldest_at = qualifying
-                .first()
-                .map(|w| w.finished_at)
-                .unwrap_or(e.finished_at);
-            out.push(Candidate {
-                newest: e,
-                oldest_at,
-            });
-        }
+        let backlog = unused.iter().map(|u| u.waiting).sum();
+        let out = unused
+            .into_iter()
+            .map(|u| Candidate {
+                newest: u.newest,
+                oldest_at: u.oldest_at,
+            })
+            .collect();
         Ok((out, backlog))
     }
 
@@ -271,7 +255,7 @@ impl DatasetUpdatedWatcher {
     ) -> Result<bool, PollError> {
         let key = ds::state_key(&self.name, scope.as_deref());
         let events = Self::event_scope(scope);
-        let Some((mut st, mut raw)) = self.load(history, &key).await? else {
+        let Some((mut st, mut raw)) = self.load(history, &key, now).await? else {
             self.busy.insert(scope.clone());
             return Ok(false);
         };
@@ -340,7 +324,11 @@ impl DatasetUpdatedWatcher {
             attempts: 0,
         };
         let next = st.skipped(&pending.consumed(), newest_seq);
-        Self::cas(history, key, Some(raw), &next).await?;
+        let (won, _) = Self::cas(history, key, Some(raw), &next).await?;
+        if !won {
+            // Another replica settled it and reports it.
+            return Ok(false);
+        }
         metrics::dropped(&self.name, "chain_depth");
         tracing::error!(
             trigger = %self.name,
@@ -373,13 +361,15 @@ impl DatasetUpdatedWatcher {
         };
         // An upstream rolled back after it was recorded must not start a run.
         if self.any_rolled_back(history, events, &pending).await? {
-            Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
-            metrics::dropped(&self.name, "rolled_back");
-            tracing::warn!(
-                trigger = %self.name,
-                upstream_runs = %pending.upstream_runs().join(","),
-                "an upstream run was rolled back before the trigger fired; the fire is dropped"
-            );
+            let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+            if won {
+                metrics::dropped(&self.name, "rolled_back");
+                tracing::warn!(
+                    trigger = %self.name,
+                    upstream_runs = %pending.upstream_runs().join(","),
+                    "an upstream run was rolled back before the trigger fired; the fire is dropped"
+                );
+            }
             self.busy.remove(scope);
             return Ok(false);
         }
@@ -394,11 +384,18 @@ impl DatasetUpdatedWatcher {
         let fired_at = now.to_rfc3339();
         let outcome =
             enqueue::fire_scoped(state, &self.compiled, &event, &fired_at, scope.as_deref()).await;
+        // Every count, ERROR log and tenant notification comes from the
+        // replica whose state write settled the outcome: replicas submitting
+        // the same pending key each get an answer, but only one decides it.
         match ds::settle(&pending, &outcome) {
             Settle::Done => {
-                Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
                 self.last_failure = None;
                 self.busy.remove(scope);
+                if !won {
+                    return Ok(false);
+                }
+                enqueue::note_outcome(state, &self.compiled, &outcome);
                 if matches!(outcome, FireOutcome::Enqueued(_))
                     && let Some(at) = pending.newest_at()
                 {
@@ -407,18 +404,25 @@ impl DatasetUpdatedWatcher {
                 Ok(true)
             }
             Settle::Failed(message) => {
-                Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
-                metrics::dropped(&self.name, "failed");
-                tracing::warn!(
-                    trigger = %self.name,
-                    error = %message,
-                    "a dataset_updated fire was refused for good; the trigger moves past it"
-                );
-                self.last_failure = Some(message);
+                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+                self.last_failure = Some(message.clone());
                 self.busy.remove(scope);
+                if won {
+                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                    metrics::dropped(&self.name, "failed");
+                    tracing::warn!(
+                        trigger = %self.name,
+                        error = %message,
+                        "a dataset_updated fire was refused for good; the trigger moves past it"
+                    );
+                    if let Some(t) = scope {
+                        enqueue::notify_refused(state, &self.name, t, &message).await;
+                    }
+                }
                 Ok(false)
             }
             Settle::Keep => {
+                enqueue::note_outcome(state, &self.compiled, &outcome);
                 self.busy.insert(scope.clone());
                 Ok(false)
             }
@@ -426,23 +430,29 @@ impl DatasetUpdatedWatcher {
                 message,
                 drop: true,
             } => {
-                Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
-                metrics::dropped(&self.name, "error");
-                tracing::error!(
-                    trigger = %self.name,
-                    error = %message,
-                    attempts = ds::MAX_ATTEMPTS,
-                    "a dataset_updated fire failed {} times; it is dropped",
-                    ds::MAX_ATTEMPTS
-                );
+                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
                 self.busy.remove(scope);
+                if won {
+                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                    metrics::dropped(&self.name, "error");
+                    tracing::error!(
+                        trigger = %self.name,
+                        error = %message,
+                        attempts = ds::MAX_ATTEMPTS,
+                        "a dataset_updated fire failed {} times; it is dropped",
+                        ds::MAX_ATTEMPTS
+                    );
+                }
                 Err(PollError::fired(message))
             }
             Settle::Error {
                 message,
                 drop: false,
             } => {
-                Self::cas(history, key, Some(&raw), &st.attempted()).await?;
+                let (won, _) = Self::cas(history, key, Some(&raw), &st.attempted()).await?;
+                if won {
+                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                }
                 self.busy.insert(scope.clone());
                 Err(PollError::fired(message))
             }

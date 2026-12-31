@@ -746,6 +746,12 @@ impl RunHistory for FallbackHistory {
     ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
         strict!(self, p => p.dataset_events_newest(query), f => f.dataset_events_newest(query))
     }
+    async fn dataset_events_unused(
+        &self,
+        query: &super::NewestEvents,
+    ) -> Result<Vec<super::UnusedEvents>, HistoryError> {
+        strict!(self, p => p.dataset_events_unused(query), f => f.dataset_events_unused(query))
+    }
     async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
         strict!(self, p => p.dataset_events_newest_seq(), f => f.dataset_events_newest_seq())
     }
@@ -1880,6 +1886,10 @@ mod tests {
             healthy.dataset_events_newest(&newest).await.unwrap().len(),
             1
         );
+        assert_eq!(
+            healthy.dataset_events_unused(&newest).await.unwrap().len(),
+            1
+        );
         assert_eq!(healthy.dataset_events_newest_seq().await.unwrap(), 1);
         assert_eq!(healthy.dataset_events_oldest_seq().await.unwrap(), Some(1));
         assert_eq!(healthy.mark_run_rolled_back("r").await.unwrap(), 1);
@@ -1924,6 +1934,7 @@ mod tests {
                 .is_err()
         );
         assert!(healthy.dataset_events_newest(&newest).await.is_err());
+        assert!(healthy.dataset_events_unused(&newest).await.is_err());
         assert!(healthy.dataset_events_newest_seq().await.is_err());
         assert!(healthy.dataset_events_oldest_seq().await.is_err());
         assert!(healthy.mark_run_rolled_back("r").await.is_err());

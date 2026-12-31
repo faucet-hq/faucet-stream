@@ -241,12 +241,18 @@ pub struct State {
     pub used: BTreeMap<String, i64>,
     /// A fire recorded but not settled.
     pub pending: Option<Pending>,
+    /// When the state was created or reset, by the database's clock. With
+    /// `start_at: now`, an update recorded before it is not new, however late
+    /// it is recorded (an upgrade sweep stamps recovered events with their
+    /// run's own finish time). Absent in a state from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 impl State {
     /// A fresh state. `start_at: now` marks everything recorded so far
     /// (`newest_seq`) as used; `beginning` leaves nothing used.
-    pub fn fresh(params: &Params, epoch: String, newest_seq: i64) -> Self {
+    pub fn fresh(params: &Params, epoch: String, newest_seq: i64, now: DateTime<Utc>) -> Self {
         let used = match params.start_at {
             StartAt::Now => params
                 .datasets
@@ -265,6 +271,16 @@ impl State {
             },
             used,
             pending: None,
+            created_at: Some(now),
+        }
+    }
+
+    /// The instant events must not predate: the state's creation under
+    /// `start_at: now`, nothing under `beginning`.
+    pub fn not_before(&self, params: &Params) -> Option<DateTime<Utc>> {
+        match params.start_at {
+            StartAt::Now => self.created_at,
+            StartAt::Beginning => None,
         }
     }
 
@@ -599,15 +615,20 @@ mod tests {
     #[test]
     fn a_fresh_state_applies_start_at() {
         let mut p = params(WaitFor::All, &["a", "b"]);
-        let now = State::fresh(&p, "e1".into(), 42);
+        let now = State::fresh(&p, "e1".into(), 42, t(0));
         assert_eq!(now.used_of("a"), 42);
         assert_eq!(now.used_of("b"), 42);
         assert_eq!(now.cursor, 42);
         p.start_at = StartAt::Beginning;
-        let beginning = State::fresh(&p, "e2".into(), 42);
+        let beginning = State::fresh(&p, "e2".into(), 42, t(0));
         assert_eq!(beginning.used_of("a"), 0);
         assert_eq!(beginning.cursor, 0);
         assert_eq!(beginning.next_key("orders"), "trig:orders:e2:0");
+        assert_eq!(
+            now.not_before(&params(WaitFor::All, &["a", "b"])),
+            Some(t(0))
+        );
+        assert_eq!(beginning.not_before(&p), None);
     }
 
     #[test]
@@ -718,7 +739,7 @@ mod tests {
     #[test]
     fn the_state_settles_advancing_used_and_the_generation() {
         let p = params(WaitFor::All, &["a", "b"]);
-        let base = State::fresh(&p, "e".into(), 2);
+        let base = State::fresh(&p, "e".into(), 2, t(0));
         let with = base.with_pending(pending(0));
         assert_eq!(with.pending.as_ref().unwrap().key, "trig:t:e:0");
         let done = with.settled(9);
@@ -802,7 +823,7 @@ mod tests {
     #[test]
     fn the_state_survives_a_round_trip_and_has_a_stable_key() {
         let p = params(WaitFor::All, &["a"]);
-        let s = State::fresh(&p, "e".into(), 1).with_pending(pending(2));
+        let s = State::fresh(&p, "e".into(), 1, t(0)).with_pending(pending(2));
         let text = serde_json::to_string(&s).unwrap();
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back, s);

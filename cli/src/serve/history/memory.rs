@@ -551,9 +551,42 @@ impl RunHistory for MemoryHistory {
                     && e.records >= query.min_records
                     && e.quarantined <= query.max_quarantined
                     && (!query.completed_only || e.run_status == super::RunStatus::Completed)
+                    && query.not_before.is_none_or(|nb| e.finished_at >= nb)
                     && in_scope(&query.scope, e)
             }) {
                 out.push(e.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn dataset_events_unused(
+        &self,
+        query: &super::NewestEvents,
+    ) -> Result<Vec<super::UnusedEvents>, HistoryError> {
+        let st = self.events()?;
+        let mut out = Vec::new();
+        for (dataset, used) in &query.datasets {
+            let waiting: Vec<&super::DatasetEvent> = st
+                .events
+                .iter()
+                .filter(|e| {
+                    &e.dataset_id == dataset
+                        && e.seq > *used
+                        && !e.rolled_back
+                        && e.records >= query.min_records
+                        && e.quarantined <= query.max_quarantined
+                        && (!query.completed_only || e.run_status == super::RunStatus::Completed)
+                        && query.not_before.is_none_or(|nb| e.finished_at >= nb)
+                        && in_scope(&query.scope, e)
+                })
+                .collect();
+            if let (Some(newest), Some(oldest)) = (waiting.last(), waiting.first()) {
+                out.push(super::UnusedEvents {
+                    newest: (*newest).clone(),
+                    oldest_at: oldest.finished_at,
+                    waiting: waiting.len().min(1000) as u64,
+                });
             }
         }
         Ok(out)

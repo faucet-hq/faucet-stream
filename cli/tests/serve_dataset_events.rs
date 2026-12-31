@@ -233,6 +233,7 @@ async fn newest_qualifying(h: &dyn RunHistory) {
         min_records: min,
         max_quarantined: quar,
         completed_only,
+        not_before: None,
     };
     let run = |events: Vec<faucet_cli::serve::history::DatasetEvent>| {
         events.into_iter().map(|e| e.run_id).collect::<Vec<_>>()
@@ -763,4 +764,79 @@ async fn two_sweeping_instances_record_a_run_once() {
     seqs.sort();
     seqs.dedup();
     assert_eq!(seqs.len(), 5, "every event has its own sequence number");
+}
+
+/// A completed run whose body cannot be decoded is decided with no events,
+/// so it never holds a place in the window of runs a tick looks at.
+#[tokio::test]
+async fn an_undecodable_completed_run_is_decided_not_retried() {
+    use sqlx::Executor as _;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "undecodable.db").await;
+    let mut bad = rec("bad", RunStatus::Completed);
+    bad.invocations = vec![usage_inv("r", "d", 1, 0)];
+    h.upsert(&bad).await.unwrap();
+    let mut good = rec("good", RunStatus::Completed);
+    good.invocations = vec![usage_inv("r", "d", 2, 0)];
+    h.upsert(&good).await.unwrap();
+    let mut conn = raw(&dir, "undecodable.db").await;
+    conn.execute("UPDATE faucet_serve_runs SET body = 'not json' WHERE run_id = 'bad'")
+        .await
+        .unwrap();
+    // A window of one: the bad run must not starve the good one behind it.
+    let mut settled = 0;
+    for _ in 0..3 {
+        settled += h.reconcile_dataset_events(1).await.unwrap();
+    }
+    assert_eq!(settled, 1, "only the decodable run settles with events");
+    assert!(marker(&mut conn, "bad").await.is_some(), "decided");
+    assert!(marker(&mut conn, "good").await.is_some());
+    let ev = h
+        .dataset_events_after(&ids(&["d"]), &SERVER, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        ev.iter().map(|e| e.run_id.as_str()).collect::<Vec<_>>(),
+        ["good"]
+    );
+    assert_eq!(h.reconcile_dataset_events(10).await.unwrap(), 0);
+}
+
+/// The upstream-run list filter matches the exact element, with LIKE
+/// wildcards in an id inert, on the SQL history.
+#[tokio::test]
+async fn the_upstream_run_filter_matches_the_exact_element() {
+    use faucet_cli::serve::history::ListFilter;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "upstream.db").await;
+    for (id, ups) in [
+        ("a", vec!["up_1", "up%x"]),
+        ("b", vec!["upx1"]),
+        ("c", vec![]),
+    ] {
+        let mut r = rec(id, RunStatus::Completed);
+        r.upstream_runs = ups.into_iter().map(String::from).collect();
+        h.upsert(&r).await.unwrap();
+    }
+    let find = |u: &str| {
+        let h = &h;
+        let u = u.to_string();
+        async move {
+            h.list(&ListFilter {
+                limit: 10,
+                upstream_run: Some(u),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(find("up_1").await, ["a"], "`_` is not a wildcard");
+    assert_eq!(find("up%x").await, ["a"], "`%` is not a wildcard");
+    assert_eq!(find("upx1").await, ["b"]);
+    assert!(find("up").await.is_empty());
 }
