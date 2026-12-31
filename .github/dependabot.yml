@@ -36,3 +36,29 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: docs
+  # Rust crates. Lockfile-only: Dependabot moves Cargo.lock within the ranges
+  # Cargo.toml already allows, so every update is semver-compatible and builds.
+  # Raising a requirement (a new major, or 0.x minor, which is breaking in
+  # Cargo) stays deliberate work: several are held on purpose (Arrow 58 for
+  # iceberg, sqlx 0.8, the duckdb `~` pin, the OpenTelemetry crates that move
+  # together, the exact `=` pins). Each PR needs `cargo vet` run on its branch.
+  - package-ecosystem: cargo
+    directories:
+      - /
+      # Builds the workspace crates by path, so it tracks the same versions.
+      - /fuzz
+    schedule:
+      interval: weekly
+    # Wait a week before proposing a new release, so a compromised or yanked
+    # version has time to be caught upstream.
+    cooldown:
+      default-days: 7
+    versioning-strategy: lockfile-only
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # Workspace crates: resolved by path, versioned by release-plz.
+      - dependency-name: "faucet-*"
+    commit-message:
+      prefix: build

@@ -96,15 +96,20 @@ class WorkspaceCrates(unittest.TestCase):
     def test_a_lockfile_building_a_workspace_crate_by_path_is_shared(self):
         root = pkgs(("faucet-core", False), ("serde", True))
         bench = pkgs(("faucet-core", False), ("probe", False), ("serde", True))
-        self.assertTrue(asc.builds_workspace_crates(root, bench))
+        self.assertTrue(asc.builds_workspace_crates(root, bench, "probe"))
 
     def test_a_registry_copy_of_a_workspace_crate_is_not_shared(self):
         root = pkgs(("faucet-core", False))
         other = pkgs(("faucet-core", True), ("example", False))
-        self.assertFalse(asc.builds_workspace_crates(root, other))
+        self.assertFalse(asc.builds_workspace_crates(root, other, "example"))
 
     def test_a_standalone_lockfile_is_not_shared(self):
-        self.assertFalse(asc.builds_workspace_crates(pkgs(("faucet-core", False)), pkgs(("chrono-tz", False))))
+        self.assertFalse(asc.builds_workspace_crates(pkgs(("faucet-core", False)), pkgs(("chrono-tz", False)), "chrono-tz"))
+
+    def test_a_patched_copy_is_the_nested_lockfiles_own_crate(self):
+        root = pkgs(("faucet-core", False), ("chrono-tz", False))
+        vendored = pkgs(("chrono-tz", False), ("chrono-tz-build", True))
+        self.assertFalse(asc.builds_workspace_crates(root, vendored, "chrono-tz"))
 
 
 class Workspace(unittest.TestCase):

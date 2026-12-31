@@ -99,9 +99,22 @@ def path_packages(lock):
     return {p["name"] for p in lock.get("package", []) if "source" not in p}
 
 
-def builds_workspace_crates(root_lock, nested_lock):
-    """True when a nested Cargo.lock builds a workspace crate by path."""
-    return bool(path_packages(root_lock) & path_packages(nested_lock))
+def builds_workspace_crates(root_lock, nested_lock, own_package):
+    """True when a nested Cargo.lock builds, by path, a crate the workspace builds.
+
+    `own_package` is the nested directory's own package: a crate the workspace
+    patches in from that directory (vendor/chrono-tz) is the nested lockfile's
+    subject, not a crate it shares.
+    """
+    return bool((path_packages(root_lock) & path_packages(nested_lock)) - {own_package})
+
+
+def own_package(directory):
+    try:
+        with open(str(PurePosixPath(directory) / "Cargo.toml"), "rb") as f:
+            return tomllib.load(f).get("package", {}).get("name")
+    except FileNotFoundError:
+        return None
 
 
 def tracked_files():
@@ -130,7 +143,7 @@ def main():
             continue
         with open(path, "rb") as f:
             nested_lock = tomllib.load(f)
-        if not builds_workspace_crates(lock, nested_lock):
+        if not builds_workspace_crates(lock, nested_lock, own_package(p.parent)):
             continue
         config = str(p.parent / OSV_CONFIG)
         with open(config, "rb") as f:
