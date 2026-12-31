@@ -183,6 +183,10 @@ pub fn build_submit_request(
         server_key: true,
         feed: None,
         pipeline_name_suffix: None,
+        upstream_runs: match event {
+            TriggerEvent::DatasetUpdated { upstream_runs, .. } => upstream_runs.clone(),
+            _ => Vec::new(),
+        },
     }
 }
 

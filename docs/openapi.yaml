@@ -4741,6 +4741,7 @@ components:
         tenant: { type: string, description: "The tenant this run was started for (#709); absent for an ordinary run." }
         selection: { $ref: "#/components/schemas/RowSelection" }
         depends_on: { $ref: "#/components/schemas/RunDependencies" }
+        upstream_runs: { type: array, items: { type: string }, description: "The upstream runs a `dataset_updated` trigger consumed to start this run, newest first; complete, unlike the `trigger_upstream_run` label (newest only) (#1184)." }
         host_access: { type: boolean, description: "The config came from the server's --triggers file, so its SQL connectors are not sandboxed (#862). Absent otherwise." }
         caller_config: { type: boolean, description: "The request carried the config, so its HTTP requests and redirect hops are checked against the caller reference policy wherever the run executes (#881). Absent otherwise." }
         pool: { type: string, default: default, description: "The execution pool the run belongs to (#957): only a replica serving it claims the run, its shards and its re-claims. Runs recorded before pools existed read as `default`." }

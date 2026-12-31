@@ -272,9 +272,9 @@ What to expect:
 - The rollup fires **once** when the second dataset arrives and the pair has
   been quiet for two minutes, whichever order they landed in and however many
   hours apart (inside `within_secs`). A burst of updates is one fire.
-- It runs with `trigger_upstream_run` (the runs consumed), `trigger_upstream_dataset`
-  and `trigger_depth` labels, and the template or config can read
-  `${trigger.upstream_run}`, `${trigger.records}`, `${trigger.dataset_ids}` and
+- It runs with `trigger_upstream_run` (the newest run consumed), `trigger_upstream_dataset`
+  and `trigger_depth` labels, every run consumed in the record's `upstream_runs`, and the template or config can read
+  `${trigger.upstream_run}`, `${trigger.upstream_runs}`, `${trigger.records}`, `${trigger.dataset_ids}` and
   `${trigger.depth}`.
 - A run that sent rows to the dead-letter queue, wrote nothing, or ended
   `failed` does not count (`max_quarantined: 0`, `min_records: 1`,

@@ -136,6 +136,11 @@ pub struct SubmitRequest {
     /// key derived from the name is the delivery's own.
     #[serde(skip)]
     pub pipeline_name_suffix: Option<String>,
+    /// Set in-process by a `dataset_updated` trigger, never accepted from a
+    /// client (#1184): the upstream runs the fire consumed, newest first,
+    /// stored on the run record.
+    #[serde(skip)]
+    pub upstream_runs: Vec<String>,
 }
 
 impl SubmitRequest {
@@ -1632,6 +1637,7 @@ pub(crate) async fn enqueue(
     rec.policy_pin = loaded.policy_pin.clone();
     rec.feed = req.feed.clone();
     rec.pipeline_name_suffix = req.pipeline_name_suffix.clone();
+    rec.upstream_runs = req.upstream_runs.clone();
     // What a policy change's impact checks this run against (#1051).
     #[cfg(feature = "policy")]
     if state.policy_file().is_none() {
@@ -4569,6 +4575,7 @@ mod tests {
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
+            upstream_runs: Vec::new(),
         };
 
         let err = submit(state.clone(), req, admin_actor()).await.unwrap_err();
@@ -4692,6 +4699,7 @@ mod tests {
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
+            upstream_runs: Vec::new(),
         };
         let resp = submit(state.clone(), req, admin_actor()).await.unwrap();
         assert_eq!(resp.status, RunStatus::Pending);
@@ -5107,6 +5115,7 @@ mod tests {
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
+            upstream_runs: Vec::new(),
         };
         let err = submit(state.clone(), req, admin_actor()).await.unwrap_err();
         assert!(

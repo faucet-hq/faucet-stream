@@ -458,6 +458,12 @@ pub struct RunRecord {
     /// state key (#1034). Set by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_name_suffix: Option<String>,
+    /// The upstream runs a `dataset_updated` trigger consumed to start this
+    /// run, newest update first, complete (the `trigger_upstream_run` label
+    /// holds only the newest). Set by the server; a rollback of any of them
+    /// finds this run through it (#1184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_runs: Vec<String>,
     /// What a policy change's impact needs of the run's config, and nothing
     /// else (#1051): no connector settings, no masking keys, no values from
     /// secret references. Stored only while the server keeps its policy in
@@ -625,6 +631,7 @@ impl RunRecord {
             policy_pin: None,
             feed: None,
             pipeline_name_suffix: None,
+            upstream_runs: Vec::new(),
             policy_projection: None,
             tzdata: Some(faucet_core::time::TZDATA_VERSION.to_string()),
             claim: None,
@@ -645,6 +652,11 @@ impl RunRecord {
             .map(String::as_str)
             .or(self.name.as_deref())
             .unwrap_or("")
+    }
+
+    /// Whether a `dataset_updated` trigger started this run from `run_id`.
+    pub fn has_upstream_run(&self, run_id: &str) -> bool {
+        self.upstream_runs.iter().any(|u| u == run_id)
     }
 
     /// Whether any invocation of this run read or wrote the catalog dataset
@@ -896,6 +908,9 @@ pub struct ListFilter {
     /// Only runs one of whose invocations names this catalog dataset in its
     /// usage record (#998). Must pass [`is_dataset_id`].
     pub dataset_id: Option<String>,
+    /// Only runs a `dataset_updated` trigger started from this upstream run
+    /// (#1184): the id appears in the run's `upstream_runs`.
+    pub upstream_run: Option<String>,
     /// Only runs whose title contains this text, case-sensitively (#998):
     /// the run's name, or its `pipeline` label when it has no name.
     pub name_contains: Option<String>,
@@ -938,6 +953,10 @@ impl ListFilter {
                 .dataset_id
                 .as_deref()
                 .is_none_or(|d| rec.touches_dataset(d))
+            && self
+                .upstream_run
+                .as_deref()
+                .is_none_or(|u| rec.has_upstream_run(u))
             && labels::matches_all(&self.labels, &rec.labels)
     }
 }

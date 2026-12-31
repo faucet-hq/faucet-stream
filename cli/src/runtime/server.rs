@@ -1771,8 +1771,7 @@ pub async fn rollback(
 }
 
 /// The runs a `dataset_updated` trigger started from `run_id`'s dataset
-/// updates: runs of the same tenant labelled `trigger_upstream_run` with this
-/// id among their consumed runs. Best effort and bounded (the newest 500 such
+/// updates: runs of the same tenant whose `upstream_runs` list this id. Best effort and bounded (the newest 500 such
 /// runs); an unreadable history lists none (#1184).
 async fn downstream_trigger_runs(
     state: &ServerState,
@@ -1782,10 +1781,7 @@ async fn downstream_trigger_runs(
     let filter = crate::serve::history::ListFilter {
         limit: 500,
         tenant: tenant.map(str::to_string),
-        labels: vec![crate::serve::history::labels::LabelFilter {
-            key: "trigger_upstream_run".into(),
-            value: None,
-        }],
+        upstream_run: Some(run_id.to_string()),
         ..Default::default()
     };
     match state.history().list(&filter).await {
@@ -1793,11 +1789,6 @@ async fn downstream_trigger_runs(
             .runs
             .into_iter()
             .filter(|r| r.tenant.as_deref() == tenant)
-            .filter(|r| {
-                r.labels
-                    .get("trigger_upstream_run")
-                    .is_some_and(|v| v.split(',').any(|u| u == run_id))
-            })
             .map(|r| r.run_id)
             .collect(),
         Err(e) => {
@@ -2609,6 +2600,11 @@ mod templates {
             server_key: body.server_key,
             feed: body.feed.clone(),
             pipeline_name_suffix: body.pipeline_name_suffix.clone(),
+            upstream_runs: body
+                .dataset_event
+                .as_ref()
+                .map(|d| d.upstream_runs.clone())
+                .unwrap_or_default(),
         };
         // The template is the operator's: the run loads it trusted.
         let run_as = Principal::new(actor.clone(), Origin::Trusted).on_behalf_of(tenant);

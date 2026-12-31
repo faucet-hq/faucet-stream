@@ -397,6 +397,7 @@ impl ListQuery {
         Ok(ListFilter {
             submitted_by,
             dataset_id: self.dataset_id,
+            upstream_run: None,
             name_contains,
             pool,
             status,

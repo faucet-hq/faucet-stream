@@ -525,7 +525,8 @@ named); a target whose name or last datasets are unknown passes.
 dataset events, so no trigger fires for them; a fire recorded but not yet
 submitted is dropped (`reason="rolled_back"`). Runs the trigger had **already**
 started from that run are not undone: the rollback response lists them
-(`downstream_runs`, the runs labelled `trigger_upstream_run` with that id) and
+(`downstream_runs`: the runs whose record lists that id in `upstream_runs`, a
+complete list a label could not hold; `GET /v1/runs/{id}` shows it) and
 so does the `run.rollback` audit entry.
 
 **Tenants.** With no `tenants:`, only the server's own runs count. With
@@ -552,14 +553,16 @@ which `start_at: now` skips.
 | Token | Value |
 |-------|-------|
 | `${trigger.name}` / `${trigger.type}` / `${trigger.fired_at}` | as for every trigger; type is `dataset_updated` |
-| `${trigger.upstream_run}` | the run ids whose updates the fire consumed, comma-joined, newest first |
+| `${trigger.upstream_run}` | the newest upstream run whose update the fire consumed |
+| `${trigger.upstream_runs}` | every upstream run the fire consumed, comma-joined, newest first |
 | `${trigger.dataset_ids}` | the catalog ids the fire covers, comma-joined |
 | `${trigger.records}` | records the consumed updates wrote, summed |
 | `${trigger.depth}` | the fire's chain depth |
 | `${trigger.dataset_uri}` | the dataset's URI, only when the fire covers exactly one dataset (otherwise an unknown-token error). It is the **writer's** config text, so a splice into a longer string is screened like `object_key` |
 
 **Labels** on the started run (reserved: only the server sets them):
-`trigger_upstream_run`, `trigger_upstream_dataset`, `trigger_depth`, besides
+`trigger_upstream_run` (the newest upstream run only), `trigger_upstream_dataset`
+(comma-joined, clamped to 256 characters), `trigger_depth`, besides
 `faucet.trigger.name` / `faucet.trigger.type`. A template target keeps them.
 
 **Idempotency key:** `trig:<name>:<epoch>:<generation>`, suffixed `:<tenant>`

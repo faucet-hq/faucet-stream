@@ -267,9 +267,10 @@ async fn an_all_join_fires_once_when_every_dataset_has_an_update() {
     let r = &runs[0];
     assert_eq!(r.status, RunStatus::Completed);
     assert_eq!(r.labels["trigger_depth"], "1");
-    let mut upstream: Vec<&str> = r.labels["trigger_upstream_run"].split(',').collect();
+    let mut upstream = r.upstream_runs.clone();
     upstream.sort();
     assert_eq!(upstream, ["up-a", "up-b"]);
+    assert!(["up-a", "up-b"].contains(&r.labels["trigger_upstream_run"].as_str()));
     let mut datasets: Vec<&str> = r.labels["trigger_upstream_dataset"].split(',').collect();
     datasets.sort();
     assert_eq!(datasets, [A, B]);
@@ -302,11 +303,9 @@ async fn a_late_dataset_joins_an_early_update() {
     emit(&*state.history(), update("late", B)).await;
     assert!(poll(&mut w, &state).await);
     wait_terminal(&state, 1).await;
-    let upstream = fired_runs(&state).await[0].labels["trigger_upstream_run"].clone();
-    assert!(
-        upstream.contains("early") && upstream.contains("late"),
-        "{upstream}"
-    );
+    let mut upstream = fired_runs(&state).await[0].upstream_runs.clone();
+    upstream.sort();
+    assert_eq!(upstream, ["early", "late"]);
 }
 
 #[tokio::test]
@@ -925,4 +924,71 @@ async fn a_matrix_downstream_config_runs_every_row() {
     assert_eq!(run.invocations.len(), 2);
     assert!(down.dir.path().join("m1.jsonl").exists());
     assert!(down.dir.path().join("m2.jsonl").exists());
+}
+
+/// A fire that consumes many upstream runs lists every one of them in the
+/// record (the label holds only the newest), and each is found by the
+/// `upstream_run` list filter on the memory and the SQL history.
+async fn many_upstream_runs(h: Arc<dyn RunHistory>) {
+    let ids: Vec<String> = (0..10).map(|i| format!("{i:016x}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let down = Downstream::new();
+    let compiled = compile(&down, &refs, "wait_for: all");
+    let state = state_over(h, &compiled);
+    let mut w = watcher(&compiled);
+    let runs: Vec<String> = (0..10).map(|i| format!("upstream-run-{i}")).collect();
+    for (run, ds) in runs.iter().zip(&refs) {
+        emit(&*state.history(), update(run, ds)).await;
+    }
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let rec = fired_runs(&state).await.remove(0);
+    let mut listed = rec.upstream_runs.clone();
+    listed.sort();
+    let mut want = runs.clone();
+    want.sort();
+    assert_eq!(listed, want, "every upstream run is recorded");
+    assert_eq!(rec.labels["trigger_upstream_run"], rec.upstream_runs[0]);
+    assert!(!rec.labels["trigger_upstream_run"].contains(','));
+    for run in &runs {
+        let found = state
+            .history()
+            .list(&ListFilter {
+                limit: 10,
+                upstream_run: Some(run.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            found
+                .runs
+                .iter()
+                .map(|r| r.run_id.as_str())
+                .collect::<Vec<_>>(),
+            [rec.run_id.as_str()],
+            "the rollback of {run} lists the downstream run"
+        );
+    }
+    let none = state
+        .history()
+        .list(&ListFilter {
+            limit: 10,
+            upstream_run: Some("upstream-run".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(none.runs.is_empty(), "a prefix is not a match");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fire_over_many_runs_lists_every_upstream_run_in_memory() {
+    many_upstream_runs(memory()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fire_over_many_runs_lists_every_upstream_run_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    many_upstream_runs(sqlite(&dir, "i1").await).await;
 }

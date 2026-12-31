@@ -1,0 +1,1 @@
+/private/tmp/faucet-1184/scripts/conformance-evidence/target/debug/faucet-conformance-evidence: /private/tmp/faucet-1184/scripts/conformance-evidence/src/main.rs /private/tmp/faucet-1184/scripts/conformance-evidence/src/scan.rs

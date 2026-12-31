@@ -85,6 +85,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         tzdata: None,
         feed: None,
         pipeline_name_suffix: None,
+        upstream_runs: Vec::new(),
         claim: None,
     }
 }

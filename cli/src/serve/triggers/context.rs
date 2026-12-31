@@ -138,7 +138,8 @@ impl TriggerEvent {
                 depth,
                 ..
             } => match token {
-                "upstream_run" => Some(upstream_runs.join(",")),
+                "upstream_run" => upstream_runs.first().cloned(),
+                "upstream_runs" => Some(upstream_runs.join(",")),
                 "dataset_ids" => Some(dataset_ids.join(",")),
                 "dataset_uri" => dataset_uri.clone(),
                 "records" => Some(records.to_string()),
@@ -844,9 +845,11 @@ pub fn labels(name: &str, event: &TriggerEvent) -> BTreeMap<String, String> {
             ..
         } => {
             use crate::serve::history::labels::clamp_value;
+            // The newest upstream run only, never truncated: the full list is
+            // `RunRecord.upstream_runs`.
             m.insert(
                 "trigger_upstream_run".into(),
-                clamp_value(&upstream_runs.join(",")),
+                clamp_value(upstream_runs.first().map(String::as_str).unwrap_or("")),
             );
             m.insert(
                 "trigger_upstream_dataset".into(),
@@ -1430,15 +1433,16 @@ mod tests {
         assert_eq!(e.type_label(), "dataset_updated");
         assert_eq!(idempotency_key("roll", &e), "trig:roll:e1:3");
         assert_eq!(legacy_key("roll", &e), None);
-        let text = "a: ${trigger.upstream_run}\nb: ${trigger.records}\nc: ${trigger.depth}\nd: ${trigger.dataset_ids}\n";
+        let text = "e: ${trigger.upstream_runs}\na: ${trigger.upstream_run}\nb: ${trigger.records}\nc: ${trigger.depth}\nd: ${trigger.dataset_ids}\n";
         let out = substitute(text, &e, "roll", "now").unwrap();
         let doc = parsed(&out);
-        assert_eq!(doc["a"], "run-b,run-a");
+        assert_eq!(doc["a"], "run-b");
+        assert_eq!(doc["e"], "run-b,run-a");
         assert_eq!(doc["b"], "42");
         assert_eq!(doc["c"], "2");
         assert_eq!(doc["d"], "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb");
         let l = labels("roll", &e);
-        assert_eq!(l["trigger_upstream_run"], "run-b,run-a");
+        assert_eq!(l["trigger_upstream_run"], "run-b");
         assert_eq!(
             l["trigger_upstream_dataset"],
             "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb"

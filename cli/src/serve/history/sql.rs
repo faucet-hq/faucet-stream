@@ -2415,6 +2415,22 @@ impl Stmts {
             };
             sql.push_str(&format!(" AND body LIKE {like} AND {json}"));
         }
+        // A run a `dataset_updated` trigger started from this upstream run:
+        // an exact element of the body's `upstream_runs` (#1184).
+        if let Some(id) = filter.upstream_run.as_deref() {
+            let exact = next(&mut binds, id.to_string());
+            let json = match self.dialect {
+                Dialect::Postgres => format!(
+                    "body::jsonb @> jsonb_build_object('upstream_runs', \
+                     jsonb_build_array({exact}::text))"
+                ),
+                Dialect::Sqlite => format!(
+                    "EXISTS (SELECT 1 FROM json_each(body, '$.upstream_runs') \
+                     WHERE value = {exact})"
+                ),
+            };
+            sql.push_str(&format!(" AND {json}"));
+        }
         // Case-sensitive substring on the run's title, without LIKE wildcards.
         if let Some(n) = filter.name_contains.as_deref() {
             let a = next(&mut binds, n.to_string());
