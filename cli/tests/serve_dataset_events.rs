@@ -840,3 +840,120 @@ async fn the_upstream_run_filter_matches_the_exact_element() {
     assert_eq!(find("upx1").await, ["b"]);
     assert!(find("up").await.is_empty());
 }
+
+/// The in-memory history, like the SQL table, keeps the first write of a
+/// (run, dataset) pair and ignores a repeat of it.
+#[tokio::test]
+async fn memory_ignores_a_repeated_run_and_dataset() {
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    let r = rec("d", RunStatus::Completed);
+    assert!(
+        h.finalize_owned_with(&r, &[write("x", 1), write("x", 2)])
+            .await
+            .unwrap()
+    );
+    let ev = h
+        .dataset_events_after(&ids(&["x"]), &SERVER, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].records, 1, "the first insert wins");
+    assert_eq!(h.dataset_events_newest_seq().await.unwrap(), 1);
+}
+
+/// A scope naming neither the server nor a tenant selects nothing, on either
+/// history, whatever events exist.
+#[tokio::test]
+async fn an_empty_scope_selects_no_events() {
+    let none = EventScope {
+        server: false,
+        tenants: Vec::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let sql = store(&dir, "empty-scope.db").await;
+    let mem = MemoryHistory::new(Duration::from_secs(60));
+    for h in [&sql as &dyn RunHistory, &mem as &dyn RunHistory] {
+        h.upsert(&rec("s", RunStatus::Running)).await.unwrap();
+        let r = rec("s", RunStatus::Completed);
+        assert!(h.finalize_owned_with(&r, &[write("x", 1)]).await.unwrap());
+        assert_eq!(
+            h.dataset_events_after(&ids(&["x"]), &SERVER, 0, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the event exists for the server scope"
+        );
+        assert!(
+            h.dataset_events_after(&ids(&["x"]), &none, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// A shard's stored datasets that do not decode are as unknown as a missing
+/// column; a well-formed list is known.
+#[test]
+fn undecodable_shard_datasets_read_as_unknown() {
+    use faucet_cli::serve::history::sql::{ShardDatasets, decode_shard_datasets};
+    assert!(matches!(
+        decode_shard_datasets(None),
+        ShardDatasets::Unknown
+    ));
+    assert!(matches!(
+        decode_shard_datasets(Some("not json")),
+        ShardDatasets::Unknown
+    ));
+    match decode_shard_datasets(Some(
+        r#"[{"dataset_id":"x","dataset_uri":"file://x","records":3,"quarantined":0}]"#,
+    )) {
+        ShardDatasets::Known(list) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].records, 3);
+        }
+        ShardDatasets::Unknown => panic!("a well-formed list is known"),
+    }
+}
+
+/// A second purge keeps the highest sequence any purge removed: the stored
+/// mark only moves forward.
+#[tokio::test]
+async fn a_second_purge_moves_the_purged_mark_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "purge-twice.db").await;
+    let finalize_old = |id: &'static str, ds: &'static str| {
+        let h = &h;
+        async move {
+            let mut r = rec(id, RunStatus::Completed);
+            r.finished_at = Some(Utc::now() - ChronoDuration::days(3));
+            r.invocations = vec![inv("r", write(ds, 1))];
+            h.upsert(&rec(id, RunStatus::Running)).await.unwrap();
+            h.finalize_owned(&r).await.unwrap();
+        }
+    };
+    finalize_old("old1", "d").await;
+    h.purge_expired(Duration::from_secs(24 * 3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.meta_get("dataset_events_purged_through")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+    finalize_old("old2", "d").await;
+    h.purge_expired(Duration::from_secs(24 * 3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.meta_get("dataset_events_purged_through")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "the second purge advanced the mark past the first"
+    );
+}
