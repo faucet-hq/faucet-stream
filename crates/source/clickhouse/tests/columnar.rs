@@ -216,6 +216,34 @@ async fn a_uint64_column_is_typed_per_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_final_row_without_a_newline_is_not_dropped() {
+    // Several rows, and a body whose only data row is unterminated.
+    for rows in [
+        vec!["[1,\"a\"]", "[2,\"b\"]", "[3,\"c\"]"],
+        vec!["[1,\"a\"]"],
+    ] {
+        let mut lines = vec![r#"["id","s"]"#, r#"["Int32","String"]"#];
+        lines.extend(rows.iter().copied());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(lines.join("\n")))
+            .mount(&server)
+            .await;
+        let src = source(&server.uri(), 2, true);
+        let total: usize = scalar_pages(&src)
+            .await
+            .iter()
+            .map(|p| match p {
+                ScalarReadPage::Batch(b) => b.num_rows(),
+                ScalarReadPage::Rows(r) => r.records.len(),
+            })
+            .sum();
+        assert_eq!(total, rows.len(), "the unterminated last row must be read");
+        faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_empty_result_emits_no_page() {
     let server = serve(&[r#"["id"]"#, r#"["Int32"]"#]).await;
     assert!(

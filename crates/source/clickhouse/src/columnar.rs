@@ -327,6 +327,30 @@ mod tests {
         );
     }
 
+    /// The UInt64 kind is typed per page by value; an unparseable or
+    /// out-of-range cell must demote to rows, never be coerced or lost.
+    #[test]
+    fn an_unparseable_uint64_cell_demotes() {
+        for bad in ["x", "18446744073709551616"] {
+            let lines = [
+                r#"["n"]"#.to_string(),
+                r#"["UInt64"]"#.to_string(),
+                r#"["5"]"#.to_string(),
+                format!(r#"["{bad}"]"#),
+            ];
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let pages = drive(&refs, 10);
+            assert!(
+                pages.iter().all(|p| matches!(p, ScalarReadPage::Rows(_))),
+                "{bad} must demote"
+            );
+            assert_eq!(
+                records(pages),
+                CompactDecoder::decode_all(&lines.join("\n")).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn an_empty_result_emits_no_page() {
         assert!(drive(&[r#"["id"]"#, r#"["Int32"]"#], 10).is_empty());
