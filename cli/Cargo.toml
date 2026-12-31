@@ -423,6 +423,7 @@ arrow = [
     # reach the BigQuery Parquet load without materializing `Value`.
     "faucet-source-rest?/arrow",
     "faucet-source-bigquery?/arrow",
+    "faucet-source-redshift?/arrow",
     "faucet-sink-bigquery?/arrow",
     "faucet-sink-snowflake?/arrow",
     # So lineage/catalog sampling forwards the columnar fast path (#639) rather

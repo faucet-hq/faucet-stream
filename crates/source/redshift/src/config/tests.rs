@@ -9,6 +9,7 @@ fn base() -> RedshiftSourceConfig {
         params: Vec::new(),
         max_connections: default_max_connections(),
         batch_size: DEFAULT_BATCH_SIZE,
+        columnar: false,
         replication: RedshiftReplication::Full,
         state_key: None,
     }

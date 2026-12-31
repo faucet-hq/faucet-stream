@@ -310,6 +310,7 @@ async fn redshift_sink_and_redshift_source_keep_the_wide_row_and_decimals() {
             params: Vec::new(),
             max_connections: 1,
             batch_size: 0,
+            columnar: false,
             replication: faucet_source_redshift::RedshiftReplication::Full,
             state_key: None,
         };
@@ -332,6 +333,7 @@ async fn redshift_sink_and_redshift_source_keep_the_wide_row_and_decimals() {
             params: Vec::new(),
             max_connections: 1,
             batch_size: 0,
+            columnar: false,
             replication: faucet_source_redshift::RedshiftReplication::Full,
             state_key: None,
         })

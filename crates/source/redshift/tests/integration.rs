@@ -72,6 +72,7 @@ fn full_config(port: u16, query: &str, batch_size: usize) -> RedshiftSourceConfi
         params: Vec::new(),
         max_connections: 2,
         batch_size,
+        columnar: false,
         replication: RedshiftReplication::Full,
         state_key: None,
     }

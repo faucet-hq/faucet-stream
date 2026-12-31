@@ -49,6 +49,59 @@ enum Conn<'a> {
     DataApi(&'a DataApiClient),
 }
 
+/// One page of a read: records, or (scalar columnar read) an Arrow batch.
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
+/// Up to `max` more rows of a cursor: decoded records, or (scalar columnar
+/// read over the wire) the undecoded rows.
+enum Fetched {
+    Values(Vec<Value>),
+    #[cfg(feature = "arrow")]
+    Rows(Vec<sqlx::postgres::PgRow>),
+}
+
+/// Count and log a scalar read served on rows.
+#[cfg(feature = "arrow")]
+fn note_fallback(
+    calls: &faucet_core::io::CallContext,
+    reason: faucet_core::columnar::scalar::Reason,
+    detail: &str,
+) {
+    calls.scalar_fallback(reason.as_str());
+    faucet_core::columnar::scalar::log_fallback_once("redshift", reason, detail);
+}
+
+/// Count and log the one demotion of a statement's read.
+#[cfg(feature = "arrow")]
+fn note_demotion(
+    calls: &faucet_core::io::CallContext,
+    demotion: Option<faucet_core::columnar::scalar::Demotion>,
+) {
+    if let Some(d) = demotion {
+        calls.scalar_fallback(d.reason.as_str());
+        tracing::info!(
+            row = d.row,
+            column = %d.column,
+            reason = d.reason.as_str(),
+            "Redshift columnar read demoted to rows for the rest of the statement"
+        );
+    }
+}
+
 /// Where the rows of a running query come from.
 enum Cursor<'a> {
     Wire(futures::stream::BoxStream<'a, Result<sqlx::postgres::PgRow, sqlx::Error>>),
@@ -322,12 +375,16 @@ impl RedshiftSource {
     }
 
     /// Up to `max` more rows of `cursor` as JSON objects, and whether it is
-    /// exhausted. A Data API page is read whole.
+    /// exhausted. A Data API page is read whole. With `raw` (scalar columnar
+    /// read) a wire cursor hands its rows back undecoded.
     async fn next_chunk(
         calls: &faucet_core::io::CallContext,
         cursor: &mut Cursor<'_>,
         max: usize,
-    ) -> Result<(Vec<Value>, bool), FaucetError> {
+        raw: bool,
+    ) -> Result<(Fetched, bool), FaucetError> {
+        #[cfg(not(feature = "arrow"))]
+        let _ = raw;
         match cursor {
             Cursor::Wire(rows) => {
                 let reads = calls.clone().with_roundtrip_metering(false);
@@ -343,12 +400,16 @@ impl RedshiftSource {
                         sqlx::Row::columns(first).iter().map(sqlx::Column::name),
                     )?;
                 }
+                #[cfg(feature = "arrow")]
+                if raw {
+                    return Ok((Fetched::Rows(fetched), exhausted));
+                }
                 let mut plan = None;
                 let rows = fetched
                     .iter()
                     .map(|row| decode_row(&mut plan, row))
                     .collect::<Result<_, _>>()?;
-                Ok((rows, exhausted))
+                Ok((Fetched::Values(rows), exhausted))
             }
             Cursor::DataApi {
                 api,
@@ -359,7 +420,7 @@ impl RedshiftSource {
                 walk,
             } => {
                 if *done {
-                    return Ok((Vec::new(), true));
+                    return Ok((Fetched::Values(Vec::new()), true));
                 }
                 let page = api.result_page(calls, id, token.as_deref()).await?;
                 if columns.is_empty() {
@@ -377,9 +438,154 @@ impl RedshiftSource {
                 let rows: Vec<Value> = rows;
                 *done = walk.page(rows.len(), page.total_rows, page.next_token.as_deref())?;
                 *token = page.next_token;
-                Ok((rows, *done))
+                Ok((Fetched::Values(rows), *done))
             }
         }
+    }
+}
+
+impl RedshiftSource {
+    /// The one read loop. With `scalar_batches` (the gated scalar columnar
+    /// read, wire backend, full replication) the first row decides whether the
+    /// statement is read into Arrow batches or on rows; otherwise every page
+    /// is records.
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let batch_size = self.config.batch_size;
+
+        Box::pin(async_stream::try_stream! {
+            let incr = self.incremental_ctx();
+            let cast = match &incr {
+                Some(ic) => self.cursor_cast(context, &ic.column).await?,
+                None => String::new(),
+            };
+            let (query_str, binds) = self.resolve_query(context, incr.as_ref(), &cast);
+            let mut tracker = incr
+                .as_ref()
+                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
+            let calls = self.calls.get();
+            let conn = match &self.backend {
+                Backend::Wire(p) => Conn::Wire(p.get(&calls).await?),
+                Backend::DataApi(api) => Conn::DataApi(api),
+            };
+            let mut cursor = Self::open(&calls, &conn, &query_str, &binds).await?;
+            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
+            let cap = if batch_size == 0 { 1024 } else { batch_size };
+            let mut buffer: Vec<Value> = Vec::with_capacity(if scalar_batches { 0 } else { cap });
+            let mut total = 0usize;
+            let wire_rows = scalar_batches
+                && tracker.is_none()
+                && matches!(cursor, Cursor::Wire(_));
+            #[cfg(feature = "arrow")]
+            let mut scalar: Option<(faucet_core::columnar::scalar::ScalarPager, crate::plan::DecodePlan)> = None;
+            #[cfg(feature = "arrow")]
+            let mut decide_format = wire_rows;
+            #[cfg(feature = "arrow")]
+            let mut row_plan = None;
+
+            loop {
+            let (fetched, exhausted) = Self::next_chunk(&calls, &mut cursor, chunk, wire_rows).await?;
+            match fetched {
+                Fetched::Values(values) => {
+                    for obj in values {
+                        if tracker.as_mut().is_none_or(|t| t.admit(&obj)) {
+                            buffer.push(obj);
+                        }
+                        if buffer.len() >= chunk {
+                            let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
+                            total += page.len();
+                            let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                            yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                        }
+                    }
+                }
+                #[cfg(feature = "arrow")]
+                Fetched::Rows(rows) => {
+                    for row in &rows {
+                        if decide_format {
+                            decide_format = false;
+                            let candidate = crate::plan::DecodePlan::for_row(row);
+                            match crate::columnar::start(&candidate, batch_size) {
+                                crate::columnar::Start::Scalar(pager) => scalar = Some((pager, candidate)),
+                                crate::columnar::Start::Rows(reason) => {
+                                    note_fallback(&calls, reason, "the statement has a column with no exact scalar kind");
+                                }
+                            }
+                        }
+                        if let Some((pager, scalar_plan)) = scalar.as_mut() {
+                            if pager.is_scalar() && !scalar_plan.matches(row) {
+                                // The statement's columns changed under the plan:
+                                // read the rest as rows, as the row path re-plans.
+                                let demotion = pager.demote_at_row_boundary(
+                                    faucet_core::columnar::scalar::Reason::Backend,
+                                )?;
+                                note_demotion(&calls, demotion);
+                            }
+                            let page = if pager.is_scalar() {
+                                let demotion = crate::columnar::feed_row(pager, scalar_plan, row)?;
+                                note_demotion(&calls, demotion);
+                                pager.end_row()?
+                            } else {
+                                let record = decode_row(&mut row_plan, row)?;
+                                pager.push_record(record)?
+                            };
+                            if let Some(page) = page {
+                                total += match &page {
+                                    faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                    faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                                };
+                                yield ReadPage::from(page);
+                            }
+                            continue;
+                        }
+                        buffer.push(decode_row(&mut row_plan, row)?);
+                        if buffer.len() >= chunk {
+                            let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
+                            total += page.len();
+                            yield ReadPage::Rows(StreamPage { records: page, bookmark: None });
+                        }
+                    }
+                }
+            }
+            if exhausted {
+                break;
+            }
+            }
+
+            #[cfg(feature = "arrow")]
+            if let Some((pager, _)) = scalar.as_mut() {
+                let last = pager.finish()?;
+                if let Some(page) = last {
+                    total += match &page {
+                        faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                        faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                    };
+                    yield ReadPage::from(page);
+                }
+            }
+            if !buffer.is_empty() || tracker.is_some() {
+                total += buffer.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "Redshift incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(
+                rows = total,
+                batch_size,
+                query = %self.config.query,
+                "Redshift source stream complete",
+            );
+        })
     }
 }
 
@@ -460,6 +666,13 @@ impl Source for RedshiftSource {
         faucet_core::Capabilities::of_source(self)
             .to_builder()
             .declared_columns(true)
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, RedshiftReplication::Full)
+                    && matches!(self.backend, Backend::Wire(_)),
+            )
             .build()
     }
 
@@ -571,67 +784,55 @@ impl Source for RedshiftSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
+        use futures::StreamExt;
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let incr = self.incremental_ctx();
-            let cast = match &incr {
-                Some(ic) => self.cursor_cast(context, &ic.column).await?,
-                None => String::new(),
-            };
-            let (query_str, binds) = self.resolve_query(context, incr.as_ref(), &cast);
-            let mut tracker = incr
-                .as_ref()
-                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
-            let calls = self.calls.get();
-            let conn = match &self.backend {
-                Backend::Wire(p) => Conn::Wire(p.get(&calls).await?),
-                Backend::DataApi(api) => Conn::DataApi(api),
-            };
-            let mut cursor = Self::open(&calls, &conn, &query_str, &binds).await?;
-            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
-            let cap = if batch_size == 0 { 1024 } else { batch_size };
-            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
-            let mut total = 0usize;
+    /// The opt-in scalar columnar read (#1191): `None` unless `columnar: true`
+    /// on a full, batched read over the PostgreSQL wire protocol.
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, Reason, ScalarGate};
+        use futures::StreamExt;
 
-            loop {
-            let (fetched, exhausted) = Self::next_chunk(&calls, &mut cursor, chunk).await?;
-            for obj in fetched {
-                if tracker.as_mut().is_none_or(|t| t.admit(&obj)) {
-                    buffer.push(obj);
-                }
-                if buffer.len() >= chunk {
-                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
-                    total += page.len();
-                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                    yield StreamPage { records: page, bookmark };
-                }
-            }
-            if exhausted {
-                break;
-            }
-            }
-
-            if !buffer.is_empty() || tracker.is_some() {
-                total += buffer.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "Redshift incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, RedshiftReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
-
-            tracing::info!(
-                rows = total,
-                batch_size,
-                query = %self.config.query,
-                "Redshift source stream complete",
-            );
-        })
+            Gate::Scalar if matches!(self.backend, Backend::DataApi(_)) => {
+                note_fallback(
+                    &self.calls.get(),
+                    Reason::Backend,
+                    "the Data API result is read on rows",
+                );
+                None
+            }
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
     }
 
     /// Preflight probe for `faucet doctor`: acquire a connection and run
