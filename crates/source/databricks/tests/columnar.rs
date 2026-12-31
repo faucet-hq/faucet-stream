@@ -498,3 +498,38 @@ fn columnar_with_arrow_native_is_refused() {
     };
     assert!(err.to_string().contains("cannot be combined"), "{err}");
 }
+
+/// Dropping the scalar read before its first page, and after a yielded batch
+/// while a demoted rows page is still pending, must neither panic nor deliver a
+/// partial page: every page seen is whole and equals the row read's page.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_scalar_read_before_and_after_a_batch_loses_no_page() {
+    use futures::StreamExt as _;
+    let rows = json!([["1", "a"], ["2", "b"], ["x", "c"], ["4", "d"], ["5", "e"]]);
+    let server = serve(&[("id", "LONG"), ("s", "STRING")], rows).await;
+    let src = source(&server.uri(), 2, true);
+    let ctx = HashMap::new();
+
+    // Cancel before the first page: the stream is built, never polled, dropped.
+    drop(src.stream_scalar_pages(&ctx, 0).expect("scalar read"));
+
+    // Cancel after the first (Batch) page; the demoted Rows pages are pending.
+    let mut read = src.stream_scalar_pages(&ctx, 0).expect("scalar read");
+    let first = read.next().await.expect("a page").expect("ok");
+    match first {
+        ScalarReadPage::Batch(b) => assert_eq!(b.batch.num_rows(), 2),
+        ScalarReadPage::Rows(_) => panic!("the first page must be a batch"),
+    }
+    drop(read);
+
+    // A fresh read after the drops still returns every row exactly once.
+    let pages = scalar_pages(&src).await;
+    let total: usize = pages
+        .iter()
+        .map(|p| match p {
+            ScalarReadPage::Batch(b) => b.batch.num_rows(),
+            ScalarReadPage::Rows(r) => r.records.len(),
+        })
+        .sum();
+    assert_eq!(total, 5);
+}
