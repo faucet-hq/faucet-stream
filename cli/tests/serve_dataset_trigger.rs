@@ -1304,7 +1304,9 @@ async fn a_full_queue_keeps_the_pending_fire() {
     let down = Downstream::new();
     let compiled = compile(&down, &[A], "wait_for: any");
     let mut cfg = test_config();
-    cfg.max_queued_runs = 0;
+    // The registry holds at least one queue slot (`max_queued.max(1)`), so
+    // allow one and take it: the fire then meets a full queue.
+    cfg.max_queued_runs = 1;
     let state = ServerState::new(
         &cfg,
         None,
@@ -1313,6 +1315,10 @@ async fn a_full_queue_keeps_the_pending_fire() {
         LogHub::new(),
         None,
         TriggersHandle::from_compiled(&compiled.triggers),
+    );
+    assert!(
+        state.registry().try_reserve(),
+        "the only queue slot is taken"
     );
     let mut w = watcher(&compiled);
     emit(&*state.history(), update("u1", A)).await;
