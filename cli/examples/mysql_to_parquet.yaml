@@ -1,0 +1,15 @@
+version: 1
+name: mysql_to_parquet
+pipeline:
+  source:
+    type: mysql
+    config:
+      connection_url: mysql://user:pass@localhost/db
+      query: >-
+        WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 1000)
+        SELECT CAST(id AS SIGNED) AS id, CONCAT('record-', id) AS label FROM n ORDER BY id
+      columnar: true
+  sink:
+    type: file
+    config:
+      path: ./data/mysql.parquet

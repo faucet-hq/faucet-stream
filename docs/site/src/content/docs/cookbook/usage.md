@@ -211,3 +211,11 @@ mkdir -p out
 faucet run csv_to_jsonl_with_usage_budget.yaml
 faucet usage --config csv_to_jsonl_with_usage_budget.yaml --by day
 ```
+
+**Columnar reads change the byte basis (#1191).** A source with
+`columnar: true` (PostgreSQL, MySQL) that reads scalar Arrow batches meters its
+bytes as Arrow memory size, while the same source on rows meters a JSON
+estimate. A read that starts as batches and demotes to rows mid-statement
+(`faucet_source_scalar_fallback_total`) therefore reports a sum of both bases.
+Estimates from such a run are not comparable with an all-rows or all-batches
+run.

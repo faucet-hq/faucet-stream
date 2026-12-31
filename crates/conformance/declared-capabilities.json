@@ -950,7 +950,7 @@
       "range_digest": true,
       "reports_lag": false,
       "columnar": false,
-      "scalar_columnar": false,
+      "scalar_columnar": true,
       "native": false,
       "table_routing": false,
       "read_side_effects": false,

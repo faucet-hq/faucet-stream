@@ -73,6 +73,7 @@ faucet run pipeline.yaml
 | `read_timeout_secs` | int | `3600` | Longest the source waits on the server for the next row before the read fails (`0` = forever), so a peer that vanished without closing the connection cannot hang a run. |
 | `net_write_timeout_secs` | int | `3600` | Sets the session's `net_write_timeout`: how long the server waits for the source to read more of a result. The pipeline stops reading while the sink writes a page, so the server default (60 s) aborts large extracts behind a slow sink with "Lost connection … during query". `0` keeps the server setting. |
 | `json_big_numbers` | `fail` \| `string` | `fail` | A number inside a JSON column that a 64-bit float cannot represent exactly (more than about 17 significant digits, or beyond the 64-bit integer range): `fail` fails the read with an error naming the column and the number's leading digits; `string` emits it as a JSON string holding its exact digits (one warning per column). Checked on the column's text, never after conversion. |
+| `columnar` | bool | `false` | Opt-in scalar Arrow batches for a full, batched read into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise ignored with one warning). |
 | `shard` | object | *(unset)* | Optional [Mode B sharding](#sharded-execution-cluster-mode-b): `{ key: <integer column> }`. Opts the source into primary-key range splitting under `faucet serve --cluster`; no effect on a plain `faucet run`. |
 | `replication` | object | `{ type: full }` | `{ type: incremental, column, initial_value }` reads only rows changed since the stored bookmark — see [Incremental replication](#incremental-replication). |
 | `state_key` | string | *(derived)* | State-store key for the incremental bookmark. |
@@ -284,7 +285,7 @@ alias the columns.
 | Compression | ❌ | No `compression` feature. |
 | Per-record (matrix) queries | ✅ | `${parent.field}` → SQL bind parameters. |
 
-Declared capabilities: `discover`, `range_read` and `range_digest` (`faucet verify` reads and digests one integer-key range server-side), and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
+Declared capabilities: `scalar_columnar` (when `columnar: true` on a full, batched read), `discover`, `range_read` and `range_digest` (`faucet verify` reads and digests one integer-key range server-side), and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
 
 ## Config loading
 
@@ -396,7 +397,7 @@ let result = pipeline.run().await?;
 
 ## Feature flags
 
-This crate has no optional Cargo features of its own. Enable it in the CLI / umbrella via the `source-mysql` feature. TLS (`tls-rustls`), `chrono`, `bigdecimal`, and `json` sqlx features are always compiled in.
+The only optional Cargo feature is `arrow` (`faucet-core/arrow`), which compiles the opt-in [columnar read](#columnar-reads); the CLI and umbrella `arrow` feature forwards it. Enable the connector in the CLI / umbrella via the `source-mysql` feature. TLS (`tls-rustls`), `chrono`, `bigdecimal`, and `json` sqlx features are always compiled in.
 
 ## Troubleshooting / FAQ
 
@@ -496,3 +497,40 @@ The source declares the query's columns and their types (`Source::declared_colum
 primary keys, shard bounds and range digests. Cursor values that differ only by
 case or trailing spaces count as one value, and a cursor column the result
 returns under another case is adopted.
+
+## Columnar reads
+
+`columnar: true` (default `false`, #1191) reads a full, batched query into
+scalar Arrow batches instead of JSON records. It only has an effect when the
+destination is a Parquet file sink with an inferred schema and no rollover
+caps, and nothing in the pipeline needs the records (no transform, masking,
+quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
+overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
+`--limit` and `faucet serve` read rows. Incremental reads and `batch_size: 0`
+read rows.
+
+The columnar read is held to one contract: the batches read back, value for
+value and key for key, are the records the row read emits, in the same pages
+and with the same non-finite count. A statement the batches cannot hold
+exactly is read on rows as a whole, and a cell that surprises the batch
+demotes the rest of the statement to rows (the page in progress is completed
+as a rows page to the same `batch_size` boundary). Nothing is coerced. Both
+cases are counted in `faucet_source_scalar_fallback_total{reason}` and logged
+once.
+
+| MySQL type | Arrow column |
+|---|---|
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `BIGINT`, `TINYINT/SMALLINT/MEDIUMINT/INT UNSIGNED`, `YEAR` | Int64 |
+| `BIGINT UNSIGNED` | Int64, or UInt64 on a page that holds a value above `i64::MAX` |
+| `FLOAT`, `DOUBLE` | Float64 (through the same `fidelity` renderings as the row read) |
+| `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET`, `DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME`, `BLOB` / `BINARY` | Utf8 (exactly the text the row read renders; binary as base64) |
+| `JSON`, and any column without one exact scalar shape | the whole statement is read on rows |
+
+The Arrow column order follows `serde_json::Map`, i.e. the query's column order
+only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
+sorted by name, exactly like the file the row path writes. Byte metering
+differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
+usage estimates move with the switch. No speed claim is made until measured
+for your workload. The shared machinery is `faucet_core::columnar::scalar`,
+proven by `faucet-conformance`'s `assert_scalar_matches_rows`. See
+[the runnable example](../../../cli/examples/mysql_to_parquet.yaml).
