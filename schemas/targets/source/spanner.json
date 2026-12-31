@@ -197,6 +197,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n``SELECT * FROM (<query>) AS q WHERE q.`column` >= CAST(@bookmark AS <type>) ORDER BY q.`column` ``\n(`<type>` is the column's type, read from the query's result metadata)\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits) are never skipped.\nEvery page carries a bookmark, so a crash replays at most one page.\nWrite `@bookmark` in the query (with `>=`) to apply the cursor further\ninside it; a strict `>` is refused. Rows whose `column` is NULL are\nnever read.\n\n`@bookmark` inside the query is bound by its JSON type (a timestamp\nbookmark is a STRING), and Spanner does not coerce parameter types: cast\nit where you use it, e.g. `WHERE updated_at >= TIMESTAMP(@bookmark)`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -204,10 +208,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "scalar cursor lower bound: string, number or boolean"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "required": [

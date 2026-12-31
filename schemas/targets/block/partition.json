@@ -4,6 +4,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "kind": {
+          "type": "string",
+          "const": "integer"
+        },
         "from": {
           "type": "integer",
           "format": "int64",
@@ -29,10 +33,6 @@
             "null"
           ],
           "description": "Render the final chunk without an upper bound. Defaults to false.\nA literal upper bound is required when enabled."
-        },
-        "kind": {
-          "type": "string",
-          "const": "integer"
         }
       },
       "required": [
@@ -48,6 +48,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "kind": {
+          "type": "string",
+          "const": "timestamp"
+        },
         "from": {
           "type": "string",
           "description": "RFC3339, or a bare date interpreted as midnight in `timezone`."
@@ -66,10 +70,6 @@
             "null"
           ],
           "description": "IANA timezone for date boundaries and calendar steps. Defaults to UTC."
-        },
-        "kind": {
-          "type": "string",
-          "const": "timestamp"
         }
       },
       "required": [
@@ -84,6 +84,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "kind": {
+          "type": "string",
+          "const": "offset"
+        },
         "total": {
           "$ref": "#/$defs/CountBound",
           "description": "Total rows in the result set. Either a literal, or a probe that\ndiscovers it."
@@ -93,10 +97,6 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Rows per chunk. Must be > 0."
-        },
-        "kind": {
-          "type": "string",
-          "const": "offset"
         }
       },
       "required": [

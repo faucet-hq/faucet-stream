@@ -424,8 +424,14 @@ mod tests {
     fn ensure_crypto_provider_installs_a_default_and_is_idempotent() {
         super::ensure_crypto_provider();
         super::ensure_crypto_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
-        let _ = rustls::ClientConfig::builder();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("a default provider is installed")
+            .clone();
+        assert!(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .is_ok()
+        );
     }
 
     use super::TlsClientConfig;

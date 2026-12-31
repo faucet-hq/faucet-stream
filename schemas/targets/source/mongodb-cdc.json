@@ -95,6 +95,10 @@
           "description": "Watch one collection.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "collection"
+            },
             "database": {
               "description": "Database that holds the collection.",
               "type": "string",
@@ -103,10 +107,6 @@
             "collection": {
               "description": "Collection to watch.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "collection"
             }
           },
           "required": [
@@ -119,14 +119,14 @@
           "description": "Watch every collection in one database.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "database"
+            },
             "database": {
               "description": "Database to watch.",
               "type": "string",
               "x-faucet-format": "name"
-            },
-            "type": {
-              "type": "string",
-              "const": "database"
             }
           },
           "required": [
@@ -227,13 +227,13 @@
           "description": "Resume after a specific opaque token.",
           "type": "object",
           "properties": {
-            "token": {
-              "description": "A change-stream resume token, as the server issued it.",
-              "x-faucet-opaque": "resume token document issued by the server"
-            },
             "type": {
               "type": "string",
               "const": "resume_token"
+            },
+            "token": {
+              "description": "A change-stream resume token, as the server issued it.",
+              "x-faucet-opaque": "resume token document issued by the server"
             }
           },
           "required": [
@@ -245,16 +245,16 @@
           "description": "Start at a wall-clock second.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "timestamp"
+            },
             "timestamp_secs": {
               "description": "Seconds since the Unix epoch.",
               "type": "integer",
               "format": "uint32",
               "minimum": 0,
               "x-faucet-unit": "unix-seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "timestamp"
             }
           },
           "required": [

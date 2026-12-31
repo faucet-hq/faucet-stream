@@ -340,6 +340,10 @@
           "description": "Page-number pagination with a query parameter.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            },
             "param_name": {
               "description": "Query parameter the page number is sent as.",
               "type": "string"
@@ -370,10 +374,6 @@
               "description": "Stop on a page shorter than `page_size` (default `false`). Only for\nservers that never clamp the page size and reject a page past the\nend; a clamped page would end the run with rows unread.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "PageNumber"
             }
           },
           "required": [
@@ -386,6 +386,10 @@
           "description": "Offset/limit pagination.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            },
             "offset_param": {
               "description": "Query parameter the offset is sent as.",
               "type": "string"
@@ -404,10 +408,6 @@
               "description": "Stop on a page shorter than `limit` (default `false`). Only for\nservers that never clamp `limit` and reject an offset past the end;\na clamped page would end the run with rows unread.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "Offset"
             }
           },
           "required": [
@@ -421,6 +421,10 @@
           "description": "Body-cursor pagination (#544): read a continuation token from the\nresponse via a dot-path (namespace-insensitive, trailing-match), and on\neach subsequent request replace the request body with `next_body` (with\n`${next_token}` substituted). Stops when the token is absent/empty or\nrepeats (loop guard), honouring `max_pages`. For stateful XML/SOAP APIs\nthat page with a `readMore`/`resultId` handle (an XML gateway's continuation).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "BodyCursor"
+            },
             "next_token_path": {
               "description": "Dot-path to the continuation-token element in the response.",
               "type": "string",
@@ -429,10 +433,6 @@
             "next_body": {
               "description": "Request-body template for pages after the first; `${next_token}` is\nsubstituted with the captured token.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "BodyCursor"
             }
           },
           "required": [

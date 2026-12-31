@@ -164,6 +164,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.[column] >= <bookmark> ORDER BY q.[column]`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATETIME`'s 1/300 s\nticks) are never skipped. Every page carries a bookmark, so a crash\nreplays at most one page. Write `@bookmark` in the query (with `>=`)\nto apply the cursor further inside it, e.g. in a subquery or join; a\nstrict `>` is refused. The query must not have a top-level `ORDER BY` (without\n`TOP` / `OFFSET`) or start with a CTE, and every column must be named:\nT-SQL forbids those in a derived table, and `validate` refuses the\nfirst two. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -171,10 +175,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "required": [

@@ -47,14 +47,14 @@
           "description": "A single local file path.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            },
             "path": {
               "description": "Path of the Parquet file.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "local_path"
             }
           },
           "required": [
@@ -66,14 +66,14 @@
           "description": "A local glob pattern that expands to zero or more files. All matched\nfiles must share the same Arrow schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "glob"
+            },
             "pattern": {
               "description": "Glob pattern, e.g. `data/*.parquet`.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "glob"
             }
           },
           "required": [
@@ -85,6 +85,10 @@
           "description": "An S3 location — either a single object key, or a prefix that\nexpands to multiple objects.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
             "bucket": {
               "description": "S3 bucket name.",
               "type": "string"
@@ -128,10 +132,6 @@
               "default": {
                 "type": "default"
               }
-            },
-            "type": {
-              "type": "string",
-              "const": "s3"
             }
           },
           "additionalProperties": false,

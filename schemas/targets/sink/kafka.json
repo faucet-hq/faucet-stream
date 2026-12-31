@@ -230,13 +230,13 @@
           "description": "One fixed topic for every record.",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Topic name. Must not be blank.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "fixed"
+            },
+            "name": {
+              "description": "Topic name. Must not be blank.",
+              "type": "string"
             }
           },
           "required": [
@@ -248,6 +248,10 @@
           "description": "Per-record routing: the topic is read from the record itself.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "from_path"
+            },
             "path": {
               "description": "JSONPath to the topic name (first match wins). A record whose path\ndoes not resolve fails the batch. Must not be blank.",
               "type": "string",
@@ -256,10 +260,6 @@
             "allow_internal_topics": {
               "description": "Let records name internal topics (names starting with `__`, such\nas `__consumer_offsets`). Off by default: such a record fails its\nrow. The configured exactly-once commit-token topic is refused\neither way, since a record written there would move another\npipeline's committed position.",
               "type": "boolean"
-            },
-            "type": {
-              "type": "string",
-              "const": "from_path"
             }
           },
           "required": [
@@ -519,6 +519,10 @@
           "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
@@ -527,10 +531,6 @@
               "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
               "$ref": "#/$defs/BytesText",
               "default": "base64"
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_avro"
             }
           },
           "required": [
@@ -542,13 +542,13 @@
           "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
           "type": "object",
           "properties": {
-            "schema_registry": {
-              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
-              "$ref": "#/$defs/SchemaRegistryConfig"
-            },
             "type": {
               "type": "string",
               "const": "confluent_protobuf"
+            },
+            "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
+              "$ref": "#/$defs/SchemaRegistryConfig"
             }
           },
           "required": [
@@ -560,6 +560,10 @@
           "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
@@ -568,10 +572,6 @@
               "description": "Source only: check each decoded value against its registered schema and\nfail the message when it does not match. Default `false`.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_json_schema"
             }
           },
           "required": [

@@ -1482,4 +1482,11 @@ mod tests {
         let spliced = "query: \"SELECT * FROM t WHERE k = '${trigger.dataset_uri}'\"\n";
         assert!(substitute(spliced, &bad, "roll", "now").is_err());
     }
+
+    #[test]
+    fn a_dataset_event_has_no_value_for_an_unknown_token() {
+        let e = dataset_event();
+        assert_eq!(e.lookup("nope", "roll", "now"), None);
+        assert_eq!(e.lookup("records", "roll", "now").as_deref(), Some("42"));
+    }
 }

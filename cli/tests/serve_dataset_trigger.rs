@@ -1174,3 +1174,516 @@ async fn a_refused_fire_is_counted_once_across_replicas() {
     assert_eq!(st.generation, 1);
     assert!(st.pending.is_none());
 }
+
+// ── the paths the tests above leave: logged drops, held fires, scope
+// selection, the supervised watcher and the load-time cycle check ──
+
+/// A subscriber that records at every level, so the structured fields of a
+/// drop's log line are evaluated (a macro skips them when nothing listens).
+fn logs() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    )
+}
+
+/// The pending fire recorded for `u1`'s update of `A`, as a crashed replica
+/// leaves it.
+async fn store_pending(state: &ServerState, compiled: &CompiledTriggers, attempts: u32) {
+    let params = Params::from_kind(&compiled.triggers[0].spec.kind).unwrap();
+    let events = vec![PendingEvent {
+        seq: 1,
+        run_id: "u1".into(),
+        dataset_id: A.into(),
+        dataset_uri: "file:///aaaa".into(),
+        records: 10,
+        depth: 0,
+        finished_at: Utc::now(),
+    }];
+    let base = State::fresh(&params, "epoch-p".into(), 0, Utc::now());
+    let pending = base.with_pending(Pending {
+        key: base.next_key("roll"),
+        depth: fire_depth(&events),
+        events,
+        attempts,
+    });
+    state
+        .history()
+        .meta_put(
+            &state_key("roll", None),
+            &serde_json::to_string(&pending).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_chain_is_logged_and_its_updates_are_used() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nmax_chain_depth: 2");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    let mut deep = update("deep", A);
+    deep.depth = Some(2); // the fire would be depth 3
+    emit(&*state.history(), deep).await;
+    assert!(!poll(&mut w, &state).await);
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none());
+    assert_eq!((st.generation, st.used[A]), (1, 1));
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_rolled_back_pending_fire_is_logged_and_dropped() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    store_pending(&state, &compiled, 0).await;
+    assert_eq!(state.history().mark_run_rolled_back("u1").await.unwrap(), 1);
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await);
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none());
+    assert_eq!((st.generation, st.used[A]), (1, 1));
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_fire_is_logged_and_clears_when_a_fire_goes_through() {
+    let _log = logs();
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    template: { id: no-such-template }\n",
+    )
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    assert!(!poll(&mut w, &state).await);
+    let problem = w.standing_problem().expect("the refusal is standing");
+    assert!(
+        problem.starts_with("the last fire was refused"),
+        "{problem}"
+    );
+    assert_eq!(stored(&state, None).await.generation, 1);
+    // Nothing new: the problem stands until a fire goes through.
+    assert!(!poll(&mut w, &state).await);
+    assert!(w.standing_problem().is_some());
+}
+
+#[tokio::test]
+async fn an_unreadable_stored_state_starts_over() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    state
+        .history()
+        .meta_put(&state_key("roll", None), "this is not a state")
+        .await
+        .unwrap();
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await, "nothing has been updated");
+    let st = stored(&state, None).await;
+    let params = Params::from_kind(&compiled.triggers[0].spec.kind).unwrap();
+    assert_eq!(st.spec, params.fingerprint());
+    assert_eq!(st.generation, 0);
+    assert!(!st.epoch.is_empty());
+}
+
+/// A full queue refuses nothing for good: the fire stays recorded and is
+/// retried, so the trigger holds it rather than dropping the update.
+#[tokio::test]
+async fn a_full_queue_keeps_the_pending_fire() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let mut cfg = test_config();
+    cfg.max_queued_runs = 0;
+    let state = ServerState::new(
+        &cfg,
+        None,
+        CancellationToken::new(),
+        memory(),
+        LogHub::new(),
+        None,
+        TriggersHandle::from_compiled(&compiled.triggers),
+    );
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    assert!(!poll(&mut w, &state).await, "nothing started");
+    let st = stored(&state, None).await;
+    let pending = st.pending.expect("the fire is still recorded");
+    assert_eq!(pending.attempts, 0, "a full queue is not an attempt");
+    assert_eq!(st.generation, 0);
+    assert!(w.standing_problem().is_none(), "not a refusal");
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+/// An erroring submission is attempted again, and dropped on the last
+/// attempt, naming the error each time.
+#[tokio::test]
+async fn a_fire_that_keeps_erroring_is_retried_then_dropped() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    state.set_draining();
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    for attempt in 1..=4u32 {
+        let err = w.poll(&state).await.expect_err("the submission errors");
+        assert!(err.counted, "the fire path counted it: {err}");
+        let st = stored(&state, None).await;
+        assert_eq!(st.pending.expect("still pending").attempts, attempt);
+        assert_eq!(st.generation, 0);
+    }
+    let err = w.poll(&state).await.expect_err("the last attempt errors");
+    assert!(err.counted);
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none(), "dropped after the last attempt");
+    assert_eq!((st.generation, st.used[A]), (1, 1));
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+#[cfg(feature = "tenants")]
+async fn register_tenants(state: &ServerState, ids: &[&str]) {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    for id in ids {
+        state
+            .history()
+            .tenant_upsert(&TenantRecord {
+                id: (*id).into(),
+                name: None,
+                labels: Default::default(),
+                limits: Default::default(),
+                notifications: Vec::new(),
+                notifications_sealed: None,
+                suspended: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                created_by: "test".into(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// With several tenants, a poll after the first complete pass evaluates the
+/// tenants something new arrived for, not all of them.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn a_poll_evaluates_the_tenants_with_new_updates() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\ntenants: [acme, globex]");
+    let state = state_over(memory(), &compiled);
+    register_tenants(&state, &["acme", "globex"]).await;
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await, "the first pass has nothing");
+
+    let mut acme = update("acme-run", A);
+    acme.tenant = Some("acme");
+    emit(&*state.history(), acme).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+
+    let mut globex = update("globex-run", A);
+    globex.tenant = Some("globex");
+    emit(&*state.history(), globex).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 2).await;
+
+    let mut tenants: Vec<_> = fired_runs(&state)
+        .await
+        .into_iter()
+        .map(|r| {
+            (
+                r.tenant.unwrap_or_default(),
+                r.labels["trigger_upstream_run"].clone(),
+            )
+        })
+        .collect();
+    tenants.sort();
+    assert_eq!(
+        tenants,
+        [
+            ("acme".to_string(), "acme-run".to_string()),
+            ("globex".to_string(), "globex-run".to_string())
+        ]
+    );
+    assert_eq!(stored(&state, Some("acme")).await.generation, 1);
+    assert_eq!(stored(&state, Some("globex")).await.generation, 1);
+}
+
+/// A fire refused for good inside a tenant's scope is that tenant's own
+/// failure: the trigger moves past it and reports it.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn a_refused_tenant_fire_is_reported_for_the_tenant_and_skipped() {
+    let _log = logs();
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    tenants: [acme]\n    template: { id: no-such-template }\n",
+    )
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = state_over(memory(), &compiled);
+    register_tenants(&state, &["acme"]).await;
+    let mut w = watcher(&compiled);
+    let mut acme = update("acme-run", A);
+    acme.tenant = Some("acme");
+    emit(&*state.history(), acme).await;
+    assert!(!poll(&mut w, &state).await, "nothing started");
+    let st = stored(&state, Some("acme")).await;
+    assert!(st.pending.is_none());
+    assert_eq!((st.generation, st.used[A]), (1, 1));
+    let problem = w.standing_problem().expect("the refusal is standing");
+    assert!(problem.contains("refused"), "{problem}");
+}
+
+/// The server's own watcher fires an update it finds, reports a watched
+/// dataset nothing has named as the trigger's standing problem, and stops on
+/// shutdown.
+#[tokio::test]
+async fn the_supervised_watcher_fires_and_reports_an_unseen_dataset() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any\npoll_interval_secs: 1");
+    let state = state_over(memory(), &compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    let shutdown = CancellationToken::new();
+    let handles =
+        faucet_cli::serve::triggers::spawn_watchers(state.clone(), &compiled, shutdown.clone());
+    assert_eq!(handles.len(), 1, "one supervised dataset_updated watcher");
+    wait_terminal(&state, 1).await;
+    assert_eq!(
+        fired_runs(&state).await[0].labels["trigger_upstream_run"],
+        "u1"
+    );
+
+    let mut problem = None;
+    for _ in 0..200 {
+        let health = state.triggers().snapshot();
+        if let Some(e) = health[0].last_error.clone()
+            && !health[0].healthy
+        {
+            problem = Some(e);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let problem = problem.expect("the trigger reads unhealthy with its problem");
+    assert!(problem.contains("dataset never seen"), "{problem}");
+    assert!(problem.contains(B), "{problem}");
+    let health = state.triggers().snapshot();
+    assert_eq!(health[0].kind, "dataset_updated");
+    assert_eq!(
+        health[0].dataset.as_ref().unwrap().never_seen,
+        [B.to_string()]
+    );
+
+    shutdown.cancel();
+    for h in handles {
+        tokio::time::timeout(Duration::from_secs(30), h)
+            .await
+            .expect("the watcher stops on shutdown")
+            .unwrap();
+    }
+}
+
+/// A history that implements none of the dataset-event reads answers each
+/// through the trait defaults: nothing recorded.
+#[tokio::test]
+async fn the_default_dataset_event_reads_report_nothing() {
+    use faucet_cli::serve::history::{
+        Claim, DeleteOutcome, EventScope, HistoryError, ListFilter, ListPage, NewestEvents,
+    };
+    struct Bare;
+    #[async_trait::async_trait]
+    impl RunHistory for Bare {
+        async fn claim_idempotency(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Duration,
+        ) -> Result<Claim, HistoryError> {
+            unreachable!()
+        }
+        async fn upsert(&self, _: &RunRecord) -> Result<(), HistoryError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &str) -> Result<Option<RunRecord>, HistoryError> {
+            unreachable!()
+        }
+        async fn list(&self, _: &ListFilter) -> Result<ListPage, HistoryError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<DeleteOutcome, HistoryError> {
+            unreachable!()
+        }
+        async fn purge_expired(&self, _: Duration) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        async fn recover_orphans(&self) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+    }
+    let scope = EventScope {
+        server: true,
+        tenants: Vec::new(),
+    };
+    let query = NewestEvents {
+        datasets: vec![(A.to_string(), 0)],
+        scope: scope.clone(),
+        min_records: 1,
+        max_quarantined: 0,
+        completed_only: true,
+        not_before: None,
+    };
+    let h = Bare;
+    assert!(
+        h.dataset_events_after(&[A.to_string()], &scope, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.dataset_events_newest(&query).await.unwrap().is_empty());
+    assert!(h.dataset_events_unused(&query).await.unwrap().is_empty());
+    assert_eq!(h.dataset_events_newest_seq().await.unwrap(), 0);
+    assert_eq!(h.dataset_events_oldest_seq().await.unwrap(), None);
+    assert_eq!(h.mark_run_rolled_back("any").await.unwrap(), 0);
+}
+
+// The load-time loop check, over what the catalog recorded the pipelines to
+// write.
+
+fn observe(
+    pipeline: &str,
+    src: &str,
+    dst: &str,
+) -> faucet_cli::serve::history::catalog::CatalogUpdate {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    CatalogUpdate {
+        run_id: format!("{pipeline}-run"),
+        pipeline: pipeline.into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![DatasetObservation {
+            uri: src.into(),
+            kind: "csv".into(),
+            role: DatasetRole::Source,
+            schema: None,
+            records: 1,
+        }],
+        sink: DatasetObservation {
+            uri: dst.into(),
+            kind: "jsonl".into(),
+            role: DatasetRole::Sink,
+            schema: None,
+            records: 1,
+        },
+        column_lineage: None,
+    }
+}
+
+fn compile_file(yaml: &str) -> CompiledTriggers {
+    let file: faucet_cli::serve::triggers::spec::TriggersFile =
+        faucet_cli::yaml::from_str(yaml).unwrap();
+    CompiledTriggers::compile(file).unwrap()
+}
+
+#[tokio::test]
+async fn a_trigger_whose_pipeline_writes_what_it_watches_is_refused_at_load() {
+    use faucet_cli::serve::triggers::cycles;
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    h.catalog_record(&observe("looper", "file:///loop/in", "file:///loop/out"))
+        .await
+        .unwrap();
+    let looping = compile_file(
+        "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///loop/out']\n    config: { version: 1, name: looper }\n",
+    );
+    let err = cycles::check(&h, &looping).await.unwrap_err();
+    assert!(err.contains("form a loop: again -> again"), "{err}");
+
+    // The same trigger over a dataset its pipeline does not write is fine.
+    let fine = compile_file(
+        "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///elsewhere']\n    config: { version: 1, name: looper }\n",
+    );
+    cycles::check(&h, &fine).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_loop_through_two_triggers_names_both() {
+    use faucet_cli::serve::triggers::cycles;
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    h.catalog_record(&observe("pa", "file:///c/in", "file:///c/y"))
+        .await
+        .unwrap();
+    h.catalog_record(&observe("pb", "file:///c/y", "file:///c/x"))
+        .await
+        .unwrap();
+    let compiled = compile_file(
+        "version: 1\ntriggers:\n  - name: a\n    type: dataset_updated\n    datasets: ['file:///c/x']\n    config: { version: 1, name: pa }\n  - name: b\n    type: dataset_updated\n    datasets: ['file:///c/y']\n    config: { version: 1, name: pb }\n",
+    );
+    let err = cycles::check(&h, &compiled).await.unwrap_err();
+    assert!(err.contains("a -> b -> a"), "{err}");
+}
+
+/// The pipeline's name is read from a config file as well as an inline
+/// document; a template target, a disabled trigger and other trigger kinds
+/// are not part of the graph.
+#[tokio::test]
+async fn the_loop_check_reads_a_config_files_pipeline_name() {
+    use faucet_cli::serve::triggers::cycles;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("p.yaml");
+    std::fs::write(&cfg, "version: 1\nname: fromfile\n").unwrap();
+    let broken = dir.path().join("broken.yaml");
+    std::fs::write(&broken, "version: [unclosed\n").unwrap();
+    let compiled = compile_file(&format!(
+        "version: 1\ntriggers:\n  - name: filed\n    type: dataset_updated\n    datasets: ['file:///f/out']\n    config: {cfg}\n  - name: unreadable\n    type: dataset_updated\n    datasets: ['file:///f/out']\n    config: {broken}\n  - name: absent\n    type: dataset_updated\n    datasets: ['file:///f/out']\n    config: {gone}\n  - name: off\n    type: dataset_updated\n    enabled: false\n    datasets: ['file:///f/out']\n    config: {{ version: 1, name: off }}\n  - name: hook\n    type: webhook\n    config: {{ version: 1, name: hook }}\n",
+        cfg = cfg.display(),
+        broken = broken.display(),
+        gone = dir.path().join("gone.yaml").display(),
+    ));
+    let nodes = cycles::nodes_of(&compiled);
+    let by_name: std::collections::BTreeMap<_, _> =
+        nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    assert_eq!(
+        by_name.keys().copied().collect::<Vec<_>>(),
+        ["absent", "filed", "unreadable"],
+        "only enabled dataset triggers are nodes"
+    );
+    assert_eq!(by_name["filed"].target.as_deref(), Some("fromfile"));
+    assert_eq!(by_name["unreadable"].target, None);
+    assert_eq!(by_name["absent"].target, None);
+
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    h.catalog_record(&observe("fromfile", "file:///f/in", "file:///f/out"))
+        .await
+        .unwrap();
+    let err = cycles::check(&h, &compiled).await.unwrap_err();
+    assert!(err.contains("filed -> filed"), "{err}");
+}
+
+/// Nothing is read from the catalog when no trigger names its pipeline.
+#[tokio::test]
+async fn the_loop_check_passes_when_no_target_is_known() {
+    use faucet_cli::serve::triggers::cycles;
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    let templated = compile_file(
+        "version: 1\ntriggers:\n  - name: t\n    type: dataset_updated\n    datasets: ['file:///t/out']\n    template: { id: some-template }\n",
+    );
+    cycles::check(&h, &templated).await.unwrap();
+    cycles::check(&h, &compile_file("version: 1\ntriggers: []\n"))
+        .await
+        .unwrap();
+}

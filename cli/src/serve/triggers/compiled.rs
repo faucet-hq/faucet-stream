@@ -631,4 +631,25 @@ mod tests {
         );
         assert!(err.contains("needs a `config` or a `template`"), "{err}");
     }
+    #[test]
+    fn a_dataset_reference_with_a_control_character_is_refused() {
+        let err = compile_err(&dataset("    datasets: [\"a\\u0007b\"]\n"));
+        assert!(err.contains("holds a control character"), "{err}");
+    }
+
+    #[test]
+    fn the_default_max_wait_is_held_to_seven_days() {
+        // quiet_secs is allowed up to a day, but the default max wait is ten
+        // times it, which is past the seven-day ceiling.
+        let err = compile_err(&dataset("    datasets: [a1]\n    quiet_secs: 70000\n"));
+        assert!(
+            err.contains("10 x quiet_secs by default") && err.contains("<= 7 days"),
+            "{err}"
+        );
+        // An explicit max wait inside the ceiling is accepted for the same quiet period.
+        CompiledTriggers::compile(file(&dataset(
+            "    datasets: [a1]\n    quiet_secs: 70000\n    max_wait_secs: 80000\n",
+        )))
+        .unwrap();
+    }
 }

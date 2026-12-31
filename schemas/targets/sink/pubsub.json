@@ -205,13 +205,13 @@
           "description": "A top-level field's value, stringified. A record missing the field (or\nwith a null / container value) fails per-record (DLQ-routable).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           },
           "required": [
@@ -223,14 +223,14 @@
           "description": "A dot-path into the record (`a.b.c`, object keys only), stringified.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `order.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           },
           "required": [

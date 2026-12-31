@@ -215,4 +215,13 @@ mod tests {
         let uri = canonicalize_uri("s3://bucket-07/data/07/part.jsonl", &raw, clock());
         assert_eq!(uri, "s3://bucket-07/data/${now.month}/part.jsonl");
     }
+
+    /// A token that renders to nothing has no text to fold back, so the URI
+    /// is left as it is rather than every empty match being replaced.
+    #[test]
+    fn a_token_that_renders_empty_folds_nothing() {
+        let raw = json!({"path": "./out/${now.strftime.}/x.jsonl"});
+        let uri = canonicalize_uri("file://./out//x.jsonl", &raw, clock());
+        assert_eq!(uri, "file://./out//x.jsonl");
+    }
 }

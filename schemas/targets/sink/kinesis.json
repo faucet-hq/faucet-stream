@@ -275,13 +275,13 @@
           "description": "A top-level field's value, stringified. A record missing the field\n(or with a null / container value) fails per-record (DLQ-routable).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           },
           "required": [
@@ -293,14 +293,14 @@
           "description": "A dot-path into the record (`a.b.c` — object keys only), stringified.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `user.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           },
           "required": [
@@ -312,14 +312,14 @@
           "description": "The dot-path value MD5-hashed for even distribution over hot keys.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "hash"
+            },
             "path": {
               "description": "Dot path, e.g. `event.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "hash"
             }
           },
           "required": [
@@ -331,13 +331,13 @@
           "description": "A constant key — every record lands in one shard (rarely correct).",
           "type": "object",
           "properties": {
-            "value": {
-              "description": "The constant partition key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "static"
+            },
+            "value": {
+              "description": "The constant partition key.",
+              "type": "string"
             }
           },
           "required": [
@@ -367,13 +367,13 @@
           "description": "A top-level field's value (must stringify to a 0..2^128 integer).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           },
           "required": [
@@ -385,14 +385,14 @@
           "description": "A dot-path into the record.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `routing.hash_key`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           },
           "required": [

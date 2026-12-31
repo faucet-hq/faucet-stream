@@ -260,11 +260,17 @@ fn rustls_config(loaded: &LoadedTls) -> Result<rustls::ClientConfig, FaucetError
     let bad = |what: &str, e: &dyn std::fmt::Display| {
         FaucetError::Config(format!("nats: invalid `tls` {what}: {e}"))
     };
-    let builder = rustls::ClientConfig::builder();
+    // One provider for the handshake and the no-verify check: the process
+    // default, installed by faucet-core when nothing else has (rustls
+    // deprecates the implicit `ClientConfig::builder`).
+    faucet_core::ensure_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| FaucetError::Config("nats: no TLS crypto provider is installed".into()))?;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| bad("TLS provider", &e))?;
     let builder = if loaded.insecure_skip_verify {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerification(provider)))

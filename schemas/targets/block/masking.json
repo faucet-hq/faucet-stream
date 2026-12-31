@@ -142,14 +142,14 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "redact"
+            },
             "mask": {
               "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
               "default": "***",
               "x-faucet-opaque": "replacement value of any JSON scalar type"
-            },
-            "type": {
-              "type": "string",
-              "const": "redact"
             }
           },
           "required": [
@@ -175,16 +175,16 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "tokenize"
+            },
             "prefix": {
               "type": [
                 "string",
                 "null"
               ],
               "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`)."
-            },
-            "type": {
-              "type": "string",
-              "const": "tokenize"
             }
           },
           "required": [
@@ -196,6 +196,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "partial"
+            },
             "keep_last": {
               "type": "integer",
               "format": "uint",
@@ -211,10 +215,6 @@
               "minLength": 1,
               "maxLength": 1,
               "description": "Character used for the masked prefix. Default `*`."
-            },
-            "type": {
-              "type": "string",
-              "const": "partial"
             }
           },
           "required": [
