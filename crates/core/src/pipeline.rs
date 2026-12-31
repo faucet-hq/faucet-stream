@@ -1646,10 +1646,6 @@ where
                 // counts none of them.
                 crate::columnar::ScalarReadPage::Rows(rows_page) => {
                     let clearance = specs.clearance();
-                    debug_assert!(
-                        dlq.is_none() && clearance.is_some(),
-                        "a scalar read reached a governed or DLQ run"
-                    );
                     if dlq.is_some() || clearance.is_none() {
                         return Err(FaucetError::Config(
                             "a scalar columnar read cannot run with a governance pass or a DLQ \
@@ -10587,5 +10583,58 @@ mod declared_columns_tests {
             .await
             .unwrap();
         assert!(!sink.got.lock().unwrap().clone().unwrap().is_complete());
+    }
+
+    /// A Rows page that reaches the columnar loop of a run with a DLQ is a typed
+    /// `Config` error, in debug builds as in release (never a panic).
+    #[cfg(feature = "arrow")]
+    #[tokio::test]
+    async fn a_rows_page_in_a_dlq_run_is_a_config_error() {
+        struct Quiet;
+        #[async_trait]
+        impl Sink for Quiet {
+            async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
+                Ok(r.len())
+            }
+        }
+        let pages: crate::forward::__forward::Pages<'_, crate::columnar::ScalarReadPage> = Box::pin(
+            futures::stream::iter([Ok(crate::columnar::ScalarReadPage::Rows(StreamPage {
+                records: vec![json!({"id": 1})],
+                bookmark: None,
+            }))]),
+        );
+        let specs = GovernanceSpecs {
+            #[cfg(feature = "masking")]
+            masking: None,
+            #[cfg(feature = "quality")]
+            quality: None,
+            #[cfg(feature = "contract")]
+            contract: None,
+            schema_drift: None,
+            pipeline: "p",
+            envelope_pipeline: "p",
+            row: "r",
+            run_id: "id",
+            sink_name: "quiet",
+            has_dlq: true,
+        };
+        let dlq = crate::dlq::DlqConfig::new(Arc::new(Quiet));
+        let err = run_stream_columnar(
+            "src",
+            pages,
+            &Quiet,
+            None,
+            None,
+            "p",
+            "r",
+            "id",
+            specs,
+            Some(dlq),
+            None,
+            crate::dlq::BatchOutcomeSink::new("p", "r", "quiet", None),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Config(_)), "{err}");
     }
 }

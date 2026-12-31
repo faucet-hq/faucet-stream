@@ -1902,3 +1902,366 @@ async fn a_cancel_while_the_first_scalar_page_is_in_flight_ends_the_run_ok_and_f
     assert!(sink.inner.rows.lock().unwrap().is_empty());
     assert!(sink.flushes.load(Ordering::SeqCst) >= 1);
 }
+
+// ── Rows arm of the scalar columnar loop (design rev6, #1191) ─────────────
+
+/// One page of a [`SeqSource`]: a batch (`true`) or a demoted rows page.
+type SeqPage = (bool, Vec<Value>, Option<Value>);
+
+/// A scalar source yielding exactly the listed pages, Batch or Rows, in order.
+struct SeqSource {
+    pages: Vec<SeqPage>,
+}
+
+#[async_trait]
+impl Source for SeqSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Err(FaucetError::Source("the scalar read must be used".into()))
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("seq-source".into())
+    }
+
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        _: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+
+        let pages: Vec<_> = self
+            .pages
+            .iter()
+            .map(|(batch, records, bookmark)| {
+                Ok(if *batch {
+                    let b = values_to_record_batch_inferred(records).unwrap();
+                    ScalarReadPage::Batch(ColumnarPage::new(b, bookmark.clone()))
+                } else {
+                    ScalarReadPage::Rows(StreamPage {
+                        records: records.clone(),
+                        bookmark: bookmark.clone(),
+                    })
+                })
+            })
+            .collect();
+        Some(Box::pin(futures::stream::iter(pages)))
+    }
+}
+
+/// A sink with switchable misbehaviour on its row entry.
+#[derive(Default)]
+struct SeqSink {
+    rows: std::sync::Mutex<Vec<Value>>,
+    flushes: AtomicUsize,
+    panic_on_rows: bool,
+    fail_on_rows: bool,
+    /// Cancelled from inside the first columnar write.
+    cancel_on_batch: Option<faucet_core::CancellationToken>,
+}
+
+#[async_trait]
+impl Sink for SeqSink {
+    fn accepts_scalar_batches(&self) -> bool {
+        true
+    }
+
+    async fn write_batch(&self, rows: &[Value]) -> Result<usize, FaucetError> {
+        if self.panic_on_rows {
+            panic!("sink row entry panicked");
+        }
+        if self.fail_on_rows {
+            return Err(FaucetError::Sink("row entry refused".into()));
+        }
+        self.rows.lock().unwrap().extend_from_slice(rows);
+        Ok(rows.len())
+    }
+
+    async fn write_batch_columnar(
+        &self,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
+        if let Some(cancel) = &self.cancel_on_batch {
+            cancel.cancel();
+        }
+        let rows = faucet_core::columnar::record_batch_to_values(batch)?;
+        self.rows.lock().unwrap().extend_from_slice(&rows);
+        Ok(rows.len())
+    }
+
+    async fn flush(&self) -> Result<(), FaucetError> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn mixed_pages() -> Vec<SeqPage> {
+    vec![
+        (true, vec![json!({"id": 1})], None),
+        (false, vec![json!({"id": 2}), json!({"id": 3})], None),
+    ]
+}
+
+/// Runs `pages` and returns the named counter's value (label `pipeline` =
+/// `rev6`) read from a local recorder.
+fn counter_after<F: std::future::Future<Output = ()>>(
+    names: &[&str],
+    run: impl FnOnce() -> F,
+) -> Vec<u64> {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run());
+    });
+    let snapshot = snapshotter.snapshot().into_vec();
+    names
+        .iter()
+        .map(|name| {
+            snapshot
+                .iter()
+                .filter(|(key, _, _, _)| {
+                    key.key().name() == *name
+                        && key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "pipeline" && l.value() == "rev6")
+                })
+                .map(|(_, _, _, v)| match v {
+                    DebugValue::Counter(n) => *n,
+                    _ => 0,
+                })
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+fn a_batch_and_rows_mix_counts_sink_records_and_writes_like_the_row_path() {
+    let names = ["faucet_sink_records_total", "faucet_sink_writes_total"];
+    let mixed = counter_after(&names, || async {
+        let source = SeqSource {
+            pages: mixed_pages(),
+        };
+        let sink = SeqSink::default();
+        Pipeline::new(&source, &sink)
+            .with_name("rev6")
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(sink.rows.lock().unwrap().len(), 3);
+    });
+    // The same two pages on the row path: a sink that does not accept scalar
+    // batches is fed by `stream_pages`.
+    struct RowPages;
+    #[async_trait]
+    impl Source for RowPages {
+        async fn fetch_with_context(
+            &self,
+            _: &HashMap<String, Value>,
+        ) -> Result<Vec<Value>, FaucetError> {
+            Ok(vec![])
+        }
+        fn stream_pages<'a>(
+            &'a self,
+            _: &'a HashMap<String, Value>,
+            _: usize,
+        ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+            Box::pin(futures::stream::iter(
+                [
+                    vec![json!({"id": 1})],
+                    vec![json!({"id": 2}), json!({"id": 3})],
+                ]
+                .map(|records| {
+                    Ok(StreamPage {
+                        records,
+                        bookmark: None,
+                    })
+                }),
+            ))
+        }
+    }
+    let row_path = counter_after(&names, || async {
+        let sink = SeqSink::default();
+        Pipeline::new(&RowPages, &sink)
+            .with_name("rev6")
+            .run()
+            .await
+            .unwrap();
+    });
+    assert_eq!(mixed, vec![3, 2]);
+    assert_eq!(mixed, row_path);
+}
+
+#[tokio::test]
+async fn the_rows_arm_feeds_the_batch_outcome_ledger() {
+    let counters = Arc::new(faucet_core::dlq::BatchOutcomeCounters::new());
+    let source = SeqSource {
+        pages: mixed_pages(),
+    };
+    let sink = SeqSink::default();
+    Pipeline::new(&source, &sink)
+        .with_batch_outcomes(Arc::clone(&counters))
+        .run()
+        .await
+        .unwrap();
+    let ok = counters.snapshot();
+    assert_eq!((ok.attempted, ok.committed, ok.failed), (2, 2, 0));
+
+    let counters = Arc::new(faucet_core::dlq::BatchOutcomeCounters::new());
+    let sink = SeqSink {
+        fail_on_rows: true,
+        ..SeqSink::default()
+    };
+    Pipeline::new(&source, &sink)
+        .with_batch_outcomes(Arc::clone(&counters))
+        .run()
+        .await
+        .unwrap_err();
+    let failed = counters.snapshot();
+    // The batch committed, the rows page failed once.
+    assert_eq!((failed.committed, failed.failed), (1, 1));
+}
+
+#[tokio::test]
+async fn a_sink_panic_in_the_rows_arm_is_a_typed_error() {
+    let source = SeqSource {
+        pages: mixed_pages(),
+    };
+    let sink = SeqSink {
+        panic_on_rows: true,
+        ..SeqSink::default()
+    };
+    let err = Pipeline::new(&source, &sink).run().await.unwrap_err();
+    assert!(err.to_string().contains("panic"), "{err}");
+}
+
+#[tokio::test]
+async fn cancel_after_a_batch_flushes_with_the_bookmark_of_the_last_written_page() {
+    let cancel = faucet_core::CancellationToken::new();
+    let source = SeqSource {
+        pages: vec![
+            (true, vec![json!({"id": 1})], Some(json!(1))),
+            (false, vec![json!({"id": 2})], Some(json!(2))),
+        ],
+    };
+    let sink = SeqSink {
+        cancel_on_batch: Some(cancel.clone()),
+        ..SeqSink::default()
+    };
+    let store = Arc::new(faucet_core::MemoryStateStore::new());
+    let result = Pipeline::new(&source, &sink)
+        .with_state_store(store.clone())
+        .with_cancel(cancel)
+        .run()
+        .await
+        .unwrap();
+    // The rows page was pending when the token fired: it is not written.
+    assert_eq!(result.records_written, 1);
+    assert_eq!(*sink.rows.lock().unwrap(), [json!({"id": 1})]);
+    assert!(sink.flushes.load(Ordering::SeqCst) >= 1);
+    use faucet_core::StateStore;
+    assert_eq!(
+        store.get("seq-source").await.unwrap(),
+        Some(json!(1)),
+        "the stored bookmark is the last written page's"
+    );
+}
+
+#[tokio::test]
+async fn the_bytes_meter_of_a_mix_is_the_sum_of_the_per_kind_bases() {
+    async fn bytes(pages: Vec<SeqPage>) -> (u64, u64) {
+        let meter = Arc::new(faucet_core::usage::UsageMeter::new());
+        let source = SeqSource { pages };
+        let sink = SeqSink::default();
+        Pipeline::new(&source, &sink)
+            .with_usage_meter(Arc::clone(&meter))
+            .run()
+            .await
+            .unwrap();
+        let s = meter.snapshot();
+        (s.bytes_read, s.bytes_written)
+    }
+    let pages = mixed_pages();
+    let batch_only = bytes(vec![pages[0].clone()]).await;
+    let rows_only = bytes(vec![pages[1].clone()]).await;
+    let mixed = bytes(pages).await;
+    assert!(batch_only.0 > 0 && rows_only.0 > 0);
+    assert_eq!(mixed.0, batch_only.0 + rows_only.0);
+    assert_eq!(mixed.1, batch_only.1 + rows_only.1);
+}
+
+#[test]
+fn the_rows_arms_only_write_is_the_governed_gateway() {
+    let src = include_str!("../src/pipeline.rs");
+    let start = src
+        .find("ScalarReadPage::Rows(rows_page) =>")
+        .expect("the Rows arm exists");
+    let arm = &src[start..];
+    let arm = &arm[..arm.find("continue;").expect("the arm ends")];
+    assert!(arm.contains("gate::reported("), "{arm}");
+    for forbidden in [
+        ".write_batch",
+        ".write_governed(",
+        ".load_native(",
+        "gate::partial",
+        "gate::columnar",
+        "gate::idempotent",
+    ] {
+        assert!(!arm.contains(forbidden), "the Rows arm calls {forbidden}");
+    }
+    assert_eq!(arm.matches("gate::").count(), 1, "{arm}");
+}
+
+/// A DLQ or a record pass keeps the run off the scalar route altogether: the
+/// source's scalar read is never started, so a Rows page cannot reach a
+/// governed run (the in-crate test `a_rows_page_in_a_dlq_run_is_a_config_error`
+/// covers the arm's own refusal).
+#[cfg(feature = "quality")]
+#[tokio::test]
+async fn a_governed_run_never_starts_the_scalar_read() {
+    use faucet_core::quality::{CompiledQuality, OnFailure, QualitySpec, RecordCheck};
+
+    struct Probe(AtomicUsize);
+    #[async_trait]
+    impl Source for Probe {
+        async fn fetch_with_context(
+            &self,
+            _: &HashMap<String, Value>,
+        ) -> Result<Vec<Value>, FaucetError> {
+            Ok(vec![json!({"id": 1})])
+        }
+        fn stream_scalar_pages<'a>(
+            &'a self,
+            _: &'a HashMap<String, Value>,
+            _: usize,
+        ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+    let spec = QualitySpec {
+        record: vec![RecordCheck::NotNull {
+            field: "id".into(),
+            treat_missing_as_null: true,
+            on_failure: OnFailure::Abort,
+        }],
+        batch: vec![],
+    };
+    let source = Probe(AtomicUsize::new(0));
+    let sink = SeqSink::default();
+    Pipeline::new(&source, &sink)
+        .with_quality(Arc::new(CompiledQuality::compile(&spec).unwrap()))
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+}
