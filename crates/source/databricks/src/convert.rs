@@ -62,15 +62,24 @@ pub fn try_row_into_json(
     columns: &[ColumnInfo],
     index: usize,
 ) -> Result<Value, faucet_core::FaucetError> {
-    if row.len() != columns.len() {
+    check_row_width(row.len(), columns.len(), index)?;
+    Ok(row_into_json(row, columns))
+}
+
+/// Refuse a row whose width differs from the column list (shared by the row
+/// path and the scalar columnar read).
+pub fn check_row_width(
+    cells: usize,
+    columns: usize,
+    index: usize,
+) -> Result<(), faucet_core::FaucetError> {
+    if cells != columns {
         return Err(faucet_core::FaucetError::Source(format!(
-            "databricks: row {index} of a result chunk has {} cell(s) but the result has {} \
-             column(s)",
-            row.len(),
-            columns.len()
+            "databricks: row {index} of a result chunk has {cells} cell(s) but the result has \
+             {columns} column(s)"
         )));
     }
-    Ok(row_into_json(row, columns))
+    Ok(())
 }
 
 /// Build a JSON object from one owned Databricks row; a cell kept as its
@@ -80,17 +89,65 @@ pub fn row_into_json(row: Vec<Value>, columns: &[ColumnInfo]) -> Value {
     let mut obj = Map::with_capacity(columns.len());
     let mut cells = row.into_iter();
     for col in columns {
-        let value = match cells.next() {
-            None | Some(Value::Null) => Value::Null,
-            Some(Value::String(s)) => match typed_cell(&s, &col.type_name) {
-                Some(value) => value,
-                None => Value::String(s),
-            },
-            Some(other) => other,
-        };
-        obj.insert(col.name.clone(), value);
+        obj.insert(col.name.clone(), decode_cell(cells.next(), &col.type_name));
     }
     Value::Object(obj)
+}
+
+/// The one decoder of a result cell: what the row path emits for it, and what
+/// the opt-in scalar columnar read feeds its batch (so the two cannot differ).
+/// A missing or `null` cell is `null`, a string cell is typed by its column
+/// (see [`typed_cell`]) or kept as its string, and an already-typed cell
+/// passes through.
+pub fn decode_cell(cell: Option<Value>, type_name: &str) -> Value {
+    match cell {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) => match typed_cell(&s, type_name) {
+            Some(value) => value,
+            None => Value::String(s),
+        },
+        Some(other) => other,
+    }
+}
+
+/// How a column type's cells are rendered. The one table behind both
+/// [`typed_cell`] (the row path) and the scalar columnar read's plan, so the
+/// two cannot disagree about a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeKind {
+    /// `BOOLEAN`: `true` / `false` become a boolean.
+    Bool,
+    /// `BYTE` / `SHORT` / `INT` / `LONG`: an `i64` number, else the string.
+    Int,
+    /// `FLOAT` / `DOUBLE`: a finite `f64` number, a counted `null`, else the string.
+    Float,
+    /// `ARRAY` / `MAP` / `STRUCT`: parsed nested JSON, else the string.
+    Nested,
+    /// A type whose cells stay their exact string.
+    Text,
+    /// A type this table does not know: the row path keeps its string, and the
+    /// columnar read does not claim it.
+    Unknown,
+}
+
+/// The [`TypeKind`] of a manifest `type_name` (case-insensitive).
+pub fn kind_of_type(type_name: &str) -> TypeKind {
+    let upper;
+    let name = if type_name.bytes().any(|b| b.is_ascii_lowercase()) {
+        upper = type_name.to_ascii_uppercase();
+        upper.as_str()
+    } else {
+        type_name
+    };
+    match name {
+        "BOOLEAN" => TypeKind::Bool,
+        "BYTE" | "SHORT" | "INT" | "LONG" => TypeKind::Int,
+        "FLOAT" | "DOUBLE" => TypeKind::Float,
+        "ARRAY" | "MAP" | "STRUCT" => TypeKind::Nested,
+        "DECIMAL" | "STRING" | "CHAR" | "VARCHAR" | "DATE" | "TIMESTAMP" | "TIMESTAMP_NTZ"
+        | "TIMESTAMP_LTZ" | "BINARY" | "INTERVAL" | "VARIANT" => TypeKind::Text,
+        _ => TypeKind::Unknown,
+    }
 }
 
 /// Convert a single cell (a JSON string or null) to a typed value.
@@ -114,23 +171,18 @@ fn cell_to_json(cell: Option<&Value>, type_name: &str) -> Value {
 /// The typed value of a string cell, or `None` when the cell stays the string
 /// it is.
 fn typed_cell(s: &str, type_name: &str) -> Option<Value> {
-    let type_name = if type_name.bytes().any(|b| b.is_ascii_lowercase()) {
-        std::borrow::Cow::Owned(type_name.to_ascii_uppercase())
-    } else {
-        std::borrow::Cow::Borrowed(type_name)
-    };
-    match type_name.as_ref() {
-        "BOOLEAN" => match s {
+    match kind_of_type(type_name) {
+        TypeKind::Bool => match s {
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
             _ => None,
         },
         // An integer beyond `i64` stays its exact string, never through `f64`.
-        "BYTE" | "SHORT" | "INT" | "LONG" => s.parse::<i64>().ok().map(|n| Value::Number(n.into())),
-        "FLOAT" | "DOUBLE" => Some(parse_float(s)),
-        "ARRAY" | "MAP" | "STRUCT" => faucet_core::fidelity::parse_json(s.as_bytes()).ok(),
+        TypeKind::Int => s.parse::<i64>().ok().map(|n| Value::Number(n.into())),
+        TypeKind::Float => Some(parse_float(s)),
+        TypeKind::Nested => faucet_core::fidelity::parse_json(s.as_bytes()).ok(),
         // DECIMAL and every other type stay their exact string.
-        _ => None,
+        TypeKind::Text | TypeKind::Unknown => None,
     }
 }
 

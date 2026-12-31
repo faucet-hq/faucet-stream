@@ -60,6 +60,7 @@ async fn conformance_bounded_memory() {
         statement_timeout_secs: 3600,
         batch_size: batch,
         arrow_native: false,
+        columnar: false,
         result_disposition: Default::default(),
         replication: DatabricksReplication::Full,
         state_key: None,
@@ -151,6 +152,7 @@ async fn conformance_first_page_before_exhaustion() {
         statement_timeout_secs: 3600,
         batch_size: batch,
         arrow_native: false,
+        columnar: false,
         result_disposition: Default::default(),
         replication: DatabricksReplication::Full,
         state_key: None,
@@ -214,6 +216,7 @@ async fn conformance_call_deadline() {
             statement_timeout_secs: 3600,
             batch_size: 100,
             arrow_native: false,
+            columnar: false,
             result_disposition: Default::default(),
             replication: DatabricksReplication::Full,
             state_key: None,
@@ -221,4 +224,48 @@ async fn conformance_call_deadline() {
         DatabricksSource::new(config).unwrap()
     };
     faucet_conformance::calls::assert_source_call_deadline(make).await;
+}
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191),
+/// against a stateful mock of the statement API (Databricks has no emulator).
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let server = MockServer::start().await;
+    let rows: Vec<Vec<String>> = (1..=2_500).map(|n| vec![n.to_string()]).collect();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "statement_id": "scalar",
+            "status": { "state": "SUCCEEDED" },
+            "manifest": { "format": "JSON_ARRAY", "schema": { "column_count": 1, "columns": [
+                { "name": "n", "position": 0, "type_name": "LONG" }
+            ]}},
+            "result": { "chunk_index": 0, "row_count": rows.len(), "data_array": rows }
+        })))
+        .mount(&server)
+        .await;
+    let config = DatabricksSourceConfig {
+        workspace_url: server.uri(),
+        warehouse_id: "wh".into(),
+        sql: "SELECT n FROM t ORDER BY n".into(),
+        auth: AuthSpec::Inline(DatabricksAuth::Pat { token: "t".into() }),
+        catalog: None,
+        schema: None,
+        parameters: Vec::new(),
+        wait_timeout_secs: 50,
+        poll_interval_secs: 1,
+        statement_timeout_secs: 3600,
+        batch_size: 1_000,
+        arrow_native: false,
+        columnar: true,
+        result_disposition: Default::default(),
+        replication: DatabricksReplication::Full,
+        state_key: None,
+    };
+    let source = DatabricksSource::new(config)
+        .unwrap()
+        .with_endpoint_base(server.uri());
+    faucet_conformance::assert_scalar_matches_rows(&source, &["n"]).await;
+    faucet_conformance::assert_column_order_lane();
 }

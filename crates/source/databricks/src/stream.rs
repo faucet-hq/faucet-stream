@@ -17,6 +17,7 @@ use faucet_common_databricks::{
 };
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
 use faucet_core::{FaucetError, SharedAuthProvider, Source, Stream, StreamPage};
+use futures::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -86,6 +87,23 @@ fn next_chunk_link(chunk: &ResultChunk) -> Option<String> {
             .and_then(|l| l.last())
             .and_then(|e| e.next_chunk_internal_link.clone())
     })
+}
+
+/// One page of a JSON read: rows, or (scalar columnar read) a batch.
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "columnar")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "columnar")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
 }
 
 /// A terminal statement: its result columns and first chunk.
@@ -572,6 +590,152 @@ impl DatabricksSource {
             .map_err(chunk_parse_error)
     }
 
+    /// The `arrow_native` row path: fetch `ARROW_STREAM` chunks and decode each
+    /// `RecordBatch` to JSON rows.
+    #[cfg(feature = "arrow")]
+    fn arrow_row_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        Box::pin(async_stream::try_stream! {
+            let resp = self.run_statement(context, None).await?;
+            let cap = if self.config.batch_size == 0 { 1024 } else { self.config.batch_size };
+            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
+            let mut walk = ChunkWalk::new(resp.totals);
+            let mut chunk = resp.result;
+            while let Some(c) = chunk {
+                if let Some(links) = c.external_links.as_ref() {
+                    for link in links {
+                        if let Some(url) = link.external_link.as_deref() {
+                            let batches = self.fetch_arrow_link(url).await?;
+                            let link_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                            walk.chunk(link.chunk_index, link.row_count, link_rows)?;
+                            for batch in &batches {
+                                for row in faucet_core::columnar::record_batch_to_values(batch)? {
+                                    buffer.push(row);
+                                    if self.config.batch_size != 0
+                                        && buffer.len() >= self.config.batch_size
+                                    {
+                                        let page = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(cap),
+                                        );
+                                        yield StreamPage { records: page, bookmark: None };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                chunk = match next_chunk_link(&c) {
+                    Some(link) => {
+                        walk.follow(&link)?;
+                        Some(self.fetch_chunk(&link).await?)
+                    }
+                    None => None,
+                };
+            }
+            walk.finish()?;
+            if !buffer.is_empty() {
+                yield StreamPage { records: buffer, bookmark: None };
+            }
+        })
+    }
+
+    /// The JSON (`INLINE` / `EXTERNAL_LINKS` + `JSON_ARRAY`) read loop behind
+    /// [`Source::stream_pages`] and [`Source::stream_scalar_pages`]:
+    /// `scalar_batches` lets a full read build scalar Arrow batches (decided
+    /// from the result's columns, before the first row).
+    fn json_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<ReadPage, FaucetError>> + Send + 'a>> {
+        Box::pin(async_stream::try_stream! {
+            let incr = self.incremental_ctx();
+            let resp = self.run_statement(context, incr.as_ref()).await?;
+
+            let columns: Vec<ColumnInfo> = resp.columns;
+
+            let batch = self.config.batch_size;
+            let cap = if batch == 0 { 1024 } else { batch };
+            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
+            let mut tracker = incr
+                .as_ref()
+                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
+            // The scalar columnar read (Full only: it keeps no bookmark),
+            // decided from the columns before the first row is decoded.
+            #[cfg(feature = "columnar")]
+            let mut scalar = (scalar_batches && tracker.is_none()).then(|| {
+                crate::columnar::ScalarState::new(&columns, batch, &self.calls.get())
+            });
+            #[cfg(not(feature = "columnar"))]
+            let _ = scalar_batches;
+
+            // Walk chunks: the initial `result`, then follow next_chunk_internal_link.
+            let mut walk = ChunkWalk::new(resp.totals);
+            let mut chunk = resp.result;
+            while let Some(mut c) = chunk {
+                let data = self.chunk_rows(&mut c, &mut walk).await?;
+                {
+                    for (row_index, row) in data.into_iter().enumerate() {
+                        #[cfg(feature = "columnar")]
+                        if let Some(state) = scalar.as_mut() {
+                            if let Some(ready) =
+                                state.row(row, &columns, row_index, &self.calls.get())?
+                            {
+                                yield ReadPage::from(ready);
+                            }
+                            continue;
+                        }
+                        let obj = try_row_into_json(row, &columns, row_index)?;
+                        if tracker.as_mut().is_none_or(|t| t.admit(&obj)) {
+                            buffer.push(obj);
+                        }
+                        if batch != 0 && buffer.len() >= batch {
+                            let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
+                            let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                            yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                        }
+                    }
+                }
+                chunk = match next_chunk_link(&c) {
+                    Some(link) => {
+                        walk.follow(&link)?;
+                        Some(self.fetch_chunk(&link).await?)
+                    }
+                    None => None,
+                };
+            }
+            // Before the final bookmark page: a short result must not advance it.
+            walk.finish()?;
+
+            #[cfg(feature = "columnar")]
+            let last = match scalar.as_mut() {
+                Some(state) => state.finish()?,
+                None => None,
+            };
+            #[cfg(feature = "columnar")]
+            if let Some(ready) = last {
+                yield ReadPage::from(ready);
+            }
+
+            // In incremental mode every page carries the position after its
+            // last row (the final page carries one even when empty).
+            if !buffer.is_empty() || tracker.is_some() {
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "databricks incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+        })
+    }
+
     /// Every row of one result chunk: its inline `data_array` plus the rows of
     /// each presigned external link.
     ///
@@ -775,112 +939,64 @@ impl Source for DatabricksSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        Box::pin(async_stream::try_stream! {
-            // Arrow-native row path: fetch ARROW_STREAM chunks and decode each
-            // RecordBatch to JSON rows (for a non-columnar sink). `arrow_native`
-            // is Full-replication only (enforced by config validation), so no
-            // incremental filter runs here.
-            #[cfg(feature = "arrow")]
-            if self.config.arrow_native {
-                let resp = self.run_statement(context, None).await?;
-                let cap = if self.config.batch_size == 0 { 1024 } else { self.config.batch_size };
-                let mut buffer: Vec<Value> = Vec::with_capacity(cap);
-                let mut walk = ChunkWalk::new(resp.totals);
-                let mut chunk = resp.result;
-                while let Some(c) = chunk {
-                    if let Some(links) = c.external_links.as_ref() {
-                        for link in links {
-                            if let Some(url) = link.external_link.as_deref() {
-                                let batches = self.fetch_arrow_link(url).await?;
-                                let link_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-                                walk.chunk(link.chunk_index, link.row_count, link_rows)?;
-                                for batch in &batches {
-                                    for row in faucet_core::columnar::record_batch_to_values(batch)? {
-                                        buffer.push(row);
-                                        if self.config.batch_size != 0
-                                            && buffer.len() >= self.config.batch_size
-                                        {
-                                            let page = std::mem::replace(
-                                                &mut buffer,
-                                                Vec::with_capacity(cap),
-                                            );
-                                            yield StreamPage { records: page, bookmark: None };
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    chunk = match next_chunk_link(&c) {
-                        Some(link) => {
-                            walk.follow(&link)?;
-                            Some(self.fetch_chunk(&link).await?)
-                        }
-                        None => None,
-                    };
-                }
-                walk.finish()?;
-                if !buffer.is_empty() {
-                    yield StreamPage { records: buffer, bookmark: None };
-                }
-                return;
-            }
+        // Arrow-native row path: fetch ARROW_STREAM chunks and decode each
+        // RecordBatch to JSON rows (for a non-columnar sink). `arrow_native`
+        // is Full-replication only (enforced by config validation), so no
+        // incremental filter runs here.
+        #[cfg(feature = "arrow")]
+        if self.config.arrow_native {
+            return self.arrow_row_pages(context);
+        }
+        Box::pin(self.json_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "columnar")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-            let incr = self.incremental_ctx();
-            let resp = self.run_statement(context, incr.as_ref()).await?;
+    #[cfg(feature = "columnar")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-            let columns: Vec<ColumnInfo> = resp.columns;
-
-            let batch = self.config.batch_size;
-            let cap = if batch == 0 { 1024 } else { batch };
-            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
-            let mut tracker = incr
-                .as_ref()
-                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
-
-            // Walk chunks: the initial `result`, then follow next_chunk_internal_link.
-            let mut walk = ChunkWalk::new(resp.totals);
-            let mut chunk = resp.result;
-            while let Some(mut c) = chunk {
-                let data = self.chunk_rows(&mut c, &mut walk).await?;
-                {
-                    for (row_index, row) in data.into_iter().enumerate() {
-                        let obj = try_row_into_json(row, &columns, row_index)?;
-                        if tracker.as_mut().is_none_or(|t| t.admit(&obj)) {
-                            buffer.push(obj);
-                        }
-                        if batch != 0 && buffer.len() >= batch {
-                            let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
-                            let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                            yield StreamPage { records: page, bookmark };
-                        }
-                    }
-                }
-                chunk = match next_chunk_link(&c) {
-                    Some(link) => {
-                        walk.follow(&link)?;
-                        Some(self.fetch_chunk(&link).await?)
-                    }
-                    None => None,
-                };
-            }
-            // Before the final bookmark page: a short result must not advance it.
-            walk.finish()?;
-
-            // In incremental mode every page carries the position after its
-            // last row (the final page carries one even when empty).
-            if !buffer.is_empty() || tracker.is_some() {
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "databricks incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar && !self.config.arrow_native,
+            self.config.batch_size,
+            !matches!(self.config.replication, DatabricksReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                crate::columnar::note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
-        })
+            Gate::Scalar => Some(Box::pin(self.json_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
+    }
+
+    fn capabilities(&self) -> faucet_core::Capabilities {
+        faucet_core::Capabilities::of_source(self)
+            .to_builder()
+            .scalar_columnar(
+                cfg!(feature = "columnar")
+                    && self.config.columnar
+                    && !self.config.arrow_native
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, DatabricksReplication::Full),
+            )
+            .build()
     }
 
     async fn fetch_with_context(
@@ -992,6 +1108,7 @@ mod tests {
             statement_timeout_secs: 3600,
             batch_size: 1000,
             arrow_native: false,
+            columnar: false,
             result_disposition: ResultDisposition::default(),
             replication: DatabricksReplication::Incremental {
                 column: "ts".into(),

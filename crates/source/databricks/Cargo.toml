@@ -29,14 +29,16 @@ arrow = { workspace = true, optional = true, features = ["ipc"] }
 bytes = { workspace = true, optional = true }
 
 [features]
+# The opt-in scalar columnar read of the JSON result (`columnar: true`, #1191).
+columnar = ["faucet-core/arrow"]
 # Enables `arrow_native` (ARROW_STREAM result format) + the columnar
-# `stream_batches` fast path.
-arrow = ["faucet-core/arrow", "dep:arrow", "dep:bytes"]
+# `stream_batches` fast path. Implies `columnar`.
+arrow = ["columnar", "dep:arrow", "dep:bytes"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
 wiremock = "0.6"
-faucet-conformance.workspace = true
+faucet-conformance = { workspace = true, features = ["arrow"] }
 serde_json.workspace = true
 schemars.workspace = true
 # For the arrow-gated ARROW_STREAM integration test (build a synthetic Arrow

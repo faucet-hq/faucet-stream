@@ -19,6 +19,8 @@
 //!   (server-side named param) plus a client-side filter backstop.
 //! - Bearer auth (PAT / OAuth M2M), inline or via the shared `auth:` catalog.
 
+#[cfg(feature = "columnar")]
+mod columnar;
 mod config;
 mod convert;
 mod stream;

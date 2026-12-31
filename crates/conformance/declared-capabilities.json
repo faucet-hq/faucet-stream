@@ -474,7 +474,7 @@
       "range_digest": false,
       "reports_lag": false,
       "columnar": true,
-      "scalar_columnar": false,
+      "scalar_columnar": true,
       "native": false,
       "table_routing": false,
       "read_side_effects": false,
