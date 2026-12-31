@@ -169,6 +169,12 @@ impl MssqlSourceConfig {
         }
     }
 
+    /// True when `columnar: true` was asked for but this build has no
+    /// `arrow` feature, so the option cannot take effect.
+    pub(crate) fn columnar_unavailable(&self) -> bool {
+        self.columnar && !cfg!(feature = "arrow")
+    }
+
     /// Validate connection source, batch size, and replication settings.
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
@@ -331,6 +337,15 @@ pub const BOOKMARK_TOKEN: &str = "@bookmark";
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(not(feature = "arrow"))]
+    #[test]
+    fn columnar_without_the_arrow_feature_is_reported_unavailable() {
+        let mut cfg = MssqlSourceConfig::new("mssql://u:p@h/db", "SELECT 1");
+        assert!(!cfg.columnar_unavailable());
+        cfg.columnar = true;
+        assert!(cfg.columnar_unavailable());
+    }
 
     fn incremental(query: &str) -> MssqlSourceConfig {
         let mut cfg = MssqlSourceConfig::new("mssql://u:p@h/db", query);

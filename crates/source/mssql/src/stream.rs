@@ -92,6 +92,11 @@ impl MssqlSource {
     /// Connect, validate the config, and build the connection pool.
     pub async fn new(config: MssqlSourceConfig) -> Result<Self, FaucetError> {
         config.validate()?;
+        if config.columnar_unavailable() {
+            tracing::warn!(
+                "mssql source: `columnar: true` is ignored because this build lacks the `arrow` feature; reading rows"
+            );
+        }
         let pool = build_pool(&config.connection, config.max_connections).await?;
         let calls =
             faucet_core::CallSlot::new(statement_call_context(config.statement_timeout_secs));
