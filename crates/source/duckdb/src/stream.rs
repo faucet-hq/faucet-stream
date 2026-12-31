@@ -182,6 +182,11 @@ impl DuckdbSource {
     /// Create a new DuckDB source, opening (and reusing) one connection.
     pub async fn new(config: DuckdbSourceConfig) -> Result<Self, FaucetError> {
         config.validate()?;
+        if columnar_ignored(&config) {
+            tracing::warn!(
+                "duckdb source: `columnar: true` is ignored because this build lacks the `arrow` feature; reading rows"
+            );
+        }
         let cfg = config.clone();
         let conn = tokio::task::spawn_blocking(move || open(&cfg))
             .await
@@ -689,6 +694,12 @@ fn declared_type(ty: &str) -> faucet_core::LogicalType {
         "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS" => L::Timestamp { tz: false },
         _ => L::from_sql_type(ty, None, None).unwrap_or(L::String),
     }
+}
+
+/// Whether `columnar: true` is set in a build that cannot honour it (no
+/// `arrow` feature), so the constructor can warn instead of dropping it silently.
+fn columnar_ignored(config: &DuckdbSourceConfig) -> bool {
+    !cfg!(feature = "arrow") && config.columnar
 }
 
 #[async_trait]
@@ -1267,6 +1278,17 @@ mod tests {
             .unwrap();
         assert_eq!(next, 1, "the type probe must not run the query");
         assert!(describe_by_typeof(&conn, "PRAGMA version", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn columnar_without_arrow_is_reported_as_ignored() {
+        let on = DuckdbSourceConfig::new(":memory:", "SELECT 1").with_columnar(true);
+        let off = DuckdbSourceConfig::new(":memory:", "SELECT 1");
+        assert_eq!(columnar_ignored(&on), !cfg!(feature = "arrow"));
+        assert!(!columnar_ignored(&off));
+        // The row read still works with the option set.
+        let source = DuckdbSource::new(on).await.unwrap();
+        assert_eq!(source.fetch_all().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
