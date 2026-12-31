@@ -465,6 +465,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.\"column\" >= CAST($n AS <type>) ORDER BY q.\"column\"`\n(the column's type as the server describes it) and drops the rows it\nalready emitted at the bookmark value, so rows that share a cursor\nvalue (batch loads stamped with one `updated_at`, COPY jobs landing in\nseveral commits) are never skipped. Every page carries a bookmark, so\na crash replays at most one page. Write `${bookmark}` in the query\n(with `>=`) to apply the cursor further inside it; a strict `>` is\nrefused. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -472,10 +476,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "required": [

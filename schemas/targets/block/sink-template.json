@@ -876,6 +876,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_null"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field."
@@ -888,10 +892,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "not_null"
             }
           },
           "required": [
@@ -905,6 +905,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_empty"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field, a `null`, or a\nnon-string value all fail."
@@ -912,10 +916,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "not_empty"
             }
           },
           "required": [
@@ -929,6 +929,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "regex_match"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field or a non-string value\nfails."
@@ -940,10 +944,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "regex_match"
             }
           },
           "required": [
@@ -958,6 +958,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "value_in_set"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field fails."
@@ -971,10 +975,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "value_in_set"
             }
           },
           "required": [
@@ -989,6 +989,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_in_set"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A **missing** field passes — there is no\nvalue to forbid."
@@ -1002,10 +1006,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "not_in_set"
             }
           },
           "required": [
@@ -1020,6 +1020,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "compare"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field fails."
@@ -1035,10 +1039,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "compare"
             }
           },
           "required": [
@@ -1054,6 +1054,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "type_is"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field fails, which is distinct\nfrom an `expected: null` match on a present `null`."
@@ -1065,10 +1069,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "type_is"
             }
           },
           "required": [
@@ -1083,6 +1083,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "string_length"
+            },
             "field": {
               "type": "string",
               "description": "Path to the checked field. A missing field or a non-string value\nfails."
@@ -1110,10 +1114,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "string_length"
             }
           },
           "required": [
@@ -1127,6 +1127,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "json_schema"
+            },
             "schema": {
               "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message.",
               "x-faucet-opaque": "JSON Schema document"
@@ -1134,10 +1138,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
-            },
-            "type": {
-              "type": "string",
-              "const": "json_schema"
             }
           },
           "required": [
@@ -1246,6 +1246,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "row_count"
+            },
             "min": {
               "type": [
                 "integer",
@@ -1269,10 +1273,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
-            },
-            "type": {
-              "type": "string",
-              "const": "row_count"
             }
           },
           "required": [
@@ -1285,6 +1285,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "null_rate"
+            },
             "field": {
               "type": "string",
               "description": "Path to the measured field. A missing field counts the same as an\nexplicit `null`."
@@ -1297,10 +1301,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
-            },
-            "type": {
-              "type": "string",
-              "const": "null_rate"
             }
           },
           "required": [
@@ -1315,6 +1315,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "unique"
+            },
             "fields": {
               "type": "array",
               "items": {
@@ -1325,10 +1329,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does. This check names the offending rows, so\n`quarantine` sends the **duplicate occurrences** to the DLQ (the\nfirst occurrence of each key is kept); `abort` fails the run."
-            },
-            "type": {
-              "type": "string",
-              "const": "unique"
             }
           },
           "required": [
@@ -1342,6 +1342,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "distinct_count"
+            },
             "field": {
               "type": "string",
               "description": "Path to the counted field. A missing field counts as its own\ndistinct value, separate from an explicit `null`."
@@ -1369,10 +1373,6 @@
             "on_failure": {
               "$ref": "#/$defs/OnFailure",
               "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
-            },
-            "type": {
-              "type": "string",
-              "const": "distinct_count"
             }
           },
           "required": [
@@ -1714,14 +1714,14 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "redact"
+            },
             "mask": {
               "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
               "default": "***",
               "x-faucet-opaque": "replacement value of any JSON scalar type"
-            },
-            "type": {
-              "type": "string",
-              "const": "redact"
             }
           },
           "required": [
@@ -1747,16 +1747,16 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "tokenize"
+            },
             "prefix": {
               "type": [
                 "string",
                 "null"
               ],
               "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`)."
-            },
-            "type": {
-              "type": "string",
-              "const": "tokenize"
             }
           },
           "required": [
@@ -1768,6 +1768,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "partial"
+            },
             "keep_last": {
               "type": "integer",
               "format": "uint",
@@ -1783,10 +1787,6 @@
               "minLength": 1,
               "maxLength": 1,
               "description": "Character used for the masked prefix. Default `*`."
-            },
-            "type": {
-              "type": "string",
-              "const": "partial"
             }
           },
           "required": [

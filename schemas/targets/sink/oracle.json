@@ -195,14 +195,14 @@
           "description": "Map top-level JSON keys to same-named columns (default).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_columns"
+            },
             "on_unknown_field": {
               "description": "Handling for keys with no matching column.",
               "$ref": "#/$defs/OnUnknownField",
               "default": "warn"
-            },
-            "type": {
-              "type": "string",
-              "const": "auto_columns"
             }
           },
           "required": [
@@ -213,13 +213,13 @@
           "description": "Serialize each record to JSON text in a single `CLOB` column.",
           "type": "object",
           "properties": {
-            "column": {
-              "description": "Column that receives the JSON text.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "json_column"
+            },
+            "column": {
+              "description": "Column that receives the JSON text.",
+              "type": "string"
             }
           },
           "required": [

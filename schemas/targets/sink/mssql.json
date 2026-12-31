@@ -182,14 +182,14 @@
           "description": "Map top-level JSON keys to same-named table columns. IDENTITY columns are\nskipped (the server generates them).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_columns"
+            },
             "on_unknown_field": {
               "description": "What to do with a record key that matches no table column. Defaults to\n`warn`.",
               "$ref": "#/$defs/OnUnknownField",
               "default": "warn"
-            },
-            "type": {
-              "type": "string",
-              "const": "auto_columns"
             }
           },
           "required": [
@@ -200,13 +200,13 @@
           "description": "Serialize each record to a JSON string inserted into a single\n`NVARCHAR(MAX)` (or native `JSON`) column.",
           "type": "object",
           "properties": {
-            "column": {
-              "description": "Name of the column each record is written to as a JSON string.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "json_column"
+            },
+            "column": {
+              "description": "Name of the column each record is written to as a JSON string.",
+              "type": "string"
             }
           },
           "required": [
