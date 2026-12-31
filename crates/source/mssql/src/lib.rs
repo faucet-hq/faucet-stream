@@ -25,6 +25,8 @@
 //! # }
 //! ```
 
+#[cfg(feature = "arrow")]
+mod columnar;
 mod config;
 mod convert;
 mod descriptor;

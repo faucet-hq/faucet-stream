@@ -220,6 +220,7 @@ google-sa = ["auth", "faucet-auth?/google-sa"]
 arrow = [
     "faucet-source-postgres?/arrow",
     "faucet-source-mysql?/arrow",
+    "faucet-source-mssql?/arrow",
     "faucet-core/arrow",
     "faucet-source-parquet?/arrow",
     "faucet-sink-parquet?/arrow",
