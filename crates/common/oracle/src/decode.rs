@@ -112,6 +112,34 @@ fn read_cell(v: &oracle::SqlValue, kind: ExtractKind) -> oracle::Result<Cell> {
     })
 }
 
+/// Decode one cell into the JSON value the row read emits for it.
+///
+/// The one cell decoder: [`row_to_json`] and the opt-in scalar columnar read
+/// both call it, so a batch cell equals the record cell. Non-finite floats
+/// are counted (and stored as `null`) here, once per decode.
+pub fn column_to_json(
+    info: &oracle::ColumnInfo,
+    v: &oracle::SqlValue,
+    json_columns: &[String],
+    side: Side,
+) -> Result<Value, FaucetError> {
+    let kind = extract_kind(info.oracle_type())
+        .map_err(|m| side.err(format!("oracle column {:?}: {m}", info.name())))?;
+    let decode_err =
+        |e: oracle::Error| side.err(format!("oracle decode of column {:?}: {e}", info.name()));
+    let shaped = if matches!(info.oracle_type(), OracleType::BinaryFloat)
+        && !v.is_null().map_err(decode_err)?
+    {
+        crate::types::float32_to_json(v.get::<f32>().map_err(decode_err)?)
+    } else {
+        cell_to_json_at(
+            read_cell(v, kind).map_err(decode_err)?,
+            fraction_digits(info.oracle_type()),
+        )
+    };
+    Ok(parse_json_column(info.name(), shaped, json_columns))
+}
+
 /// Decode one row into a JSON object keyed by column name. Columns listed in
 /// `json_columns` are parsed from their text into JSON values.
 pub fn row_to_json(
@@ -122,22 +150,10 @@ pub fn row_to_json(
     let infos = row.column_info();
     let mut out = Map::with_capacity(infos.len());
     for (info, v) in infos.iter().zip(row.sql_values()) {
-        let kind = extract_kind(info.oracle_type())
-            .map_err(|m| side.err(format!("oracle column {:?}: {m}", info.name())))?;
-        let decode_err =
-            |e: oracle::Error| side.err(format!("oracle decode of column {:?}: {e}", info.name()));
-        let shaped = if matches!(info.oracle_type(), OracleType::BinaryFloat)
-            && !v.is_null().map_err(decode_err)?
-        {
-            crate::types::float32_to_json(v.get::<f32>().map_err(decode_err)?)
-        } else {
-            cell_to_json_at(
-                read_cell(v, kind).map_err(decode_err)?,
-                fraction_digits(info.oracle_type()),
-            )
-        };
-        let value = parse_json_column(info.name(), shaped, json_columns);
-        out.insert(info.name().to_string(), value);
+        out.insert(
+            info.name().to_string(),
+            column_to_json(info, v, json_columns, side)?,
+        );
     }
     Ok(Value::Object(out))
 }

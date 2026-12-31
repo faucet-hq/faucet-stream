@@ -17,7 +17,7 @@ use faucet_core::check::{CheckContext, CheckReport, Probe};
 use faucet_core::replication::cursor::CursorBookmark;
 use faucet_core::shard::{PkShardBounds, ShardSpec, parse_pk_shard, pk_shards_from_bounds};
 use faucet_core::{FaucetError, Source, StreamPage};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use serde_json::Value;
 
 use crate::config::{OracleReplication, OracleSourceConfig};
@@ -26,6 +26,59 @@ use crate::query::{
     descriptors_from_catalog, is_datetime_conversion_error, owned_binds, plan_query, resolve_binds,
     text_binds,
 };
+
+/// What the reader thread hands the async side.
+enum Item {
+    /// A page of records (the row read, or rows after a fallback).
+    Rows(Vec<Value>),
+    /// A page built as a scalar Arrow batch.
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+    /// A scalar read served on rows, or demoted: counted and logged by the
+    /// async side, which owns the call context.
+    #[cfg(feature = "arrow")]
+    Note(Note),
+}
+
+/// Why a scalar read is (partly) served on rows.
+#[cfg(feature = "arrow")]
+enum Note {
+    /// The statement as a whole reads on rows.
+    Fallback(faucet_core::columnar::scalar::Reason),
+    /// A cell demoted the rest of the statement.
+    Demoted(faucet_core::columnar::scalar::Demotion),
+}
+
+/// A page of a read, as the stream yields it.
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+/// Count and log a scalar read served on rows or demoted.
+#[cfg(feature = "arrow")]
+fn note(calls: &faucet_core::CallContext, note: Note) {
+    match note {
+        Note::Fallback(reason) => {
+            calls.scalar_fallback(reason.as_str());
+            faucet_core::columnar::scalar::log_fallback_once(
+                "oracle",
+                reason,
+                "the statement has no exact scalar column shape",
+            );
+        }
+        Note::Demoted(d) => {
+            calls.scalar_fallback(d.reason.as_str());
+            tracing::info!(
+                row = d.row,
+                column = %d.column,
+                reason = d.reason.as_str(),
+                "Oracle columnar read demoted to rows for the rest of the statement"
+            );
+        }
+    }
+}
 
 /// Oracle Database query source.
 pub struct OracleSource {
@@ -62,6 +115,9 @@ struct QueryJob {
     chunk: usize,
     json_columns: Vec<String>,
     timeout: Option<Duration>,
+    /// Read scalar Arrow batches where the statement allows it.
+    #[cfg(feature = "arrow")]
+    scalar: bool,
 }
 
 /// Run a query, handing each full page to `emit`; stops early when `emit`
@@ -74,7 +130,7 @@ struct QueryJob {
 fn run_query(
     job: QueryJob,
     handle: &RunHandle,
-    mut emit: impl FnMut(Vec<Value>) -> bool,
+    mut emit: impl FnMut(Item) -> bool,
 ) -> Result<(), FaucetError> {
     use std::sync::atomic::Ordering::SeqCst;
     if handle.stop.load(SeqCst) {
@@ -86,7 +142,7 @@ fn run_query(
     // has finished) before it returns to the pool: a reused session never
     // receives a stray break.
     let _release = ReleaseConn(handle);
-    let mut emit = |page: Vec<Value>| emit(page) && !handle.stop.load(SeqCst);
+    let mut emit = |item: Item| emit(item) && !handle.stop.load(SeqCst);
     let mut emitted = false;
     let conn = &*conn;
     match run_query_on(
@@ -217,7 +273,7 @@ fn run_query_on(
     job: &QueryJob,
     handle: &RunHandle,
     mode: BookmarkBind,
-    emit: &mut impl FnMut(Vec<Value>) -> bool,
+    emit: &mut impl FnMut(Item) -> bool,
     emitted: &mut bool,
 ) -> Result<(), Failure> {
     let plain = |message: FaucetError| Failure {
@@ -256,6 +312,21 @@ fn run_query_on(
     faucet_core::util::check_unique_columns("Oracle", rows.column_info().iter().map(|c| c.name()))
         .map_err(plain)?;
     let mut buf = Vec::with_capacity(job.chunk.min(job.array_size as usize));
+    // Decided from the statement's columns before its first row is fetched.
+    #[cfg(feature = "arrow")]
+    let mut pager = if job.scalar {
+        match crate::columnar::start(rows.column_info(), &job.json_columns, job.chunk) {
+            crate::columnar::Start::Scalar(pager) => Some(pager),
+            crate::columnar::Start::Rows(reason) => {
+                if !emit(Item::Note(Note::Fallback(reason))) {
+                    return Ok(());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     for row in rows {
         if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(plain(cancelled()));
@@ -267,19 +338,52 @@ fn run_query_on(
             let raw = e.to_string();
             classify(ora_err(Side::Source, "fetch", &e), &raw)
         })?;
-        buf.push(row_to_json(&row, &job.json_columns, Side::Source).map_err(plain)?);
-        if buf.len() >= job.chunk {
-            *emitted = true;
-            if !emit(std::mem::take(&mut buf)) {
+        // From the first decoded row on, a failure is a failure: the statement
+        // is never run again (the text-cursor retry is for a conversion error
+        // Oracle raises before any row is returned), so no cell is decoded
+        // (and counted) twice.
+        *emitted = true;
+        #[cfg(feature = "arrow")]
+        if let Some(pager) = pager.as_mut() {
+            let (page, demotion) =
+                crate::columnar::feed_row(pager, &row, &job.json_columns).map_err(plain)?;
+            if let Some(d) = demotion
+                && !emit(Item::Note(Note::Demoted(d)))
+            {
                 return Ok(());
             }
+            if let Some(page) = page
+                && !emit(item_of(page))
+            {
+                return Ok(());
+            }
+            continue;
+        }
+        buf.push(row_to_json(&row, &job.json_columns, Side::Source).map_err(plain)?);
+        if buf.len() >= job.chunk && !emit(Item::Rows(std::mem::take(&mut buf))) {
+            return Ok(());
         }
     }
+    #[cfg(feature = "arrow")]
+    if let Some(pager) = pager.as_mut()
+        && let Some(page) = pager.finish().map_err(plain)?
+    {
+        emit(item_of(page));
+    }
     if !buf.is_empty() {
-        *emitted = true;
-        emit(buf);
+        emit(Item::Rows(buf));
     }
     Ok(())
+}
+
+/// A pager page as the channel item.
+#[cfg(feature = "arrow")]
+fn item_of(page: faucet_core::columnar::ScalarReadPage) -> Item {
+    use faucet_core::columnar::ScalarReadPage;
+    match page {
+        ScalarReadPage::Rows(page) => Item::Rows(page.records),
+        ScalarReadPage::Batch(page) => Item::Batch(page),
+    }
 }
 
 /// A query failure, with the fix spelled out when the driver refused a native
@@ -313,7 +417,9 @@ impl OracleSource {
         self.start_bookmark.lock().expect("bookmark mutex").clone()
     }
 
-    fn job(&self, planned: &PlannedQuery) -> QueryJob {
+    fn job(&self, planned: &PlannedQuery, scalar: bool) -> QueryJob {
+        #[cfg(not(feature = "arrow"))]
+        let _ = scalar;
         let sql = trim_statement(&planned.sql).to_string();
         let sql = match &*self.applied_shard.lock().expect("shard mutex") {
             Some(bounds) => shard_wrap(bounds, &sql),
@@ -334,7 +440,81 @@ impl OracleSource {
             chunk: if batch == 0 { usize::MAX } else { batch },
             json_columns: self.config.json_columns.clone(),
             timeout: call_timeout(self.config.statement_timeout_secs),
+            #[cfg(feature = "arrow")]
+            scalar,
         }
+    }
+
+    /// The read loop behind both entry points: `stream_pages` (rows) and
+    /// `stream_scalar_pages` (`scalar_batches`).
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let start = self.current_start();
+        let planned = plan_query(&self.config, context, start.as_ref());
+        let job = self.job(&planned, scalar_batches && planned.incremental.is_none());
+        Box::pin(async_stream::try_stream! {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Item>(2);
+            let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
+            let run = std::sync::Arc::new(RunHandle::default());
+            let _cancel = CancelOnDrop(run.clone());
+            let handle = tokio::task::spawn_blocking(move || {
+                faucet_core::fidelity::propagate(&non_finite, || {
+                    run_query(job, &run, |item| tx.blocking_send(item).is_ok())
+                })
+            });
+            let calls = self.calls.get();
+            calls.record("query");
+            // A page of the running query is not a round trip of its own; the
+            // run's deadline and cancel token end the wait for it (#880).
+            let steps = calls.clone().with_roundtrip_metering(false);
+            let mut tracker = planned.incremental.as_ref().map(IncrementalCtx::tracker);
+            let mut total = 0usize;
+            while let Some(item) = steps.call_once("query", async { Ok(rx.recv().await) }).await? {
+                // Without `arrow` a read yields only rows.
+                #[cfg_attr(not(feature = "arrow"), allow(clippy::infallible_destructuring_match))]
+                let page = match item {
+                    Item::Rows(page) => page,
+                    #[cfg(feature = "arrow")]
+                    Item::Batch(page) => {
+                        total += page.num_rows();
+                        yield ReadPage::Batch(page);
+                        continue;
+                    }
+                    #[cfg(feature = "arrow")]
+                    Item::Note(n) => {
+                        note(&calls, n);
+                        continue;
+                    }
+                };
+                let kept: Vec<Value> = match tracker.as_mut() {
+                    None => page,
+                    Some(t) => page.into_iter().filter(|r| t.admit(r)).collect(),
+                };
+                total += kept.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                if !kept.is_empty() || bookmark.is_some() {
+                    yield ReadPage::Rows(StreamPage { records: kept, bookmark });
+                }
+            }
+            handle
+                .await
+                .map_err(|e| FaucetError::Source(format!("oracle fetch task failed: {e}")))??;
+            if let Some(t) = tracker.as_ref() {
+                // The final page carries the position even when it is empty.
+                yield ReadPage::Rows(StreamPage { records: Vec::new(), bookmark: Some(t.bookmark().to_value()) });
+                if t.missing() > 0 {
+                    tracing::warn!(
+                        missing = t.missing(),
+                        "oracle incremental read: rows without a cursor value were emitted \
+                         without moving the bookmark"
+                    );
+                }
+            }
+            tracing::info!(rows = total, query = %self.config.query, "oracle source stream complete");
+        })
     }
 
     /// Every page of an incremental read, and its last bookmark.
@@ -359,7 +539,7 @@ impl OracleSource {
         context: &HashMap<String, Value>,
     ) -> Result<Vec<Value>, FaucetError> {
         let planned = plan_query(&self.config, context, None);
-        let mut job = self.job(&planned);
+        let mut job = self.job(&planned, false);
         job.chunk = usize::MAX;
         let handle = std::sync::Arc::new(RunHandle::default());
         let _cancel = CancelOnDrop(handle.clone());
@@ -369,8 +549,13 @@ impl OracleSource {
                 "query",
                 blocking(move || {
                     let mut all = Vec::new();
-                    run_query(job, &handle, |page| {
-                        all.extend(page);
+                    run_query(job, &handle, |item| {
+                        match item {
+                            Item::Rows(page) => all.extend(page),
+                            // Only a scalar read emits these; this one is rows.
+                            #[cfg(feature = "arrow")]
+                            _ => {}
+                        }
                         true
                     })?;
                     Ok(all)
@@ -416,53 +601,51 @@ impl Source for OracleSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let start = self.current_start();
-        let planned = plan_query(&self.config, context, start.as_ref());
-        let job = self.job(&planned);
-        Box::pin(async_stream::try_stream! {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(2);
-            let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
-            let run = std::sync::Arc::new(RunHandle::default());
-            let _cancel = CancelOnDrop(run.clone());
-            let handle = tokio::task::spawn_blocking(move || {
-                faucet_core::fidelity::propagate(&non_finite, || {
-                    run_query(job, &run, |page| tx.blocking_send(page).is_ok())
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
+
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
+
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, OracleReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                note(&self.calls.get(), Note::Fallback(reason));
+                None
+            }
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
                 })
-            });
-            let calls = self.calls.get();
-            calls.record("query");
-            // A page of the running query is not a round trip of its own; the
-            // run's deadline and cancel token end the wait for it (#880).
-            let steps = calls.with_roundtrip_metering(false);
-            let mut tracker = planned.incremental.as_ref().map(IncrementalCtx::tracker);
-            let mut total = 0usize;
-            while let Some(page) = steps.call_once("query", async { Ok(rx.recv().await) }).await? {
-                let kept: Vec<Value> = match tracker.as_mut() {
-                    None => page,
-                    Some(t) => page.into_iter().filter(|r| t.admit(r)).collect(),
-                };
-                total += kept.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                if !kept.is_empty() || bookmark.is_some() {
-                    yield StreamPage { records: kept, bookmark };
-                }
-            }
-            handle
-                .await
-                .map_err(|e| FaucetError::Source(format!("oracle fetch task failed: {e}")))??;
-            if let Some(t) = tracker.as_ref() {
-                // The final page carries the position even when it is empty.
-                yield StreamPage { records: Vec::new(), bookmark: Some(t.bookmark().to_value()) };
-                if t.missing() > 0 {
-                    tracing::warn!(
-                        missing = t.missing(),
-                        "oracle incremental read: rows without a cursor value were emitted \
-                         without moving the bookmark"
-                    );
-                }
-            }
-            tracing::info!(rows = total, query = %self.config.query, "oracle source stream complete");
-        })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
+    }
+
+    fn capabilities(&self) -> faucet_core::Capabilities {
+        faucet_core::Capabilities::of_source(self)
+            .to_builder()
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, OracleReplication::Full),
+            )
+            .build()
     }
 
     fn config_schema(&self) -> Value {

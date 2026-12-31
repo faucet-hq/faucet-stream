@@ -79,6 +79,26 @@ pub struct OracleSourceConfig {
     /// the whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Read a full, batched query into scalar Arrow batches when the
+    /// destination is a Parquet file sink with an inferred schema and nothing
+    /// needs the records (opt-in, default `false`; needs the crate's `arrow`
+    /// feature, otherwise it is ignored with one warning). Experimental.
+    ///
+    /// The batches equal, value for value and key for key, the records the row
+    /// read emits, in the same pages and with the same non-finite count. Only
+    /// a statement whose every column is a character, `RAW`/LOB, `DATE`,
+    /// `TIMESTAMP`, `INTERVAL`, `ROWID`/`XMLTYPE`, `BINARY_FLOAT`/
+    /// `BINARY_DOUBLE`, `BOOLEAN` or whole-number `NUMBER(p, 0)` with
+    /// `p <= 18` column is read as batches; any other column type (a `NUMBER`
+    /// with a fraction, of unknown precision or 19+ digits, `FLOAT`, a
+    /// `TIMESTAMP WITH [LOCAL] TIME ZONE`, a computed `NUMBER` expression) or
+    /// a non-empty `json_columns` reads the whole statement on rows, and a
+    /// cell the batch cannot hold exactly demotes the rest of the statement to
+    /// rows. Incremental reads, `batch_size: 0`, and every other destination
+    /// or pipeline pass read rows. Usage byte estimates differ between the two
+    /// reads (Arrow memory size on a batch, a JSON estimate on rows).
+    #[serde(default)]
+    pub columnar: bool,
     /// Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
@@ -108,6 +128,7 @@ impl std::fmt::Debug for OracleSourceConfig {
             .field("params", &self.params)
             .field("max_connections", &self.max_connections)
             .field("batch_size", &self.batch_size)
+            .field("columnar", &self.columnar)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
@@ -126,6 +147,7 @@ impl OracleSourceConfig {
             params: Vec::new(),
             max_connections: default_max_connections(),
             batch_size: default_batch_size(),
+            columnar: false,
             statement_timeout_secs: default_statement_timeout_secs(),
             replication: OracleReplication::Full,
             state_key: None,

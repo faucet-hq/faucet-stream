@@ -25,6 +25,7 @@ crates/
     mssql/src/columnar.rs     — scalar Arrow batches from the SQL Server row stream
     redshift/src/columnar.rs  — scalar Arrow batches from the Redshift wire-protocol cursor (experimental)
     clickhouse/src/columnar.rs — scalar Arrow batches from the ClickHouse typed compact response
+    oracle/src/columnar.rs    — scalar Arrow batches from the Oracle row cursor (experimental)
   sink/                       — sink connectors (bigquery, iceberg, delta, databricks, dynamodb, oracle, postgres, parquet, kafka, redshift, clickhouse, pubsub, azure-blob, duckdb, sqs, nats, rabbitmq, sftp, singer, …)
   common/                     — shared connector libraries (bigquery, elasticsearch, gcs, kafka, snowflake, mssql, kinesis, spanner, delta, redshift, pubsub, clickhouse, azure, s3, sqs, nats, rabbitmq, sftp, iceberg, dynamodb, databricks, oracle, singer, redis, file, sql — the shared SQL dialects and sink engine, feed — the durable feed store: `FeedStore`, SQLite and PostgreSQL backends, conformance suite)
   state/                      — Redis- and Postgres-backed StateStore backends
@@ -48,6 +49,7 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   examples/duckdb_to_parquet.yaml — opt-in DuckDB scalar batches to Parquet
   examples/mssql_to_parquet.yaml — opt-in SQL Server scalar batches to Parquet
   examples/clickhouse_to_parquet.yaml — opt-in ClickHouse scalar batches to Parquet
+  examples/oracle_to_parquet.yaml — opt-in Oracle scalar batches to Parquet (experimental)
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
     postgres_columnar.rs     — PostgreSQL row and Parquet parity through the CLI

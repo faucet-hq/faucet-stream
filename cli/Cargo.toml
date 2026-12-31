@@ -402,6 +402,7 @@ arrow = [
     "faucet-source-mysql?/arrow",
     "faucet-source-clickhouse?/arrow",
     "faucet-source-mssql?/arrow",
+    "faucet-source-oracle?/arrow",
     "faucet-source-duckdb?/arrow",
     "faucet-core/arrow",
     "faucet-source-parquet?/arrow",

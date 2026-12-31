@@ -1,0 +1,21 @@
+# Opt-in scalar Arrow batches from Oracle into a Parquet file (experimental).
+# Requires a binary built with `--features source-oracle,sink-file,arrow` and
+# Oracle Instant Client on the library path.
+version: 1
+name: oracle_to_parquet
+pipeline:
+  source:
+    type: oracle
+    config:
+      host: localhost
+      port: 1521
+      service_name: FREEPDB1
+      username: app
+      password: app
+      query: >-
+        SELECT ID, EMAIL, CREATED_AT FROM APP.ORDERS ORDER BY ID
+      columnar: true
+  sink:
+    type: file
+    config:
+      path: ./data/oracle.parquet

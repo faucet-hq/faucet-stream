@@ -151,3 +151,29 @@ async fn conformance_first_page_before_exhaustion() {
         served()
     );
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let Some((_container, conn)) = common::start_oracle().await else {
+        return;
+    };
+    common::exec(
+        &conn,
+        &[
+            "CREATE TABLE SCALAR_EVENTS (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(40), SCORE BINARY_DOUBLE)",
+            "INSERT INTO SCALAR_EVENTS SELECT LEVEL, 'row' || LEVEL, LEVEL / 4 FROM DUAL CONNECT BY LEVEL <= 25",
+        ],
+    )
+    .await;
+    let mut config = OracleSourceConfig::new(
+        conn.clone(),
+        "SELECT ID, NAME, SCORE FROM SCALAR_EVENTS ORDER BY ID",
+    );
+    config.batch_size = 10;
+    config.columnar = true;
+    let source = OracleSource::new(config).await.expect("source");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["ID"]).await;
+    faucet_conformance::assert_column_order_lane();
+}
