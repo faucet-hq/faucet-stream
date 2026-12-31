@@ -1,0 +1,17 @@
+# OpenSSF Scorecard's Vulnerabilities check scans this probe's own Cargo.lock
+# with this directory's config, not the root one. The probe is a benchmark
+# (publish = false), never built into faucet. Each entry is also accepted in
+# the root osv-scanner.toml (scripts/advisory-scope.py checks it); drop each
+# when the root drops it.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste via parquet 58; the same entry as the root osv-scanner.toml (2026-12-31)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono: no maintained release; the same entry as the root osv-scanner.toml (#1093) (2026-12-31)"
+
+[[IgnoredVulns]]
+id = "GHSA-jx7g-767m-86hp"
+reason = "thrift 0.23.0 via parquet 58.4.2, never reached; the same entry as the root osv-scanner.toml (#981) (2026-12-31)"
