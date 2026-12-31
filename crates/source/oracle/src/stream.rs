@@ -155,8 +155,8 @@ fn run_query(
     ) {
         Err(Failure {
             message,
-            retry_as_text: true,
-        }) if !emitted => {
+            retry_as_text,
+        }) if may_retry_as_text(retry_as_text, emitted) => {
             tracing::debug!(error = %message, "oracle: retrying with the bookmark bound as text");
             run_query_on(
                 conn,
@@ -338,13 +338,12 @@ fn run_query_on(
             let raw = e.to_string();
             classify(ora_err(Side::Source, "fetch", &e), &raw)
         })?;
-        // From the first decoded row on, a failure is a failure: the statement
-        // is never run again (the text-cursor retry is for a conversion error
-        // Oracle raises before any row is returned), so no cell is decoded
-        // (and counted) twice.
-        *emitted = true;
         #[cfg(feature = "arrow")]
         if let Some(pager) = pager.as_mut() {
+            // A batch read decodes (and counts) cells before any page leaves,
+            // so from the first decoded row a failure is final: the statement
+            // is never run again and no cell is counted twice.
+            mark_emitted(emitted);
             let (page, demotion) =
                 crate::columnar::feed_row(pager, &row, &job.json_columns).map_err(plain)?;
             if let Some(d) = demotion
@@ -360,8 +359,13 @@ fn run_query_on(
             continue;
         }
         buf.push(row_to_json(&row, &job.json_columns, Side::Source).map_err(plain)?);
-        if buf.len() >= job.chunk && !emit(Item::Rows(std::mem::take(&mut buf))) {
-            return Ok(());
+        if buf.len() >= job.chunk {
+            // Rows buffered but not yet handed on are discarded by a re-run,
+            // so the text-cursor retry stays available until a page leaves.
+            mark_emitted(emitted);
+            if !emit(Item::Rows(std::mem::take(&mut buf))) {
+                return Ok(());
+            }
         }
     }
     #[cfg(feature = "arrow")]
@@ -371,9 +375,22 @@ fn run_query_on(
         emit(item_of(page));
     }
     if !buf.is_empty() {
+        mark_emitted(emitted);
         emit(Item::Rows(buf));
     }
     Ok(())
+}
+
+/// Record that output has left (or may leave) the read: the retry that binds
+/// `:bookmark` as text is then no longer allowed.
+fn mark_emitted(emitted: &mut bool) {
+    *emitted = true;
+}
+
+/// The text-cursor retry rule: only a datetime-conversion failure raised
+/// before anything was emitted may re-run the statement.
+fn may_retry_as_text(retry_as_text: bool, emitted: bool) -> bool {
+    retry_as_text && !emitted
 }
 
 /// A pager page as the channel item.
@@ -862,6 +879,18 @@ impl Source for OracleSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_cursor_retry_survives_buffered_rows_but_not_an_emitted_page() {
+        // A row path read that has only buffered rows has emitted nothing.
+        let mut emitted = false;
+        assert!(may_retry_as_text(true, emitted));
+        // Once a page leaves, a failure is final.
+        mark_emitted(&mut emitted);
+        assert!(!may_retry_as_text(true, emitted));
+        // Only a datetime conversion failure is ever retried.
+        assert!(!may_retry_as_text(false, false));
+    }
 
     #[test]
     fn cancelling_a_run_stops_it_before_it_checks_out_a_session() {

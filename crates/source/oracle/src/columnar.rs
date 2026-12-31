@@ -116,9 +116,23 @@ pub(crate) fn feed_row(
         let page = pager.push_record(row_to_json(row, json_columns, Side::Source)?)?;
         return Ok((page, None));
     }
+    let values = row
+        .column_info()
+        .iter()
+        .zip(row.sql_values())
+        .map(|(info, v)| column_to_json(info, v, json_columns, Side::Source));
+    feed_values(pager, values)
+}
+
+/// The scalar half of [`feed_row`] over already decoded cells, so the demotion
+/// rules are testable without a database.
+fn feed_values(
+    pager: &mut ScalarPager,
+    values: impl Iterator<Item = Result<Value, FaucetError>>,
+) -> Result<(Option<ScalarReadPage>, Option<Demotion>), FaucetError> {
     let mut demotion = None;
-    for (idx, (info, v)) in row.column_info().iter().zip(row.sql_values()).enumerate() {
-        let value = column_to_json(info, v, json_columns, Side::Source)?;
+    for (idx, value) in values.enumerate() {
+        let value = value?;
         demotion = demotion.or(pager.cell(idx, cell_of(&value))?);
     }
     Ok((pager.end_row()?, demotion))
@@ -184,5 +198,68 @@ mod tests {
         // An integer above i64 is neither an Int nor a Float: the pager decides.
         assert!(matches!(cell_of(&json!(u64::MAX)), Cell::Value(_)));
         assert!(matches!(cell_of(&json!({"a": 1})), Cell::Value(_)));
+    }
+
+    fn pager(kinds: Vec<ScalarKind>, batch: usize) -> ScalarPager {
+        let names = (0..kinds.len()).map(|i| format!("c{i}")).collect();
+        ScalarPager::scalar(ScalarSchema::new(names, kinds).unwrap(), batch)
+    }
+
+    fn feed(p: &mut ScalarPager, row: Vec<Value>) -> (Option<ScalarReadPage>, Option<Demotion>) {
+        feed_values(p, row.into_iter().map(Ok)).unwrap()
+    }
+
+    #[test]
+    fn a_cell_of_the_wrong_kind_demotes_at_the_first_row() {
+        // A Text column handed a number cannot stay a batch column.
+        let mut p = pager(vec![ScalarKind::Text, ScalarKind::Int], 10);
+        let (page, demotion) = feed(&mut p, vec![json!("a"), json!("x")]);
+        assert!(demotion.is_some());
+        assert!(!p.is_scalar());
+        assert!(page.is_none());
+        // The demoted pager carries on in rows and keeps the row.
+        let (_, d2) = feed(&mut p, vec![json!("b"), json!(2)]);
+        assert!(d2.is_none());
+        assert_eq!(p.pending(), 2);
+    }
+
+    #[test]
+    fn a_demotion_mid_page_keeps_every_earlier_row() {
+        let mut p = pager(vec![ScalarKind::Text, ScalarKind::Int], 10);
+        feed(&mut p, vec![json!("a"), json!(1)]);
+        feed(&mut p, vec![json!("b"), json!(2)]);
+        let (_, demotion) = feed(&mut p, vec![json!("c"), json!("x")]);
+        assert!(demotion.is_some());
+        assert_eq!(p.pending(), 3);
+        let page = p.finish().unwrap().expect("page");
+        let ScalarReadPage::Rows(rows) = page else {
+            panic!("a demoted page is rows")
+        };
+        assert_eq!(rows.records.len(), 3);
+        assert_eq!(rows.records[0]["c0"], json!("a"));
+        assert_eq!(rows.records[2]["c1"], json!("x"));
+    }
+
+    #[test]
+    fn a_demotion_after_a_yielded_batch_only_affects_later_rows() {
+        let mut p = pager(vec![ScalarKind::Text, ScalarKind::Int], 2);
+        feed(&mut p, vec![json!("a"), json!(1)]);
+        let (page, _) = feed(&mut p, vec![json!("b"), json!(2)]);
+        assert!(matches!(page, Some(ScalarReadPage::Batch(_))));
+        let (_, demotion) = feed(&mut p, vec![json!("c"), json!("x")]);
+        assert!(demotion.is_some());
+        assert_eq!(p.pending(), 1);
+    }
+
+    #[test]
+    fn a_decode_error_is_passed_through_untouched() {
+        let mut p = pager(vec![ScalarKind::Int], 10);
+        let Err(err) = feed_values(
+            &mut p,
+            std::iter::once(Err(FaucetError::Source("boom".into()))),
+        ) else {
+            panic!("a decode error must fail the row")
+        };
+        assert!(err.to_string().contains("boom"));
     }
 }
