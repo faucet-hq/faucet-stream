@@ -243,6 +243,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "dataset_updated"
+            },
             "datasets": {
               "type": "array",
               "items": {
@@ -329,10 +333,6 @@
               "minimum": 0,
               "description": "Longest one check may take before it counts as failed. Default:\n`max(poll_interval_secs, 60)`.",
               "x-faucet-unit": "seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "dataset_updated"
             }
           },
           "required": [
