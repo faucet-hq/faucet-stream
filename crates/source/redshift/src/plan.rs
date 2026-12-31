@@ -218,12 +218,6 @@ impl DecodePlan {
         }
     }
 
-    /// Whether `row` carries the columns this plan was made for.
-    #[cfg(feature = "arrow")]
-    pub(crate) fn matches(&self, row: &PgRow) -> bool {
-        self.shape == shape_of(row)
-    }
-
     /// `row` as a JSON object keyed by column name.
     pub(crate) fn row_to_json(&self, row: &PgRow) -> Result<Value, FaucetError> {
         let mut map = serde_json::Map::with_capacity(self.columns.len());

@@ -32,6 +32,10 @@ pub struct RedshiftSource {
     /// Backend-call context (#880): the query and every page of rows run
     /// through it.
     calls: faucet_core::CallSlot,
+    /// Test seam: demote a scalar read to rows after this many rows, as a cell
+    /// the batch cannot hold exactly would (see [`Self::demote_scalar_read_after_rows`]).
+    #[cfg(feature = "arrow")]
+    demote_after_rows: Option<usize>,
 }
 
 /// How statements reach Redshift.
@@ -200,7 +204,20 @@ impl RedshiftSource {
             backend,
             start_bookmark: Mutex::new(None),
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         })
+    }
+
+    /// Force a `columnar: true` read to demote to rows after `rows` rows of the
+    /// statement, exactly as a cell outside its column's scalar kind does.
+    /// For tests of the demoted read; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some(rows);
+        self
     }
 
     /// The effective incremental start bookmark (persisted bookmark, else the
@@ -485,6 +502,8 @@ impl RedshiftSource {
             let mut decide_format = wire_rows;
             #[cfg(feature = "arrow")]
             let mut row_plan = None;
+            #[cfg(feature = "arrow")]
+            let mut fed_rows = 0usize;
 
             loop {
             let (fetched, exhausted) = Self::next_chunk(&calls, &mut cursor, chunk, wire_rows).await?;
@@ -516,14 +535,13 @@ impl RedshiftSource {
                             }
                         }
                         if let Some((pager, scalar_plan)) = scalar.as_mut() {
-                            if pager.is_scalar() && !scalar_plan.matches(row) {
-                                // The statement's columns changed under the plan:
-                                // read the rest as rows, as the row path re-plans.
+                            if pager.is_scalar() && self.demote_after_rows == Some(fed_rows) {
                                 let demotion = pager.demote_at_row_boundary(
-                                    faucet_core::columnar::scalar::Reason::Backend,
+                                    faucet_core::columnar::scalar::Reason::CellSurprise,
                                 )?;
                                 note_demotion(&calls, demotion);
                             }
+                            fed_rows += 1;
                             let page = if pager.is_scalar() {
                                 let demotion = crate::columnar::feed_row(pager, scalar_plan, row)?;
                                 note_demotion(&calls, demotion);

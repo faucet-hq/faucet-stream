@@ -283,3 +283,64 @@ async fn columnar_is_off_by_default() {
     assert!(!config.columnar, "columnar is opt-in");
     let _: Value = serde_json::to_value(&config).expect("serialises");
 }
+
+fn page_kinds(pages: &[ScalarReadPage]) -> Vec<bool> {
+    pages
+        .iter()
+        .map(|p| matches!(p, ScalarReadPage::Batch(_)))
+        .collect()
+}
+
+/// A statement demoted to rows (as a cell outside its column's scalar kind
+/// demotes it) continues on the row decoder and the whole read still equals
+/// the row read value for value, with the same non-finite count: at the first
+/// row, mid-page and at a page boundary. Corpus row 3 holds a `NaN` in an
+/// earlier column (`f4`), so a demotion after it must not lose or double count
+/// it. Batch pages come first, rows pages after, never the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demoted_read_equals_the_row_read() {
+    let (_c, port) = start_postgres().await;
+    corpus(port).await;
+    // Page size 2 over six rows: 0 = first row, 1 and 3 = mid page,
+    // 2 and 4 = page boundary, 5 = last row.
+    for after in [0, 1, 2, 3, 4, 5] {
+        let src = source(port, "SELECT * FROM corpus ORDER BY id", 2, true)
+            .demote_scalar_read_after_rows(after);
+        let pages = scalar_pages(&src).await;
+        let kinds = page_kinds(&pages);
+        assert!(!kinds.is_empty());
+        if let Some(at) = kinds.iter().position(|batch| !batch) {
+            assert!(
+                kinds[at..].iter().all(|batch| !batch),
+                "demoted after {after}: a batch page follows a rows page: {kinds:?}"
+            );
+        }
+        if after >= 2 {
+            assert!(kinds[0], "demoted after {after}: the first page is a batch");
+        }
+        // Pages hold at least the rows read so far; a rows page follows.
+        assert!(
+            kinds.iter().any(|batch| !batch),
+            "demoted after {after}: a rows page follows"
+        );
+        faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+    }
+}
+
+/// Dropping the read after its first batch page (a cancel) leaves nothing
+/// behind: a fresh read of the same source is complete and equals the row read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_dropped_after_a_batch_page_leaves_a_complete_fresh_read() {
+    use futures::StreamExt;
+    let (_c, port) = start_postgres().await;
+    corpus(port).await;
+    let src = source(port, "SELECT * FROM corpus ORDER BY id", 2, true);
+    let ctx = HashMap::new();
+    {
+        let mut stream = src.stream_scalar_pages(&ctx, 0).expect("scalar read");
+        let first = stream.next().await.expect("a page").expect("ok");
+        assert!(matches!(first, ScalarReadPage::Batch(_)));
+    }
+    assert_eq!(scalar_pages(&src).await.len(), 3);
+    faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+}
