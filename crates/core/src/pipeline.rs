@@ -1173,7 +1173,14 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                         ) =>
                     {
                         (
-                            Some(wrapped_source.stream_batches(&ctx, DEFAULT_BATCH_SIZE)),
+                            Some(Box::pin(futures::StreamExt::map(
+                                wrapped_source.stream_batches(&ctx, DEFAULT_BATCH_SIZE),
+                                |page| page.map(crate::columnar::ScalarReadPage::Batch),
+                            ))
+                                as crate::forward::__forward::Pages<
+                                    '_,
+                                    crate::columnar::ScalarReadPage,
+                                >),
                             None,
                         )
                     }
@@ -1555,7 +1562,7 @@ fn settle_non_finite(
 #[allow(clippy::too_many_arguments)]
 async fn run_stream_columnar<Si>(
     source_name: &str,
-    mut batches: crate::forward::__forward::Pages<'_, crate::columnar::ColumnarPage>,
+    mut batches: crate::forward::__forward::Pages<'_, crate::columnar::ScalarReadPage>,
     sink: &Si,
     state: Option<(Arc<dyn StateStore>, String)>,
     cancel: Option<tokio_util::sync::CancellationToken>,
@@ -1629,7 +1636,49 @@ where
                 None => batches.next().await,
             };
             let Some(page) = page else { break };
-            let page = page?;
+            let page = match page? {
+                crate::columnar::ScalarReadPage::Batch(page) => page,
+                // A source that demoted a scalar read after its first batch:
+                // the rows page goes through the sink's own row entry, so the
+                // writer's checks, errors and metrics are the row path's
+                // (#1191). Source records, pages and sink counters of a rows
+                // page are counted by the instrumented decorators, so the loop
+                // counts none of them.
+                crate::columnar::ScalarReadPage::Rows(rows_page) => {
+                    let clearance = specs.clearance();
+                    debug_assert!(
+                        dlq.is_none() && clearance.is_some(),
+                        "a scalar read reached a governed or DLQ run"
+                    );
+                    if dlq.is_some() || clearance.is_none() {
+                        return Err(FaucetError::Config(
+                            "a scalar columnar read cannot run with a governance pass or a DLQ \
+                             configured"
+                                .into(),
+                        ));
+                    }
+                    let offered = rows_page.records.len();
+                    let governed = crate::governance::GovernedPage::passthrough(
+                        rows_page.records,
+                        clearance.as_ref(),
+                    )?;
+                    let mut account = crate::accounting::PageAccount::new(offered);
+                    if offered > 0 {
+                        let report = outcomes.observe(gate::reported(sink, &governed).await)?;
+                        records_written += report.accepted;
+                        account.add_report(report);
+                    }
+                    account.settle(
+                        row_accounts.as_deref(),
+                        (pipeline, row, sink.connector_name()),
+                    )?;
+                    if let Some(bm) = rows_page.bookmark {
+                        ck.page(&bm, crate::checkpoint::Stored::Bare).await?;
+                        last_bookmark = Some(bm);
+                    }
+                    continue;
+                }
+            };
             let rows = page.num_rows();
             counter!("faucet_source_records_total", src_labels.clone()).increment(rows as u64);
 

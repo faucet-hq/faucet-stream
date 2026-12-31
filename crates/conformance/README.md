@@ -54,6 +54,7 @@ Each proves a sink behaves as a capability it declares says it does:
 | 26b | `assert_declared_instants_exact` | check 26, then the instants read back all name the instant written (run with a non-UTC session where the backend has one) |
 | 27 | `assert_declared_overwrite_empty_run` | a zero-row first `write_mode: overwrite` run succeeds and leaves the empty typed table, from one instance or with the lifecycle on other instances |
 | 28 | `assert_drift_resolves_like_writes` | a field the sink's `column_matching()` rule folds onto an existing column survives `on_drift: ignore` and lands in it (required for a crate that overrides `column_matching`) |
+| 29 | `assert_scalar_matches_rows` (feature `arrow`) | a source's opt-in scalar columnar read (`stream_scalar_pages`) equals its row read: records value for value and key for key, page boundaries, bookmarks, the non-finite count, and the batch schema equals the one inferred from the same records (required for a crate that overrides `stream_scalar_pages`) |
 
 Checks 20 and 21 are required for a sink built on a family driver
 (`faucet_core::driver`, `faucet_common_sql::SqlDriver`); they run on any sink.

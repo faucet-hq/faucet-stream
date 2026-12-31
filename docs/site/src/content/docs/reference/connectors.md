@@ -329,6 +329,18 @@ routes a *failed write* row-by-row — `write_batch_columnar` reports no
 per-row outcomes to route. The governance pass materializes `Value` for the
 page it inspects; the source→sink transfer stays columnar.
 
+**Scalar columnar reads of SQL sources (#1191).** A SQL source with
+`columnar: true` (default off) reads a plain statement into scalar Arrow
+batches when its destination is a Parquet file sink with an inferred schema
+and no pass needs the records. The contract: the batches read back are the
+records the row read emits (values, key order, pages, non-finite count). A
+statement the batches cannot hold exactly is read on rows, and a cell that
+surprises the batch demotes the rest of the statement to rows; both are
+counted in `faucet_source_scalar_fallback_total{reason}`. It applies to a
+plain `faucet run` only (not with lineage, a catalog, `--limit` or
+`faucet serve`). PostgreSQL is the first source; usage byte estimates differ
+between the two reads.
+
 Arrow-native connectors:
 
 - **Parquet** source/sink and **Delta Lake** source/sink — Arrow-native by

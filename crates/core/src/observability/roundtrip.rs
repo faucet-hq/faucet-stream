@@ -254,6 +254,15 @@ impl RoundtripRecorder {
         counter!("faucet_source_page_echo_stops_total", labels).increment(1);
     }
 
+    /// Count one scalar columnar read that was served on the row path instead
+    /// (#1191). Emits `faucet_source_scalar_fallback_total` with the closed
+    /// `reason` set of the scalar columnar `Reason` (`columnar::scalar`, feature `arrow`).
+    pub fn scalar_fallback(&self, reason: &'static str) {
+        let mut labels = self.base.clone();
+        labels.push(Label::new("reason", SharedString::const_str(reason)));
+        counter!("faucet_source_scalar_fallback_total", labels).increment(1);
+    }
+
     /// Count one round trip and record how long it took.
     pub fn record_timed(&self, op: &'static str, elapsed: Duration) {
         let labels = self.labels_for(op);
@@ -789,6 +798,13 @@ impl RecorderSlot {
     pub fn replication_key_missing(&self, n: u64) {
         if let Some(r) = self.0.get() {
             r.replication_key_missing(n);
+        }
+    }
+
+    /// Count one scalar read served on rows when a recorder is installed.
+    pub fn scalar_fallback(&self, reason: &'static str) {
+        if let Some(r) = self.0.get() {
+            r.scalar_fallback(reason);
         }
     }
 

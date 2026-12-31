@@ -44,6 +44,21 @@ Incremental queries, `batch_size: 0`, JSON or other unsupported query
 results, explicit Parquet schemas, file rollover, and pipelines with
 transforms or governance use the row path. When a query's result shape
 requires rows, the same SQL cursor continues reading.
+
+The columnar read is held to one contract: the batches read back, value for
+value and key for key, are the records the row read emits, in the same pages
+and with the same non-finite count. A statement with a `json` / `jsonb`
+column (or any decoder that does not yield one scalar shape) is read on rows
+as a whole; a cell the batch cannot hold exactly demotes the rest of the
+statement to rows (the page in progress is completed as a rows page to the
+same `batch_size` boundary). Nothing is coerced. Both cases are counted in
+`faucet_source_scalar_fallback_total{reason}` and logged once. The Arrow
+column order follows `serde_json::Map`, i.e. the source column order only
+when `serde_json` has `preserve_order`, otherwise sorted by name, exactly
+like the file the row path writes. Byte metering differs by path (Arrow memory
+size on a batch, a JSON estimate on rows), so usage estimates move with the
+switch. The shared machinery is `faucet_core::columnar::scalar`, proven by
+`faucet-conformance`'s `assert_scalar_matches_rows`.
 See [the runnable example](../../../cli/examples/postgres_to_parquet.yaml).
 
 ## Quick start

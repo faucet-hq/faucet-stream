@@ -75,6 +75,8 @@
 //! 22. [`assert_first_page_before_exhaustion`] — a source's first page arrives
 //!     before its backend has served the whole result set (check 2 alone
 //!     cannot tell paging from buffering-then-chunking).
+//! 29. `assert_scalar_matches_rows` (feature `arrow`) — a source's opt-in scalar
+//!     columnar read equals its row read (#1191).
 //!
 //! Each check has both a passing and a `#[should_panic]` failing test in this
 //! crate — a check that cannot fail is worthless.
@@ -126,6 +128,8 @@ pub mod forwarding;
 pub mod hung;
 mod legacy_watermark;
 pub mod required;
+#[cfg(feature = "arrow")]
+pub mod scalar;
 pub mod scripted;
 #[cfg(feature = "containers")]
 pub mod stores;
@@ -175,6 +179,8 @@ pub use declared::{
 pub use faucet_core::schema_quality;
 pub use faucet_core::schema_quality::assert_config_schema_quality;
 pub use legacy_watermark::assert_legacy_watermark_adoption;
+#[cfg(feature = "arrow")]
+pub use scalar::{assert_column_order_lane, assert_scalar_matches_rows};
 
 use std::collections::HashMap;
 

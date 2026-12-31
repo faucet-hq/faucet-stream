@@ -1650,3 +1650,150 @@ async fn scalar_read_keeps_its_first_page_and_reuses_the_same_stream_for_rows() 
         );
     }
 }
+
+/// A scalar source that yields one batch page, then a demoted rows page, then
+/// (when `batch_after_rows`) a batch again, which is an error.
+struct DemotingSource {
+    batch_after_rows: bool,
+}
+
+#[async_trait]
+impl Source for DemotingSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Err(FaucetError::Source("the scalar read must be used".into()))
+    }
+
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        _: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+
+        let batch = |id: i64| {
+            let batch = values_to_record_batch_inferred(&[json!({"id": id})]).unwrap();
+            Ok(ScalarReadPage::Batch(ColumnarPage::new(batch, None)))
+        };
+        let rows = |ids: &[i64]| {
+            Ok(ScalarReadPage::Rows(StreamPage {
+                records: ids.iter().map(|id| json!({"id": id})).collect(),
+                bookmark: None,
+            }))
+        };
+        let mut pages = vec![batch(1), rows(&[2, 3])];
+        if self.batch_after_rows {
+            pages.push(batch(4));
+        }
+        Some(Box::pin(futures::stream::iter(pages)))
+    }
+}
+
+#[tokio::test]
+async fn a_rows_page_after_a_batch_is_written_through_the_sinks_row_entry() {
+    let source = DemotingSource {
+        batch_after_rows: false,
+    };
+    let sink = ScalarSink::default();
+    let accounts = Arc::new(faucet_core::RowAccounts::new());
+    let result = Pipeline::new(&source, &sink)
+        .with_row_accounts(Arc::clone(&accounts))
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(result.records_written, 3);
+    // The batch went to the columnar entry, the rows page to the row entry.
+    assert_eq!(sink.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *sink.rows.lock().unwrap(),
+        [json!({"id": 1}), json!({"id": 2}), json!({"id": 3})]
+    );
+    let rows = accounts.snapshot();
+    assert_eq!((rows.offered, rows.accepted), (3, 3));
+    assert!(rows.balanced());
+}
+
+#[tokio::test]
+async fn a_batch_after_a_rows_page_fails_the_read() {
+    let source = DemotingSource {
+        batch_after_rows: true,
+    };
+    let sink = ScalarSink::default();
+    let err = Pipeline::new(&source, &sink).run().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Source(_)), "{err}");
+    assert!(err.to_string().contains("scalar batch after a rows page"));
+}
+
+/// A sink whose row entry refuses everything: the rows page of a demoted read
+/// fails the run with the sink's own error, class `Sink`, as the row path does.
+#[derive(Default)]
+struct RefusingRowSink(ScalarSink);
+
+#[async_trait]
+impl Sink for RefusingRowSink {
+    fn accepts_scalar_batches(&self) -> bool {
+        true
+    }
+
+    async fn write_batch(&self, _: &[Value]) -> Result<usize, FaucetError> {
+        Err(FaucetError::Sink("row entry refused".into()))
+    }
+
+    async fn write_batch_columnar(
+        &self,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
+        self.0.write_batch_columnar(batch).await
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_in_the_rows_arm_keeps_the_sinks_error_class() {
+    let source = DemotingSource {
+        batch_after_rows: false,
+    };
+    let sink = RefusingRowSink::default();
+    let err = Pipeline::new(&source, &sink).run().await.unwrap_err();
+    assert!(
+        matches!(&err, FaucetError::Sink(m) if m == "row entry refused"),
+        "{err}"
+    );
+}
+
+/// A wrapper that defines a row write entry of its own must never be offered
+/// scalar batches: `forward_sink!` withholds `accepts_scalar_batches` whenever
+/// the wrapper excepts `write_batch`, `write_batch_reported` or
+/// `write_governed` (defence in depth for #1191).
+struct CountingWrapper<S>(S);
+
+#[async_trait]
+impl<S: Sink> Sink for CountingWrapper<S> {
+    async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+        self.0.write_batch(records).await
+    }
+
+    faucet_core::forward_sink!(0; except write_batch);
+}
+
+struct ReportedWrapper<S>(S);
+
+#[async_trait]
+impl<S: Sink> Sink for ReportedWrapper<S> {
+    async fn write_batch_reported(
+        &self,
+        records: &[Value],
+    ) -> Result<faucet_core::WriteReport, FaucetError> {
+        self.0.write_batch_reported(records).await
+    }
+
+    faucet_core::forward_sink!(0; except write_batch_reported);
+}
+
+#[test]
+fn a_wrapper_with_its_own_row_entry_is_never_offered_scalar_batches() {
+    assert!(ScalarSink::default().accepts_scalar_batches());
+    assert!(!CountingWrapper(ScalarSink::default()).accepts_scalar_batches());
+    assert!(!ReportedWrapper(ScalarSink::default()).accepts_scalar_batches());
+}

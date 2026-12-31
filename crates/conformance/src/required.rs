@@ -286,6 +286,13 @@ pub const REQUIREMENTS: &[Requirement] = &[
         assertions: &["assert_first_page_before_exhaustion"],
         summary: "the first page arrives before the backend has served the whole result set",
     },
+    Requirement {
+        id: "scalar_columns",
+        role: Role::Source,
+        triggers: &[Trigger::Overrides("stream_scalar_pages")],
+        assertions: &["assert_scalar_matches_rows"],
+        summary: "the scalar columnar read equals the row read: values, key order, pages, bookmarks, types",
+    },
 ];
 
 /// The requirements that apply to `role`.

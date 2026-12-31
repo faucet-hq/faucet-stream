@@ -27,8 +27,11 @@ testcontainers = { version = "0.27", optional = true }
 # Throwaway CA / server / client certificates for the TLS integration tests (#967).
 rcgen = { version = "0.14", optional = true }
 tempfile = { workspace = true, optional = true }
+arrow = { workspace = true, optional = true }
 
 [features]
+# Check 29 (the scalar columnar read equals the row read, #1191) needs Arrow.
+arrow = ["faucet-core/arrow", "dep:arrow"]
 # The shared container start helper (#841) for connector integration tests;
 # off by default so the conformance battery pulls no Docker client.
 containers = ["dep:testcontainers", "dep:rcgen", "dep:tempfile", "tokio/net", "tokio/io-util"]
