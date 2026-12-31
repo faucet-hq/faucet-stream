@@ -788,4 +788,108 @@ mod tests {
             _ => panic!("expected the remaining rows page"),
         }
     }
+
+    #[test]
+    fn a_surprise_after_a_non_finite_column_counts_each_value_once() {
+        // The float column holds NaN / Inf; the text column then surprises
+        // (an Int32 array where VARCHAR was planned). The chunk is converted
+        // from the original batch, so the count is exactly the batch's own.
+        let first = batch(vec![
+            ("f", Arc::new(Float64Array::from(vec![1.5])) as ArrayRef),
+            ("s", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+        ]);
+        let t = types(&["DOUBLE", "VARCHAR"]);
+        let odd = batch(vec![
+            (
+                "f",
+                Arc::new(Float64Array::from(vec![f64::NAN, 2.5, f64::INFINITY])) as ArrayRef,
+            ),
+            ("s", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ]);
+        let counter = faucet_core::fidelity::NonFiniteCounter::new();
+        let pages = counter.scope_sync(|| {
+            let mut reader = Reader::new(100, calls());
+            assert!(reader.feed(&first, &t).unwrap().is_empty());
+            assert!(reader.feed(&odd, &t).unwrap().is_empty());
+            reader.finish().unwrap()
+        });
+        let expected_counter = faucet_core::fidelity::NonFiniteCounter::new();
+        let expected = expected_counter.scope_sync(|| convert::batch_to_values(&odd, &t).unwrap());
+        assert_eq!(counter.count(), expected_counter.count());
+        assert_eq!(counter.count(), 2);
+        match pages {
+            Some(ScalarReadPage::Rows(p)) => {
+                assert_eq!(p.records.len(), 4);
+                assert_eq!(p.records[0], json!({"f": 1.5, "s": "a"}));
+                assert_eq!(&p.records[1..], &expected[..]);
+            }
+            _ => panic!("expected the rows page"),
+        }
+    }
+
+    #[test]
+    fn a_failed_page_join_demotes_without_losing_or_repeating_rows() {
+        // A pending slice of another array type makes the join fail at the
+        // page boundary (reason TextTooLarge); the in-flight rows and the rest
+        // of the chunk must come back as records exactly once.
+        let first = batch(vec![("a", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]);
+        let plan = ScalarPlan::new(&types(&["INTEGER"]), &first).unwrap();
+        let mut state = State::new(plan, 2);
+        state
+            .pending
+            .push(vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef]);
+        state.pending_rows = 1;
+        let chunk = batch(vec![(
+            "a",
+            Arc::new(Int32Array::from(vec![7, 8, 9])) as ArrayRef,
+        )]);
+        let pushed = state.push(&chunk).unwrap();
+        assert!(pushed.pages.is_empty());
+        let (reason, records) = pushed.demoted.expect("demoted");
+        assert_eq!(reason, Reason::TextTooLarge);
+        assert_eq!(
+            records,
+            vec![json!({"a": "x"}), json!({"a": 8}), json!({"a": 9})],
+            "the pending row, then only the rows after the page boundary"
+        );
+        assert_eq!(state.pending_rows, 0);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn a_failed_final_page_join_demotes_in_finish() {
+        let first = batch(vec![("a", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]);
+        let plan = ScalarPlan::new(&types(&["INTEGER"]), &first).unwrap();
+        let mut state = State::new(plan, 10);
+        state
+            .pending
+            .push(vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef]);
+        state
+            .pending
+            .push(vec![Arc::new(Int64Array::from(vec![2])) as ArrayRef]);
+        state.pending_rows = 2;
+        let mut reader = Reader::new(10, calls());
+        reader.mode = Mode::Scalar(state);
+        match reader.finish().unwrap() {
+            Some(ScalarReadPage::Rows(p)) => {
+                assert_eq!(p.records, vec![json!({"a": "x"}), json!({"a": 2})]);
+            }
+            _ => panic!("expected the final rows page"),
+        }
+        assert!(matches!(reader.mode, Mode::Rows(_)));
+        assert!(reader.finish().unwrap().is_none(), "nothing left to emit");
+    }
+
+    #[test]
+    fn a_float32_chunk_conforms_to_the_rows_rendering() {
+        let b = batch(vec![(
+            "f",
+            Arc::new(Float32Array::from(vec![Some(0.1f32), None, Some(3.0)])) as ArrayRef,
+        )]);
+        let plan = ScalarPlan::new(&types(&["FLOAT"]), &b).unwrap();
+        let (cols, tally) = conform(&plan, &b).unwrap();
+        assert_eq!(tally, 0);
+        let f = cols[0].as_primitive::<Float64Type>();
+        assert_eq!((f.value(0), f.is_null(1), f.value(2)), (0.1, true, 3.0));
+    }
 }

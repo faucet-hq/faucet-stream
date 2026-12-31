@@ -983,6 +983,50 @@ mod tests {
         assert_eq!(next, 42);
     }
 
+    #[cfg(feature = "arrow")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_scalar_read_after_its_first_batch_interrupts_the_query() {
+        let source = DuckdbSource::new(
+            DuckdbSourceConfig::new(
+                ":memory:",
+                "SELECT i::BIGINT AS id FROM range(1000000000000) r(i)",
+            )
+            .with_batch_size(1000)
+            .with_columnar(true),
+        )
+        .await
+        .unwrap();
+        let ctx = HashMap::new();
+        {
+            let mut stream = source.stream_scalar_pages(&ctx, 0).expect("scalar read");
+            let first = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                futures::StreamExt::next(&mut stream),
+            )
+            .await
+            .expect("the first page arrives")
+            .expect("a page")
+            .expect("ok");
+            assert!(matches!(
+                first,
+                faucet_core::columnar::ScalarReadPage::Batch(_)
+            ));
+        }
+        let conn = source.conn.clone();
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap();
+                conn.query_row("SELECT 41 + 1", [], |r| r.get::<_, i64>(0))
+            }),
+        )
+        .await
+        .expect("the abandoned scalar read was interrupted and released the connection")
+        .unwrap()
+        .unwrap();
+        assert_eq!(next, 42);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::disallowed_methods)] // test pacing: let the reader settle / start
     async fn interrupting_a_finished_run_leaves_the_next_query_alone() {
