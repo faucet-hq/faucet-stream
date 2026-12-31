@@ -69,7 +69,11 @@ pub(crate) fn scalar_kind(duck_type: &str) -> Option<ScalarKind> {
         | "TIMESTAMP_MS"
         | "TIMESTAMP_NS"
         | "TIMESTAMP WITH TIME ZONE" => Some(ScalarKind::Text),
-        _ if t.starts_with("DECIMAL(") || t.starts_with("ENUM(") => Some(ScalarKind::Text),
+        // `)` must close the type: `DECIMAL(18,3)[]` / `ENUM('a')[3]` are lists
+        // and array types, not scalars.
+        _ if (t.starts_with("DECIMAL(") || t.starts_with("ENUM(")) && t.ends_with(')') => {
+            Some(ScalarKind::Text)
+        }
         _ => None,
     }
 }
@@ -590,6 +594,9 @@ mod tests {
             ("TIMESTAMP_NS", Some(ScalarKind::Text)),
             ("TIMESTAMP WITH TIME ZONE", Some(ScalarKind::Text)),
             ("ENUM('a', 'b')", Some(ScalarKind::Text)),
+            ("DECIMAL(18,3)[]", None),
+            ("DECIMAL(18,3)[3]", None),
+            ("ENUM('a')[]", None),
             ("HUGEINT", None),
             ("UHUGEINT", None),
             ("INTERVAL", None),

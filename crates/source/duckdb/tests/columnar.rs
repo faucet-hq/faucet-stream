@@ -216,3 +216,28 @@ async fn columnar_is_off_by_default() {
     .expect("config");
     assert!(!config.columnar, "columnar is opt-in");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_cannot_be_described_matches_the_row_read() {
+    // A PRAGMA cannot be wrapped for the schema probe, so no DuckDB types are
+    // known and the kinds come from the Arrow schema; the scalar read must
+    // still equal the row read (whether it reads batches or falls back to rows).
+    let setup = tempfile::tempdir().expect("dir");
+    let path = setup.path().join("t.duckdb");
+    let db = path.to_str().unwrap().to_owned();
+    {
+        let c = duckdb::Connection::open(&db).expect("open");
+        c.execute_batch(
+            "CREATE TABLE t (id BIGINT, f FLOAT, d DECIMAL(18,0), s VARCHAR);
+             INSERT INTO t SELECT i, i / 3.0, i, 'v' || i FROM range(30) r(i);",
+        )
+        .expect("setup");
+    }
+    for query in ["PRAGMA table_info('t')", "SHOW TABLES"] {
+        let config = DuckdbSourceConfig::new(&db, query)
+            .with_batch_size(2)
+            .with_columnar(true);
+        let src = DuckdbSource::new(config).await.expect("source");
+        faucet_conformance::assert_scalar_matches_rows(&src, &["name"]).await;
+    }
+}

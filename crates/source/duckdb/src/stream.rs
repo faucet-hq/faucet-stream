@@ -598,6 +598,27 @@ impl From<faucet_core::columnar::ScalarReadPage> for ReadItem {
 
 type ReadTx = mpsc::Sender<Result<ReadItem, FaucetError>>;
 
+/// Test-only fault injection: a reader panic after a page was yielded.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::Mutex;
+
+    static PANIC_FOR: Mutex<Option<String>> = Mutex::new(None);
+
+    pub(super) fn arm(query: &str) {
+        *PANIC_FOR.lock().unwrap() = Some(query.to_owned());
+    }
+
+    pub(super) fn maybe_panic(query: &str) {
+        let mut armed = PANIC_FOR.lock().unwrap();
+        if armed.as_deref() == Some(query) {
+            *armed = None;
+            drop(armed);
+            panic!("injected reader panic");
+        }
+    }
+}
+
 /// What the reader needs to read scalar batches (a call context for the
 /// fallback metric); `None` reads rows.
 type ScalarCtx = Option<faucet_core::CallContext>;
@@ -637,6 +658,8 @@ fn stream_blocking(
                         open = false;
                         return Ok(false);
                     }
+                    #[cfg(test)]
+                    test_hooks::maybe_panic(query);
                 }
                 return Ok(true);
             }
@@ -992,6 +1015,42 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(next, 42);
+    }
+
+    /// A reader that panics after a Batch page was yielded is a failed read,
+    /// never a clean end (#789 SQL-42 on the scalar path).
+    #[cfg(feature = "arrow")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_panic_after_a_batch_page_fails_the_scalar_read() {
+        let query = "SELECT i::BIGINT AS id FROM range(5000) r(i) /* panic-after-batch */";
+        let source = DuckdbSource::new(
+            DuckdbSourceConfig::new(":memory:", query)
+                .with_batch_size(1000)
+                .with_columnar(true),
+        )
+        .await
+        .unwrap();
+        test_hooks::arm(query);
+        let ctx = HashMap::new();
+        let mut stream = source.stream_scalar_pages(&ctx, 0).expect("scalar read");
+        let mut batches = 0;
+        let mut failure = None;
+        while let Some(item) = futures::StreamExt::next(&mut stream).await {
+            match item {
+                Ok(faucet_core::columnar::ScalarReadPage::Batch(_)) => batches += 1,
+                Ok(_) => {}
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        assert!(batches >= 1, "a batch page was yielded before the panic");
+        let message = failure.expect("the panic is a failed read, not a clean end");
+        assert!(
+            message.contains("reader stopped before the end of the result"),
+            "{message}"
+        );
     }
 
     #[cfg(feature = "arrow")]
