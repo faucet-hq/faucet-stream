@@ -263,6 +263,12 @@ struct Failure {
 }
 
 impl Failure {
+    fn from_plain(message: FaucetError) -> Self {
+        Failure {
+            message,
+            retry_as_text: false,
+        }
+    }
     fn into_error(self) -> FaucetError {
         self.message
     }
@@ -327,6 +333,31 @@ fn run_query_on(
     } else {
         None
     };
+    #[cfg(feature = "arrow")]
+    if let Some(pager) = pager.as_mut() {
+        let fetched = rows.map(|row| {
+            if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Failure::from_plain(cancelled()));
+            }
+            row.map_err(|e| {
+                if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Failure::from_plain(cancelled());
+                }
+                let raw = e.to_string();
+                classify(ora_err(Side::Source, "fetch", &e), &raw)
+            })
+        });
+        let go_on = scalar_rows(fetched, emitted, emit, |row| {
+            crate::columnar::feed_row(pager, row, &job.json_columns)
+        })?;
+        if !go_on {
+            return Ok(());
+        }
+        if let Some(page) = pager.finish().map_err(plain)? {
+            emit(item_of(page));
+        }
+        return Ok(());
+    }
     for row in rows {
         if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(plain(cancelled()));
@@ -338,17 +369,6 @@ fn run_query_on(
             let raw = e.to_string();
             classify(ora_err(Side::Source, "fetch", &e), &raw)
         })?;
-        #[cfg(feature = "arrow")]
-        if let Some(pager) = pager.as_mut() {
-            if !scalar_row_step(emitted, emit, || {
-                crate::columnar::feed_row(pager, &row, &job.json_columns)
-            })
-            .map_err(plain)?
-            {
-                return Ok(());
-            }
-            continue;
-        }
         buf.push(row_to_json(&row, &job.json_columns, Side::Source).map_err(plain)?);
         if buf.len() >= job.chunk {
             // Rows buffered but not yet handed on are discarded by a re-run,
@@ -358,12 +378,6 @@ fn run_query_on(
                 return Ok(());
             }
         }
-    }
-    #[cfg(feature = "arrow")]
-    if let Some(pager) = pager.as_mut()
-        && let Some(page) = pager.finish().map_err(plain)?
-    {
-        emit(item_of(page));
     }
     if !buf.is_empty() {
         mark_emitted(emitted);
@@ -408,6 +422,33 @@ fn scalar_row_step(
         && !emit(item_of(page))
     {
         return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The scalar read loop over any row source: every row goes through
+/// `scalar_row_step`, so a failure after the first row is final. `Ok(false)`
+/// means the consumer is gone.
+#[cfg(feature = "arrow")]
+fn scalar_rows<R>(
+    rows: impl Iterator<Item = Result<R, Failure>>,
+    emitted: &mut bool,
+    emit: &mut impl FnMut(Item) -> bool,
+    mut feed: impl FnMut(
+        &R,
+    ) -> Result<
+        (
+            Option<faucet_core::columnar::ScalarReadPage>,
+            Option<faucet_core::columnar::scalar::Demotion>,
+        ),
+        FaucetError,
+    >,
+) -> Result<bool, Failure> {
+    for row in rows {
+        let row = row?;
+        if !scalar_row_step(emitted, emit, || feed(&row)).map_err(Failure::from_plain)? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -1030,6 +1071,52 @@ mod tests {
             assert!(r.is_err());
             assert!(emitted);
             assert!(!may_retry_as_text(true, emitted));
+        }
+
+        #[test]
+        fn a_decode_error_after_the_first_scalar_row_is_final() {
+            let mut emitted = false;
+            let mut emit = |_: Item| true;
+            let mut n = 0;
+            let r = scalar_rows(
+                vec![Ok::<i32, Failure>(1), Ok(2)].into_iter(),
+                &mut emitted,
+                &mut emit,
+                |_: &i32| {
+                    n += 1;
+                    if n == 2 {
+                        Err(FaucetError::Source("decode".into()))
+                    } else {
+                        Ok((None, None))
+                    }
+                },
+            );
+            assert!(r.is_err());
+            assert!(emitted);
+            // The retry rule refuses a re-run once a row was decoded.
+            assert!(!may_retry_as_text(true, emitted));
+        }
+
+        #[test]
+        fn scalar_rows_stops_when_the_consumer_is_gone() {
+            let mut emitted = false;
+            let mut emit = |_: Item| false;
+            let r = scalar_rows(
+                vec![Ok::<i32, Failure>(1), Ok(2)].into_iter(),
+                &mut emitted,
+                &mut emit,
+                |_: &i32| {
+                    Ok((
+                        None,
+                        Some(Demotion {
+                            row: 0,
+                            column: "c".into(),
+                            reason: Reason::UnsupportedType,
+                        }),
+                    ))
+                },
+            );
+            assert!(matches!(r, Ok(false)));
         }
 
         #[test]
