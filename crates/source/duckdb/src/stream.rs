@@ -598,27 +598,6 @@ impl From<faucet_core::columnar::ScalarReadPage> for ReadItem {
 
 type ReadTx = mpsc::Sender<Result<ReadItem, FaucetError>>;
 
-/// Test-only fault injection: a reader panic after a page was yielded.
-#[cfg(test)]
-mod test_hooks {
-    use std::sync::Mutex;
-
-    static PANIC_FOR: Mutex<Option<String>> = Mutex::new(None);
-
-    pub(super) fn arm(query: &str) {
-        *PANIC_FOR.lock().unwrap() = Some(query.to_owned());
-    }
-
-    pub(super) fn maybe_panic(query: &str) {
-        let mut armed = PANIC_FOR.lock().unwrap();
-        if armed.as_deref() == Some(query) {
-            *armed = None;
-            drop(armed);
-            panic!("injected reader panic");
-        }
-    }
-}
-
 /// What the reader needs to read scalar batches (a call context for the
 /// fallback metric); `None` reads rows.
 type ScalarCtx = Option<faucet_core::CallContext>;
@@ -888,6 +867,27 @@ impl faucet_core::Source for DuckdbSource {
             self.config.resolved_path(),
             self.config.query
         )
+    }
+}
+
+/// Test-only fault injection: a reader panic after a page was yielded.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::Mutex;
+
+    static PANIC_FOR: Mutex<Option<String>> = Mutex::new(None);
+
+    pub(super) fn arm(query: &str) {
+        *PANIC_FOR.lock().unwrap() = Some(query.to_owned());
+    }
+
+    pub(super) fn maybe_panic(query: &str) {
+        let mut armed = PANIC_FOR.lock().unwrap();
+        if armed.as_deref() == Some(query) {
+            *armed = None;
+            drop(armed);
+            panic!("injected reader panic");
+        }
     }
 }
 
