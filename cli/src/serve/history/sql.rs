@@ -1606,7 +1606,7 @@ impl DatasetStmts {
     }
 
     /// The newest event of one dataset past a `seq` that qualifies (binds:
-    /// see [`Self::event_filter`]).
+    /// see `event_filter`).
     pub fn event_newest(
         &self,
         scope: &crate::serve::history::EventScope,

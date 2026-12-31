@@ -114,13 +114,26 @@ impl Downstream {
 }
 
 /// One `dataset_updated` trigger named `roll`, with `extra` lines of
-/// settings (each indented under the trigger).
+/// settings (each indented under the trigger). The test defaults
+/// (`quiet_secs: 0`, `start_at: beginning`) apply only where `extra` does not
+/// set the key itself: a key written twice is refused by the YAML loader.
 fn compile(down: &Downstream, datasets: &[&str], extra: &str) -> CompiledTriggers {
+    let sets = |key: &str| {
+        extra
+            .lines()
+            .any(|l| l.trim_start().starts_with(&format!("{key}:")))
+    };
     let mut yaml = format!(
-        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [{}]\n    quiet_secs: 0\n    start_at: beginning\n    config: {}\n",
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [{}]\n    config: {}\n",
         datasets.join(", "),
         down.inline("down")
     );
+    if !sets("quiet_secs") {
+        yaml.push_str("    quiet_secs: 0\n");
+    }
+    if !sets("start_at") {
+        yaml.push_str("    start_at: beginning\n");
+    }
     for line in extra.lines() {
         yaml.push_str(&format!("    {line}\n"));
     }
@@ -691,8 +704,10 @@ async fn a_changed_spec_resets_the_state_with_a_new_epoch() {
     assert!(poll(&mut w, &state).await);
     let before = stored(&state, None).await;
 
-    // The same trigger name over other datasets.
-    let second = compile(&down, &[A, B], "wait_for: any");
+    // The same trigger name over other datasets. `start_at: now`, so the
+    // reset state starts past the existing update and the check is the reset
+    // itself (with `beginning` it would rightly fire again under the new epoch).
+    let second = compile(&down, &[A, B], "wait_for: any\nstart_at: now");
     let mut w2 = watcher(&second);
     w2.poll(&state).await.unwrap();
     let after = stored(&state, None).await;
@@ -778,7 +793,7 @@ async fn a_template_target_keeps_the_trigger_labels() {
     let down = Downstream::new();
     let state_hist = memory();
     let body = format!(
-        "version: 1\nkind: pipeline\nname: down-tpl\npipeline:\n  source:\n    type: csv\n    config:\n      path: \"{}\"\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n      append: true\n",
+        "version: 1\nkind: pipeline\nname: down-tpl\npipeline:\n  source:\n    type: csv\n    config:\n      path: \"{}\"\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n      append: true\ntests:\n  suite:\n    auto: {{defaults_baseline: true}}\n",
         down.dir.path().join("in.csv").display(),
         down.dir.path().join("tpl.jsonl").display()
     );
