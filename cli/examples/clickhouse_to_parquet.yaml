@@ -1,0 +1,26 @@
+# ClickHouse -> Parquet with the opt-in columnar read (#1191).
+#
+# `columnar: true` reads integer, boolean and text-rendered columns as typed
+# Arrow batches instead of one JSON object per row. The Parquet file is the
+# same one the row read writes. A statement with any other column type (floats,
+# 128-bit integers, decimals, arrays, ...) is read on rows as a whole.
+#
+# Run:
+#   faucet run cli/examples/clickhouse_to_parquet.yaml
+version: 1
+name: clickhouse_to_parquet
+
+pipeline:
+  source:
+    type: clickhouse
+    config:
+      url: http://localhost:8123
+      query: >-
+        SELECT number AS id, concat('record-', toString(number)) AS label
+        FROM numbers(1000)
+      batch_size: 1000
+      columnar: true
+  sink:
+    type: file
+    config:
+      path: ./data/clickhouse.parquet

@@ -38329,6 +38329,21 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "columnar": {
+                          "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only for\ncolumns of integer, boolean and text-rendered types (`String`, dates,\n`UUID`, enums, ...). A statement with any other column (floats,\n128-bit integers, decimals, arrays, ...) is read on rows as a whole, and\na cell that does not have its column's shape moves the rest of the\nstatement to rows. Incremental reads always use rows. The source byte\ncounters measure Arrow memory rather than the JSON estimate while a\nbatch is read, so usage estimates differ between the two paths.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       },
                       "title": "ClickHouseSourceConfig",
@@ -55347,6 +55362,21 @@
                                   "type": [
                                     "string",
                                     "null"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "columnar": {
+                              "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only for\ncolumns of integer, boolean and text-rendered types (`String`, dates,\n`UUID`, enums, ...). A statement with any other column (floats,\n128-bit integers, decimals, arrays, ...) is read on rows as a whole, and\na cell that does not have its column's shape moves the rest of the\nstatement to rows. Incremental reads always use rows. The source byte\ncounters measure Arrow memory rather than the JSON estimate while a\nbatch is read, so usage estimates differ between the two paths.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
                                   ]
                                 },
                                 {
