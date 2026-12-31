@@ -99,6 +99,8 @@ docs/superpowers/
 !/scripts/conformance-coverage.py
 !/scripts/conformance-evidence/
 !/scripts/conformance-evidence/Cargo.lock
+# Its build output (scripts/conformance-coverage.py builds the crate here).
+/scripts/conformance-evidence/target/
 !/scripts/test_conformance_coverage.py
 !/scripts/fidelity-coverage.py
 !/scripts/test_fidelity_coverage.py
