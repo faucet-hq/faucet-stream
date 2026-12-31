@@ -44,7 +44,7 @@ pub struct PostgresSource {
     /// Test seam: demote a scalar read to rows after this many rows, as a cell
     /// the batch cannot hold exactly would (see [`Self::demote_scalar_read_after_rows`]).
     #[cfg(feature = "arrow")]
-    demote_after_rows: Option<usize>,
+    demote_after_rows: Option<(usize, faucet_core::columnar::scalar::Reason)>,
 }
 
 enum ReadPage {
@@ -133,7 +133,18 @@ impl PostgresSource {
     #[cfg(feature = "arrow")]
     #[must_use]
     pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
-        self.demote_after_rows = Some(rows);
+        self.demote_after_rows = Some((rows, faucet_core::columnar::scalar::Reason::CellSurprise));
+        self
+    }
+
+    /// Like [`Self::demote_scalar_read_after_rows`], but demotes at the row
+    /// boundary with the reason a statement whose columns changed under the
+    /// plan has (`backend`). For tests; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_as_backend_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some((rows, faucet_core::columnar::scalar::Reason::Backend));
         self
     }
 
@@ -293,10 +304,11 @@ impl PostgresSource {
                         }
                     }
                     if let Some((pager, scalar_plan)) = scalar.as_mut() {
-                        if pager.is_scalar() && self.demote_after_rows == Some(fed_rows) {
-                            let demotion = pager.demote_at_row_boundary(
-                                faucet_core::columnar::scalar::Reason::CellSurprise,
-                            )?;
+                        if let Some((_, reason)) = self
+                            .demote_after_rows
+                            .filter(|(after, _)| pager.is_scalar() && *after == fed_rows)
+                        {
+                            let demotion = pager.demote_at_row_boundary(reason)?;
                             note_demotion(&calls, demotion);
                         }
                         fed_rows += 1;

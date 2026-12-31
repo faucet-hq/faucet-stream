@@ -566,16 +566,32 @@ fn a_rows_pager_cuts_like_the_row_path() {
 }
 
 #[test]
-fn a_text_cell_that_would_overflow_is_a_surprise_with_its_own_reason() {
-    // The overflow test needs 2 GiB; check the reason mapping on a small batch
-    // by asserting the constant boundary the check uses.
-    assert_eq!(i32::MAX as usize, 2_147_483_647);
-    let d = Demotion {
-        row: 0,
-        column: "t".into(),
-        reason: Reason::TextTooLarge,
-    };
+fn a_text_cell_that_would_overflow_demotes_with_its_own_reason_and_equal_records() {
+    let sch = schema(&[("id", ScalarKind::Int), ("t", ScalarKind::Text)]);
+    let mut pager = ScalarPager::scalar(sch, 10).with_text_cap(8);
+    // Row 0 fits (5 bytes); row 1 would pass the 8-byte cap.
+    assert!(pager.cell(0, Cell::Int(1)).unwrap().is_none());
+    assert!(pager.cell(1, Cell::Text("abcde")).unwrap().is_none());
+    assert!(pager.end_row().unwrap().is_none());
+    assert!(pager.cell(0, Cell::Int(2)).unwrap().is_none());
+    let d = pager
+        .cell(1, Cell::Text("fghij"))
+        .unwrap()
+        .expect("the cell demotes");
+    assert_eq!(d.reason, Reason::TextTooLarge);
     assert_eq!(d.reason.as_str(), "text_too_large");
+    assert_eq!(d.row, 1);
+    assert_eq!(d.column, "t");
+    assert!(!pager.is_scalar());
+    assert!(pager.end_row().unwrap().is_none());
+    let rows = as_rows(pager.finish().unwrap().unwrap());
+    assert_eq!(
+        rows,
+        vec![
+            record(&[("id", json!(1)), ("t", json!("abcde"))]),
+            record(&[("id", json!(2)), ("t", json!("fghij"))]),
+        ]
+    );
 }
 
 /// Differential: over a mixed corpus the scalar path and a hand-built row

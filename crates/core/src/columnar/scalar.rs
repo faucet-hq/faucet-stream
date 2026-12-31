@@ -399,11 +399,11 @@ impl Col {
         }
     }
 
-    fn push_str(&mut self, v: &str) -> Push {
+    fn push_str(&mut self, v: &str, cap: usize) -> Push {
         self.fix(ScalarKind::Text);
         match self {
             Col::Text(b) => {
-                if b.values_slice().len().saturating_add(v.len()) > i32::MAX as usize {
+                if b.values_slice().len().saturating_add(v.len()) > cap {
                     return Push::Surprise(Reason::TextTooLarge);
                 }
                 b.append_value(v);
@@ -478,13 +478,30 @@ impl Col {
 
 /// The columns of one page under construction. Cells are pushed with typed
 /// methods (no allocation); [`end_row`](Self::end_row) completes a row.
+///
+/// A text column holds at most `i32::MAX` bytes per page (Arrow `Utf8`). A cell
+/// that would pass it demotes the page to rows ([`Reason::TextTooLarge`]); the
+/// demotion converts the page in flight to records while its builders are still
+/// alive, so at that moment the page exists twice (about 2x the page's size,
+/// bounded by about 2 GiB of text plus its records). That is transient and
+/// bounded by the cap, and the rest of the statement continues as rows.
 pub struct ScalarBatch {
     schema: Arc<ScalarSchema>,
     cols: Vec<Col>,
     rows: usize,
+    text_cap: usize,
 }
 
 impl ScalarBatch {
+    /// Lower the per-page text cap. For tests of the text-too-large demotion;
+    /// never set in production.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_text_cap(mut self, cap: usize) -> Self {
+        self.text_cap = cap;
+        self
+    }
+
     /// A batch for `schema`, sized for about `capacity` rows (capped).
     pub fn new(schema: Arc<ScalarSchema>, capacity: usize) -> Self {
         let capacity = capacity.min(1024);
@@ -497,6 +514,7 @@ impl ScalarBatch {
             schema,
             cols,
             rows: 0,
+            text_cap: i32::MAX as usize,
         }
     }
 
@@ -548,8 +566,9 @@ impl ScalarBatch {
 
     /// Push text.
     pub fn push_str(&mut self, idx: usize, v: &str) -> Push {
+        let cap = self.text_cap;
         self.col(idx)
-            .map_or(Push::Surprise(Reason::CellSurprise), |c| c.push_str(v))
+            .map_or(Push::Surprise(Reason::CellSurprise), |c| c.push_str(v, cap))
     }
 
     /// Push a [`Cell`]. A `Value` that is a number is taken as the row path
@@ -623,7 +642,9 @@ impl ScalarBatch {
     /// the cells already pushed for the row in progress (source order, a
     /// prefix of the columns). Exact for every kind.
     pub fn into_parts(self) -> (Vec<Value>, Map<String, Value>) {
-        let Self { schema, cols, rows } = self;
+        let Self {
+            schema, cols, rows, ..
+        } = self;
         let mut columns: Vec<std::vec::IntoIter<Value>> = cols
             .into_iter()
             .map(|c| c.into_values().into_iter())
@@ -695,6 +716,23 @@ impl ScalarPager {
             state: State::Scalar(ScalarBatch::new(Arc::clone(&schema), batch_size)),
             schema: Some(schema),
         }
+    }
+
+    /// Lower the per-page text cap (see [`ScalarBatch::with_text_cap`]). For
+    /// tests; never set in production.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_text_cap(mut self, cap: usize) -> Self {
+        if let State::Scalar(batch) = std::mem::replace(
+            &mut self.state,
+            State::Rows {
+                records: Vec::new(),
+                partial: Map::new(),
+            },
+        ) {
+            self.state = State::Scalar(batch.with_text_cap(cap));
+        }
+        self
     }
 
     /// A pager that is rows from the start: a plain `Vec<Value>` buffer cut at

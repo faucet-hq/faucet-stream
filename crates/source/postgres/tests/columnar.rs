@@ -239,6 +239,17 @@ async fn every_fallback_is_counted_under_its_reason() {
         fallback_counts(&snapshotter, "demoted"),
         [("cell_surprise".to_string(), 1)].into()
     );
+
+    // A statement whose columns changed under the plan: counted as `backend`.
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+        .await
+        .demote_scalar_read_as_backend_after_rows(3);
+    with_recorder(&src, "backend");
+    read_all(&src).await;
+    assert_eq!(
+        fallback_counts(&snapshotter, "backend"),
+        [("backend".to_string(), 1)].into()
+    );
 }
 
 /// A statement demoted to rows after a batch page continues on the row
@@ -273,4 +284,28 @@ async fn a_read_demoted_after_a_batch_page_equals_the_row_read() {
         }
         faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
     }
+}
+
+/// A statement whose columns change under the plan is demoted at a row
+/// boundary with reason `backend`: the rest is read as rows, the whole read
+/// equals the row read; the `backend` count is asserted in
+/// `every_fallback_is_counted_under_its_reason`, which owns the metrics recorder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_demotion_reads_the_rest_as_rows_and_is_counted() {
+    let (_c, url) = start_postgres().await;
+    corpus(&url).await;
+    let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+        .await
+        .demote_scalar_read_as_backend_after_rows(3);
+    let pages = read_all(&src).await;
+    let kinds: Vec<bool> = pages
+        .iter()
+        .map(|p| matches!(p, ScalarReadPage::Batch(_)))
+        .collect();
+    assert!(kinds[0], "the first page is a batch");
+    assert!(
+        kinds.iter().any(|batch| !batch),
+        "a rows page follows: {kinds:?}"
+    );
+    faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
 }
