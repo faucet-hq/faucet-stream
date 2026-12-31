@@ -195,6 +195,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) q WHERE q.\"COLUMN\" >= :bookmark ORDER BY q.\"COLUMN\"`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATE`'s one-second\nresolution) are never skipped. Every page carries a bookmark, so a\ncrash replays at most one page. Write `:bookmark` in the query (with\n`>=`) to apply the cursor further inside it; a strict `>` is refused.\n`column` names the key exactly as it appears in the output — Oracle\nupper-cases unquoted names. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Output column holding the replication cursor (e.g. `UPDATED_AT`).",
               "type": "string"
@@ -202,10 +206,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "required": [

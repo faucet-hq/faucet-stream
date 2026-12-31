@@ -282,15 +282,15 @@
           "description": "First record at or after the timestamp (Kinesis matches at **second**\ngranularity).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "at_timestamp"
+            },
             "timestamp_secs": {
               "description": "Unix epoch seconds.",
               "type": "integer",
               "format": "int64",
               "x-faucet-unit": "unix-seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "at_timestamp"
             }
           },
           "required": [
@@ -302,13 +302,13 @@
           "description": "The record with exactly this sequence number.",
           "type": "object",
           "properties": {
-            "sequence": {
-              "description": "Kinesis sequence number.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "at_sequence_number"
+            },
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
             }
           },
           "required": [
@@ -320,13 +320,13 @@
           "description": "The record immediately after this sequence number.",
           "type": "object",
           "properties": {
-            "sequence": {
-              "description": "Kinesis sequence number.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "after_sequence_number"
+            },
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
             }
           },
           "required": [

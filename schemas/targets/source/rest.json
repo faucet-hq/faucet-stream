@@ -759,6 +759,10 @@
           "description": "Cursor pagination: a token read from each response is sent as a query\nparameter on the next request. Stops when the token is null or absent.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Cursor"
+            },
             "next_token_path": {
               "description": "JSONPath to the next-page token in the response body.",
               "type": "string",
@@ -767,10 +771,6 @@
             "param_name": {
               "description": "Query parameter the token is sent as on the next request.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "Cursor"
             }
           },
           "required": [
@@ -783,6 +783,10 @@
           "description": "POST-search pagination: the next-page cursor is read from the response\nbody via `next_token_path` and written **into the request JSON body** at\n`body_cursor_field` for the next request (rather than a query param).\n\nThe first request uses `config.body` unchanged; each subsequent request\nsets `body[body_cursor_field] = <extracted cursor>`. Pagination stops when\n`next_token_path` is null/absent, and a repeated cursor trips the same\nloop guard as [`PaginationStyle::Cursor`]. Used by e.g. CRM object\nsearch (`POST /crm/v3/objects/{obj}/search`, `$.paging.next.after` → `after`).\n\n`body_cursor_field` may also be an RFC 6901 JSON Pointer\n(`/variables/after`) for a nested location — e.g. a GraphQL request\nsent through the REST source. The pointer must resolve to an existing\nvalue, or to a new key of an existing object (#751).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "CursorInBody"
+            },
             "next_token_path": {
               "description": "JSONPath to the next-page cursor in the response body.",
               "type": "string",
@@ -791,10 +795,6 @@
             "body_cursor_field": {
               "description": "Request-body key, or JSON Pointer, the cursor is written to.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "CursorInBody"
             }
           },
           "required": [
@@ -820,14 +820,14 @@
           "description": "The full URL of the next page is embedded in the response body.\n`next_link_path` is a JSONPath expression pointing to that URL field\n(e.g. `\"$.next_link\"`).  Pagination stops when the field is absent,\nnull, or an empty string.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "NextLinkInBody"
+            },
             "next_link_path": {
               "description": "JSONPath to the next-page URL in the response body.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "NextLinkInBody"
             }
           },
           "required": [
@@ -839,6 +839,10 @@
           "description": "Page-number pagination: a page counter is sent as a query parameter.\nStops on a page with no records.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            },
             "param_name": {
               "description": "Query parameter the page number is sent as.",
               "type": "string"
@@ -864,10 +868,6 @@
                 "string",
                 "null"
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "PageNumber"
             }
           },
           "required": [
@@ -880,6 +880,10 @@
           "description": "Offset/limit pagination in the query string. The offset advances by the\nrows of each page; stops at the total, or on an empty page.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            },
             "offset_param": {
               "description": "Query parameter the offset is sent as.",
               "type": "string"
@@ -914,10 +918,6 @@
               "description": "Stop on a page shorter than `limit` (default `false`). Only for\nservers that never cap a page below `limit` — a capped page would\nend the run with rows unread — but reject an offset past the end\n(a `400`/`416` on the extra request) instead of returning an empty\npage. A readable `total_path` still wins.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "Offset"
             }
           },
           "required": [
@@ -931,6 +931,10 @@
           "description": "Offset/limit pagination that writes the offset and limit into the JSON\n**request body** (POST-query APIs), rather than the query string\n([`Offset`](Self::Offset)) or a cursor token\n([`CursorInBody`](Self::CursorInBody)). Each request sends\n`body[offset_field] = <offset>` and `body[limit_field] = <limit>`; the\noffset advances by the page's record count (or by `rows_path`, which\nis required when `records_path` fans out to nested children or\n`record_ancestors` is set, as for [`Offset`](Self::Offset)). A\nzero-record page ends pagination, a readable `total_path` ends it once\nthe offset reaches the total, and a repeated identical page trips a\nloop guard. With `stop_when_short` (default `false`) a page shorter than\n`limit` also ends it — only for servers that never cap a page below\n`limit`, since a capped page would end the run with rows unread.\nEither field may be a JSON Pointer (`/page/offset`) for a nested\nlocation, with the same rules as `CursorInBody.body_cursor_field`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "OffsetInBody"
+            },
             "offset_field": {
               "description": "Request-body key, or JSON Pointer, the offset is written to.",
               "type": "string"
@@ -965,10 +969,6 @@
                 "null"
               ],
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "OffsetInBody"
             }
           },
           "required": [
@@ -982,6 +982,10 @@
           "description": "Keyset pagination by the running max/min of a record field (#554). After\neach page the aggregate of `field` over its records is injected into the\nnext request (as a query param or body field per `into`) at `param`. With\n`stop_when_short` (default `true`) a page shorter than `page_size` ends\npagination; a zero-record page always ends it, and a non-advancing cursor\ntrips a loop guard.\n\nWith the default exclusive bound the server must return rows strictly\npast the cursor, so `field` must be unique: rows sharing the boundary\nvalue at a page cut are never read (a warning names it when a page ends\non such a tie). Set `inclusive: true` for a server that returns rows\n`>=` the cursor: rows already emitted at the boundary value are dropped\nby whole-record fingerprint, so a non-unique field (`updated_at`) reads\nevery row exactly once.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "RecordFieldCursor"
+            },
             "field": {
               "description": "Record field whose value drives the cursor.",
               "type": "string"
@@ -1015,10 +1019,6 @@
               "description": "The server returns rows `>=` the cursor (default `false`: strictly\ngreater/less). Required for a non-unique cursor field.",
               "type": "boolean",
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "RecordFieldCursor"
             }
           },
           "required": [

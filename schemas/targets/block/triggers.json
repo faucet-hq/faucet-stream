@@ -87,6 +87,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "object_arrival"
+            },
             "store": {
               "$ref": "#/$defs/StoreSpec",
               "description": "The bucket and prefix to watch."
@@ -135,10 +139,6 @@
               "format": "uint64",
               "minimum": 0,
               "description": "Most new objects one poll holds in memory. In `per_object` mode\nthe oldest this many fire and the rest are found again, oldest\nfirst, by the following polls (default 10,000). In `batch` mode\none run must cover every new object, so a poll that finds more\nfails with an error naming this setting instead of firing part\nof the batch (default 1,000,000)."
-            },
-            "type": {
-              "type": "string",
-              "const": "object_arrival"
             }
           },
           "required": [
@@ -150,6 +150,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "webhook"
+            },
             "methods": {
               "type": "array",
               "items": {
@@ -186,10 +190,6 @@
                 "application/json",
                 "application/*+json"
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "webhook"
             }
           },
           "required": [
@@ -200,6 +200,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "queue_depth"
+            },
             "queue": {
               "$ref": "#/$defs/QueueSpec",
               "description": "The queue whose depth is read."
@@ -228,10 +232,6 @@
               "minimum": 0,
               "description": "Longest one poll (reading the depth and firing) may take before it\ncounts as failed. Default: `max(poll_interval_secs, 60)`.",
               "x-faucet-unit": "seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "queue_depth"
             }
           },
           "required": [
@@ -615,6 +615,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
             "bucket": {
               "type": "string",
               "description": "Bucket name."
@@ -643,10 +647,6 @@
               "description": "Endpoint URL of an S3-compatible store, used in place of the AWS\nendpoint; plain HTTP is allowed for it.",
               "default": null,
               "x-faucet-format": "uri"
-            },
-            "type": {
-              "type": "string",
-              "const": "s3"
             }
           },
           "required": [
@@ -658,6 +658,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "gcs"
+            },
             "bucket": {
               "type": "string",
               "description": "Bucket name."
@@ -669,10 +673,6 @@
               ],
               "description": "Only objects whose name starts with this prefix are watched.\nDefault: the whole bucket.",
               "default": null
-            },
-            "type": {
-              "type": "string",
-              "const": "gcs"
             }
           },
           "required": [
@@ -703,6 +703,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "redis"
+            },
             "url": {
               "type": "string",
               "description": "Redis connection URL (`redis://` or `rediss://`).",
@@ -716,10 +720,6 @@
               "$ref": "#/$defs/RedisQueueKind",
               "description": "Whether the key holds a `list` (the default) or a `stream`.",
               "default": "list"
-            },
-            "type": {
-              "type": "string",
-              "const": "redis"
             }
           },
           "required": [
@@ -732,6 +732,10 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "kafka"
+            },
             "brokers": {
               "type": "string",
               "description": "Bootstrap servers, comma-separated `host:port`.",
@@ -744,10 +748,6 @@
             "group": {
               "type": "string",
               "description": "Consumer group whose committed offsets the lag is measured from."
-            },
-            "type": {
-              "type": "string",
-              "const": "kafka"
             }
           },
           "required": [

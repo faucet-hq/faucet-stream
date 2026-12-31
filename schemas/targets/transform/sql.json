@@ -68,6 +68,10 @@
           "description": "Delimited file loaded via DuckDB `read_csv_auto`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "csv"
+            },
             "path": {
               "description": "Filesystem path to the CSV file (absolute, or relative to the working directory).",
               "type": "string",
@@ -77,10 +81,6 @@
               "description": "Whether the first row is a header row. Default: `true`.",
               "type": "boolean",
               "default": true
-            },
-            "type": {
-              "type": "string",
-              "const": "csv"
             }
           },
           "required": [
@@ -92,14 +92,14 @@
           "description": "Newline-delimited JSON loaded via DuckDB `read_json_auto`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonl"
+            },
             "path": {
               "description": "Filesystem path to the JSONL file (absolute, or relative to the working directory).",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonl"
             }
           },
           "required": [
@@ -111,6 +111,10 @@
           "description": "Inline rows materialized into a table.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "values"
+            },
             "columns": {
               "description": "Column names, in declaration order.",
               "type": "array",
@@ -126,10 +130,6 @@
                 "items": true
               },
               "x-faucet-opaque": "cell value of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "values"
             }
           },
           "required": [
@@ -142,6 +142,10 @@
           "description": "Rows fetched from a small REST endpoint **once** at compile/first-use and\ncached for the whole run (never re-fetched per page). The response is\nmaterialized into a DuckDB table joinable by the relation's `name`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "http"
+            },
             "url": {
               "description": "Endpoint URL to fetch the rows from.",
               "type": "string",
@@ -166,10 +170,6 @@
                 "null"
               ],
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "http"
             }
           },
           "required": [

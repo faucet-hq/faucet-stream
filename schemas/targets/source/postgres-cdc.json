@@ -190,16 +190,16 @@
           "description": "Require TLS and verify the certificate chain against `ca_path` (or the\nsystem roots when `None`).",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_ca"
             }
           },
           "required": [
@@ -210,16 +210,16 @@
           "description": "Require TLS and verify both the certificate chain and the hostname.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_full"
             }
           },
           "required": [

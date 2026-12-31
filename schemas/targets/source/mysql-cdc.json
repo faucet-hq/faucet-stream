@@ -121,13 +121,13 @@
           "description": "Start after a specific executed GTID set.",
           "type": "object",
           "properties": {
-            "value": {
-              "description": "The executed GTID set, e.g. `<server-uuid>:1-100`.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "gtid_set"
+            },
+            "value": {
+              "description": "The executed GTID set, e.g. `<server-uuid>:1-100`.",
+              "type": "string"
             }
           },
           "required": [
@@ -139,6 +139,10 @@
           "description": "Start at an explicit binlog file + position.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "file_pos"
+            },
             "file": {
               "description": "Binlog file name on the server, e.g. `mysql-bin.000003`.",
               "type": "string",
@@ -149,10 +153,6 @@
               "type": "integer",
               "format": "uint64",
               "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "file_pos"
             }
           },
           "required": [
@@ -196,16 +196,16 @@
           "description": "Require TLS and verify the chain against `ca_path` (or system roots).",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_ca"
             }
           },
           "required": [
@@ -216,16 +216,16 @@
           "description": "Require TLS and verify both the chain and the hostname.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_full"
             }
           },
           "required": [
