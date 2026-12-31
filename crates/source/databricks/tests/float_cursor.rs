@@ -28,7 +28,6 @@ fn config(uri: &str, sql: &str) -> DatabricksSourceConfig {
         statement_timeout_secs: 3600,
         batch_size: 1000,
         arrow_native: false,
-        columnar: false,
         result_disposition: Default::default(),
         replication: DatabricksReplication::Incremental {
             column: "c".into(),

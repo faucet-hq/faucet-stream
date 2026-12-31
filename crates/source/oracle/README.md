@@ -26,7 +26,6 @@ Connection fields (`connect_string` or `host` + `service_name`/`sid`, `username`
 | `query` | — | SQL to run. A trailing `;` is ignored. |
 | `params` | `[]` | Values bound to `:1`, `:2`, … |
 | `batch_size` | `1000` | Records per page and fetch array size. `0` = one page. |
-| `columnar` | `false` | Experimental, opt-in scalar Arrow batches for a full, batched read into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise ignored). |
 | `max_connections` | `10` | Pooled sessions. |
 | `statement_timeout_secs` | `300` | Per-round-trip call timeout (`0` disables). |
 | `replication` | `{ type: full }` | Or `{ type: incremental, column, initial_value }`. |
@@ -94,53 +93,7 @@ A query that returns two columns with one name (a join's `id`) is refused with `
 
 ## Capabilities
 
-Declares `scalar_columnar` (when `columnar: true` on a full, batched read), `discover`, and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
-
-## Columnar reads
-
-`columnar: true` (default `false`, experimental, #1191) reads a full, batched
-query into scalar Arrow batches instead of JSON records. It only has an effect
-when the destination is a Parquet file sink with an inferred schema and no
-rollover caps, and nothing in the pipeline needs the records (no transform,
-masking, quality, contract, drift, DLQ, resilience, exactly-once, keyed write
-or overwrite pass). It applies to a plain `faucet run` only: lineage, a
-catalog, `--limit` and `faucet serve` read rows. Incremental reads,
-`batch_size: 0` and a non-empty `json_columns` read rows. Needs the crate's
-`arrow` feature (the CLI and umbrella `arrow` feature forwards it).
-
-The columnar read is held to one contract: the batches read back, value for
-value and key for key, are the records the row read emits, in the same pages
-and with the same non-finite count. Columns are typed from the statement's own
-column metadata before its first row is fetched; a statement with any column
-that has no exact scalar shape is read on rows as a whole. A cell that comes
-out in another shape than its column's type demotes the rest of the statement
-to rows (the page in progress is completed as a rows page to the same
-`batch_size` boundary). Nothing is coerced. Both cases are counted in
-`faucet_source_scalar_fallback_total{reason}` and logged once. The decoder is
-the row read's own (`faucet_common_oracle::column_to_json`), so every rendering
-goes through `faucet_core::fidelity`. Once the first row of a statement has
-been fetched the statement is never run again, so a failure after that point
-is a failure of the read (the text-cursor retry is for a conversion error
-Oracle raises before any row is returned).
-
-| Oracle type | Arrow column |
-|---|---|
-| `NUMBER(p, 0)` with `1 <= p <= 18` (a table column's declared precision) | Int64 |
-| `BINARY_FLOAT`, `BINARY_DOUBLE` | Float64 (through the same `fidelity` renderings as the row read; `NaN` / `Inf` become a counted null) |
-| `BOOLEAN` | Boolean |
-| `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `LONG`, `CLOB`, `NCLOB`, `ROWID`, `XMLTYPE`, `RAW`, `LONG RAW`, `BLOB`, `DATE`, `TIMESTAMP`, `INTERVAL DAY TO SECOND`, `INTERVAL YEAR TO MONTH` | Utf8 (exactly the text the row read renders: binary as base64, instants as ISO text) |
-| `NUMBER` of unknown precision, with a fraction or a negative scale, with 19+ digits, a computed `NUMBER` expression, `FLOAT`, `TIMESTAMP WITH [LOCAL] TIME ZONE`, native `JSON`, `BFILE`, and any other type | the whole statement is read on rows |
-
-The Arrow column order follows `serde_json::Map`, i.e. the query's column order
-only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
-sorted by name, exactly like the file the row path writes. Byte metering
-differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
-usage estimates move with the switch. No speed claim is made until measured
-for your workload; the type mapping was not verified against a live Oracle in
-CI (Instant Client is not available there), hence experimental. The shared
-machinery is `faucet_core::columnar::scalar`, proven by `faucet-conformance`'s
-`assert_scalar_matches_rows`. See
-[the runnable example](../../../cli/examples/oracle_to_parquet.yaml).
+Declares `discover`, and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
 
 ## Timeouts, cancellation and retries
 

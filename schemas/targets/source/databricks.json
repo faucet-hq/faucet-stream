@@ -80,11 +80,6 @@
       "type": "boolean",
       "default": false
     },
-    "columnar": {
-      "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only when\nevery result column is a boolean, integer, float or text-rendered type\n(`STRING`, `DECIMAL`, dates, timestamps, ...); a statement with an\n`ARRAY`, `MAP` or `STRUCT` column (or a type unknown to the connector)\nis read on rows as a whole, and a cell that does not have its column's\nshape moves the rest of the statement to rows. Incremental reads always\nuse rows. Not combinable with `arrow_native`, which has its own columnar\nread of `ARROW_STREAM` results. The source byte counters measure Arrow\nmemory rather than the JSON estimate while a batch is read, so usage\nestimates differ between the two paths.",
-      "type": "boolean",
-      "default": false
-    },
     "result_disposition": {
       "description": "How the row path fetches results: `external_links` (default) downloads\neach chunk from a presigned URL, so results of any size stream;\n`inline` keeps them in the API response, which Databricks caps at\n25 MiB. Use `inline` only when the client cannot reach the workspace's\ncloud storage.",
       "$ref": "#/$defs/ResultDisposition",

@@ -68,7 +68,6 @@ before the final bookmark page.
 | `statement_timeout_secs` | int | `3600` | client deadline for the statement to finish; on expiry it is cancelled and the read fails (`0` = wait indefinitely) |
 | `batch_size` | int | `1000` | rows per emitted page; `0` is the "no batching" sentinel — the whole result set is emitted in a single page |
 | `result_disposition` | `external_links` \| `inline` | `external_links` | how the row path receives results. `external_links` downloads each chunk from a presigned cloud-storage URL (no size cap; the client must reach the workspace's storage); `inline` keeps results in the API response, which Databricks fails above 25 MiB. Ignored under `arrow_native`. |
-| `columnar` | bool | `false` | opt-in scalar Arrow batches for a Parquet destination, see [Columnar reads](#columnar-reads). Not combinable with `arrow_native`. |
 | `arrow_native` | bool | `false` | fetch as `EXTERNAL_LINKS` + `ARROW_STREAM` and decode Arrow IPC; enables the columnar fast path. Requires the `arrow` feature and `replication: full`. See [Arrow columnar (Parquet) mode](#arrow-columnar-parquet-mode). |
 | `replication` | `{ type: full \| incremental, column, initial_value }` | `full` | incremental cursor |
 | `state_key` | string? | derived | explicit bookmark key. The query fingerprint changed in #839 (a fixed FNV-1a hash replaced Rust's `DefaultHasher`, which is not stable across releases), so a library pipeline relying on the derived key starts once from its initial position after upgrading; set `state_key` to pin it. Runs through the `faucet` CLI are unaffected — the CLI keys state by pipeline and row. |
@@ -163,54 +162,6 @@ pipeline:
 Enable it with `cargo add faucet-source-databricks --features arrow` (library)
 or `cargo install faucet-cli --features "source-databricks,arrow"` (CLI).
 
-## Columnar reads
-
-`columnar: true` (default `false`, #1191) reads a full, batched query's JSON
-result into scalar Arrow batches instead of JSON records. It only has an effect
-when the destination is a Parquet file sink with an inferred schema and no
-rollover caps, and nothing in the pipeline needs the records (no transform,
-masking, quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
-overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
-`--limit` and `faucet serve` read rows. Incremental reads and `batch_size: 0`
-read rows. It cannot be combined with `arrow_native` (which has its own
-columnar read of `ARROW_STREAM` results): config validation refuses both.
-
-The columnar read is held to one contract: the batches read back, value for
-value and key for key, are the records the row read emits, in the same pages
-and with the same non-finite count. The manifest names every column's type
-before the first row, so the read is decided from it: a result with a column the
-batches cannot hold exactly is read on rows as a whole, and a cell that
-surprises the batch (an integer past `i64`, which the row read keeps as its
-string; a boolean that is neither `true` nor `false`) demotes the rest of the
-statement to rows (the page in progress is completed as a rows page to the same
-`batch_size` boundary). Nothing is coerced. Both cases are counted in
-`faucet_source_scalar_fallback_total{reason}` and logged once.
-
-| Databricks type | Arrow column |
-|---|---|
-| `BOOLEAN` | Boolean |
-| `BYTE`, `SHORT`, `INT`, `LONG` | Int64 |
-| `FLOAT`, `DOUBLE` | Float64 (through `fidelity::float64`: non-finite cells are counted `null`, as on rows) |
-| `DECIMAL`, `STRING`, `CHAR`, `VARCHAR`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `TIMESTAMP_LTZ`, `BINARY`, `INTERVAL`, `VARIANT` | Utf8 (exactly the text the row read emits) |
-| `ARRAY`, `MAP`, `STRUCT`, any type this connector does not know | the whole statement is read on rows |
-
-One decoder (`convert::decode_cell`) and one type table (`convert::kind_of_type`)
-serve both reads, so the batch cannot render a cell differently. The Arrow
-column order follows `serde_json::Map`, i.e. the query's column order only when
-`serde_json` has `preserve_order` (the `faucet` binary), otherwise sorted by
-name, exactly like the file the row path writes. Byte metering differs by path
-(Arrow memory size on a batch, a JSON estimate on rows), so usage estimates move
-with the switch. The saving is the per-row object map only; no speed claim is
-made until measured for your workload. **Verification:** Databricks has no local
-emulator, so the differential tests run the two reads over canned Statement
-Execution API responses: they prove the decoders agree, not the real service's
-typing.
-
-Cargo features: `columnar` (`faucet-core/arrow`) compiles the read and `arrow`
-implies it, so a build with either has it; the CLI and umbrella `arrow` feature
-forwards `arrow`. See
-[the runnable example](../../../cli/examples/databricks_to_parquet.yaml).
-
 ## Out of scope (v1)
 
 `discover()` via `INFORMATION_SCHEMA` and reading from Unity Catalog Volumes.
@@ -221,7 +172,7 @@ License: MIT OR Apache-2.0.
 
 ## Capabilities
 
-Declares columnar (Arrow) output only when the crate is built with the `arrow` feature and the config sets `arrow_native: true`, and `scalar_columnar` when built with `columnar` (or `arrow`) and the config sets `columnar: true` on a full, batched read; otherwise it declares nothing. `faucet list --json` prints these declared capabilities.
+Declares columnar (Arrow) output only when the crate is built with the `arrow` feature and the config sets `arrow_native: true`; otherwise it declares nothing. `faucet list --json` prints these declared capabilities.
 
 ## Timeouts, cancellation and retries
 

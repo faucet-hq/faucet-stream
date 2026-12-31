@@ -25,7 +25,7 @@ mod sql;
 mod types;
 
 pub use config::{OracleConnectionConfig, OracleTls};
-pub use decode::{ExtractKind, column_to_json, extract_kind, parse_json_column, row_to_json};
+pub use decode::{ExtractKind, extract_kind, parse_json_column, row_to_json};
 pub use pool::{
     CLIENT_HINT, NLS_SESSION_SQL, OraclePool, POOL_WAIT, Side, blocking, build_pool_blocking,
     call_timeout, checkout, connect_pool, is_client_missing, ora_code, ora_err,

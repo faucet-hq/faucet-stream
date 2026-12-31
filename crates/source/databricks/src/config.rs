@@ -206,23 +206,6 @@ pub struct DatabricksSourceConfig {
     /// `INLINE` + `JSON_ARRAY` row path, unchanged). RFC 0002 / #375.
     #[serde(default)]
     pub arrow_native: bool,
-    /// Read the result as typed Arrow columns instead of one JSON object per
-    /// row, when the destination is the Parquet file sink (default `false`).
-    ///
-    /// The columns equal the records the row path emits, value for value, and
-    /// pages cut at the same `batch_size`, so the output does not change. It
-    /// applies only to a full read with `batch_size` above `0` and only when
-    /// every result column is a boolean, integer, float or text-rendered type
-    /// (`STRING`, `DECIMAL`, dates, timestamps, ...); a statement with an
-    /// `ARRAY`, `MAP` or `STRUCT` column (or a type unknown to the connector)
-    /// is read on rows as a whole, and a cell that does not have its column's
-    /// shape moves the rest of the statement to rows. Incremental reads always
-    /// use rows. Not combinable with `arrow_native`, which has its own columnar
-    /// read of `ARROW_STREAM` results. The source byte counters measure Arrow
-    /// memory rather than the JSON estimate while a batch is read, so usage
-    /// estimates differ between the two paths.
-    #[serde(default)]
-    pub columnar: bool,
     /// How the row path fetches results: `external_links` (default) downloads
     /// each chunk from a presigned URL, so results of any size stream;
     /// `inline` keeps them in the API response, which Databricks caps at
@@ -289,14 +272,6 @@ impl DatabricksSourceConfig {
                 )));
             }
         }
-        if self.columnar && self.arrow_native {
-            return Err(FaucetError::Config(
-                "databricks: `columnar` and `arrow_native` cannot be combined: `arrow_native` \
-                 already reads the result as Arrow, `columnar` reads the JSON result as typed \
-                 batches"
-                    .into(),
-            ));
-        }
         if self.arrow_native {
             if !cfg!(feature = "arrow") {
                 return Err(FaucetError::Config(
@@ -340,7 +315,6 @@ mod tests {
             statement_timeout_secs: default_statement_timeout(),
             batch_size: DEFAULT_BATCH_SIZE,
             arrow_native: false,
-            columnar: false,
             result_disposition: ResultDisposition::default(),
             replication: DatabricksReplication::Full,
             state_key: None,
@@ -477,37 +451,6 @@ mod tests {
         assert_eq!(c.parameters.len(), 1);
         assert_eq!(c.parameters[0].name, "min");
         assert_eq!(c.parameters[0].param_type.as_deref(), Some("INT"));
-        c.validate().unwrap();
-    }
-
-    #[test]
-    fn columnar_is_off_by_default_and_refuses_arrow_native() {
-        let cfg: DatabricksSourceConfig = serde_json::from_value(json!({
-            "workspace_url": "https://x.cloud.databricks.com",
-            "warehouse_id": "wh",
-            "sql": "SELECT 1",
-            "auth": { "type": "pat", "config": { "token": "t" } }
-        }))
-        .unwrap();
-        assert!(!cfg.columnar);
-        let mut c = base();
-        c.columnar = true;
-        c.validate().unwrap();
-        c.arrow_native = true;
-        let err = c.validate().unwrap_err().to_string();
-        assert!(err.contains("cannot be combined"), "{err}");
-    }
-
-    /// A `columnar`-only build (no `arrow`) offers the scalar read and still
-    /// refuses `arrow_native`.
-    #[cfg(all(feature = "columnar", not(feature = "arrow")))]
-    #[test]
-    fn columnar_only_build_refuses_arrow_native() {
-        let mut c = base();
-        c.arrow_native = true;
-        assert!(c.validate().unwrap_err().to_string().contains("arrow"));
-        let mut c = base();
-        c.columnar = true;
         c.validate().unwrap();
     }
 }

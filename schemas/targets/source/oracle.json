@@ -95,11 +95,6 @@
       "minimum": 0,
       "default": 1000
     },
-    "columnar": {
-      "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning). Experimental.\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. Only\na statement whose every column is a character, `RAW`/LOB, `DATE`,\n`TIMESTAMP`, `INTERVAL`, `ROWID`/`XMLTYPE`, `BINARY_FLOAT`/\n`BINARY_DOUBLE`, `BOOLEAN` or whole-number `NUMBER(p, 0)` with\n`p <= 18` column is read as batches; any other column type (a `NUMBER`\nwith a fraction, of unknown precision or 19+ digits, `FLOAT`, a\n`TIMESTAMP WITH [LOCAL] TIME ZONE`, a computed `NUMBER` expression) or\na non-empty `json_columns` reads the whole statement on rows, and a\ncell the batch cannot hold exactly demotes the rest of the statement to\nrows. Incremental reads, `batch_size: 0`, and every other destination\nor pipeline pass read rows. Usage byte estimates differ between the two\nreads (Arrow memory size on a batch, a JSON estimate on rows).",
-      "type": "boolean",
-      "default": false
-    },
     "statement_timeout_secs": {
       "description": "Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.",
       "type": "integer",
