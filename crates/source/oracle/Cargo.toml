@@ -33,6 +33,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json.workspace = true
 schemars.workspace = true
 futures = { workspace = true }
+metrics.workspace = true
+metrics-util.workspace = true
 testcontainers = "0.27"
 
 [package.metadata.docs.rs]

@@ -318,7 +318,7 @@ fn run_query_on(
         match crate::columnar::start(rows.column_info(), &job.json_columns, job.chunk) {
             crate::columnar::Start::Scalar(pager) => Some(pager),
             crate::columnar::Start::Rows(reason) => {
-                if !emit(Item::Note(Note::Fallback(reason))) {
+                if !emit_fallback(emit, reason) {
                     return Ok(());
                 }
                 None
@@ -340,19 +340,10 @@ fn run_query_on(
         })?;
         #[cfg(feature = "arrow")]
         if let Some(pager) = pager.as_mut() {
-            // A batch read decodes (and counts) cells before any page leaves,
-            // so from the first decoded row a failure is final: the statement
-            // is never run again and no cell is counted twice.
-            mark_emitted(emitted);
-            let (page, demotion) =
-                crate::columnar::feed_row(pager, &row, &job.json_columns).map_err(plain)?;
-            if let Some(d) = demotion
-                && !emit(Item::Note(Note::Demoted(d)))
-            {
-                return Ok(());
-            }
-            if let Some(page) = page
-                && !emit(item_of(page))
+            if !scalar_row_step(emitted, emit, || {
+                crate::columnar::feed_row(pager, &row, &job.json_columns)
+            })
+            .map_err(plain)?
             {
                 return Ok(());
             }
@@ -379,6 +370,46 @@ fn run_query_on(
         emit(Item::Rows(buf));
     }
     Ok(())
+}
+
+/// Tell the async side a scalar read is served on rows. `false` = stop.
+#[cfg(feature = "arrow")]
+fn emit_fallback(
+    emit: &mut impl FnMut(Item) -> bool,
+    reason: faucet_core::columnar::scalar::Reason,
+) -> bool {
+    emit(Item::Note(Note::Fallback(reason)))
+}
+
+/// One decoded row of a scalar read. A batch read decodes (and counts) cells
+/// before any page leaves, so from the first decoded row a failure is final:
+/// the statement is never run again and no cell is counted twice. Returns
+/// `false` when the consumer is gone.
+#[cfg(feature = "arrow")]
+fn scalar_row_step(
+    emitted: &mut bool,
+    emit: &mut impl FnMut(Item) -> bool,
+    feed: impl FnOnce() -> Result<
+        (
+            Option<faucet_core::columnar::ScalarReadPage>,
+            Option<faucet_core::columnar::scalar::Demotion>,
+        ),
+        FaucetError,
+    >,
+) -> Result<bool, FaucetError> {
+    mark_emitted(emitted);
+    let (page, demotion) = feed()?;
+    if let Some(d) = demotion
+        && !emit(Item::Note(Note::Demoted(d)))
+    {
+        return Ok(false);
+    }
+    if let Some(page) = page
+        && !emit(item_of(page))
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Record that output has left (or may leave) the read: the retry that binds
@@ -420,6 +451,13 @@ impl OracleSource {
     /// Validate the config and connect (fails fast on bad credentials).
     pub async fn new(config: OracleSourceConfig) -> Result<Self, FaucetError> {
         config.validate()?;
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                "oracle: `columnar: true` is ignored because the crate was built without the \
+                 `arrow` feature; the statement is read on rows"
+            );
+        }
         let pool = connect_pool(&config.connection, config.max_connections).await?;
         Ok(Self {
             config,
@@ -890,6 +928,135 @@ mod tests {
         assert!(!may_retry_as_text(true, emitted));
         // Only a datetime conversion failure is ever retried.
         assert!(!may_retry_as_text(false, false));
+    }
+
+    #[cfg(feature = "arrow")]
+    mod scalar {
+        use super::super::*;
+        use faucet_core::columnar::scalar::{Demotion, Reason};
+
+        fn fallback_counts(f: impl FnOnce()) -> Vec<(String, u64)> {
+            use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+            let rec = DebuggingRecorder::new();
+            let snap = rec.snapshotter();
+            metrics::with_local_recorder(&rec, f);
+            let mut v: Vec<(String, u64)> = snap
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(k, ..)| k.key().name() == "faucet_source_scalar_fallback_total")
+                .filter_map(|(k, _, _, val)| {
+                    let reason = k
+                        .key()
+                        .labels()
+                        .find(|l| l.key() == "reason")?
+                        .value()
+                        .to_string();
+                    match val {
+                        DebugValue::Counter(c) => Some((reason, c)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn ctx() -> faucet_core::CallContext {
+            let slot = faucet_core::CallSlot::new(faucet_core::CallContext::new());
+            slot.install_recorder(std::sync::Arc::new(
+                faucet_core::observability::RoundtripRecorder::new(
+                    faucet_core::observability::RoundtripSide::Source,
+                    "p",
+                    "r",
+                    "oracle",
+                ),
+            ));
+            slot.get()
+        }
+
+        #[test]
+        fn a_fallback_and_a_demotion_are_each_counted_with_their_reason() {
+            let counts = fallback_counts(|| {
+                let c = ctx();
+                note(&c, Note::Fallback(Reason::UnsupportedType));
+                note(&c, Note::Fallback(Reason::Incremental));
+                note(&c, Note::Fallback(Reason::BatchSizeZero));
+                note(
+                    &c,
+                    Note::Demoted(Demotion {
+                        row: 3,
+                        column: "C".into(),
+                        reason: Reason::CellSurprise,
+                    }),
+                );
+            });
+            assert_eq!(
+                counts,
+                vec![
+                    ("batch_size_zero".to_string(), 1),
+                    ("cell_surprise".to_string(), 1),
+                    ("incremental".to_string(), 1),
+                    ("unsupported_type".to_string(), 1),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_start_fallback_reaches_the_async_side_as_a_note() {
+            let mut seen = Vec::new();
+            let mut emit = |i: Item| {
+                seen.push(i);
+                true
+            };
+            assert!(emit_fallback(&mut emit, Reason::UnsupportedType));
+            assert!(matches!(
+                seen.as_slice(),
+                [Item::Note(Note::Fallback(Reason::UnsupportedType))]
+            ));
+            let mut gone = |_: Item| false;
+            assert!(!emit_fallback(&mut gone, Reason::UnsupportedType));
+        }
+
+        #[test]
+        fn a_scalar_row_marks_the_read_emitted_before_it_decodes() {
+            // The decode fails: the statement must already count as emitted,
+            // so the text-cursor retry cannot re-run it.
+            let mut emitted = false;
+            let mut emit = |_: Item| true;
+            let r = scalar_row_step(&mut emitted, &mut emit, || {
+                Err(FaucetError::Source("cell".into()))
+            });
+            assert!(r.is_err());
+            assert!(emitted);
+            assert!(!may_retry_as_text(true, emitted));
+        }
+
+        #[test]
+        fn a_scalar_row_step_forwards_a_demotion_note() {
+            let mut emitted = false;
+            let mut seen = Vec::new();
+            let mut emit = |i: Item| {
+                seen.push(i);
+                true
+            };
+            let ok = scalar_row_step(&mut emitted, &mut emit, || {
+                Ok((
+                    None,
+                    Some(Demotion {
+                        row: 1,
+                        column: "C".into(),
+                        reason: Reason::CellSurprise,
+                    }),
+                ))
+            })
+            .unwrap();
+            assert!(ok);
+            assert!(matches!(
+                seen.as_slice(),
+                [Item::Note(Note::Demoted(d))] if d.reason == Reason::CellSurprise
+            ));
+        }
     }
 
     #[test]
