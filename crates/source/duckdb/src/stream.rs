@@ -15,6 +15,7 @@ use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::types::Value as DuckValue;
 use duckdb::{AccessMode, Config, Connection};
 use faucet_core::{FaucetError, Stream, StreamPage};
+use futures::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -193,6 +194,86 @@ impl DuckdbSource {
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
         })
     }
+
+    /// The one read loop of both reads: `scalar` lets the reader emit scalar
+    /// batches (decided in the reader before its first send).
+    fn read_pages<'a>(
+        &'a self,
+        context: &HashMap<String, Value>,
+        scalar: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<ReadItem, FaucetError>> + Send + 'a>> {
+        let conn = self.conn.clone();
+        let (query_str, binds) = resolve_query(&self.config, context);
+        let batch_size = self.config.batch_size;
+        let query_label = self.config.query.clone();
+        let (tx, mut rx) = mpsc::channel::<Result<ReadItem, FaucetError>>(4);
+        let scalar_ctx: ScalarCtx = (cfg!(feature = "arrow") && scalar).then(|| self.calls.get());
+
+        let run = QueryRun::new(self.interrupt.clone());
+        let reader_run = run.clone();
+        let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
+        let reader = tokio::task::spawn_blocking(move || {
+            faucet_core::fidelity::propagate(&non_finite, || {
+                if let Err(e) = stream_blocking(
+                    &conn,
+                    &query_str,
+                    &binds,
+                    batch_size,
+                    &tx,
+                    &reader_run,
+                    scalar_ctx,
+                ) {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            })
+        });
+
+        // Owned by the stream, so dropping the stream — the pipeline stopping
+        // at a cancel, `--limit`, a sink error — interrupts a query still
+        // running instead of leaving it to hold the connection.
+        let guard = InterruptOnDrop {
+            run: Some(run.clone()),
+        };
+        Box::pin(async_stream::try_stream! {
+            let mut guard = guard;
+            let calls = self.calls.get();
+            calls.record("query");
+            // A page read from the running query is not a round trip of its own.
+            let steps = calls.with_roundtrip_metering(false);
+            let mut total = 0usize;
+            loop {
+                let next = steps
+                    .call_once("query", async { Ok(rx.recv().await) })
+                    .await
+                    .inspect_err(|e| {
+                        if cut_short(e) {
+                            run.interrupt();
+                        }
+                    })?;
+                let Some(item) = next else { break };
+                let page = item?;
+                total += match &page {
+                    ReadItem::Rows(p) => p.records.len(),
+                    #[cfg(feature = "arrow")]
+                    ReadItem::Batch(p) => p.num_rows(),
+                };
+                yield page;
+            }
+            // The channel also closes when the reader panics; only a reader
+            // that returned is a complete result (#789 SQL-42).
+            let finished = reader.await;
+            guard.disarm();
+            finished.map_err(|e| {
+                FaucetError::Source(format!("DuckDB reader stopped before the end of the result: {e}"))
+            })?;
+            tracing::info!(
+                rows = total,
+                batch_size,
+                query = %query_label,
+                "DuckDB source stream complete",
+            );
+        })
+    }
 }
 
 /// Build the effective SQL query and ordered context-bind values for a given
@@ -366,7 +447,8 @@ fn describe_by_typeof(
     Some(out)
 }
 
-/// Run `query`, handing each converted Arrow batch to `sink`. Results stream
+/// Run `query`, handing each Arrow batch (with the DuckDB type of each column,
+/// empty when the statement could not be described) to `sink`. Results stream
 /// chunk by chunk (`duckdb_execute_prepared_streaming`), so memory stays
 /// bounded; only a statement that cannot be wrapped for the schema probe (a
 /// `PRAGMA`, `SHOW`, …) falls back to a materialized result. `sink` returns
@@ -375,7 +457,7 @@ fn run_query(
     conn: &Connection,
     query: &str,
     binds: &[Value],
-    mut sink: impl FnMut(Vec<Value>) -> Result<bool, FaucetError>,
+    mut sink: impl FnMut(&RecordBatch, &[String]) -> Result<bool, FaucetError>,
 ) -> Result<(), FaucetError> {
     let params: Vec<DuckValue> = binds.iter().map(json_to_duck).collect();
     let described =
@@ -412,7 +494,7 @@ fn run_query(
             check_unique(schema.fields().iter().map(|f| f.name().as_str()))?;
             let stream = stmt.stream_arrow(bound()).map_err(source_err("query"))?;
             for batch in guarded(stream) {
-                if !sink(convert::batch_to_values(&batch?, &plan.duck_types)?)? {
+                if !sink(&batch?, &plan.duck_types)? {
                     break;
                 }
             }
@@ -426,7 +508,7 @@ fn run_query(
                     check_unique(batch.schema().fields().iter().map(|f| f.name().as_str()))?;
                     checked = true;
                 }
-                if !sink(convert::batch_to_values(&batch, &plan.duck_types)?)? {
+                if !sink(&batch, &plan.duck_types)? {
                     break;
                 }
             }
@@ -483,13 +565,37 @@ fn collect_blocking(
         .map_err(|_| FaucetError::Source("duckdb connection mutex poisoned".into()))?;
     let mut out = Vec::new();
     run.run(|| {
-        run_query(&guard, query, binds, |rows| {
-            out.extend(rows);
+        run_query(&guard, query, binds, |batch, duck_types| {
+            out.extend(convert::batch_to_values(batch, duck_types)?);
             Ok(true)
         })
     })?;
     Ok(out)
 }
+
+/// One page read from the running query: rows, or (the opt-in scalar columnar
+/// read, #1191) a scalar Arrow batch equal to the rows it replaces.
+enum ReadItem {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadItem {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
+type ReadTx = mpsc::Sender<Result<ReadItem, FaucetError>>;
+
+/// What the reader needs to read scalar batches (a call context for the
+/// fallback metric); `None` reads rows.
+type ScalarCtx = Option<faucet_core::CallContext>;
 
 /// Run the query on the blocking thread, sending bounded pages over `tx`.
 fn stream_blocking(
@@ -497,8 +603,9 @@ fn stream_blocking(
     query: &str,
     binds: &[Value],
     batch_size: usize,
-    tx: &mpsc::Sender<Result<StreamPage, FaucetError>>,
+    tx: &ReadTx,
     run: &QueryRun,
+    scalar: ScalarCtx,
 ) -> Result<(), FaucetError> {
     let guard = conn
         .lock()
@@ -511,18 +618,33 @@ fn stream_blocking(
     let cap = if batch_size == 0 { 1024 } else { batch_size };
     let mut buffer: Vec<Value> = Vec::with_capacity(cap);
     let mut open = true;
+    #[cfg(feature = "arrow")]
+    let mut reader = scalar.map(|calls| crate::columnar::Reader::new(batch_size, calls));
+    #[cfg(not(feature = "arrow"))]
+    let _ = scalar;
     run.run(|| {
-        run_query(&guard, query, binds, |rows| {
-            for row in rows {
+        run_query(&guard, query, binds, |batch, duck_types| {
+            #[cfg(feature = "arrow")]
+            if let Some(reader) = reader.as_mut() {
+                for page in reader.feed(batch, duck_types)? {
+                    // Receiver dropped (stream cancelled) → stop cleanly.
+                    if tx.blocking_send(Ok(ReadItem::from(page))).is_err() {
+                        open = false;
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            for row in convert::batch_to_values(batch, duck_types)? {
                 buffer.push(row);
                 if buffer.len() >= chunk {
                     let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
                     // Receiver dropped (stream cancelled) → stop cleanly.
                     if tx
-                        .blocking_send(Ok(StreamPage {
+                        .blocking_send(Ok(ReadItem::Rows(StreamPage {
                             records: page,
                             bookmark: None,
-                        }))
+                        })))
                         .is_err()
                     {
                         open = false;
@@ -533,11 +655,19 @@ fn stream_blocking(
             Ok(true)
         })
     })?;
+    #[cfg(feature = "arrow")]
+    if open
+        && let Some(reader) = reader.as_mut()
+        && let Some(page) = reader.finish()?
+        && tx.blocking_send(Ok(ReadItem::from(page))).is_err()
+    {
+        open = false;
+    }
     if open && !buffer.is_empty() {
-        let _ = tx.blocking_send(Ok(StreamPage {
+        let _ = tx.blocking_send(Ok(ReadItem::Rows(StreamPage {
             records: buffer,
             bookmark: None,
-        }));
+        })));
     }
     Ok(())
 }
@@ -567,6 +697,9 @@ impl faucet_core::Source for DuckdbSource {
         faucet_core::Capabilities::of_source(self)
             .to_builder()
             .declared_columns(true)
+            .scalar_columnar(
+                cfg!(feature = "arrow") && self.config.columnar && self.config.batch_size != 0,
+            )
             .build()
     }
 
@@ -666,66 +799,44 @@ impl faucet_core::Source for DuckdbSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let conn = self.conn.clone();
-        let (query_str, binds) = resolve_query(&self.config, context);
-        let batch_size = self.config.batch_size;
-        let query_label = self.config.query.clone();
-        let (tx, mut rx) = mpsc::channel::<Result<StreamPage, FaucetError>>(4);
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadItem::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadItem::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        let run = QueryRun::new(self.interrupt.clone());
-        let reader_run = run.clone();
-        let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
-        let reader = tokio::task::spawn_blocking(move || {
-            faucet_core::fidelity::propagate(&non_finite, || {
-                if let Err(e) =
-                    stream_blocking(&conn, &query_str, &binds, batch_size, &tx, &reader_run)
-                {
-                    let _ = tx.blocking_send(Err(e));
-                }
-            })
-        });
+    /// The opt-in scalar columnar read (`columnar: true`, #1191): the same
+    /// statement, read into scalar Arrow batches equal to the rows
+    /// [`stream_pages`](Self::stream_pages) emits (values, key order, page
+    /// boundaries, non-finite count); a statement or chunk that cannot be held
+    /// exactly is read on rows.
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-        // Owned by the stream, so dropping the stream — the pipeline stopping
-        // at a cancel, `--limit`, a sink error — interrupts a query still
-        // running instead of leaving it to hold the connection.
-        let guard = InterruptOnDrop {
-            run: Some(run.clone()),
-        };
-        Box::pin(async_stream::try_stream! {
-            let mut guard = guard;
-            let calls = self.calls.get();
-            calls.record("query");
-            // A page read from the running query is not a round trip of its own.
-            let steps = calls.with_roundtrip_metering(false);
-            let mut total = 0usize;
-            loop {
-                let next = steps
-                    .call_once("query", async { Ok(rx.recv().await) })
-                    .await
-                    .inspect_err(|e| {
-                        if cut_short(e) {
-                            run.interrupt();
-                        }
-                    })?;
-                let Some(item) = next else { break };
-                let page = item?;
-                total += page.records.len();
-                yield page;
+        match ScalarGate::decide(self.config.columnar, self.config.batch_size, false) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                crate::columnar::note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
+                );
+                None
             }
-            // The channel also closes when the reader panics; only a reader
-            // that returned is a complete result (#789 SQL-42).
-            let finished = reader.await;
-            guard.disarm();
-            finished.map_err(|e| {
-                FaucetError::Source(format!("DuckDB reader stopped before the end of the result: {e}"))
-            })?;
-            tracing::info!(
-                rows = total,
-                batch_size,
-                query = %query_label,
-                "DuckDB source stream complete",
-            );
-        })
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadItem::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadItem::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
     }
 
     fn config_schema(&self) -> Value {

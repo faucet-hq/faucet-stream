@@ -21,6 +21,7 @@ crates/
   source/                     — source connectors (rest, graphql, xml, grpc, *-cdc, kafka, s3, azure-blob, redshift, clickhouse, pubsub, delta, databricks, iceberg, dynamodb, oracle, oracle-cdc, singer, duckdb, sqs, nats, rabbitmq, sftp, file, feed, …)
     postgres/src/columnar.rs  — scalar Arrow batches from the PostgreSQL query cursor
     mysql/src/columnar.rs     — scalar Arrow batches from the MySQL query cursor
+    duckdb/src/columnar.rs    — scalar Arrow batches conformed from DuckDB's own Arrow chunks
     mssql/src/columnar.rs     — scalar Arrow batches from the SQL Server row stream
   sink/                       — sink connectors (bigquery, iceberg, delta, databricks, dynamodb, oracle, postgres, parquet, kafka, redshift, clickhouse, pubsub, azure-blob, duckdb, sqs, nats, rabbitmq, sftp, singer, …)
   common/                     — shared connector libraries (bigquery, elasticsearch, gcs, kafka, snowflake, mssql, kinesis, spanner, delta, redshift, pubsub, clickhouse, azure, s3, sqs, nats, rabbitmq, sftp, iceberg, dynamodb, databricks, oracle, singer, redis, file, sql — the shared SQL dialects and sink engine, feed — the durable feed store: `FeedStore`, SQLite and PostgreSQL backends, conformance suite)
@@ -41,11 +42,13 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   examples/rest_files_readback.yaml — reads the dated JSON Lines parts from rest_to_file.yaml
   examples/postgres_to_parquet.yaml — opt-in PostgreSQL scalar batches to Parquet
   examples/mysql_to_parquet.yaml — opt-in MySQL scalar batches to Parquet
+  examples/duckdb_to_parquet.yaml — opt-in DuckDB scalar batches to Parquet
   examples/mssql_to_parquet.yaml — opt-in SQL Server scalar batches to Parquet
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
     postgres_columnar.rs     — PostgreSQL row and Parquet parity through the CLI
     mysql_columnar.rs        — MySQL row and Parquet parity through the CLI
+    duckdb_columnar.rs       — DuckDB row and Parquet parity through the CLI
     mssql_columnar.rs        — SQL Server row and Parquet parity through the CLI
     serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
 hub/                          — Template Hub: sink templates + example source templates

@@ -338,7 +338,7 @@ statement the batches cannot hold exactly is read on rows, and a cell that
 surprises the batch demotes the rest of the statement to rows; both are
 counted in `faucet_source_scalar_fallback_total{reason}`. It applies to a
 plain `faucet run` only (not with lineage, a catalog, `--limit` or
-`faucet serve`). PostgreSQL, MySQL and SQL Server offer it; usage byte estimates differ between
+`faucet serve`). PostgreSQL, MySQL, SQL Server and DuckDB offer it; usage byte estimates differ between
 the two reads.
 
 Arrow-native connectors:

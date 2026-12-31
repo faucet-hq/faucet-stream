@@ -33322,6 +33322,21 @@
                             }
                           ]
                         },
+                        "columnar": {
+                          "description": "Read the query into scalar Arrow batches when the destination is a\nParquet file sink with an inferred schema and nothing needs the records\n(opt-in, default `false`; needs the crate's `arrow` feature, otherwise\nit is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a column that has no exact scalar kind (`HUGEINT`,\n`INTERVAL`, nested types, ...) is read on rows as a whole; a chunk the\nbatch cannot hold exactly demotes the rest of the statement to rows.\n`batch_size: 0` and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "sandbox": {
                           "description": "Confine the query to the opened database: no file or network access\n(`read_text`, `read_csv`, `ATTACH`, `COPY`, httpfs), no extension\ninstall/autoload, and the configuration locked so the query cannot\n`SET` it back. Defaults to `false`. `faucet serve` forces it on for\nevery config it did not load from its own triggers file.",
                           "anyOf": [
@@ -50310,6 +50325,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "columnar": {
+                              "description": "Read the query into scalar Arrow batches when the destination is a\nParquet file sink with an inferred schema and nothing needs the records\n(opt-in, default `false`; needs the crate's `arrow` feature, otherwise\nit is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a column that has no exact scalar kind (`HUGEINT`,\n`INTERVAL`, nested types, ...) is read on rows as a whole; a chunk the\nbatch cannot hold exactly demotes the rest of the statement to rows.\n`batch_size: 0` and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
