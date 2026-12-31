@@ -10,8 +10,8 @@ import { fmtInt } from "../utils.js";
 import { href } from "../links.js";
 import { can } from "../access.js";
 
-const TYPES = [["webhook", "Webhooks", "webhook"], ["object_arrival", "Object arrival", "object arrival"], ["queue_depth", "Queue depth", "queue depth"], ["", "Other", "trigger"]];
-const typeLabel = (t) => (TYPES.find(([k]) => k === (t || "")) || TYPES[3])[2];
+const TYPES = [["webhook", "Webhooks", "webhook"], ["object_arrival", "Object arrival", "object arrival"], ["queue_depth", "Queue depth", "queue depth"], ["dataset_updated", "Dataset updates", "dataset update"], ["", "Other", "trigger"]];
+const typeLabel = (t) => (TYPES.find(([k]) => k === (t || "")) || TYPES[TYPES.length - 1])[2];
 const RUN_LABEL = "faucet.trigger.name";
 const TERMINAL_TONE = { completed: "ok", failed: "bad", cancelled: "", running: "info", sharded: "info", queued: "", pending: "" };
 
@@ -42,7 +42,22 @@ function what(t, legacy = false) {
   if (t.type === "webhook") return [t.methods.length ? t.methods.join(", ") : legacy ? "" : "POST, PUT", t.fired != null ? `${fmtInt(t.fired)} fired` : ""];
   if (t.type === "object_arrival") return [[d.store_kind || d.store || "", d.prefix || d.bucket || ""].filter(Boolean).join(" "), d.mode ? `${d.mode} mode` : ""];
   if (t.type === "queue_depth") return [[d.queue_kind || "", d.queue || d.key || d.topic || ""].filter(Boolean).join(" "), !t.healthy ? "error backoff" : d.threshold != null ? `threshold ${fmtInt(d.threshold)}` : ""];
+  if (t.type === "dataset_updated") return datasetWhat(t, d);
   return [t.healthy ? "healthy" : "unhealthy"];
+}
+/** A dataset trigger: what it watches, then its state (held, unknown
+ *  datasets, mixed cluster, events waiting). */
+function datasetWhat(t, d) {
+  const sets = Array.isArray(d.datasets) ? d.datasets : [];
+  const watched = sets.length === 1 ? sets[0] : sets.length ? `${fmtInt(sets.length)} datasets, ${d.wait_for === "any" ? "any" : "all"}` : "";
+  const st = d.dataset || {};
+  const unseen = Array.isArray(st.never_seen) ? st.never_seen : [];
+  const state = st.held ? "held: history unavailable"
+    : unseen.length ? `never seen: ${unseen.join(", ")}`
+    : st.mixed_cluster ? "mixed-release cluster"
+    : st.backlog ? `${fmtInt(st.backlog)} event${st.backlog === 1 ? "" : "s"} waiting`
+    : "";
+  return [watched, state];
 }
 /** The media type a console fire sends: JSON when the webhook takes it (or
  *  says nothing, as older servers), else the first type it accepts. */
@@ -180,13 +195,32 @@ triggers:
     } else if (t.type === "queue_depth") {
       title = "Queue depth"; aside = "fires once each time the depth rises past the threshold";
       facts = [kv("Polls every", d.poll_interval_secs ? `${d.poll_interval_secs}s` : "—"), kv("Threshold", d.threshold != null ? `${fmtInt(d.threshold)} entries` : "—"), kv("Fired", n(t.fired)), kv("Errors", n(t.errors), "")];
+    } else if (t.type === "dataset_updated") {
+      const sets = Array.isArray(d.datasets) ? d.datasets : [];
+      const st = d.dataset || {};
+      const any = d.wait_for === "any";
+      title = "Dataset updates";
+      aside = sets.length > 1 ? (any ? "fires when any watched dataset gets a new successful write" : "fires once every watched dataset has a new successful write") : "fires when the dataset gets a new successful write";
+      facts = [
+        kv("Watches", sets.length ? html`${sets.map((x) => html`<span class="mono">${x}</span>`).reduce((a, b) => html`${a}<br>${b}`)}` : "—"),
+        kv("Waits for", sets.length > 1 ? (any ? "any dataset" : "all datasets") : "the dataset"),
+        kv("Events waiting", st.held ? "—" : n(st.backlog ?? 0), st.held ? "history unavailable" : ""),
+        kv("Fired", n(t.fired), t.errors != null ? `${fmtInt(t.errors)} errors` : ""),
+      ];
+      const unseen = Array.isArray(st.never_seen) ? st.never_seen : [];
+      const parts = [];
+      if (st.held) parts.push(html`Held: the run history is unavailable, so no update is read or fired until it recovers.`);
+      if (unseen.length) parts.push(html`Never seen: ${unseen.map((x) => html`<span class="mono">${x}</span>`).reduce((a, b) => html`${a}, ${b}`)}. No run has written ${unseen.length === 1 ? "this dataset" : "these datasets"} yet; check the reference.`);
+      if (st.mixed_cluster) parts.push(html`A replica on an older release is running; its finished runs are picked up by the next sweep.`);
+      parts.push(html`Runs are labelled <code>trigger_upstream_run</code> with the newest upstream run.`);
+      note = parts.reduce((a, b) => html`${a} ${b}`);
     } else {
       title = "Trigger"; aside = legacy ? "this server reports name, type and health only" : "";
       facts = [kv("Health", t.healthy ? html`<span class="ok">healthy</span>` : html`<span class="bad">unhealthy</span>`), kv("Fired", n(t.fired))];
     }
     if (t.error) note = html`<span class="mono">${t.error}</span>`;
     return html`${dhead(tabsHtml, actions, back)}${head(t.name, sub)}
-      ${!t.healthy ? alert("The watcher is in error backoff.", t.error ? html`Its last error is below. It keeps retrying; runs already queued are unaffected.` : "It keeps retrying; runs already queued are unaffected.", "bad") : ""}
+      ${!t.healthy && t.type === "dataset_updated" && !t.error ? alert("This trigger needs attention.", "See the notes below. It keeps watching; runs already queued are unaffected.", "bad") : !t.healthy ? alert("The watcher is in error backoff.", t.error ? html`Its last error is below. It keeps retrying; runs already queued are unaffected.` : "It keeps retrying; runs already queued are unaffected.", "bad") : ""}
       ${card({ icon: "trig", title, aside, right: legacy ? "" : "from the triggers file", body: grid(4, facts), note })}
       ${callable ? card({ icon: "code", title: "Fire it from anywhere", aside: "needs a token with trigger_fire", body: code(curl(t), { box: false, lang: "text" }) }) : ""}
       ${card({ icon: "runs", title: "Runs started by this trigger", right: allRuns, body: runsTable(runs.name === t.name ? runs.list : null, 5) })}`;
