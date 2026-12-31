@@ -31,6 +31,10 @@ pub struct MysqlSource {
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// recorder. `read_timeout_secs` stays the per-read bound.
     calls: CallSlot,
+    /// Test seam: demote a scalar read to rows after this many rows (see
+    /// [`Self::demote_scalar_read_after_rows`]).
+    #[cfg(feature = "arrow")]
+    demote_after_rows: Option<usize>,
 }
 
 enum ReadPage {
@@ -68,6 +72,12 @@ fn note_demotion(calls: &CallContext, demotion: Option<faucet_core::columnar::sc
             "MySQL columnar read demoted to rows for the rest of the statement"
         );
     }
+}
+
+/// Whether `columnar: true` is asked of a build that cannot honour it.
+#[cfg(not(feature = "arrow"))]
+fn columnar_ignored(config: &MysqlSourceConfig) -> bool {
+    config.columnar
 }
 
 /// Quote a MySQL identifier with backticks (MySQL's default identifier
@@ -113,6 +123,14 @@ impl MysqlSource {
             // went away.
             .map_err(|e| FaucetError::Config(format!("MySQL connection failed: {e}")))?;
 
+        #[cfg(not(feature = "arrow"))]
+        if columnar_ignored(&config) {
+            tracing::warn!(
+                connector = "mysql",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
+
         Ok(Self {
             config,
             pool,
@@ -120,7 +138,20 @@ impl MysqlSource {
             json_warned: Mutex::new(Default::default()),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         })
+    }
+
+    /// Force a `columnar: true` read to demote to rows after `rows` rows of
+    /// the statement, exactly as a cell outside its column's scalar kind
+    /// does. For tests of the demoted read; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some(rows);
+        self
     }
 
     /// The cursor column and starting position of an incremental read.
@@ -749,6 +780,8 @@ impl MysqlSource {
             #[cfg(feature = "arrow")]
             let mut scalar: Option<(faucet_core::columnar::scalar::ScalarPager, crate::plan::DecodePlan)> = None;
             #[cfg(feature = "arrow")]
+            let mut fed_rows = 0usize;
+            #[cfg(feature = "arrow")]
             let mut decide_format = scalar_batches && tracker.is_none();
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
@@ -774,6 +807,13 @@ impl MysqlSource {
                         }
                     }
                     if let Some((pager, scalar_plan)) = scalar.as_mut() {
+                        if pager.is_scalar() && self.demote_after_rows == Some(fed_rows) {
+                            let demotion = pager.demote_at_row_boundary(
+                                faucet_core::columnar::scalar::Reason::CellSurprise,
+                            )?;
+                            note_demotion(&calls, demotion);
+                        }
+                        fed_rows += 1;
                         if pager.is_scalar() && !scalar_plan.matches(&row) {
                             // The statement's columns changed under the plan:
                             // read the rest as rows, as the row path re-plans.
@@ -1634,6 +1674,15 @@ fn key_discovery_error(e: sqlx::Error) -> FaucetError {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    #[cfg(not(feature = "arrow"))]
+    #[test]
+    fn columnar_without_the_arrow_feature_is_reported_as_ignored() {
+        let mut config = super::MysqlSourceConfig::new("mysql://root@127.0.0.1:1/db", "SELECT 1");
+        assert!(!super::columnar_ignored(&config));
+        config.columnar = true;
+        assert!(super::columnar_ignored(&config));
+    }
+
     use super::*;
 
     #[test]
@@ -1916,6 +1965,8 @@ mod tests {
             json_warned: Mutex::new(Default::default()),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         }
     }
 

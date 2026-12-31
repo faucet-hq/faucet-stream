@@ -228,3 +228,36 @@ async fn columnar_is_off_by_default() {
     .expect("config");
     assert!(!config.columnar, "columnar is opt-in");
 }
+
+/// A statement demoted to rows mid-read (as a cell the batch cannot hold
+/// exactly demotes it) continues on the row decoder, and the whole read still
+/// equals the row read value for value and in the non-finite count: batch
+/// pages first, then rows pages, never the other way round, and no cell is
+/// decoded twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_demoted_mid_statement_equals_the_row_read() {
+    let (_c, url) = start_mysql().await;
+    corpus(&url).await;
+    // Demote at a page boundary (2), inside page two (3) and inside the last
+    // page (5); page size 2 over six rows.
+    for after in [2, 3, 5] {
+        let src = source(&url, "SELECT * FROM corpus ORDER BY id", 2, true)
+            .await
+            .demote_scalar_read_after_rows(after);
+        let pages = scalar_pages(&src).await;
+        let kinds: Vec<bool> = pages
+            .iter()
+            .map(|p| matches!(p, ScalarReadPage::Batch(_)))
+            .collect();
+        assert!(kinds[0], "demoted after {after}: the first page is a batch");
+        let first_rows = kinds
+            .iter()
+            .position(|batch| !batch)
+            .unwrap_or_else(|| panic!("demoted after {after}: a rows page follows: {kinds:?}"));
+        assert!(
+            kinds[first_rows..].iter().all(|batch| !batch),
+            "demoted after {after}: a batch page follows a rows page: {kinds:?}"
+        );
+        faucet_conformance::assert_scalar_matches_rows(&src, &["id"]).await;
+    }
+}
