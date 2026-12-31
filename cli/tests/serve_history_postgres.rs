@@ -432,6 +432,7 @@ async fn postgres_list_filters_match_name_pool_and_usage_dataset() {
                 skipped: false,
                 status: None,
                 feed_error: None,
+                dataset: None,
             });
         h.upsert(&r).await.unwrap();
     };
@@ -2006,4 +2007,169 @@ async fn postgres_concurrent_catalog_records_do_not_lose_edge_counts_or_writers(
     let full = h.catalog_lineage_full(None, 5).await.unwrap();
     let full_edge = full.edges.iter().find(|e| e.src_uri == src).unwrap();
     assert!(full_edge.writers.iter().all(|w| w.column_lineage.is_some()));
+}
+
+/// #1184: dataset-update events on PostgreSQL. The counter is a locked row, so
+/// concurrent terminal writes number their events without gaps or repeats;
+/// the shard union, the upgrade sweep and the retention purge behave as on
+/// SQLite. A database of its own keeps the counter independent of other tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_dataset_events_are_numbered_in_commit_order_and_swept() {
+    use faucet_cli::serve::history::{
+        DatasetWrite, EventScope, InvocationRecord, InvocationStatus,
+    };
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let connect = |instance: &'static str| {
+        let url = url.clone();
+        async move {
+            PostgresHistory::connect(
+                &url,
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                instance.into(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let a = std::sync::Arc::new(connect("a").await);
+    let b = std::sync::Arc::new(connect("b").await);
+    let scope = EventScope {
+        server: true,
+        tenants: Vec::new(),
+    };
+    let write = |id: &str, records: u64| DatasetWrite {
+        dataset_id: id.into(),
+        dataset_uri: format!("file://{id}"),
+        records,
+        quarantined: 0,
+    };
+    let inv = |w: DatasetWrite| InvocationRecord {
+        row_id: "r".into(),
+        parent_record_key: None,
+        run_id: None,
+        records_written: w.records as usize,
+        duration_ms: 1,
+        error: None,
+        usage: None,
+        batches: None,
+        source_lag: None,
+        rows: None,
+        skipped: false,
+        status: Some(InvocationStatus::Succeeded),
+        feed_error: None,
+        dataset: Some(w),
+    };
+
+    // Two instances finalize eight runs at once, two datasets each.
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let h = if i % 2 == 0 { a.clone() } else { b.clone() };
+        let id = format!("ev-{i}");
+        let mut run = rec(&id, RunStatus::Running);
+        h.upsert(&run).await.unwrap();
+        run.status = RunStatus::Completed;
+        run.invocations = vec![inv(write("d1", 1)), inv(write("d2", 2))];
+        tasks.push(tokio::spawn(async move {
+            h.finalize_owned(&run).await.unwrap()
+        }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+    let ids = vec!["d1".to_string(), "d2".to_string()];
+    let events = a.dataset_events_after(&ids, &scope, 0, 100).await.unwrap();
+    let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=16).collect::<Vec<_>>(), "no gap, no repeat");
+    assert_eq!(a.dataset_events_newest_seq().await.unwrap(), 16);
+    for pair in events.chunks(2) {
+        assert_eq!(
+            pair[0].run_id, pair[1].run_id,
+            "a run's events are adjacent"
+        );
+    }
+
+    // A completion an older release left without events is recovered once.
+    let mut old = rec("ev-old", RunStatus::Completed);
+    old.invocations = vec![inv(write("d1", 5))];
+    a.upsert(&old).await.unwrap();
+    assert_eq!(a.reconcile_dataset_events(10).await.unwrap(), 1);
+    assert_eq!(b.reconcile_dataset_events(10).await.unwrap(), 0);
+    assert_eq!(
+        a.dataset_events_newest(&faucet_cli::serve::history::NewestEvents {
+            datasets: vec![("d1".into(), 16)],
+            scope: scope.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+
+    // A sharded parent emits the union of its shards.
+    let mut parent = rec("ev-shards", RunStatus::Sharded);
+    parent.config_body = Some("version: 1".into());
+    a.upsert(&parent).await.unwrap();
+    a.insert_shards(
+        "ev-shards",
+        &[ShardInsert {
+            shard_id: "0".into(),
+            descriptor: serde_json::Value::Null,
+            size_estimate: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let claimed = a
+        .claim_shards(1, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(
+        a.finalize_shard_with(
+            "ev-shards",
+            "0",
+            ShardOutcome::Completed,
+            Fence::Claimed(&claimed.claim),
+            &[write("d3", 4)],
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        a.finalize_sharded_parent("ev-shards", RunStatus::Completed, Utc::now(), None)
+            .await
+            .unwrap()
+    );
+    let union = a
+        .dataset_events_after(&["d3".to_string()], &scope, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!((union.len(), union[0].records), (1, 4));
+
+    // Retention removes the events of a purged run and remembers how far.
+    let mut stale = rec("ev-stale", RunStatus::Running);
+    a.upsert(&stale).await.unwrap();
+    stale.status = RunStatus::Completed;
+    stale.finished_at = Some(Utc::now() - chrono::Duration::days(3));
+    stale.invocations = vec![inv(write("d4", 1))];
+    assert!(a.finalize_owned(&stale).await.unwrap());
+    let before = a.dataset_events_newest_seq().await.unwrap();
+    a.purge_expired(Duration::from_secs(24 * 3600))
+        .await
+        .unwrap();
+    assert!(
+        a.dataset_events_after(&["d4".to_string()], &scope, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        a.meta_get("dataset_events_purged_through").await.unwrap(),
+        Some(before.to_string())
+    );
 }

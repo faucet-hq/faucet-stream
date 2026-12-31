@@ -2160,6 +2160,7 @@ pipeline:
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }],
         };
         assert_eq!(summary_rows(&ok), 4);

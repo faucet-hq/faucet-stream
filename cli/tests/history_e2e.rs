@@ -49,6 +49,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
             skipped: false,
             status: None,
             feed_error: None,
+            dataset: None,
         }],
         error: None,
         idempotency_key: None,

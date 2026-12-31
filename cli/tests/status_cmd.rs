@@ -333,6 +333,7 @@ catalog: {{ url: "{catalog_url}" }}
         skipped: false,
         status: None,
         feed_error: None,
+        dataset: None,
     }];
     handle.store.upsert(&rec).await.unwrap();
     let r = faucet_cli::commands::status::build(&args(&cfg))

@@ -1826,7 +1826,12 @@ pub async fn run_topology(
     if let Some(e) = run_error {
         return Err(e.into());
     }
-    Ok(build_summary(&reported.result.per_sink, &failures))
+    Ok(build_summary(
+        &reported.result.per_sink,
+        &failures,
+        &identities,
+        run.clock(),
+    ))
 }
 
 /// A sink node's run outcome for its marker: its own failure, else the
@@ -1883,6 +1888,8 @@ fn node_outcome(
 fn build_summary(
     per_sink: &HashMap<String, usize>,
     failures: &[(&str, &str, Option<faucet_core::topology::NodeErrorKind>)],
+    identities: &NodeIdentities,
+    clock: DateTime<FixedOffset>,
 ) -> RunSummary {
     let mut invocations: Vec<InvocationOutcome> = per_sink
         .iter()
@@ -1896,6 +1903,11 @@ fn build_summary(
             metrics: None,
             usage: None,
             policy_denial: None,
+            // A topology run records no usage, so the dataset a sink node
+            // wrote travels beside its record (#1184).
+            dataset: identities
+                .get(node_id)
+                .and_then(|ident| sink_dataset_write(ident, clock, *records)),
         })
         .collect();
     invocations.sort_by(|a, b| a.row_id.cmp(&b.row_id));
@@ -1926,10 +1938,41 @@ fn build_summary(
             metrics: None,
             usage: None,
             policy_denial: None,
+            dataset: None,
         });
     }
 
     RunSummary { invocations }
+}
+
+/// The dataset a sink node wrote, named as the matrix executor names it: the
+/// canonical URI (`${now.*}` folded, credentials redacted) and its catalog id
+/// (#1184). `None` without a dataset URI, and in a build without `serve`.
+#[cfg(feature = "serve")]
+fn sink_dataset_write(
+    ident: &NodeIdentity,
+    clock: DateTime<FixedOffset>,
+    records: usize,
+) -> Option<crate::dataset_uri::DatasetWrite> {
+    if ident.dataset_uri.is_empty() {
+        return None;
+    }
+    let canonical = crate::dataset_uri::canonicalize_uri(&ident.dataset_uri, &ident.config, clock);
+    Some(crate::dataset_uri::DatasetWrite {
+        dataset_id: crate::serve::history::catalog::dataset_id(&canonical),
+        dataset_uri: crate::serve::history::catalog::display_uri(&canonical),
+        records: records as u64,
+        quarantined: 0,
+    })
+}
+
+#[cfg(not(feature = "serve"))]
+fn sink_dataset_write(
+    _ident: &NodeIdentity,
+    _clock: DateTime<FixedOffset>,
+    _records: usize,
+) -> Option<crate::dataset_uri::DatasetWrite> {
+    None
 }
 
 /// Build the lineage context for one sink node: every source that reaches it as
@@ -2472,11 +2515,71 @@ mod tests {
         pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
     }
 
+    /// `build_summary` with no node identities and a fixed clock.
+    fn summarize(
+        per_sink: &HashMap<String, usize>,
+        failures: &[(&str, &str, Option<NodeErrorKind>)],
+    ) -> RunSummary {
+        build_summary(
+            per_sink,
+            failures,
+            &NodeIdentities::new(),
+            DateTime::parse_from_rfc3339("2026-07-06T10:30:00Z").unwrap(),
+        )
+    }
+
+    /// A succeeded sink node with an identity leaves the dataset it wrote on
+    /// its invocation, named as the matrix executor names it (#1184); a node
+    /// with no identity, or no URI, names none.
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_sink_node_with_an_identity_carries_its_dataset() {
+        let clock = DateTime::parse_from_rfc3339("2026-07-06T10:30:00Z").unwrap();
+        let mut identities = NodeIdentities::new();
+        identities.insert(
+            "out".into(),
+            NodeIdentity {
+                kind: "file".into(),
+                dataset_uri: "file://./out/dt=2026-07-06/x.jsonl".into(),
+                config: serde_json::json!({"path": "./out/dt=${now.date}/x.jsonl"}),
+            },
+        );
+        identities.insert(
+            "blank".into(),
+            NodeIdentity {
+                kind: "x".into(),
+                dataset_uri: String::new(),
+                config: serde_json::json!({}),
+            },
+        );
+        let summary = build_summary(
+            &sinks(&[("out", 4), ("blank", 1), ("unknown", 2)]),
+            &[],
+            &identities,
+            clock,
+        );
+        let by: HashMap<&str, _> = summary
+            .invocations
+            .iter()
+            .map(|i| (i.row_id.as_str(), i.dataset.clone()))
+            .collect();
+        let out = by["out"]
+            .clone()
+            .expect("the identified node wrote a dataset");
+        assert_eq!(out.records, 4);
+        assert_eq!(out.dataset_uri, "file://./out/dt=${now.date}/x.jsonl");
+        assert_eq!(
+            out.dataset_id,
+            crate::serve::history::catalog::dataset_id("file://./out/dt=${now.date}/x.jsonl")
+        );
+        assert!(by["blank"].is_none() && by["unknown"].is_none());
+    }
+
     #[test]
     fn summary_rows_are_one_per_sink_node_sorted_by_id() {
         // `per_sink` is a HashMap, so without the explicit sort the row order
         // would vary run to run — and `faucet run --output json` prints it.
-        let summary = build_summary(&sinks(&[("zulu", 3), ("alpha", 7), ("mike", 0)]), &[]);
+        let summary = summarize(&sinks(&[("zulu", 3), ("alpha", 7), ("mike", 0)]), &[]);
         let rows: Vec<(&str, usize)> = summary
             .invocations
             .iter()
@@ -2493,7 +2596,7 @@ mod tests {
     fn summary_appends_one_row_per_failed_node_attributed_to_that_node() {
         // #459: a failure is attributed to the node that produced it, not to a
         // single flat `topology` row.
-        let summary = build_summary(
+        let summary = summarize(
             &sinks(&[("sink_a", 5)]),
             &[
                 ("source_x", "connection refused", Some(NodeErrorKind::Other)),
@@ -2529,7 +2632,7 @@ mod tests {
         // dropped — but the original guarantee this test was written for still
         // holds and is the half that matters: classification comes from the
         // typed kind, never from what the message happens to say.
-        let looks_like_a_trip = build_summary(
+        let looks_like_a_trip = summarize(
             &sinks(&[("s", 1)]),
             &[("s", "Circuit open after 3 consecutive failures", None)],
         );
@@ -2544,7 +2647,7 @@ mod tests {
 
         // And the converse: a node that really did trip carries the kind
         // through, which is what earns the scheduler cooldown.
-        let real_trip = build_summary(
+        let real_trip = summarize(
             &sinks(&[("s", 1)]),
             &[("s", "anything at all", Some(NodeErrorKind::CircuitOpen))],
         );
@@ -2562,7 +2665,7 @@ mod tests {
 
     #[test]
     fn summary_of_an_empty_run_is_empty() {
-        assert!(build_summary(&HashMap::new(), &[]).invocations.is_empty());
+        assert!(summarize(&HashMap::new(), &[]).invocations.is_empty());
     }
 
     #[cfg(feature = "lineage")]

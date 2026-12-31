@@ -8,7 +8,9 @@ use crate::executor::RunSummary;
 use crate::registry::build_source;
 use crate::serve::error::ServeError;
 use crate::serve::history::{Claim, InvocationRecord, RunRecord, RunStatus};
-use crate::serve::history::{ClaimToken, ClaimedShard, Fence, ShardInsert, ShardOutcome};
+use crate::serve::history::{
+    ClaimToken, ClaimedShard, DatasetWrite, Fence, ShardInsert, ShardOutcome, ShardResult,
+};
 use crate::serve::load::{BodyOrigin, ConfigFormat, LoadedSubmission};
 use crate::serve::rbac::AuthContext;
 use crate::serve::state::ServerState;
@@ -941,7 +943,7 @@ pub fn resume_claimed_shard(
             size_estimate: None,
         };
         let principal = crate::runtime::Principal::stored(&state, AuthContext::runtime(), &run);
-        let (outcome, exit) = crate::runtime::under(
+        let (result, exit) = crate::runtime::under(
             &principal,
             crate::executor::with_untrusted_targets(
                 run.caller_config || !run.caller_params.is_empty(),
@@ -984,7 +986,7 @@ pub fn resume_claimed_shard(
             return;
         }
 
-        finalize_shard(&state, &run_id, &shard_id, outcome, &claim).await;
+        finalize_shard_result(&state, &run_id, &shard_id, result, &claim).await;
         // The last of this run's shards on this instance closes its log
         // buffer: SSE readers get `End`, the tail is persisted and the
         // buffer is dropped after the drain window (#789 SERVE-35).
@@ -1079,12 +1081,12 @@ async fn execute_shard(
     concurrency: Option<usize>,
     submitted_at: DateTime<Utc>,
     run_started_at: Option<DateTime<Utc>>,
-) -> (ShardOutcome, ShardExit) {
+) -> (ShardResult, ShardExit) {
     let auth = match loaded.auth_catalog() {
         Ok(a) => a,
         Err(e) => {
             tracing::error!(run_id, shard_id, "shard auth catalog: {e}");
-            return (ShardOutcome::Failed, ShardExit::Finished);
+            return (ShardOutcome::Failed.into(), ShardExit::Finished);
         }
     };
     let LoadedSubmission {
@@ -1099,7 +1101,7 @@ async fn execute_shard(
                 "shard clock: {}",
                 e.api_error().error.message
             );
-            return (ShardOutcome::Failed, ShardExit::Finished);
+            return (ShardOutcome::Failed.into(), ShardExit::Finished);
         }
     };
     // A shard's budget is the run's: granted from the run's ledger, measured
@@ -1133,7 +1135,7 @@ async fn execute_shard(
         Ok(o) => o,
         Err(e) => {
             tracing::error!(run_id, shard_id, "shard {e}");
-            return (ShardOutcome::Failed, ShardExit::Finished);
+            return (ShardOutcome::Failed.into(), ShardExit::Finished);
         }
     };
 
@@ -1206,7 +1208,14 @@ async fn execute_shard(
         Terminal::Cancelled { .. } => ShardOutcome::Cancelled,
         _ => ShardOutcome::Failed,
     };
-    (outcome, exit)
+    // What the shard wrote reaches the parent's finalize, whatever its status.
+    (
+        ShardResult {
+            outcome,
+            datasets: terminal.datasets(),
+        },
+        exit,
+    )
 }
 
 /// Why a shard stopped, which decides whether it is finalized or handed back.
@@ -1229,10 +1238,23 @@ async fn finalize_shard(
     outcome: ShardOutcome,
     claim: &ClaimToken,
 ) {
+    finalize_shard_result(state, run_id, shard_id, outcome.into(), claim).await;
+}
+
+/// [`finalize_shard`] for a shard that ran: its datasets go with its status,
+/// so the parent can record the union (#1184).
+async fn finalize_shard_result(
+    state: &ServerState,
+    run_id: &str,
+    shard_id: &str,
+    result: ShardResult,
+    claim: &ClaimToken,
+) {
     let pending = PendingFinalize::Shard {
         run_id: run_id.to_string(),
         shard_id: shard_id.to_string(),
-        outcome,
+        outcome: result.outcome,
+        datasets: result.datasets,
         claim: claim.clone(),
     };
     if let Err(e) = write_pending(state, &pending).await {
@@ -2127,6 +2149,20 @@ impl Terminal {
         }
     }
 
+    /// The datasets the run's invocations wrote (#1184).
+    fn datasets(&self) -> Vec<DatasetWrite> {
+        match self {
+            Terminal::Completed { invs, .. }
+            | Terminal::Failed { invs, .. }
+            | Terminal::Timeout { invs, .. }
+            | Terminal::Cancelled { invs, .. }
+            | Terminal::ShutdownFailed { invs, .. } => {
+                crate::serve::history::dataset_writes_of(invs)
+            }
+            Terminal::HandBack { .. } => Vec::new(),
+        }
+    }
+
     /// (status, metric reason label, records, invocations, error message)
     fn into_parts(
         self,
@@ -2841,6 +2877,13 @@ async fn finalize(
                 .flatten()
         }
     };
+    // The datasets the run wrote come from its own invocations, never from a
+    // re-read record: they ride with every form of the terminal write (#1184).
+    let datasets = crate::serve::history::dataset_writes_of(&invs);
+    let without = crate::serve::history::invocations_without_dataset(&invs);
+    if without > 0 {
+        metrics::record_dataset_events_skipped("no_uri", without as u64);
+    }
     let pending = match own {
         Some(mut rec) => {
             rec.status = status;
@@ -2865,6 +2908,7 @@ async fn finalize(
             refusals: 0,
             retry_at: None,
             claim: None,
+            datasets,
         },
     };
     if let Err(e) = write_pending(state, &pending).await {
@@ -2903,12 +2947,17 @@ pub(crate) enum PendingFinalize {
         retry_at: Option<std::time::Instant>,
         /// The claim the run ran under (`None`: a single-server run).
         claim: Option<ClaimToken>,
+        /// What the run wrote: its dataset events survive a record held
+        /// without its invocations (#1184).
+        datasets: Vec<DatasetWrite>,
     },
     /// One shard's owner- and claim-fenced terminal state.
     Shard {
         run_id: String,
         shard_id: String,
         outcome: ShardOutcome,
+        /// What the shard wrote (#1184).
+        datasets: Vec<DatasetWrite>,
         claim: ClaimToken,
     },
     /// A run this instance holds and will not run (its fence, a clustered
@@ -3015,12 +3064,20 @@ async fn write_pending(
             error,
             reason,
             claim,
+            datasets,
             ..
         } => {
             let fence = Fence::of(claim.as_ref());
             match state
                 .history()
-                .finalize_status_owned(run_id, *status, *finished_at, error.clone(), fence)
+                .finalize_status_owned(
+                    run_id,
+                    *status,
+                    *finished_at,
+                    error.clone(),
+                    fence,
+                    datasets,
+                )
                 .await?
             {
                 Some(rec) => completed(state, &rec, reason).await,
@@ -3036,11 +3093,12 @@ async fn write_pending(
             run_id,
             shard_id,
             outcome,
+            datasets,
             claim,
         } => {
             if !state
                 .history()
-                .finalize_shard(run_id, shard_id, *outcome, Fence::Claimed(claim))
+                .finalize_shard_with(run_id, shard_id, *outcome, Fence::Claimed(claim), datasets)
                 .await?
             {
                 metrics::record_stale_attempt("finalize");
@@ -3177,6 +3235,7 @@ pub(crate) async fn retry_pending_finalize_with(state: &ServerState, force: bool
                     refusals: 0,
                     retry_at: None,
                     claim: rec.claim.clone(),
+                    datasets: crate::serve::history::dataset_writes_of(&rec.invocations),
                 }
             }
             other => other,
@@ -3196,6 +3255,7 @@ pub(crate) async fn retry_pending_finalize_with(state: &ServerState, force: bool
                         reason,
                         refusals,
                         claim,
+                        datasets,
                         ..
                     } = pending
                     else {
@@ -3219,6 +3279,7 @@ pub(crate) async fn retry_pending_finalize_with(state: &ServerState, force: bool
                         refusals: refusals + 1,
                         retry_at: Some(std::time::Instant::now() + delay),
                         claim,
+                        datasets,
                     });
                 } else {
                     tracing::error!(
@@ -3885,6 +3946,7 @@ mod tests {
             refusals: 1,
             retry_at: Some(std::time::Instant::now()),
             claim: None,
+            datasets: Vec::new(),
         });
         assert_eq!(retry_pending_finalize(&state).await, 1);
         let done = state.history().get("r1").await.unwrap().unwrap();
@@ -4180,6 +4242,7 @@ mod tests {
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }],
         };
         let (status, reason, records, _, error) = classify_run(Ok(summary)).into_parts();
@@ -4202,6 +4265,7 @@ mod tests {
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }],
         };
         let (status, reason, _, _, error) = classify_run(Ok(summary)).into_parts();
@@ -4753,6 +4817,159 @@ mod tests {
         assert!(got.finished_at.is_some());
         assert_eq!(got.name.as_deref(), Some("nightly"));
         assert_eq!(got.labels.get("team").map(String::as_str), Some("data"));
+    }
+
+    /// An invocation that wrote `id`, for the dataset-event tests below.
+    fn wrote(row: &str, id: &str, records: u64) -> InvocationRecord {
+        InvocationRecord {
+            row_id: row.into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: records as usize,
+            duration_ms: 0,
+            error: None,
+            usage: None,
+            batches: None,
+            source_lag: None,
+            rows: None,
+            skipped: false,
+            status: Some(crate::serve::history::InvocationStatus::Succeeded),
+            feed_error: None,
+            dataset: Some(DatasetWrite {
+                dataset_id: id.into(),
+                dataset_uri: format!("file://{id}"),
+                records,
+                quarantined: 0,
+            }),
+        }
+    }
+
+    fn server_scope() -> crate::serve::history::EventScope {
+        crate::serve::history::EventScope {
+            server: true,
+            tenants: Vec::new(),
+        }
+    }
+
+    /// Every finalize form carries the run's datasets to the history (#1184):
+    /// the run's own record, the status-only write for a record that cannot be
+    /// found, and the status write a record falls back to after the backend
+    /// keeps refusing it.
+    #[tokio::test]
+    async fn every_finalize_form_carries_the_runs_datasets() {
+        let state = memory_state();
+        let started = Utc::now();
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        // The run's own record.
+        let mut own = RunRecord::queued("own".into(), None, BTreeMap::new(), None, started);
+        own.status = RunStatus::Running;
+        state.history().upsert(&own).await.unwrap();
+        finalize(
+            &state,
+            Some(own),
+            "own",
+            started,
+            Terminal::Completed {
+                records: 3,
+                invs: vec![wrote("r", "a", 3)],
+            },
+        )
+        .await;
+        // No copy of the record: the status-only write still has them.
+        let mut stored = RunRecord::queued("bare".into(), None, BTreeMap::new(), None, started);
+        stored.status = RunStatus::Running;
+        state.history().upsert(&stored).await.unwrap();
+        finalize(
+            &state,
+            None,
+            "bare",
+            started,
+            Terminal::Failed {
+                reason: "boom".into(),
+                records: 4,
+                invs: vec![wrote("r", "b", 4)],
+            },
+        )
+        .await;
+        // A held record that is refused for good falls back to its status
+        // alone, and keeps the datasets.
+        let mut held = RunRecord::queued("held".into(), None, BTreeMap::new(), None, started);
+        held.status = RunStatus::Running;
+        state.history().upsert(&held).await.unwrap();
+        held.status = RunStatus::Completed;
+        held.finished_at = Some(Utc::now());
+        held.invocations = vec![wrote("r", "c", 5)];
+        state.queue_finalize(PendingFinalize::Run {
+            rec: Box::new(held),
+            reason: "ok",
+            failures: FINALIZE_ATTEMPTS,
+        });
+        assert_eq!(retry_pending_finalize(&state).await, 1);
+
+        let events = state
+            .history()
+            .dataset_events_after(&ids, &server_scope(), 0, 10)
+            .await
+            .unwrap();
+        let got: Vec<(&str, &str, u64, RunStatus)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.run_id.as_str(),
+                    e.dataset_id.as_str(),
+                    e.records,
+                    e.run_status,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("own", "a", 3, RunStatus::Completed),
+                ("bare", "b", 4, RunStatus::Failed),
+                ("held", "c", 5, RunStatus::Completed),
+            ]
+        );
+    }
+
+    /// A terminal's datasets come from its invocations, whichever way it ended,
+    /// and a hand-back has none.
+    #[test]
+    fn a_terminal_names_the_datasets_of_its_invocations() {
+        let invs = vec![wrote("r", "a", 2), wrote("s", "a", 3)];
+        for t in [
+            Terminal::Completed {
+                records: 5,
+                invs: invs.clone(),
+            },
+            Terminal::Failed {
+                reason: "x".into(),
+                records: 5,
+                invs: invs.clone(),
+            },
+            Terminal::Timeout {
+                secs: 1,
+                records: 5,
+                invs: invs.clone(),
+            },
+            Terminal::Cancelled {
+                records: 5,
+                invs: invs.clone(),
+            },
+            Terminal::ShutdownFailed {
+                records: 5,
+                invs: invs.clone(),
+            },
+        ] {
+            let d = t.datasets();
+            assert_eq!(d.len(), 1);
+            assert_eq!((d[0].dataset_id.as_str(), d[0].records), ("a", 5));
+        }
+        assert!(
+            Terminal::HandBack { reason: "x".into() }
+                .datasets()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -5729,7 +5946,8 @@ mod tests {
                 None,
             )
             .await
-            .0;
+            .0
+            .outcome;
             assert_eq!(
                 ok,
                 ShardOutcome::Completed,
@@ -5818,7 +6036,7 @@ mod tests {
                 let state = state.clone();
                 let yaml = yaml.clone();
                 async move {
-                    execute_shard(
+                    let done = execute_shard(
                         &state,
                         &crate::runtime::Principal::local(),
                         loaded(&yaml).await,
@@ -5832,7 +6050,8 @@ mod tests {
                         Utc::now(),
                         None,
                     )
-                    .await
+                    .await;
+                    (done.0.outcome, done.1)
                 }
             };
             let coop = CancellationToken::new();
@@ -6240,7 +6459,8 @@ mod tests {
                 None,
             )
             .await
-            .0;
+            .0
+            .outcome;
             assert_eq!(
                 ok,
                 ShardOutcome::Failed,
@@ -7180,6 +7400,7 @@ mod tests {
             refusals: 0,
             retry_at: None,
             claim: claim.clone(),
+            datasets: Vec::new(),
         };
         let k = status.lease_key().unwrap();
         assert_eq!((k.key.as_str(), k.claim.clone()), ("r2", claim.clone()));
@@ -7192,6 +7413,7 @@ mod tests {
             refusals: 0,
             retry_at: None,
             claim: None,
+            datasets: Vec::new(),
         };
         assert!(unclaimed.lease_key().is_none());
         let mut bare = rec.clone();
@@ -7220,6 +7442,7 @@ mod tests {
                 shard_id: "4".into(),
                 outcome: ShardOutcome::Failed,
                 claim: tok.clone(),
+                datasets: Vec::new(),
             },
             PendingFinalize::ReleaseShard {
                 run_id: "r3".into(),
@@ -7370,6 +7593,7 @@ mod tests {
                 shard_id: "0".into(),
                 outcome: ShardOutcome::Failed,
                 claim: ClaimToken::mint(),
+                datasets: Vec::new(),
             },
         )
         .await

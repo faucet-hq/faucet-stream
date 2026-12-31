@@ -30,6 +30,7 @@ fn every_fenced_call_carries_a_fence() {
     let methods = [
         "start_shard(",
         "finalize_shard(",
+        "finalize_shard_with(",
         "release_shard(",
         "finalize_status_owned(",
     ];

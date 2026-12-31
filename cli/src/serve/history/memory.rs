@@ -65,8 +65,20 @@ type FeedTokenMap = BTreeMap<String, super::feeds::FeedTokenRecord>;
 /// Run id → (records, bytes) granted against a sharded run's budget.
 type RunBudgets = std::collections::HashMap<String, (u64, u64)>;
 
+/// Dataset-update events of the in-memory backend (#1184): one `Mutex` makes
+/// numbering and insertion one step, like the SQL counter row.
+#[derive(Default)]
+struct DatasetEvents {
+    seq: i64,
+    events: Vec<super::DatasetEvent>,
+    /// The highest `seq` a purge removed.
+    purged_through: i64,
+}
+
 pub struct MemoryHistory {
     runs: DashMap<String, RunRecord>,
+    /// Dataset-update events (#1184).
+    dataset_events: Mutex<DatasetEvents>,
     idem: DashMap<String, IdemEntry>,
     /// Bounded, newest-at-back ring of audit records (RBAC, #205).
     audit: Mutex<VecDeque<AuditEntry>>,
@@ -336,9 +348,56 @@ impl MemoryHistory {
             .map_err(|_| HistoryError::Backend("schedules lock poisoned".into()))
     }
 
+    /// The event store, locked.
+    fn events(&self) -> Result<std::sync::MutexGuard<'_, DatasetEvents>, HistoryError> {
+        self.dataset_events
+            .lock()
+            .map_err(|_| HistoryError::Backend("dataset event lock poisoned".into()))
+    }
+
+    /// Record `writes` as `rec`'s events: numbered and inserted under one
+    /// lock; a repeated (run, dataset) is ignored, as in the SQL table.
+    fn record_events(
+        &self,
+        rec: &RunRecord,
+        writes: &[super::DatasetWrite],
+    ) -> Result<(), HistoryError> {
+        let mut st = self.events()?;
+        let depth = super::trigger_depth(&rec.labels);
+        for w in writes {
+            if st
+                .events
+                .iter()
+                .any(|e| e.run_id == rec.run_id && e.dataset_id == w.dataset_id)
+            {
+                continue;
+            }
+            st.seq += 1;
+            let seq = st.seq;
+            st.events.push(super::DatasetEvent {
+                seq,
+                run_id: rec.run_id.clone(),
+                tenant: rec.tenant.clone(),
+                dataset_id: w.dataset_id.clone(),
+                dataset_uri: w.dataset_uri.clone(),
+                records: w.records,
+                quarantined: w.quarantined,
+                run_status: rec.status,
+                finished_at: Utc::now(),
+                depth,
+                rolled_back: false,
+            });
+        }
+        if !writes.is_empty() {
+            crate::serve::metrics::record_dataset_events(writes.len() as u64);
+        }
+        Ok(())
+    }
+
     pub fn new(idem_retention: Duration) -> Self {
         Self {
             runs: DashMap::new(),
+            dataset_events: Mutex::new(DatasetEvents::default()),
             idem: DashMap::new(),
             audit: Mutex::new(VecDeque::new()),
             catalog: Mutex::new(CatalogState::default()),
@@ -374,6 +433,14 @@ impl MemoryHistory {
 
 /// Most usage records the in-memory backend keeps (newest win).
 pub const USAGE_MEMORY_CAP: usize = 10_000;
+
+/// Whether an event belongs to the runs `scope` names.
+fn in_scope(scope: &super::EventScope, e: &super::DatasetEvent) -> bool {
+    match &e.tenant {
+        None => scope.server,
+        Some(t) => scope.tenants.iter().any(|s| s == t),
+    }
+}
 
 /// True when `claimed_at` is older than `window` relative to `now`. A claim
 /// timestamped in the future (clock skew) is treated as *not* expired.
@@ -436,6 +503,78 @@ impl RunHistory for MemoryHistory {
     async fn upsert(&self, rec: &RunRecord) -> Result<(), HistoryError> {
         self.runs.insert(rec.run_id.clone(), rec.clone());
         Ok(())
+    }
+
+    async fn finalize_owned(&self, rec: &RunRecord) -> Result<bool, HistoryError> {
+        let datasets = super::dataset_writes_of(&rec.invocations);
+        self.finalize_owned_with(rec, &datasets).await
+    }
+
+    async fn finalize_owned_with(
+        &self,
+        rec: &RunRecord,
+        datasets: &[super::DatasetWrite],
+    ) -> Result<bool, HistoryError> {
+        self.runs.insert(rec.run_id.clone(), rec.clone());
+        self.record_events(rec, datasets)?;
+        Ok(true)
+    }
+
+    async fn dataset_events_after(
+        &self,
+        datasets: &[String],
+        scope: &super::EventScope,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
+        let st = self.events()?;
+        Ok(st
+            .events
+            .iter()
+            .filter(|e| e.seq > after && datasets.contains(&e.dataset_id) && in_scope(scope, e))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn dataset_events_newest(
+        &self,
+        query: &super::NewestEvents,
+    ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
+        let st = self.events()?;
+        let mut out = Vec::new();
+        for (dataset, used) in &query.datasets {
+            if let Some(e) = st.events.iter().rev().find(|e| {
+                &e.dataset_id == dataset
+                    && e.seq > *used
+                    && !e.rolled_back
+                    && e.records >= query.min_records
+                    && e.quarantined <= query.max_quarantined
+                    && (!query.completed_only || e.run_status == super::RunStatus::Completed)
+                    && in_scope(&query.scope, e)
+            }) {
+                out.push(e.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
+        Ok(self.events()?.seq)
+    }
+
+    async fn dataset_events_oldest_seq(&self) -> Result<Option<i64>, HistoryError> {
+        Ok(self.events()?.events.first().map(|e| e.seq))
+    }
+
+    async fn mark_run_rolled_back(&self, run_id: &str) -> Result<usize, HistoryError> {
+        let mut st = self.events()?;
+        let mut n = 0;
+        for e in st.events.iter_mut().filter(|e| e.run_id == run_id) {
+            e.rolled_back = true;
+            n += 1;
+        }
+        Ok(n)
     }
 
     async fn insert_new(&self, rec: &RunRecord) -> Result<bool, HistoryError> {
@@ -543,6 +682,18 @@ impl RunHistory for MemoryHistory {
         });
         if let Ok(mut budgets) = self.run_budgets.lock() {
             budgets.retain(|id, _| self.runs.contains_key(id));
+        } // The events of purged runs go with them; the highest `seq` removed
+        // is kept so a reader can tell a purged event from one never written.
+        if let Ok(mut st) = self.dataset_events.lock() {
+            let mut gone = st.purged_through;
+            st.events.retain(|e| {
+                let keep = self.runs.contains_key(&e.run_id);
+                if !keep {
+                    gone = gone.max(e.seq);
+                }
+                keep
+            });
+            st.purged_through = gone;
         }
         // Also drop stale idempotency claims so the map stays bounded.
         self.idem
@@ -1211,6 +1362,9 @@ impl RunHistory for MemoryHistory {
         st.sessions.retain(|_, s| s.tenant != id);
         st.state_refs.retain(|(t, _), _| t != id);
         drop(st);
+        self.events()?
+            .events
+            .retain(|e| e.tenant.as_deref() != Some(id));
         self.schedule_map()?
             .retain(|_, r| r.tenant.as_deref() != Some(id));
         let mut gone = Vec::new();

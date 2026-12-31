@@ -679,6 +679,7 @@ mod tests {
                 skipped: false,
                 status: None,
                 feed_error: None,
+                dataset: None,
             });
         state.history().upsert(&rec).await.unwrap();
         let config = "version: 1\nname: rb\npipeline:\n  source: { type: csv, config: { path: ./in.csv } }\n  sink: { type: jsonl, config: { path: ./out.jsonl } }\n".to_string();

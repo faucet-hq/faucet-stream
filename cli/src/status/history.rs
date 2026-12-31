@@ -129,6 +129,7 @@ mod tests {
             skipped: false,
             status: None,
             feed_error: None,
+            dataset: None,
         }
     }
 

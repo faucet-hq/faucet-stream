@@ -618,6 +618,7 @@ pipeline:
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }],
         };
         let err = phase_failure(&summary, "snapshot");
@@ -645,6 +646,7 @@ pipeline:
                 metrics: None,
                 usage: None,
                 policy_denial: None,
+                dataset: None,
             }],
         };
         let err = phase_failure(&summary, "CDC");
