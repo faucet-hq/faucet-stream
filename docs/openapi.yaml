@@ -4034,7 +4034,10 @@ paths:
         it — null otherwise), `draining`, and
         a `cluster` object (`enabled` bool, `instances` live-member count,
         this replica's `pools`, and the live `members` with the pools each
-        serves).
+        serves). With `--triggers`, a `triggers` array of `{name, type,
+        healthy, consecutive_failures, last_fire?}`; a `dataset_updated`
+        trigger's row also carries `dataset` (cursor, backlog, held,
+        mixed_cluster, never_seen; see `DatasetTriggerStatus`).
       operationId: readyz
       security: []
       responses:
@@ -4606,6 +4609,14 @@ components:
         note: { type: string, nullable: true }
         bookmark_rewound: { type: boolean }
         token_rewound: { type: boolean }
+        later_runs: { type: array, items: { type: string }, description: "Retained runs newer than this one." }
+        downstream_runs:
+          type: array
+          items: { type: string }
+          description: >
+            Runs a `dataset_updated` trigger started from this run's dataset
+            updates (labelled `trigger_upstream_run`). The rollback does not undo
+            them (#1184).
     BatchOutcomes:
       type: object
       description: "How an invocation's sink writes ended (#737). `attempted` is the sum of the other four."
@@ -4817,7 +4828,7 @@ components:
       required: [name, type, enabled, healthy, consecutive_failures, fired_total, errors_total]
       properties:
         name: { type: string }
-        type: { type: string, enum: [object_arrival, webhook, queue_depth, schedule] }
+        type: { type: string, enum: [object_arrival, webhook, queue_depth, dataset_updated, schedule] }
         enabled: { type: boolean }
         healthy: { type: boolean, description: "Live health; a disabled trigger runs no watcher and reads healthy." }
         consecutive_failures: { type: integer }
@@ -4833,8 +4844,22 @@ components:
         template: { type: string, description: "The template it triggers, `id` or `id@version`." }
         config: { type: string, description: "The config it runs: the file's name, or `inline`." }
         tenants:
-          description: "The tenants a fire fans out to: `all` or a list of ids."
+          description: "The tenants a fire fans out to: `all` or a list of ids. A `dataset_updated` trigger runs for the tenant whose run updated the dataset instead."
           oneOf: [{ type: string }, { type: array, items: { type: string } }]
+        datasets: { type: array, items: { type: string }, description: "Dataset updated: the watched datasets (credential-redacted)." }
+        wait_for: { type: string, enum: [all, any], description: "Dataset updated: whether every dataset must be updated (`all`) or each fires alone (`any`)." }
+        dataset:
+          $ref: "#/components/schemas/DatasetTriggerStatus"
+    DatasetTriggerStatus:
+      type: object
+      description: "Where a `dataset_updated` trigger stands (#1184); also on each `/readyz` trigger row."
+      required: [cursor, backlog, held, mixed_cluster]
+      properties:
+        cursor: { type: integer, description: "The newest dataset event seq the trigger's state had seen when it was created or last settled a fire (highest across tenants)." }
+        backlog: { type: integer, description: "Qualifying updates waiting to fire, counted up to 1,000 per dataset." }
+        held: { type: boolean, description: "The run history is unreachable: the trigger reads and fires nothing until it recovers." }
+        mixed_cluster: { type: boolean, description: "A live member does not record dataset events; its completions are reconciled later." }
+        never_seen: { type: array, items: { type: string }, description: "Watched references no event and no catalog dataset has ever named." }
     AuditEntry:
       type: object
       required: [id, timestamp, principal, role, action, result]

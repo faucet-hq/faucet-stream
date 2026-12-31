@@ -1574,6 +1574,14 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         }
         None => None,
     };
+    // A loop between `dataset_updated` triggers, seen through what each
+    // target pipeline last wrote (#1184).
+    #[cfg(all(feature = "triggers", feature = "catalog"))]
+    if let Some(c) = &triggers {
+        crate::serve::triggers::cycles::check(&*history, c)
+            .await
+            .map_err(CliError::Serve)?;
+    }
     #[cfg(feature = "triggers")]
     let triggers_handle = match &triggers {
         Some(c) => crate::serve::triggers::health::TriggersHandle::from_compiled(&c.triggers),

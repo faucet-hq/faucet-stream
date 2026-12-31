@@ -30,6 +30,11 @@ pub const RESERVED_LABELS: &[&str] = &[
     "feed",
     "feed_delivery",
     "feed_claim",
+    // The run, datasets and chain depth a `dataset_updated` trigger fired for
+    // (#1184).
+    "trigger_upstream_run",
+    "trigger_upstream_dataset",
+    "trigger_depth",
 ];
 
 /// The reserved labels a schedule tick stamps (#1044); a trusted caller (the
@@ -39,6 +44,14 @@ pub const SCHEDULE_LABELS: &[&str] = &["schedule", "schedule_tick", "schedule_ma
 /// The reserved labels the feed scheduler stamps (#1034); kept through a
 /// template trigger like [`SCHEDULE_LABELS`].
 pub const FEED_LABELS: &[&str] = &["feed", "feed_delivery", "feed_claim"];
+
+/// The reserved labels a `dataset_updated` trigger stamps on its runs
+/// (#1184); kept through a template trigger like [`FEED_LABELS`].
+pub const TRIGGER_DATASET_LABELS: &[&str] = &[
+    "trigger_upstream_run",
+    "trigger_upstream_dataset",
+    "trigger_depth",
+];
 
 /// Refuse a caller-supplied label set: a reserved provenance key (unless the
 /// server wrote the request) or a key/value past the limits.

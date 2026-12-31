@@ -66,6 +66,8 @@ exactly that (`examples/infra/grafana/`).
 | `FaucetFeedStoreErrors` | appends to a feed's store failing ≥5 m | critical |
 | `FaucetFeedIngestErrors` | >5% of a feed's ingest requests answered 5xx for 5 m | warning |
 | `FaucetFeedIngestRefusals` | >20% of a feed's ingest requests refused for one sender-side reason for 15 m | warning |
+| `FaucetServeDatasetTriggerBacklog` | a `dataset_updated` trigger has had qualifying updates waiting ≥30 m (#1184) | warning |
+| `FaucetServeDatasetEventsLost` | a sharded run finalized by an older release left no dataset events in 1 h (#1184) | warning |
 | `FaucetServeTemplateSyncFailing` | a template sync origin failed in 1 h | warning |
 | `FaucetNotificationsFailing` | notification deliveries failed in 1 h | warning |
 | `FaucetOtelExportFailures` | OTLP exports failing | info |

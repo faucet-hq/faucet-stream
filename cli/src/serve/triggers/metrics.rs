@@ -1,7 +1,7 @@
 //! `faucet_serve_trigger_*` metrics. Low-cardinality labels only (`trigger`
 //! name, `type`). Mirrors `crate::schedule::metrics`.
 
-use metrics::{counter, describe_counter, describe_gauge, gauge};
+use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
 pub fn describe() {
     describe_counter!(
@@ -27,6 +27,18 @@ pub fn describe() {
     describe_counter!(
         "faucet_serve_trigger_tenant_failures_total",
         "Tenant fan-out fires refused for one tenant while the others ran"
+    );
+    describe_counter!(
+        "faucet_serve_trigger_polls_held_total",
+        "Polls a dataset_updated trigger skipped because the run history was unreachable"
+    );
+    describe_histogram!(
+        "faucet_serve_trigger_upstream_lag_seconds",
+        "Seconds from a dataset update being recorded to the run it triggered being submitted"
+    );
+    describe_gauge!(
+        "faucet_serve_trigger_event_backlog",
+        "Qualifying dataset updates a dataset_updated trigger has not fired for"
     );
     describe_gauge!(
         "faucet_serve_triggers_active",
@@ -67,6 +79,15 @@ pub fn preinit(trigger: &str, kind: &'static str) {
         .increment(0);
     counter!("faucet_serve_trigger_listing_timeouts_total", "trigger" => trigger.to_string())
         .increment(0);
+    if kind == "dataset_updated" {
+        for reason in ["chain_depth", "rolled_back", "error", "failed"] {
+            counter!("faucet_serve_trigger_runs_dropped_total", "trigger" => trigger.to_string(), "reason" => reason)
+                .increment(0);
+        }
+        counter!("faucet_serve_trigger_polls_held_total", "trigger" => trigger.to_string())
+            .increment(0);
+        gauge!("faucet_serve_trigger_event_backlog", "trigger" => trigger.to_string()).set(0.0);
+    }
     healthy(trigger, true);
 }
 pub fn fired(trigger: &str, kind: &'static str) {
@@ -112,6 +133,21 @@ pub fn listing_timeout(trigger: &str) {
 pub fn listing_capped(trigger: &str) {
     counter!("faucet_serve_trigger_listing_capped_total", "trigger" => trigger.to_string())
         .increment(1);
+}
+/// A `dataset_updated` poll skipped while the run history was unreachable.
+pub fn held(trigger: &str) {
+    counter!("faucet_serve_trigger_polls_held_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
+/// Seconds from an upstream update being recorded to the run it triggered
+/// being submitted (#1184).
+pub fn upstream_lag(trigger: &str, seconds: f64) {
+    histogram!("faucet_serve_trigger_upstream_lag_seconds", "trigger" => trigger.to_string())
+        .record(seconds);
+}
+/// Qualifying dataset updates waiting to fire (#1184).
+pub fn event_backlog(trigger: &str, n: u64) {
+    gauge!("faucet_serve_trigger_event_backlog", "trigger" => trigger.to_string()).set(n as f64);
 }
 pub fn healthy(trigger: &str, ok: bool) {
     gauge!("faucet_serve_trigger_healthy", "trigger" => trigger.to_string()).set(if ok {

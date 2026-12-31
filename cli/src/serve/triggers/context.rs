@@ -46,6 +46,24 @@ pub enum TriggerEvent {
         /// Rising-edge ordinal (so re-arm + re-cross → distinct run).
         edge: u64,
     },
+    /// Watched datasets were updated by completed runs (#1184). Everything
+    /// here is fixed in the trigger's stored state before the fire, so every
+    /// replica builds the same event.
+    DatasetUpdated {
+        /// The idempotency key: `trig:<name>:<epoch>:<gen>` (a tenant's fire
+        /// appends `:<tenant>` at the fire path).
+        key: String,
+        /// The runs whose updates this fire consumes, newest update first.
+        upstream_runs: Vec<String>,
+        /// The datasets the fire covers (catalog ids).
+        dataset_ids: Vec<String>,
+        /// The one dataset's URI when the fire covers exactly one.
+        dataset_uri: Option<String>,
+        /// Records the consumed updates wrote, summed.
+        records: u64,
+        /// The fire's chain depth: 1 + the deepest consumed update's.
+        depth: u32,
+    },
 }
 
 impl TriggerEvent {
@@ -54,6 +72,7 @@ impl TriggerEvent {
             TriggerEvent::Object { .. } | TriggerEvent::ObjectBatch { .. } => "object_arrival",
             TriggerEvent::Webhook { .. } => "webhook",
             TriggerEvent::QueueDepth { .. } => "queue_depth",
+            TriggerEvent::DatasetUpdated { .. } => "dataset_updated",
         }
     }
 
@@ -108,6 +127,21 @@ impl TriggerEvent {
             }
             TriggerEvent::QueueDepth { queue, depth, .. } => match token {
                 "queue" => Some(queue.clone()),
+                "depth" => Some(depth.to_string()),
+                _ => None,
+            },
+            TriggerEvent::DatasetUpdated {
+                upstream_runs,
+                dataset_ids,
+                dataset_uri,
+                records,
+                depth,
+                ..
+            } => match token {
+                "upstream_run" => Some(upstream_runs.join(",")),
+                "dataset_ids" => Some(dataset_ids.join(",")),
+                "dataset_uri" => dataset_uri.clone(),
+                "records" => Some(records.to_string()),
                 "depth" => Some(depth.to_string()),
                 _ => None,
             },
@@ -487,6 +521,9 @@ fn sender_chosen(event: &TriggerEvent, token: &str) -> bool {
         TriggerEvent::Webhook { .. } => {
             token == "body" || token.starts_with("header.") || token.starts_with("query.")
         }
+        // The URI is the writer's own config text: another run's author chose
+        // it, so it is screened like an object key.
+        TriggerEvent::DatasetUpdated { .. } => token == "dataset_uri",
         _ => false,
     }
 }
@@ -753,6 +790,7 @@ pub fn idempotency_key(name: &str, event: &TriggerEvent) -> String {
         }
         TriggerEvent::Webhook { idem, .. } => format!("trig:{name}:{idem}"),
         TriggerEvent::QueueDepth { edge, .. } => format!("trig:{name}:edge:{edge}"),
+        TriggerEvent::DatasetUpdated { key, .. } => key.clone(),
     }
 }
 
@@ -798,6 +836,23 @@ pub fn labels(name: &str, event: &TriggerEvent) -> BTreeMap<String, String> {
         }
         TriggerEvent::Webhook { method, .. } => {
             m.insert("faucet.trigger.method".into(), method.clone());
+        }
+        TriggerEvent::DatasetUpdated {
+            upstream_runs,
+            dataset_ids,
+            depth,
+            ..
+        } => {
+            use crate::serve::history::labels::clamp_value;
+            m.insert(
+                "trigger_upstream_run".into(),
+                clamp_value(&upstream_runs.join(",")),
+            );
+            m.insert(
+                "trigger_upstream_dataset".into(),
+                clamp_value(&dataset_ids.join(",")),
+            );
+            m.insert("trigger_depth".into(), depth.to_string());
         }
     }
     m
@@ -1356,5 +1411,71 @@ mod tests {
             key_v: 1,
         };
         assert!(substitute("path: \"s3://b/${trigger.object_key}\"\n", &obj, "n", "f").is_ok());
+    }
+
+    fn dataset_event() -> TriggerEvent {
+        TriggerEvent::DatasetUpdated {
+            key: "trig:roll:e1:3".into(),
+            upstream_runs: vec!["run-b".into(), "run-a".into()],
+            dataset_ids: vec!["aaaaaaaaaaaaaaaa".into(), "bbbbbbbbbbbbbbbb".into()],
+            dataset_uri: None,
+            records: 42,
+            depth: 2,
+        }
+    }
+
+    #[test]
+    fn dataset_event_tokens_and_labels() {
+        let e = dataset_event();
+        assert_eq!(e.type_label(), "dataset_updated");
+        assert_eq!(idempotency_key("roll", &e), "trig:roll:e1:3");
+        assert_eq!(legacy_key("roll", &e), None);
+        let text = "a: ${trigger.upstream_run}\nb: ${trigger.records}\nc: ${trigger.depth}\nd: ${trigger.dataset_ids}\n";
+        let out = substitute(text, &e, "roll", "now").unwrap();
+        let doc = parsed(&out);
+        assert_eq!(doc["a"], "run-b,run-a");
+        assert_eq!(doc["b"], "42");
+        assert_eq!(doc["c"], "2");
+        assert_eq!(doc["d"], "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb");
+        let l = labels("roll", &e);
+        assert_eq!(l["trigger_upstream_run"], "run-b,run-a");
+        assert_eq!(
+            l["trigger_upstream_dataset"],
+            "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(l["trigger_depth"], "2");
+        assert_eq!(l["faucet.trigger.type"], "dataset_updated");
+        assert_eq!(
+            render_name("{type}-{depth}", &e, "roll", "now"),
+            "dataset_updated-2"
+        );
+    }
+
+    #[test]
+    fn the_dataset_uri_token_exists_for_one_dataset_and_is_sender_chosen() {
+        let mut e = dataset_event();
+        let err = substitute("u: ${trigger.dataset_uri}\n", &e, "roll", "now").unwrap_err();
+        assert!(err.contains("dataset_uri"), "{err}");
+        if let TriggerEvent::DatasetUpdated {
+            dataset_ids,
+            dataset_uri,
+            ..
+        } = &mut e
+        {
+            dataset_ids.truncate(1);
+            *dataset_uri = Some("file:///data/out.csv".into());
+        }
+        let out = substitute("u: ${trigger.dataset_uri}\n", &e, "roll", "now").unwrap();
+        assert_eq!(parsed(&out)["u"], "file:///data/out.csv");
+        assert!(sender_chosen(&e, "dataset_uri"));
+        assert!(!sender_chosen(&e, "upstream_run"));
+        assert!(!sender_chosen(&e, "records"));
+        // Spliced into a longer string it is screened like an object key.
+        let mut bad = e.clone();
+        if let TriggerEvent::DatasetUpdated { dataset_uri, .. } = &mut bad {
+            *dataset_uri = Some("x' OR '1'='1".into());
+        }
+        let spliced = "query: \"SELECT * FROM t WHERE k = '${trigger.dataset_uri}'\"\n";
+        assert!(substitute(spliced, &bad, "roll", "now").is_err());
     }
 }

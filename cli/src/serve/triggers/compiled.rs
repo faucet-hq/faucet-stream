@@ -32,6 +32,7 @@ impl CompiledTrigger {
             TriggerKind::ObjectArrival { .. } => "object_arrival",
             TriggerKind::Webhook { .. } => "webhook",
             TriggerKind::QueueDepth { .. } => "queue_depth",
+            TriggerKind::DatasetUpdated { .. } => "dataset_updated",
         }
     }
 }
@@ -198,6 +199,10 @@ impl CompiledTriggers {
                     validate_queue(&t.name, queue)?;
                     None
                 }
+                TriggerKind::DatasetUpdated { .. } => {
+                    validate_dataset_updated(&t)?;
+                    None
+                }
             };
 
             compiled.push(CompiledTrigger {
@@ -271,6 +276,82 @@ fn validate_queue(name: &str, queue: &QueueSpec) -> Result<(), String> {
                 return Err(format!("triggers: '{name}' queue group must not be empty"));
             }
         }
+    }
+    Ok(())
+}
+
+/// Validate a `dataset_updated` trigger (#1184).
+fn validate_dataset_updated(t: &TriggerSpec) -> Result<(), String> {
+    use super::dataset_state::{Params, reference_id};
+    let TriggerKind::DatasetUpdated {
+        datasets,
+        max_wait_secs,
+        quiet_secs,
+        within_secs,
+        max_chain_depth,
+        poll_interval_secs,
+        poll_timeout_secs,
+        ..
+    } = &t.kind
+    else {
+        return Ok(());
+    };
+    let name = &t.name;
+    if datasets.is_empty() {
+        return Err(format!(
+            "triggers: '{name}' datasets must name at least one dataset"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for d in datasets {
+        if d.trim().is_empty() {
+            return Err(format!("triggers: '{name}' has an empty dataset reference"));
+        }
+        if d.chars().any(char::is_control) {
+            return Err(format!(
+                "triggers: '{name}' dataset reference holds a control character"
+            ));
+        }
+        if !seen.insert(reference_id(d)) {
+            return Err(format!(
+                "triggers: '{name}' lists dataset '{}' twice (a catalog id and its URI name the \
+                 same dataset)",
+                crate::serve::history::catalog::display_uri(d.trim())
+            ));
+        }
+    }
+    if *poll_interval_secs == 0 {
+        return Err(format!(
+            "triggers: '{name}' poll_interval_secs must be >= 1"
+        ));
+    }
+    validate_poll_timeout(name, *poll_timeout_secs)?;
+    if *within_secs == 0 {
+        return Err(format!("triggers: '{name}' within_secs must be >= 1"));
+    }
+    if *max_chain_depth == 0 {
+        return Err(format!("triggers: '{name}' max_chain_depth must be >= 1"));
+    }
+    const DAY: u64 = 86_400;
+    if *quiet_secs > DAY || max_wait_secs.is_some_and(|m| m > 7 * DAY) || *within_secs > 365 * DAY {
+        return Err(format!(
+            "triggers: '{name}' quiet_secs, max_wait_secs or within_secs is out of range \
+             (quiet_secs <= 1 day, max_wait_secs <= 7 days, within_secs <= 365 days)"
+        ));
+    }
+    if let Some(m) = max_wait_secs
+        && m < quiet_secs
+    {
+        return Err(format!(
+            "triggers: '{name}' max_wait_secs ({m}) must be >= quiet_secs ({quiet_secs})"
+        ));
+    }
+    if let Some(p) = Params::from_kind(&t.kind)
+        && p.max_wait_secs > 7 * DAY
+    {
+        return Err(format!(
+            "triggers: '{name}' max_wait_secs (10 x quiet_secs by default) must be <= 7 days"
+        ));
     }
     Ok(())
 }
@@ -476,5 +557,78 @@ mod tests {
         );
         let err = CompiledTriggers::compile(f).unwrap_err();
         assert!(err.contains("invalid trigger name 'foo/bar'"), "{err}");
+    }
+
+    fn dataset(extra: &str) -> String {
+        format!(
+            "version: 1\ntriggers:\n  - name: t\n    type: dataset_updated\n    config: ./x.yaml\n{extra}"
+        )
+    }
+
+    #[test]
+    fn a_dataset_trigger_compiles_with_defaults() {
+        let c = CompiledTriggers::compile(file(&dataset(
+            "    datasets: [3f9a1c0b7d2e4a61, 'bigquery://proj/warehouse/customers']\n",
+        )))
+        .unwrap();
+        assert_eq!(c.triggers[0].kind_label(), "dataset_updated");
+        let p = super::super::dataset_state::Params::from_kind(&c.triggers[0].spec.kind).unwrap();
+        assert_eq!(p.quiet_secs, 60);
+        assert_eq!(p.max_wait_secs, 600, "10 x quiet_secs by default");
+        assert_eq!(p.within_secs, 86_400);
+        assert_eq!((p.min_records, p.max_quarantined), (1, 0));
+        assert!(p.require_completed_run);
+        assert_eq!(p.max_chain_depth, 8);
+        assert_eq!(p.poll_interval_secs, 15);
+        assert_eq!(p.datasets[0], "3f9a1c0b7d2e4a61");
+        assert_eq!(p.datasets[1].len(), 16);
+    }
+
+    #[test]
+    fn a_dataset_trigger_refuses_bad_settings() {
+        let none = compile_err(&dataset("    datasets: []\n"));
+        assert!(none.contains("at least one dataset"), "{none}");
+        let empty = compile_err(&dataset("    datasets: [' ']\n"));
+        assert!(empty.contains("empty dataset reference"), "{empty}");
+        let twice = compile_err(&dataset(
+            "    datasets: [3f9a1c0b7d2e4a61, 3f9a1c0b7d2e4a61]\n",
+        ));
+        assert!(twice.contains("twice"), "{twice}");
+        // A URI and the id it hashes to are the same dataset.
+        let uri = "s3://b/p";
+        let id = crate::serve::history::catalog::dataset_id(uri);
+        let same = compile_err(&dataset(&format!("    datasets: ['{uri}', {id}]\n")));
+        assert!(same.contains("twice"), "{same}");
+        for (field, msg) in [
+            ("poll_interval_secs: 0", "poll_interval_secs must be >= 1"),
+            ("poll_timeout_secs: 0", "poll_timeout_secs must be >= 1"),
+            ("within_secs: 0", "within_secs must be >= 1"),
+            ("max_chain_depth: 0", "max_chain_depth must be >= 1"),
+            (
+                "quiet_secs: 100\n    max_wait_secs: 10",
+                "max_wait_secs (10) must be >= quiet_secs (100)",
+            ),
+            ("quiet_secs: 90000", "out of range"),
+            ("max_wait_secs: 700000", "out of range"),
+        ] {
+            let err = compile_err(&dataset(&format!("    datasets: [a1]\n    {field}\n")));
+            assert!(err.contains(msg), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn any_with_several_datasets_is_allowed() {
+        CompiledTriggers::compile(file(&dataset(
+            "    datasets: [a1, b2]\n    wait_for: any\n",
+        )))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_dataset_trigger_needs_a_pipeline_like_any_other() {
+        let err = compile_err(
+            "version: 1\ntriggers:\n  - name: t\n    type: dataset_updated\n    datasets: [a1]\n",
+        );
+        assert!(err.contains("needs a `config` or a `template`"), "{err}");
     }
 }

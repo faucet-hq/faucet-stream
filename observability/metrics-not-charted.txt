@@ -53,3 +53,9 @@ faucet_serve_run_log_writer_register_failures_total: a rare event (the run-log w
 faucet_profile_state_conflicts_total: a rare event (a lost compare-and-put while folding a run into the profiling baseline, retried up to 8 times, #1168); a hot key shows as a steady rate, nothing to trend
 faucet_catalog_edge_writers_evicted_total: a rare event (a catalog lineage edge's per-writer list outgrew its 256 KiB budget and dropped writers, or stored an over-budget facet as opaque, #1168); impact analysis reports such writers as unknown
 faucet_catalog_schema_versions_total: a new catalog schema version whose recomputed diff is empty (kind="no_diff"), visible only during a mixed-version upgrade window (#1168); nothing to trend
+faucet_serve_dataset_events_total: one increment per dataset-update event recorded with a terminal run write (#1184); a volume counter with no dashboard use of its own
+faucet_serve_dataset_events_skipped_total: a rare loss (a sharded run with a shard finalized by an older release, or a succeeded invocation with no dataset URI); alerted on by FaucetServeDatasetEventsLost
+faucet_serve_dataset_events_reconciled_total: runs the upgrade sweep recorded events for after a release without them finalized them; nothing to trend once the upgrade is over
+faucet_serve_trigger_upstream_lag_seconds: the delay from a dataset update being recorded to the dataset_updated run being submitted; read it from /metrics when a trigger feels slow
+faucet_serve_trigger_event_backlog: qualifying dataset updates a dataset_updated trigger has not fired for; alerted on by FaucetServeDatasetTriggerBacklog
+faucet_serve_trigger_polls_held_total: dataset_updated polls skipped while the run history was unreachable; faucet_serve_history_degraded is charted

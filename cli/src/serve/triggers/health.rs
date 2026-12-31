@@ -18,6 +18,30 @@ pub struct TriggerHealth {
     /// body; the supervisor logs it (`trigger poll failed`).
     #[serde(skip_serializing)]
     pub last_error: Option<String>,
+    /// A `dataset_updated` trigger's position (#1184).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<DatasetTriggerStatus>,
+}
+
+/// Where a `dataset_updated` trigger stands (#1184), for `/readyz` and
+/// `GET /v1/triggers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DatasetTriggerStatus {
+    /// The newest event `seq` the trigger's state had seen when it was
+    /// created or last settled a fire (the highest across tenants).
+    pub cursor: i64,
+    /// Qualifying updates waiting to fire, counted up to 1,000 per dataset.
+    pub backlog: u64,
+    /// The run history is unreachable: the trigger reads and fires nothing
+    /// until it recovers.
+    pub held: bool,
+    /// A live member of the cluster does not record dataset events, so an
+    /// update it finalized is found by the upgrade reconciliation, later.
+    pub mixed_cluster: bool,
+    /// References that no event and no catalog dataset has ever named
+    /// (credential-redacted); a typo shows here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub never_seen: Vec<String>,
 }
 
 /// One configured trigger as `GET /v1/triggers` lists it (#998): what the
@@ -64,9 +88,19 @@ pub struct TriggerInfo {
     /// The config it runs: the file's name, or `inline`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
-    /// The tenants a fire fans out to.
+    /// The tenants a fire fans out to (a `dataset_updated` trigger runs for
+    /// the tenant whose run updated the dataset).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenants: Option<crate::serve::history::tenants::TenantSelector>,
+    /// Dataset updated: the watched datasets, credential-redacted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub datasets: Option<Vec<String>>,
+    /// Dataset updated: `all` or `any`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_for: Option<String>,
+    /// Dataset updated: the trigger's live position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<DatasetTriggerStatus>,
 }
 
 impl TriggerInfo {
@@ -99,6 +133,9 @@ impl TriggerInfo {
                 PipelineRef::Inline(_) => "inline".to_string(),
             }),
             tenants: t.spec.tenants.clone(),
+            datasets: None,
+            wait_for: None,
+            dataset: None,
         };
         match &t.spec.kind {
             TriggerKind::Webhook {
@@ -123,6 +160,27 @@ impl TriggerInfo {
                 info.poll_interval_secs = Some(*poll_interval_secs);
                 info.threshold = Some(*threshold);
             }
+            TriggerKind::DatasetUpdated {
+                datasets,
+                wait_for,
+                poll_interval_secs,
+                ..
+            } => {
+                info.poll_interval_secs = Some(*poll_interval_secs);
+                info.datasets = Some(
+                    datasets
+                        .iter()
+                        .map(|d| crate::serve::history::catalog::display_uri(d.trim()))
+                        .collect(),
+                );
+                info.wait_for = Some(
+                    match wait_for {
+                        super::spec::WaitFor::All => "all",
+                        super::spec::WaitFor::Any => "any",
+                    }
+                    .to_string(),
+                );
+            }
         }
         info
     }
@@ -144,6 +202,8 @@ struct Inner {
     webhooks: std::collections::HashMap<String, Arc<CompiledTrigger>>,
     /// Webhook leading-edge debounce: trigger name → the last accepted fire.
     debounce: DashMap<String, Window>,
+    /// `dataset_updated` triggers' live position, by trigger name (#1184).
+    dataset: DashMap<String, DatasetTriggerStatus>,
 }
 
 /// One trigger's debounce window: when its last fire was accepted, and
@@ -190,6 +250,7 @@ impl TriggersHandle {
                 tally: DashMap::new(),
                 webhooks: std::collections::HashMap::new(),
                 debounce: DashMap::new(),
+                dataset: DashMap::new(),
             }),
         }
     }
@@ -211,6 +272,7 @@ impl TriggersHandle {
                     consecutive_failures: 0,
                     last_fire: None,
                     last_error: None,
+                    dataset: None,
                 },
             );
             if t.webhook_path.is_some() {
@@ -224,6 +286,7 @@ impl TriggersHandle {
                 tally: DashMap::new(),
                 webhooks,
                 debounce: DashMap::new(),
+                dataset: DashMap::new(),
             }),
         }
     }
@@ -314,13 +377,38 @@ impl TriggersHandle {
         }
     }
 
+    /// A standing problem a watcher reports after a poll that otherwise
+    /// succeeded (a fire refused for good, a dataset reference never seen):
+    /// the trigger reads unhealthy with the reason until the watcher stops
+    /// reporting one (#1184).
+    pub fn record_problem(&self, name: &str, problem: String) {
+        if let Some(mut h) = self.inner.health.get_mut(name) {
+            h.healthy = false;
+            h.last_error = Some(crate::secrets::registry::redact_message(&problem));
+        }
+    }
+
+    /// Record a `dataset_updated` trigger's live position (#1184).
+    pub fn set_dataset_status(&self, name: &str, status: DatasetTriggerStatus) {
+        self.inner.dataset.insert(name.to_string(), status);
+    }
+
+    /// A `dataset_updated` trigger's live position, once it has polled.
+    pub fn dataset_status(&self, name: &str) -> Option<DatasetTriggerStatus> {
+        self.inner.dataset.get(name).map(|s| s.clone())
+    }
+
     /// Snapshot for `/readyz`, sorted by name for stable output.
     pub fn snapshot(&self) -> Vec<TriggerHealth> {
         let mut v: Vec<_> = self
             .inner
             .health
             .iter()
-            .map(|e| e.value().clone())
+            .map(|e| {
+                let mut h = e.value().clone();
+                h.dataset = self.dataset_status(&h.name);
+                h
+            })
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
@@ -353,6 +441,9 @@ impl TriggersHandle {
                     t.fired_total = c.fired;
                     t.errors_total = c.errors;
                 }
+                if t.datasets.is_some() {
+                    t.dataset = self.dataset_status(&t.name);
+                }
                 t
             })
             .collect()
@@ -376,6 +467,7 @@ mod tests {
             consecutive_failures: 3,
             last_fire: None,
             last_error: Some("listing s3://k:secret@bucket failed".into()),
+            dataset: None,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert!(v.get("last_error").is_none(), "{v}");

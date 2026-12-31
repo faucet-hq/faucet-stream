@@ -1,0 +1,928 @@
+//! `dataset_updated` triggers (#1184), driven by hand: the tests record dataset
+//! events through the history's terminal writes, build the watcher and call
+//! `poll` themselves, so each decision (join, quiet period, filters, the
+//! compare-and-set state machine, holds and recoveries) is observed without
+//! waiting on timers. A fired run is a real run of an inline CSV to JSON
+//! Lines pipeline.
+#![cfg(all(
+    feature = "triggers",
+    feature = "source-csv",
+    feature = "sink-jsonl",
+    feature = "serve-history-sqlite"
+))]
+#![allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
+
+use chrono::{Duration as ChronoDuration, Utc};
+use faucet_cli::serve::config::{AuthMode, HistoryBackendSpec, ServeConfig};
+use faucet_cli::serve::history::fallback::FallbackHistory;
+use faucet_cli::serve::history::memory::MemoryHistory;
+use faucet_cli::serve::history::sqlite::SqliteHistory;
+use faucet_cli::serve::history::{DatasetWrite, ListFilter, RunHistory, RunRecord, RunStatus};
+use faucet_cli::serve::logs::LogHub;
+use faucet_cli::serve::state::ServerState;
+use faucet_cli::serve::triggers::compiled::CompiledTriggers;
+use faucet_cli::serve::triggers::dataset_state::{
+    Params, Pending, PendingEvent, State, fire_depth, state_key,
+};
+use faucet_cli::serve::triggers::dataset_updated::DatasetUpdatedWatcher;
+use faucet_cli::serve::triggers::health::TriggersHandle;
+use faucet_cli::serve::triggers::watcher::Watcher;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const A: &str = "aaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbb";
+
+fn test_config() -> ServeConfig {
+    ServeConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        log_format: Default::default(),
+        auth: AuthMode::None,
+        max_concurrent_runs: 4,
+        max_queued_runs: 16,
+        default_config_path: None,
+        history: HistoryBackendSpec::Memory,
+        cors_origins: vec![],
+        body_limit_bytes: 1_048_576,
+        shutdown_grace: Duration::from_secs(5),
+        shutdown_inline_grace: Duration::from_secs(30),
+        retain_terminal_runs: Duration::from_secs(60),
+        idempotency_retention: Duration::from_secs(3600),
+        log_retention: Duration::from_secs(0),
+        log_max_lines_per_run: 100_000,
+        log_buffer: Default::default(),
+        local_output_retention_days: 7,
+        local_output_in_flight_grace: Duration::from_secs(60),
+        preview: faucet_cli::serve::preview::PreviewConfig::default(),
+        lease_ttl: Duration::from_secs(30),
+        metrics_idle_timeout: None,
+        probe_timeout: Duration::from_secs(10),
+        env_file: None,
+        no_env_file: false,
+        log_level: "warn".into(),
+        ui_enabled: false,
+        cluster: faucet_cli::serve::cluster::ClusterConfig::disabled(),
+        triggers_path: None,
+        schedules: Default::default(),
+        feeds: Default::default(),
+        templates_sync_path: None,
+        policy_path: None,
+        policy_store: Default::default(),
+        otel: None,
+        callback_allow_hosts: Vec::new(),
+        request_guard: Default::default(),
+        require_approval: Vec::new(),
+        approval_expiry: Duration::from_secs(86_400),
+        vault: None,
+        connect_providers_path: None,
+        allow_subprocess_connectors: false,
+        grafana_url: None,
+        references: Default::default(),
+    }
+}
+
+/// The downstream pipeline a trigger runs: a tiny CSV to JSON Lines copy.
+struct Downstream {
+    dir: tempfile::TempDir,
+}
+
+impl Downstream {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.csv"), "a,b\n1,2\n").unwrap();
+        Self { dir }
+    }
+
+    fn inline(&self, name: &str) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "version": 1,
+            "name": name,
+            "pipeline": {
+                "source": { "type": "csv",
+                    "config": { "path": self.dir.path().join("in.csv") } },
+                "sink": { "type": "jsonl",
+                    "config": { "path": self.dir.path().join(format!("{name}.jsonl")),
+                                "append": true } }
+            }
+        }))
+        .unwrap()
+    }
+}
+
+/// One `dataset_updated` trigger named `roll`, with `extra` lines of
+/// settings (each indented under the trigger).
+fn compile(down: &Downstream, datasets: &[&str], extra: &str) -> CompiledTriggers {
+    let mut yaml = format!(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [{}]\n    quiet_secs: 0\n    start_at: beginning\n    config: {}\n",
+        datasets.join(", "),
+        down.inline("down")
+    );
+    for line in extra.lines() {
+        yaml.push_str(&format!("    {line}\n"));
+    }
+    let file: faucet_cli::serve::triggers::spec::TriggersFile =
+        faucet_cli::yaml::from_str(&yaml).unwrap();
+    CompiledTriggers::compile(file).unwrap()
+}
+
+fn state_over(history: Arc<dyn RunHistory>, compiled: &CompiledTriggers) -> ServerState {
+    ServerState::new(
+        &test_config(),
+        None,
+        CancellationToken::new(),
+        history,
+        LogHub::new(),
+        None,
+        TriggersHandle::from_compiled(&compiled.triggers),
+    )
+}
+
+fn memory() -> Arc<dyn RunHistory> {
+    Arc::new(MemoryHistory::new(Duration::from_secs(3600)))
+}
+
+async fn sqlite(dir: &tempfile::TempDir, id: &str) -> Arc<SqliteHistory> {
+    Arc::new(
+        SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("history.db").display()),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            id.to_string(),
+        )
+        .await
+        .expect("connect sqlite history"),
+    )
+}
+
+fn watcher(compiled: &CompiledTriggers) -> DatasetUpdatedWatcher {
+    DatasetUpdatedWatcher::new(Arc::new(compiled.triggers[0].clone())).expect("a dataset trigger")
+}
+
+/// A dataset update: a run that wrote `records` rows of `dataset`.
+struct Update<'a> {
+    run: &'a str,
+    dataset: &'a str,
+    records: u64,
+    quarantined: u64,
+    status: RunStatus,
+    tenant: Option<&'a str>,
+    depth: Option<u32>,
+}
+
+fn update<'a>(run: &'a str, dataset: &'a str) -> Update<'a> {
+    Update {
+        run,
+        dataset,
+        records: 10,
+        quarantined: 0,
+        status: RunStatus::Completed,
+        tenant: None,
+        depth: None,
+    }
+}
+
+async fn emit(h: &dyn RunHistory, u: Update<'_>) {
+    let mut running = RunRecord::queued(u.run.into(), None, BTreeMap::new(), None, Utc::now());
+    running.status = RunStatus::Running;
+    running.tenant = u.tenant.map(str::to_string);
+    h.upsert(&running).await.unwrap();
+    let mut done = running.clone();
+    done.status = u.status;
+    done.finished_at = Some(Utc::now());
+    if let Some(d) = u.depth {
+        done.labels.insert("trigger_depth".into(), d.to_string());
+    }
+    let write = DatasetWrite {
+        dataset_id: u.dataset.into(),
+        dataset_uri: format!("file:///{}", u.dataset),
+        records: u.records,
+        quarantined: u.quarantined,
+    };
+    assert!(h.finalize_owned_with(&done, &[write]).await.unwrap());
+}
+
+/// Runs a trigger started, newest first.
+async fn fired_runs(state: &ServerState) -> Vec<RunRecord> {
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    page.runs
+        .into_iter()
+        .filter(|r| {
+            r.labels.get("faucet.trigger.name").map(String::as_str) == Some("roll")
+                || r.labels.contains_key("trigger_upstream_run")
+        })
+        .collect()
+}
+
+async fn wait_terminal(state: &ServerState, want: usize) {
+    for _ in 0..200 {
+        let runs = fired_runs(state).await;
+        if runs.len() >= want && runs.iter().all(|r| r.status.is_terminal()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {want} fired run(s)");
+}
+
+async fn stored(state: &ServerState, scope: Option<&str>) -> State {
+    let text = state
+        .history()
+        .meta_get(&state_key("roll", scope))
+        .await
+        .unwrap()
+        .expect("the trigger stored its state");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Whether a poll fired.
+async fn poll(w: &mut DatasetUpdatedWatcher, state: &ServerState) -> bool {
+    w.poll(state).await.expect("poll")
+}
+
+#[tokio::test]
+async fn an_all_join_fires_once_when_every_dataset_has_an_update() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: all");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    emit(&*state.history(), update("up-a", A)).await;
+    assert!(!poll(&mut w, &state).await, "b has not been updated");
+    assert!(!poll(&mut w, &state).await);
+    emit(&*state.history(), update("up-b", B)).await;
+    assert!(poll(&mut w, &state).await, "both datasets have an update");
+
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs.len(), 1);
+    let r = &runs[0];
+    assert_eq!(r.status, RunStatus::Completed);
+    assert_eq!(r.labels["trigger_depth"], "1");
+    let mut upstream: Vec<&str> = r.labels["trigger_upstream_run"].split(',').collect();
+    upstream.sort();
+    assert_eq!(upstream, ["up-a", "up-b"]);
+    let mut datasets: Vec<&str> = r.labels["trigger_upstream_dataset"].split(',').collect();
+    datasets.sort();
+    assert_eq!(datasets, [A, B]);
+
+    // The consumed updates are used: nothing fires again.
+    assert!(!poll(&mut w, &state).await);
+    let st = stored(&state, None).await;
+    assert_eq!(st.generation, 1);
+    assert!(st.pending.is_none());
+    assert_eq!(fired_runs(&state).await.len(), 1);
+
+    // A new update of one dataset alone is not a new join.
+    emit(&*state.history(), update("up-a2", A)).await;
+    assert!(!poll(&mut w, &state).await);
+}
+
+/// An early update of one dataset is still found when the other arrives
+/// much later: the decision is a query over unused updates, never a cursor.
+#[tokio::test]
+async fn a_late_dataset_joins_an_early_update() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: all");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    emit(&*state.history(), update("early", A)).await;
+    for _ in 0..4 {
+        assert!(!poll(&mut w, &state).await);
+    }
+    emit(&*state.history(), update("late", B)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let upstream = fired_runs(&state).await[0].labels["trigger_upstream_run"].clone();
+    assert!(
+        upstream.contains("early") && upstream.contains("late"),
+        "{upstream}"
+    );
+}
+
+#[tokio::test]
+async fn an_any_trigger_fires_for_each_dataset_update() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    emit(&*state.history(), update("up-a", A)).await;
+    assert!(poll(&mut w, &state).await);
+    emit(&*state.history(), update("up-b", B)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 2).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs.len(), 2);
+    let mut by: Vec<String> = runs
+        .iter()
+        .map(|r| r.labels["trigger_upstream_run"].clone())
+        .collect();
+    by.sort();
+    assert_eq!(by, ["up-a", "up-b"]);
+    assert!(!poll(&mut w, &state).await);
+}
+
+/// `start_at: now` (the default) skips what was recorded before the trigger
+/// first ran.
+#[tokio::test]
+async fn start_at_now_skips_earlier_updates() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "start_at: now");
+    let state = state_over(memory(), &compiled);
+    emit(&*state.history(), update("before", A)).await;
+    let mut w = watcher(&compiled);
+    assert!(
+        !poll(&mut w, &state).await,
+        "an update from before the start"
+    );
+    assert!(fired_runs(&state).await.is_empty());
+    emit(&*state.history(), update("after", A)).await;
+    assert!(poll(&mut w, &state).await);
+}
+
+/// Backdate every event to `age` ago (SQLite only).
+async fn age_events(dir: &tempfile::TempDir, age: ChronoDuration) {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE faucet_serve_dataset_events SET finished_at = ?")
+        .bind((Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn updates_fire_after_the_quiet_period_or_the_max_wait() {
+    let down = Downstream::new();
+    let compiled = compile(
+        &down,
+        &[A],
+        "quiet_secs: 3600\nmax_wait_secs: 7200\nwait_for: any",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "i1").await;
+    let state = state_over(h.clone(), &compiled);
+    let mut w = watcher(&compiled);
+
+    emit(&*h, update("u1", A)).await;
+    assert!(!poll(&mut w, &state).await, "inside the quiet period");
+
+    // Quiet for an hour and a bit: it fires.
+    age_events(&dir, ChronoDuration::seconds(3700)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+
+    // A stream of updates that never goes quiet still fires once the first
+    // unused one is older than max_wait_secs.
+    emit(&*h, update("u2", A)).await;
+    age_events(&dir, ChronoDuration::seconds(7300)).await;
+    emit(&*h, update("u3", A)).await;
+    assert!(
+        poll(&mut w, &state).await,
+        "u2 is past max_wait_secs although u3 is fresh"
+    );
+    wait_terminal(&state, 2).await;
+}
+
+#[tokio::test]
+async fn updates_that_do_not_qualify_never_fire() {
+    let down = Downstream::new();
+    let compiled = compile(
+        &down,
+        &[A],
+        "wait_for: any\nmin_records: 5\nmax_quarantined: 1",
+    );
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    let mut few = update("few", A);
+    few.records = 4;
+    emit(&*state.history(), few).await;
+    let mut dlq = update("dlq", A);
+    dlq.quarantined = 2;
+    emit(&*state.history(), dlq).await;
+    let mut failed = update("failed", A);
+    failed.status = RunStatus::Failed;
+    emit(&*state.history(), failed).await;
+    assert!(!poll(&mut w, &state).await);
+
+    // At the limits they do count.
+    let mut edge = update("edge", A);
+    edge.records = 5;
+    edge.quarantined = 1;
+    emit(&*state.history(), edge).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    assert_eq!(
+        fired_runs(&state).await[0].labels["trigger_upstream_run"],
+        "edge"
+    );
+}
+
+/// `require_completed_run: false` counts an invocation that committed even
+/// when its run failed.
+#[tokio::test]
+async fn a_committed_write_in_a_failed_run_fires_when_asked() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nrequire_completed_run: false");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    let mut failed = update("failed", A);
+    failed.status = RunStatus::Failed;
+    emit(&*state.history(), failed).await;
+    assert!(poll(&mut w, &state).await);
+}
+
+/// A refusal a retry cannot fix (here: a template that does not exist) is
+/// skipped past, so one bad fire never blocks the ones after it, and the
+/// trigger reads unhealthy with the reason.
+#[cfg(feature = "templates")]
+#[tokio::test]
+async fn a_refused_fire_is_skipped_and_reported() {
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    template: { id: no-such-template }\n",
+    )
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    emit(&*state.history(), update("u1", A)).await;
+    assert!(!poll(&mut w, &state).await, "nothing started");
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none(), "the refused fire was cleared");
+    assert_eq!(st.generation, 1);
+    assert_eq!(st.used["aaaaaaaaaaaaaaaa"], 1);
+    let problem = w.standing_problem().expect("a standing problem");
+    assert!(problem.contains("refused"), "{problem}");
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+/// A fire recorded in the state but not settled (the replica crashed after
+/// recording it) is submitted again from the stored key.
+#[tokio::test]
+async fn a_pending_fire_is_resubmitted_with_its_stored_key() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    emit(&*state.history(), update("u1", A)).await;
+
+    let params = Params::from_kind(&compiled.triggers[0].spec.kind).unwrap();
+    let events = vec![PendingEvent {
+        seq: 1,
+        run_id: "u1".into(),
+        dataset_id: A.into(),
+        dataset_uri: "file:///aaaa".into(),
+        records: 10,
+        depth: 0,
+        finished_at: Utc::now(),
+    }];
+    let base = State::fresh(&params, "epoch-1".into(), 0);
+    let crashed = base.with_pending(Pending {
+        key: base.next_key("roll"),
+        depth: fire_depth(&events),
+        events,
+        attempts: 2,
+    });
+    state
+        .history()
+        .meta_put(
+            &state_key("roll", None),
+            &serde_json::to_string(&crashed).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut w = watcher(&compiled);
+    assert!(poll(&mut w, &state).await, "the pending fire went out");
+    wait_terminal(&state, 1).await;
+    assert_eq!(
+        fired_runs(&state).await[0].labels["trigger_upstream_run"],
+        "u1"
+    );
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none());
+    assert_eq!(st.generation, 1);
+    assert_eq!(st.epoch, "epoch-1");
+    assert_eq!(st.used[A], 1);
+
+    // The same key again is the same run: a second replica finishing the
+    // same pending fire starts nothing new.
+    state
+        .history()
+        .meta_put(
+            &state_key("roll", None),
+            &serde_json::to_string(&crashed).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut second = watcher(&compiled);
+    assert!(
+        poll(&mut second, &state).await,
+        "an earlier fire of the key counts as done"
+    );
+    assert_eq!(fired_runs(&state).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_replicas_on_one_history_fire_once() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: all");
+    let dir = tempfile::tempdir().unwrap();
+    let h1 = sqlite(&dir, "i1").await;
+    let h2 = sqlite(&dir, "i2").await;
+    let s1 = state_over(h1.clone(), &compiled);
+    let s2 = state_over(h2.clone(), &compiled);
+    let (mut w1, mut w2) = (watcher(&compiled), watcher(&compiled));
+
+    emit(&*h1, update("up-a", A)).await;
+    emit(&*h1, update("up-b", B)).await;
+    let (r1, r2) = tokio::join!(w1.poll(&s1), w2.poll(&s2));
+    r1.expect("replica 1");
+    r2.expect("replica 2");
+    // Whoever lost a compare-and-set finishes on its next poll.
+    let _ = w1.poll(&s1).await;
+    let _ = w2.poll(&s2).await;
+
+    wait_terminal(&s1, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fired_runs(&s1).await.len(), 1, "one run for one join");
+    let st = stored(&s1, None).await;
+    assert_eq!(st.generation, 1);
+    assert!(st.pending.is_none());
+}
+
+/// While the history is unreachable nothing is read or fired and no error is
+/// counted; the trigger carries on from its stored state when it is back.
+#[tokio::test]
+async fn a_degraded_history_holds_the_trigger_and_it_recovers() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let fb = Arc::new(FallbackHistory::healthy(
+        Box::new(MemoryHistory::new(Duration::from_secs(3600))),
+        Duration::from_secs(3600),
+        "test",
+    ));
+    let state = state_over(fb.clone(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*fb, update("u1", A)).await;
+
+    fb.mark_unreachable();
+    assert!(!poll(&mut w, &state).await, "held, not an error");
+    let held = state.triggers().dataset_status("roll").expect("a status");
+    assert!(held.held);
+    assert!(fired_runs(&state).await.is_empty());
+
+    assert!(fb.try_recover().await);
+    assert!(poll(&mut w, &state).await, "resumed from the stored state");
+    assert!(!state.triggers().dataset_status("roll").unwrap().held);
+}
+
+#[tokio::test]
+async fn a_rolled_back_update_never_fires() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("bad", A)).await;
+    assert_eq!(
+        state.history().mark_run_rolled_back("bad").await.unwrap(),
+        1
+    );
+    assert!(!poll(&mut w, &state).await);
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+/// An upstream rolled back after the fire was recorded but before it went
+/// out drops the pending fire.
+#[tokio::test]
+async fn a_pending_fire_whose_upstream_was_rolled_back_is_dropped() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    let params = Params::from_kind(&compiled.triggers[0].spec.kind).unwrap();
+    let events = vec![PendingEvent {
+        seq: 1,
+        run_id: "u1".into(),
+        dataset_id: A.into(),
+        dataset_uri: "file:///aaaa".into(),
+        records: 10,
+        depth: 0,
+        finished_at: Utc::now(),
+    }];
+    let base = State::fresh(&params, "e".into(), 0);
+    let pending = base.with_pending(Pending {
+        key: base.next_key("roll"),
+        depth: 1,
+        events,
+        attempts: 0,
+    });
+    state
+        .history()
+        .meta_put(
+            &state_key("roll", None),
+            &serde_json::to_string(&pending).unwrap(),
+        )
+        .await
+        .unwrap();
+    state.history().mark_run_rolled_back("u1").await.unwrap();
+
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await);
+    assert!(fired_runs(&state).await.is_empty());
+    let st = stored(&state, None).await;
+    assert!(st.pending.is_none());
+    assert_eq!(st.generation, 1);
+}
+
+/// A chain past `max_chain_depth` is refused, its updates used so it is not
+/// evaluated forever.
+#[tokio::test]
+async fn a_chain_past_its_depth_limit_is_refused() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nmax_chain_depth: 3");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+
+    let mut deep = update("deep", A);
+    deep.depth = Some(3); // the fire would be depth 4
+    emit(&*state.history(), deep).await;
+    assert!(!poll(&mut w, &state).await);
+    assert!(fired_runs(&state).await.is_empty());
+    let st = stored(&state, None).await;
+    assert_eq!(st.generation, 1);
+    assert_eq!(st.used[A], 1);
+    assert!(!poll(&mut w, &state).await, "not re-evaluated");
+
+    let mut ok = update("ok", A);
+    ok.depth = Some(2); // depth 3: allowed
+    emit(&*state.history(), ok).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    assert_eq!(fired_runs(&state).await[0].labels["trigger_depth"], "3");
+}
+
+/// A changed spec starts the state over under a new epoch, so its keys can
+/// never collide with a claimed one.
+#[tokio::test]
+async fn a_changed_spec_resets_the_state_with_a_new_epoch() {
+    let down = Downstream::new();
+    let first = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &first);
+    let mut w = watcher(&first);
+    emit(&*state.history(), update("u1", A)).await;
+    assert!(poll(&mut w, &state).await);
+    let before = stored(&state, None).await;
+
+    // The same trigger name over other datasets.
+    let second = compile(&down, &[A, B], "wait_for: any");
+    let mut w2 = watcher(&second);
+    w2.poll(&state).await.unwrap();
+    let after = stored(&state, None).await;
+    assert_ne!(before.epoch, after.epoch);
+    assert_ne!(before.spec, after.spec);
+    assert_eq!(after.generation, 0);
+    assert_ne!(before.next_key("roll"), after.next_key("roll"));
+}
+
+/// A reference nothing has ever named is reported, naming it.
+#[tokio::test]
+async fn a_dataset_never_seen_makes_the_trigger_unhealthy() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    poll(&mut w, &state).await;
+    let status = state.triggers().dataset_status("roll").unwrap();
+    assert_eq!(status.never_seen, [B.to_string()]);
+    let problem = w.standing_problem().expect("a problem");
+    assert!(problem.contains(B), "{problem}");
+}
+
+/// A trigger with `tenants:` runs for the tenant whose run updated the
+/// dataset, and only for it.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn a_tenants_update_fires_only_for_that_tenant() {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\ntenants: [acme, globex]");
+    let state = state_over(memory(), &compiled);
+    for id in ["acme", "globex"] {
+        state
+            .history()
+            .tenant_upsert(&TenantRecord {
+                id: id.into(),
+                name: None,
+                labels: Default::default(),
+                limits: Default::default(),
+                notifications: Vec::new(),
+                notifications_sealed: None,
+                suspended: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                created_by: "test".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let mut w = watcher(&compiled);
+    let mut acme = update("acme-run", A);
+    acme.tenant = Some("acme");
+    emit(&*state.history(), acme).await;
+    // A server run of the same dataset is nobody's update.
+    emit(&*state.history(), update("server-run", A)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].tenant.as_deref(), Some("acme"));
+    assert_eq!(runs[0].labels["trigger_upstream_run"], "acme-run");
+    assert!(stored(&state, Some("acme")).await.generation == 1);
+    assert!(
+        state
+            .history()
+            .meta_get(&state_key("roll", Some("globex")))
+            .await
+            .unwrap()
+            .map(|t| serde_json::from_str::<State>(&t).unwrap().generation == 0)
+            .unwrap_or(true),
+        "globex's state did not move"
+    );
+}
+
+/// A template target keeps the provenance labels (the template path strips
+/// reserved labels unless the server set them).
+#[cfg(feature = "templates")]
+#[tokio::test]
+async fn a_template_target_keeps_the_trigger_labels() {
+    use faucet_cli::templates::store::{RegisterRequest, register};
+    let down = Downstream::new();
+    let state_hist = memory();
+    let body = format!(
+        "version: 1\nkind: pipeline\nname: down-tpl\npipeline:\n  source:\n    type: csv\n    config:\n      path: \"{}\"\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n      append: true\n",
+        down.dir.path().join("in.csv").display(),
+        down.dir.path().join("tpl.jsonl").display()
+    );
+    register(
+        &state_hist,
+        RegisterRequest {
+            id: None,
+            body,
+            format: faucet_cli::serve::load::ConfigFormat::Yaml,
+            description: None,
+            tags: Vec::new(),
+            launch: true,
+            created_by: Some("test".into()),
+        },
+    )
+    .await
+    .expect("register the template");
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    template: { id: down-tpl }\n",
+    )
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = state_over(state_hist, &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up", A)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].labels["trigger_upstream_run"], "up");
+    assert_eq!(runs[0].labels["trigger_depth"], "1");
+    assert_eq!(runs[0].labels["template"], "down-tpl");
+}
+
+/// The end to end shape: a real upstream run finishes, its dataset event is
+/// recorded by the terminal write, and a trigger watching the dataset the
+/// run wrote starts the downstream run, which carries the upstream's id.
+#[tokio::test]
+async fn a_real_upstream_run_starts_the_downstream_run() {
+    use faucet_cli::serve::runner::SubmitRequest;
+    let down = Downstream::new();
+    let up_config = serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "name": "upstream",
+        "pipeline": {
+            "source": { "type": "csv",
+                "config": { "path": down.dir.path().join("in.csv") } },
+            "sink": { "type": "jsonl",
+                "config": { "path": down.dir.path().join("upstream.jsonl"), "append": true } }
+        }
+    }))
+    .unwrap();
+
+    // The dataset the upstream writes is known once it has run once.
+    let seed = compile(&down, &[A], "wait_for: any");
+    let state = state_over(memory(), &seed);
+    let submit = |state: ServerState, key: &str| {
+        let req: SubmitRequest = serde_json::from_value(serde_json::json!({
+            "config": up_config,
+            "config_format": "json",
+            "idempotency_key": key,
+        }))
+        .unwrap();
+        async move {
+            faucet_cli::serve::runner::submit(
+                state,
+                req,
+                faucet_cli::serve::rbac::AuthContext::system("test"),
+            )
+            .await
+            .expect("submit the upstream run")
+            .run_id
+        }
+    };
+    let first = submit(state.clone(), "up-1").await;
+    let mut dataset = None;
+    for _ in 0..200 {
+        if let Some(rec) = state.history().get(&first).await.unwrap()
+            && rec.status.is_terminal()
+        {
+            dataset = rec
+                .invocations
+                .iter()
+                .find_map(|i| i.dataset_write())
+                .map(|d| d.dataset_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dataset = dataset.expect("the upstream run recorded the dataset it wrote");
+
+    let compiled = compile(&down, &[&dataset], "wait_for: any\nstart_at: now");
+    let mut w = watcher(&compiled);
+    assert!(
+        !poll(&mut w, &state).await,
+        "the first run predates the trigger"
+    );
+    let second = submit(state.clone(), "up-2").await;
+    let mut fired = false;
+    for _ in 0..200 {
+        if poll(&mut w, &state).await {
+            fired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(fired, "the second upstream run started the downstream run");
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].labels["trigger_upstream_run"], second);
+    assert_eq!(runs[0].labels["trigger_upstream_dataset"], dataset);
+}
+
+/// A matrix downstream config runs every row.
+#[tokio::test]
+async fn a_matrix_downstream_config_runs_every_row() {
+    let down = Downstream::new();
+    let inline = serde_json::json!({
+        "version": 1,
+        "name": "matrix-down",
+        "pipeline": {
+            "source": { "type": "csv", "config": { "path": down.dir.path().join("in.csv") } },
+            "sink": { "type": "jsonl", "config": { "append": true } }
+        },
+        "matrix": [
+            { "id": "one", "sink": { "config": { "path": down.dir.path().join("m1.jsonl") } } },
+            { "id": "two", "sink": { "config": { "path": down.dir.path().join("m2.jsonl") } } }
+        ]
+    });
+    let yaml = format!(
+        "version: 1\ntriggers:\n  - name: roll\n    type: dataset_updated\n    datasets: [{A}]\n    quiet_secs: 0\n    start_at: beginning\n    wait_for: any\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    );
+    let file: faucet_cli::serve::triggers::spec::TriggersFile =
+        faucet_cli::yaml::from_str(&yaml).unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up", A)).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let run = &fired_runs(&state).await[0];
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.invocations.len(), 2);
+    assert!(down.dir.path().join("m1.jsonl").exists());
+    assert!(down.dir.path().join("m2.jsonl").exists());
+}

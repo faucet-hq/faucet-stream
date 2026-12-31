@@ -230,6 +230,31 @@ pub async fn fire(
     combine(outcomes)
 }
 
+/// Fire one event for one tenant (`Some`) or for the server (`None`), with no
+/// fan-out and no folding of the outcome: the caller decides what each
+/// outcome means. A `dataset_updated` trigger fires this way, because its
+/// `tenants:` selects which tenant's update runs for that tenant (#1184). A
+/// refusal for a tenant is still reported to that tenant.
+pub fn fire_scoped<'a>(
+    state: &'a ServerState,
+    compiled: &'a CompiledTrigger,
+    event: &'a TriggerEvent,
+    fired_at: &'a str,
+    tenant: Option<&'a str>,
+) -> futures::future::BoxFuture<'a, FireOutcome> {
+    // Boxed at this seam: the submit path below is a deep future, and the
+    // watcher's `Send` proof must not recurse through it (runtime guidance).
+    Box::pin(async move {
+        metrics::fired(compiled.name(), compiled.kind_label());
+        state.triggers().note_fired(compiled.name());
+        let outcome = fire_one(state, compiled, event, fired_at, tenant).await;
+        if let (Some(t), FireOutcome::Failed(e) | FireOutcome::Refused(e)) = (tenant, &outcome) {
+            tenant_fire_failed(state, compiled.name(), t, e).await;
+        }
+        outcome
+    })
+}
+
 /// One tenant's outcome as the fan-out counts it, and the error to report for
 /// that tenant when its fire was refused for good. A tenant's refusal or its
 /// concurrency limit commits for it, so the shared event is not held back
@@ -352,7 +377,7 @@ pub fn combine(outcomes: Vec<FireOutcome>) -> FireOutcome {
 }
 
 /// `[None]` for an ordinary trigger; the resolved tenant ids for a fan-out.
-async fn fire_targets(
+pub(super) async fn fire_targets(
     state: &ServerState,
     compiled: &CompiledTrigger,
 ) -> Result<Vec<Option<String>>, String> {
@@ -713,6 +738,14 @@ pub fn template_body_tracked(
         pool_by_operator: true,
         sender_params,
         allow_untested: tpl.allow_untested,
+        dataset_event: match event {
+            TriggerEvent::DatasetUpdated { upstream_runs, .. } => {
+                Some(crate::serve::handlers::templates::DatasetEventRun {
+                    upstream_runs: upstream_runs.clone(),
+                })
+            }
+            _ => None,
+        },
         ..Default::default()
     };
     Ok((body, event_values))

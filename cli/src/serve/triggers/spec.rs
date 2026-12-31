@@ -151,6 +151,82 @@ pub enum TriggerKind {
         #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_timeout_secs: Option<u64>,
     },
+    /// Fires when the datasets it watches have been written by completed
+    /// runs: one run per update (`wait_for: any`) or one run once every
+    /// dataset has an update (`wait_for: all`), after the updates have gone
+    /// quiet. The runs it watches are this server's own, recorded in the
+    /// run history, so it needs no connection to the datasets.
+    DatasetUpdated {
+        /// The datasets to watch, each a catalog dataset id (16 hex
+        /// characters) or the URI in the form the catalog lists it (hashed
+        /// as written; a `${now.*}` path is not folded, so use the id or the
+        /// token form the catalog shows). Must not be empty or repeat a
+        /// dataset.
+        datasets: Vec<String>,
+        /// Whether one updated dataset starts a run (`any`) or every watched
+        /// dataset must have an update first (`all`, the default).
+        #[serde(default)]
+        wait_for: WaitFor,
+        /// With `wait_for: all`, how recent each dataset's update must be.
+        /// Default: 86400 (24 hours).
+        #[serde(default = "default_within_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
+        within_secs: u64,
+        /// Wait until the updates have stopped for this long before firing,
+        /// so a burst of updates starts one run. Default: 60.
+        #[serde(default = "default_quiet_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
+        quiet_secs: u64,
+        /// Never wait longer than this after the first pending update, even
+        /// when updates keep arriving. Default: 10 times `quiet_secs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
+        max_wait_secs: Option<u64>,
+        /// An update that wrote fewer records than this does not count.
+        /// Default 1; 0 lets a run that wrote nothing new fire.
+        #[serde(default = "default_min_records")]
+        min_records: u64,
+        /// An update whose run sent more rows than this to the dead-letter
+        /// queue does not count. Default 0.
+        #[serde(default)]
+        max_quarantined: u64,
+        /// Count only updates of runs that ended `completed` (the default).
+        /// With `false`, an invocation that committed its write counts even
+        /// when a sibling row of its run failed.
+        #[serde(default = "default_true")]
+        require_completed_run: bool,
+        /// Refuse a fire that would be this many `dataset_updated` hops
+        /// downstream of the first run in a chain, which stops a loop.
+        /// Default 8.
+        #[serde(default = "default_max_chain_depth")]
+        max_chain_depth: u32,
+        /// Whether updates recorded before the trigger first starts are
+        /// fired (`beginning`) or only later ones (`now`, the default).
+        #[serde(default)]
+        start_at: StartAt,
+        /// Seconds between checks of the run history. Default 15.
+        #[serde(default = "default_dataset_poll_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
+        poll_interval_secs: u64,
+        /// Longest one check may take before it counts as failed. Default:
+        /// `max(poll_interval_secs, 60)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
+        poll_timeout_secs: Option<u64>,
+    },
+}
+
+/// Whether one updated dataset fires a `dataset_updated` trigger, or all of
+/// them must be updated first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitFor {
+    /// Fire once every watched dataset has an update.
+    #[default]
+    All,
+    /// Fire for the datasets that have an update, without waiting for the
+    /// rest.
+    Any,
 }
 
 /// The error for a `type: schedule` entry: cron schedules are their own
@@ -220,7 +296,7 @@ pub enum ArrivalMode {
     Batch,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StartAt {
     #[default]
@@ -413,6 +489,21 @@ fn default_lookback_secs() -> u64 {
 
 fn default_poll_secs() -> u64 {
     30
+}
+fn default_within_secs() -> u64 {
+    86_400
+}
+fn default_quiet_secs() -> u64 {
+    60
+}
+fn default_min_records() -> u64 {
+    1
+}
+fn default_max_chain_depth() -> u32 {
+    8
+}
+fn default_dataset_poll_secs() -> u64 {
+    15
 }
 fn default_threshold() -> u64 {
     1

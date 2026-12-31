@@ -11,6 +11,10 @@
 
 pub mod compiled;
 pub mod context;
+#[cfg(feature = "catalog")]
+pub mod cycles;
+pub mod dataset_state;
+pub mod dataset_updated;
 pub mod enqueue;
 pub mod health;
 pub mod list;
@@ -28,11 +32,6 @@ use crate::error::{CliError, CliResult};
 use crate::serve::state::ServerState;
 #[allow(unused_imports)]
 use compiled::{CompiledTrigger, CompiledTriggers};
-#[cfg(any(
-    feature = "triggers-object-store",
-    feature = "triggers-redis",
-    feature = "triggers-kafka"
-))]
 use std::sync::Arc;
 #[cfg(any(
     feature = "triggers-object-store",
@@ -229,6 +228,24 @@ pub fn spawn_watchers(
                     mark_unbuildable(&health, t.name(), format!("queue probe: {e}"));
                 }
             },
+            spec::TriggerKind::DatasetUpdated { .. } => {
+                match dataset_updated::DatasetUpdatedWatcher::new(Arc::new(t.clone())) {
+                    Some(w) => {
+                        handles.push(tokio::spawn(watcher::run_supervised(
+                            w,
+                            state.clone(),
+                            health.clone(),
+                            shutdown.clone(),
+                        )));
+                        active += 1;
+                    }
+                    None => mark_unbuildable(
+                        &health,
+                        t.name(),
+                        "not a dataset_updated trigger".to_string(),
+                    ),
+                }
+            }
             // Backends not compiled in were already rejected by `compile`, but the
             // match must be exhaustive when their features are off.
             #[cfg(not(feature = "triggers-object-store"))]

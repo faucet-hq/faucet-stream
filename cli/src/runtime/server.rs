@@ -1640,6 +1640,7 @@ pub async fn rollback(
     // finishes even if the client goes away, so it never stops between them,
     // and its audit record is written with it, whatever the outcome.
     let (audit_state, actor, run_id) = (state.clone(), principal.actor(), id.to_string());
+    let tenant = rec.tenant.clone();
     let requester = actor.principal.clone();
     let report = detached(None, async move {
         let _permit = permit;
@@ -1652,6 +1653,33 @@ pub async fn rollback(
         )
         .await
         .map_err(cli_to_serve);
+        // A rolled-back upstream must not start downstream runs: its dataset
+        // events are marked, so a `dataset_updated` trigger skips them, and
+        // the runs already started from them are listed in the answer (#1184).
+        let outcome = match outcome {
+            Ok(mut report) => {
+                if !dry_run && report.outcome.applied {
+                    match audit_state.history().mark_run_rolled_back(&run_id).await {
+                        Ok(n) if n > 0 => tracing::info!(
+                            run = %run_id,
+                            events = n,
+                            "marked the run's dataset events rolled back"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::error!(
+                            run = %run_id,
+                            error = %e,
+                            "could not mark the run's dataset events rolled back; a dataset_updated \
+                             trigger may still fire for them"
+                        ),
+                    }
+                }
+                report.downstream_runs =
+                    downstream_trigger_runs(&audit_state, &run_id, tenant.as_deref()).await;
+                Ok(report)
+            }
+            Err(e) => Err(e),
+        };
         // Whatever the rollback answered, nothing is left in flight unless it
         // failed: a failure may have left its marker, which the intent keeps
         // findable.
@@ -1676,15 +1704,30 @@ pub async fn rollback(
                 } else {
                     "not_applied"
                 };
-                crate::serve::audit::write(
-                    &audit_state,
-                    &actor,
-                    audit_action,
-                    Some(run_id),
-                    None,
-                    result,
-                )
-                .await;
+                if report.downstream_runs.is_empty() {
+                    crate::serve::audit::write(
+                        &audit_state,
+                        &actor,
+                        audit_action,
+                        Some(run_id),
+                        None,
+                        result,
+                    )
+                    .await;
+                } else {
+                    crate::serve::audit::write_detail(
+                        &audit_state,
+                        &actor,
+                        audit_action,
+                        Some(run_id),
+                        format!(
+                            "downstream runs started by dataset_updated triggers from this run: {}",
+                            report.downstream_runs.join(", ")
+                        ),
+                        result,
+                    )
+                    .await;
+                }
             }
             Err(e) => {
                 crate::serve::audit::write_detail(
@@ -1725,6 +1768,43 @@ pub async fn rollback(
         report
     };
     Ok(report)
+}
+
+/// The runs a `dataset_updated` trigger started from `run_id`'s dataset
+/// updates: runs of the same tenant labelled `trigger_upstream_run` with this
+/// id among their consumed runs. Best effort and bounded (the newest 500 such
+/// runs); an unreadable history lists none (#1184).
+async fn downstream_trigger_runs(
+    state: &ServerState,
+    run_id: &str,
+    tenant: Option<&str>,
+) -> Vec<String> {
+    let filter = crate::serve::history::ListFilter {
+        limit: 500,
+        tenant: tenant.map(str::to_string),
+        labels: vec![crate::serve::history::labels::LabelFilter {
+            key: "trigger_upstream_run".into(),
+            value: None,
+        }],
+        ..Default::default()
+    };
+    match state.history().list(&filter).await {
+        Ok(page) => page
+            .runs
+            .into_iter()
+            .filter(|r| r.tenant.as_deref() == tenant)
+            .filter(|r| {
+                r.labels
+                    .get("trigger_upstream_run")
+                    .is_some_and(|v| v.split(',').any(|u| u == run_id))
+            })
+            .map(|r| r.run_id)
+            .collect(),
+        Err(e) => {
+            tracing::warn!(run = %run_id, error = %e, "could not list the downstream trigger runs");
+            Vec::new()
+        }
+    }
 }
 
 /// Replay DLQ records through a config's sink (#281). A real replay passes
@@ -2443,12 +2523,16 @@ mod templates {
             crate::serve::load::BodyOrigin::Trusted
         );
         let by_feed = body.feed.is_some();
+        let by_dataset_event = body.dataset_event.is_some();
         labels.retain(|k, _| {
             !RESERVED_LABELS.contains(&k.as_str())
                 || (trusted && crate::serve::history::labels::SCHEDULE_LABELS.contains(&k.as_str()))
                 || (trusted
                     && by_feed
                     && crate::serve::history::labels::FEED_LABELS.contains(&k.as_str()))
+                || (trusted
+                    && by_dataset_event
+                    && crate::serve::history::labels::TRIGGER_DATASET_LABELS.contains(&k.as_str()))
         });
         labels.insert(LABEL_TEMPLATE.into(), materialized.template_id.clone());
         if let Some(status) = materialized.untested {
