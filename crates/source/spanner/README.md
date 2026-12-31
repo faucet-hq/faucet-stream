@@ -37,6 +37,7 @@ sink:
 | `auth` | | `application_default` | Credentials: `{type: application_default}`, `{type: service_account_key_path, config: {path}}`, or `{type: service_account_key, config: {json}}`. |
 | `params` | | `{}` | Named bind parameters. Values must be scalars (string / integer / float / boolean) — Spanner parameters are typed. |
 | `batch_size` | | `1000` | Records per emitted page. `0` emits the whole result set as one page. |
+| `columnar` | | `false` | Opt-in scalar Arrow batches for a full, batched read into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise the read stays on rows). |
 | `exact_staleness_secs` | | — | Read at a timestamp this many seconds in the past (stale read, served by any replica) instead of a strong read. |
 | `replication` | | `{type: full}` | `full` or `{type: incremental, column, initial_value}` — see below. |
 | `state_key` | | derived | Explicit state-store key for the bookmark. Defaults to `spanner:<project>.<instance>.<database>:<query-fingerprint>`. The query fingerprint changed in #839 (a fixed FNV-1a hash replaced Rust's `DefaultHasher`, which is not stable across releases), so a library pipeline relying on the derived key starts once from its initial position after upgrading; set `state_key` to pin it. Runs through the `faucet` CLI are unaffected — the CLI keys state by pipeline and row. |
@@ -164,7 +165,47 @@ programmatically against the emulator via testcontainers.
 
 ## Capabilities
 
-Declares `discover`, and `shardable` when the config has a `shard:` block. `faucet list --json` prints these declared capabilities.
+Declares `scalar_columnar` (when `columnar: true` on a full, batched read), `discover`, and `shardable` when the config has a `shard:` block. `faucet list --json` prints these declared capabilities.
+
+## Columnar reads
+
+`columnar: true` (default `false`, #1191) reads a full, batched query into
+scalar Arrow batches instead of JSON records. It only has an effect when the
+destination is a Parquet file sink with an inferred schema and no rollover
+caps, and nothing in the pipeline needs the records (no transform, masking,
+quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
+overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
+`--limit` and `faucet serve` read rows. Incremental reads and `batch_size: 0`
+read rows. The crate's optional `arrow` Cargo feature (`faucet-core/arrow`,
+forwarded by the CLI and umbrella `arrow` feature) compiles it.
+
+The columnar read is held to one contract: the batches read back, value for
+value and key for key, are the records the row read emits, in the same pages
+and with the same non-finite count. The column types come from the result's
+metadata, read once before the first page is built. A result the batches cannot
+hold exactly is read on rows as a whole, and a cell that surprises the batch
+demotes the rest of the statement to rows (the page in progress is completed
+as a rows page to the same `batch_size` boundary). Nothing is coerced. Both
+cases are counted in `faucet_source_scalar_fallback_total{reason}` and logged
+once. The statement is executed once either way.
+
+| Spanner type | Arrow column |
+|---|---|
+| `INT64`, `ENUM` | Int64 |
+| `BOOL` | Boolean |
+| `FLOAT64`, `FLOAT32` | Float64 (through the same `fidelity` renderings as the row read; `NaN` and the infinities are counted nulls) |
+| `STRING`, `TIMESTAMP`, `DATE`, `NUMERIC`, `UUID`, `INTERVAL`, `BYTES`, `PROTO` | Utf8 (exactly the text the row read renders; `BYTES` and `PROTO` as base64) |
+| `JSON`, `ARRAY`, `STRUCT`, an unnamed or duplicate-named column | the whole statement is read on rows |
+
+The Arrow column order follows `serde_json::Map`, i.e. the query's column order
+only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
+sorted by name, exactly like the file the row path writes. Byte metering
+differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
+usage estimates move with the switch. No speed claim is made until measured
+for your workload. The shared machinery is `faucet_core::columnar::scalar`,
+proven by `faucet-conformance`'s `assert_scalar_matches_rows`; the tests run
+against the emulator. See
+[the runnable example](../../../cli/examples/spanner_to_parquet.yaml).
 
 ## Timeouts, cancellation and retries
 

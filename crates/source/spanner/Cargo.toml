@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["spanner", "gcp", "etl", "pipeline", "connector"]
 categories.workspace = true
 
+[features]
+# The opt-in scalar columnar read (`columnar: true`, #1191).
+arrow = ["faucet-core/arrow"]
+
 [dependencies]
 faucet-core.workspace = true
 faucet-common-spanner.workspace = true
@@ -27,7 +31,7 @@ futures.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
-faucet-conformance = { workspace = true, features = ["containers"] }
+faucet-conformance = { workspace = true, features = ["containers", "arrow"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 testcontainers = "0.27"
 futures.workspace = true

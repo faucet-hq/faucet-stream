@@ -15,7 +15,7 @@ use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
 use faucet_core::{FaucetError, Source, StreamPage};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use gcloud_googleapis::spanner::v1::TypeCode;
 use gcloud_googleapis::spanner::v1::struct_type::Field;
 use gcloud_spanner::client::Client;
@@ -28,6 +28,29 @@ use serde_json::Value;
 use crate::config::{BOOKMARK_TOKEN, SpannerReplication, SpannerSourceConfig};
 
 use faucet_core::CallExt as _;
+
+/// The error a row that cannot be decoded raises, on the row path and the
+/// scalar read alike.
+pub(crate) fn decode_error(e: impl std::fmt::Display) -> FaucetError {
+    FaucetError::Source(format!("spanner: row decode failed: {e}"))
+}
+
+/// One page of a read: rows, or (scalar columnar read) a batch.
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
 
 /// Google Cloud Spanner query source.
 pub struct SpannerSource {
@@ -126,6 +149,141 @@ impl SpannerSource {
             .await?
             .map_err(|e| map_err(e.to_string()))?;
         cursor_cast_type(iter.columns_metadata(), column)
+    }
+
+    /// The read loop behind [`Source::stream_pages`] and
+    /// [`Source::stream_scalar_pages`]: `scalar_batches` lets a full read build
+    /// scalar Arrow batches (decided from the first row's column metadata).
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<ReadPage, FaucetError>> + Send + 'a>> {
+        let batch_size = self.config.batch_size;
+        let chunk = if batch_size == 0 {
+            usize::MAX
+        } else {
+            batch_size
+        };
+        let cap = if batch_size == 0 { 1024 } else { batch_size };
+        let start = self.current_start();
+        let (query, params, incr) = build_query_and_params(&self.config, context, start.as_ref());
+        let query = self.shard_wrap(query);
+
+        Box::pin(async_stream::try_stream! {
+            let (query, params) = match &incr {
+                None => (query, params),
+                Some(ic) => {
+                    let ty = self.cursor_type(&query, &params, &ic.column).await?;
+                    let (ty, params) = float32_bound(ty, params, &ic.start.value)?;
+                    (cursor_wrap(&query, &ic.column, ty), params)
+                }
+            };
+            let mut tracker = incr
+                .as_ref()
+                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
+            // The scalar columnar read (Full only: it keeps no bookmark),
+            // decided from the column metadata before the first row is yielded.
+            #[cfg(feature = "arrow")]
+            let scalar_on = scalar_batches && tracker.is_none();
+            #[cfg(feature = "arrow")]
+            let mut scalar: Option<crate::columnar::ScalarState> = None;
+            #[cfg(not(feature = "arrow"))]
+            let _ = scalar_batches;
+            let stmt = build_statement(&query, &params)?;
+            let mut tx = self.read_txn().await?;
+            // `enable_resume: false`: the resume path buffers up to 128 MiB
+            // between resume tokens and makes `next()` non-cancel-safe — the
+            // pipeline `select!`s pages against its cancel token, so
+            // cancel-safety wins over transparent stream resumption here.
+            let opts = QueryOptions {
+                enable_resume: false,
+                ..Default::default()
+            };
+            let mut iter = tx
+                .query_with_option(stmt, opts)
+                .within(&self.calls, "query")
+                .await?
+                .map_err(|e| FaucetError::Source(format!("spanner: query failed: {e}")))?;
+
+            let mut fields: Option<std::sync::Arc<Vec<_>>> = None;
+            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
+            let mut total = 0usize;
+            let reads = self.calls.get().with_roundtrip_metering(false);
+
+            loop {
+            // A page of rows per call: the run's cancel and deadline end a
+            // stalled stream without a per-row call.
+            let rows = reads
+                .call_once("read", async {
+                    let mut rows = Vec::new();
+                    while rows.len() < chunk {
+                        match iter.next().await.map_err(|e| {
+                            FaucetError::Source(format!("spanner: row stream failed: {e}"))
+                        })? {
+                            Some(row) => rows.push(row),
+                            None => break,
+                        }
+                    }
+                    Ok(rows)
+                })
+                .await?;
+            let exhausted = rows.len() < chunk;
+            for row in rows {
+                let fields = fields.get_or_insert_with(|| iter.columns_metadata().clone());
+                #[cfg(feature = "arrow")]
+                if scalar_on {
+                    let state = scalar.get_or_insert_with(|| {
+                        crate::columnar::ScalarState::new(fields, batch_size, &self.calls.get())
+                    });
+                    if let Some(ready) = state.row(&row, fields, &self.calls.get())? {
+                        yield ReadPage::from(ready);
+                    }
+                    continue;
+                }
+                let record = row_to_json(&row, fields).map_err(decode_error)?;
+                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
+                    buffer.push(record);
+                }
+                if buffer.len() >= chunk {
+                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
+                    total += page.len();
+                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                    yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                }
+            }
+            if exhausted {
+                break;
+            }
+            }
+
+            #[cfg(feature = "arrow")]
+            let last = match scalar.as_mut() {
+                Some(state) => state.finish()?,
+                None => None,
+            };
+            #[cfg(feature = "arrow")]
+            if let Some(ready) = last {
+                yield ReadPage::from(ready);
+            }
+
+            // In incremental mode every page carries the position after its
+            // last row (the final page carries one even when empty).
+            total += buffer.len();
+            if !buffer.is_empty() || tracker.is_some() {
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "spanner incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(rows = total, query = %self.config.query, "spanner source stream complete");
+        })
     }
 }
 
@@ -399,104 +557,55 @@ impl Source for SpannerSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
-        let chunk = if batch_size == 0 {
-            usize::MAX
-        } else {
-            batch_size
-        };
-        let cap = if batch_size == 0 { 1024 } else { batch_size };
-        let start = self.current_start();
-        let (query, params, incr) = build_query_and_params(&self.config, context, start.as_ref());
-        let query = self.shard_wrap(query);
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let (query, params) = match &incr {
-                None => (query, params),
-                Some(ic) => {
-                    let ty = self.cursor_type(&query, &params, &ic.column).await?;
-                    let (ty, params) = float32_bound(ty, params, &ic.start.value)?;
-                    (cursor_wrap(&query, &ic.column, ty), params)
-                }
-            };
-            let mut tracker = incr
-                .as_ref()
-                .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
-            let stmt = build_statement(&query, &params)?;
-            let mut tx = self.read_txn().await?;
-            // `enable_resume: false`: the resume path buffers up to 128 MiB
-            // between resume tokens and makes `next()` non-cancel-safe — the
-            // pipeline `select!`s pages against its cancel token, so
-            // cancel-safety wins over transparent stream resumption here.
-            let opts = QueryOptions {
-                enable_resume: false,
-                ..Default::default()
-            };
-            let mut iter = tx
-                .query_with_option(stmt, opts)
-                .within(&self.calls, "query")
-                .await?
-                .map_err(|e| FaucetError::Source(format!("spanner: query failed: {e}")))?;
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-            let mut fields: Option<std::sync::Arc<Vec<_>>> = None;
-            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
-            let mut total = 0usize;
-            let reads = self.calls.get().with_roundtrip_metering(false);
-
-            loop {
-            // A page of rows per call: the run's cancel and deadline end a
-            // stalled stream without a per-row call.
-            let rows = reads
-                .call_once("read", async {
-                    let mut rows = Vec::new();
-                    while rows.len() < chunk {
-                        match iter.next().await.map_err(|e| {
-                            FaucetError::Source(format!("spanner: row stream failed: {e}"))
-                        })? {
-                            Some(row) => rows.push(row),
-                            None => break,
-                        }
-                    }
-                    Ok(rows)
-                })
-                .await?;
-            let exhausted = rows.len() < chunk;
-            for row in rows {
-                let fields = fields.get_or_insert_with(|| iter.columns_metadata().clone());
-                let record = row_to_json(&row, fields)
-                    .map_err(|e| FaucetError::Source(format!("spanner: row decode failed: {e}")))?;
-                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
-                    buffer.push(record);
-                }
-                if buffer.len() >= chunk {
-                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
-                    total += page.len();
-                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                    yield StreamPage { records: page, bookmark };
-                }
-            }
-            if exhausted {
-                break;
-            }
-            }
-
-            // In incremental mode every page carries the position after its
-            // last row (the final page carries one even when empty).
-            total += buffer.len();
-            if !buffer.is_empty() || tracker.is_some() {
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "spanner incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, SpannerReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                crate::columnar::note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
+    }
 
-            tracing::info!(rows = total, query = %self.config.query, "spanner source stream complete");
-        })
+    fn capabilities(&self) -> faucet_core::Capabilities {
+        faucet_core::Capabilities::of_source(self)
+            .to_builder()
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, SpannerReplication::Full),
+            )
+            .build()
     }
 
     fn config_schema(&self) -> Value {

@@ -58,6 +58,11 @@
       "minimum": 0,
       "default": 1000
     },
+    "columnar": {
+      "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only when\nevery result column is `BOOL`, `INT64`, `ENUM`, `FLOAT32`, `FLOAT64` or a\ntext-rendered type (`STRING`, `TIMESTAMP`, `DATE`, `NUMERIC`, `UUID`,\n`INTERVAL`, `BYTES`, `PROTO`); a result with a `JSON`, `ARRAY` or\n`STRUCT` column is read on rows as a whole, and a cell that does not\nhave its column's shape moves the rest of the statement to rows.\nIncremental reads always use rows. Needs the crate's `arrow` feature\n(otherwise the read stays on rows). The source byte counters measure\nArrow memory rather than the JSON estimate while a batch is read, so\nusage estimates differ between the two paths.",
+      "type": "boolean",
+      "default": false
+    },
     "exact_staleness_secs": {
       "description": "Read at a timestamp this many seconds in the past instead of a strong\nread. Stale reads can be served by any replica, offloading the leader\n— at the cost of missing rows committed within the staleness window.",
       "type": [
