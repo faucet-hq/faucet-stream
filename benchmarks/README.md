@@ -6,7 +6,9 @@ on three local batch workloads using identical input.
 
 The [PostgreSQL → Parquet benchmark](postgres-parquet/README.md) also measures
 the production CLI's default row path and opt-in columnar path on 10 million
-rows, with exact Parquet output checks.
+rows, with exact Parquet output checks. The
+[SQL columnar benchmark](sql-columnar/README.md) repeats the comparison for every
+SQL source that offers `columnar: true` and records the 1.2x gate.
 
 For Rust benchmark targets and their latest measurements, see the
 [engine microbenchmarks](../BENCHMARKS.md#engine-microbenchmarks) and the
@@ -19,6 +21,7 @@ benchmarks/
   faucet/        faucet pipeline YAMLs (csv_to_jsonl, postgres_to_jsonl, postgres_to_postgres)
   meltano/       pinned Meltano project (meltano.yml: tap-csv/tap-postgres -> target-jsonl/target-postgres)
   postgres-parquet/  PostgreSQL fixture, production CLI timing, and Parquet parity checks
+  sql-columnar/      row vs columnar read per SQL source (containers, embedded file, mock), gate results
   data/          generated dataset (gitignored)
   out/           faucet output (gitignored)
   results/       generated results: versions.txt, results.md, raw/*.json (gitignored)
