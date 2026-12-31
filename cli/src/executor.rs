@@ -7145,10 +7145,20 @@ mod tests {
             })
             .collect();
         assert_eq!(writes.len(), 2);
-        assert_eq!(writes[0].records, 2);
-        assert_ne!(writes[0].dataset_id, writes[1].dataset_id);
-        assert!(writes[0].dataset_uri.contains("one.jsonl"), "{writes:?}");
-        assert_eq!(writes[0].quarantined, 0);
+        // Rows run concurrently, so the summary's order is not fixed: find
+        // each write by the file it names.
+        let one = writes
+            .iter()
+            .find(|w| w.dataset_uri.contains("one.jsonl"))
+            .unwrap_or_else(|| panic!("row one names one.jsonl: {writes:?}"));
+        let two = writes
+            .iter()
+            .find(|w| w.dataset_uri.contains("two.jsonl"))
+            .unwrap_or_else(|| panic!("row two names two.jsonl: {writes:?}"));
+        assert_eq!(one.records, 2);
+        assert_eq!(two.records, 2);
+        assert_ne!(one.dataset_id, two.dataset_id);
+        assert_eq!(one.quarantined, 0);
     }
 
     async fn run_yaml(yaml: &str, path: &Path) -> RunSummary {
