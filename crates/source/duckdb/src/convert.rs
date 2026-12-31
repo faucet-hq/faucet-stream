@@ -335,11 +335,14 @@ where
     T: duckdb::arrow::datatypes::ArrowPrimitiveType,
     F: Fn(T::Native) -> Value,
 {
-    array
-        .as_primitive::<T>()
-        .values()
+    // A NULL slot's value buffer is unspecified (DuckDB leaves NaN there), so
+    // it is never converted: converting it would count a non-finite value that
+    // is not in the data.
+    let a = array.as_primitive::<T>();
+    a.values()
         .iter()
-        .map(|v| f(*v))
+        .enumerate()
+        .map(|(i, v)| if a.is_null(i) { Value::Null } else { f(*v) })
         .collect()
 }
 

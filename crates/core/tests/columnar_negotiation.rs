@@ -2169,10 +2169,12 @@ async fn cancel_after_a_batch_flushes_with_the_bookmark_of_the_last_written_page
     assert_eq!(*sink.rows.lock().unwrap(), [json!({"id": 1})]);
     assert!(sink.flushes.load(Ordering::SeqCst) >= 1);
     use faucet_core::StateStore;
+    // The state store holds the versioned envelope around the bookmark.
+    let stored = store.get("seq-source").await.unwrap().expect("a bookmark");
     assert_eq!(
-        store.get("seq-source").await.unwrap(),
-        Some(json!(1)),
-        "the stored bookmark is the last written page's"
+        stored.get("data"),
+        Some(&json!(1)),
+        "the stored bookmark is the last written page's: {stored}"
     );
 }
 

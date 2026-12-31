@@ -40,7 +40,7 @@ async fn corpus(conn: &OracleConnectionConfig) {
              INTERVAL '1 02:03:04.5' DAY TO SECOND, INTERVAL '1-2' YEAR TO MONTH, TRUE)",
             "INSERT INTO COLUMNAR_CORPUS (ID, BD, OK) VALUES (2, -0.0, FALSE)",
             "INSERT INTO COLUMNAR_CORPUS (ID, SMALL, BD, BF, NAME) VALUES \
-             (3, -99999, 1.7976931348623157E308, -3.4E38, '')",
+             (3, -99999, 1.7976931348623157E308d, -3.4E38f, '')",
             // A NaN and an infinity count as non-finite in both reads.
             "INSERT INTO COLUMNAR_CORPUS (ID, BD, BF) VALUES \
              (4, TO_BINARY_DOUBLE('NaN'), TO_BINARY_FLOAT('Inf'))",

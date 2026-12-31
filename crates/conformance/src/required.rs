@@ -313,6 +313,7 @@ mod tests {
     const CHECKS: &str = include_str!("checks.rs");
     const CALLS: &str = include_str!("calls.rs");
     const DECLARED: &str = include_str!("declared.rs");
+    const SCALAR: &str = include_str!("scalar.rs");
 
     #[test]
     fn every_named_assertion_exists() {
@@ -321,7 +322,7 @@ mod tests {
                 let def = format!("pub async fn {a}");
                 let def_sync = format!("pub fn {a}");
                 assert!(
-                    [LIB, CHECKS, CALLS, DECLARED]
+                    [LIB, CHECKS, CALLS, DECLARED, SCALAR]
                         .iter()
                         .any(|src| src.contains(&def) || src.contains(&def_sync)),
                     "requirement `{}` names `{a}`, which faucet-conformance does not define",

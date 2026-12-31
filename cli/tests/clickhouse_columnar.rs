@@ -22,7 +22,9 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Integers (one past `i64::MAX`), text, a date, a boolean, nulls, and an
-/// all-null column, over pages of two.
+/// all-null column, over pages of two. `wide` holds a value past `i64::MAX` in
+/// every page: a page infers `UInt64` for it, and one Parquet file cannot hold
+/// `Int64` in one page and `UInt64` in another (row path and scalar path alike).
 const SCALAR_BODY: &[&str] = &[
     r#"["id","label","day","ok","wide","later","all_null"]"#,
     r#"["Int32","String","Date","Bool","UInt64","Nullable(Int64)","Nullable(String)"]"#,
@@ -30,7 +32,7 @@ const SCALAR_BODY: &[&str] = &[
     r#"[2,"x2","2026-01-02",false,"9223372036854775808",null,null]"#,
     r#"[3,"x3","2026-01-03",true,"18446744073709551615","3",null]"#,
     r#"[4,"x4","2026-01-04",null,"2","4",null]"#,
-    r#"[5,"x5","2026-01-05",false,"3","5",null]"#,
+    r#"[5,"x5","2026-01-05",false,"18446744073709551614","5",null]"#,
 ];
 
 /// A float column keeps the whole statement on rows.

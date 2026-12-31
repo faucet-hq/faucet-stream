@@ -856,8 +856,13 @@ mod tests {
         assert_eq!(reason, Reason::TextTooLarge);
         assert_eq!(
             records,
-            vec![json!({"a": "x"}), json!({"a": 8}), json!({"a": 9})],
-            "the pending row, then only the rows after the page boundary"
+            vec![
+                json!({"a": "x"}),
+                json!({"a": 7}),
+                json!({"a": 8}),
+                json!({"a": 9})
+            ],
+            "the pending row, the chunk row that filled the page (7), then the rest of the chunk (8, 9): every row once"
         );
         assert_eq!(state.pending_rows, 0);
         assert!(state.pending.is_empty());

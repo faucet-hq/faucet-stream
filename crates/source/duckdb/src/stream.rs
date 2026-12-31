@@ -821,7 +821,7 @@ impl faucet_core::Source for DuckdbSource {
 
     /// The opt-in scalar columnar read (`columnar: true`, #1191): the same
     /// statement, read into scalar Arrow batches equal to the rows
-    /// [`stream_pages`](Self::stream_pages) emits (values, key order, page
+    /// [`stream_pages`](faucet_core::Source::stream_pages) emits (values, key order, page
     /// boundaries, non-finite count); a statement or chunk that cannot be held
     /// exactly is read on rows.
     #[cfg(feature = "arrow")]

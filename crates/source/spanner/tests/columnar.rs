@@ -136,7 +136,8 @@ async fn nested_types_read_the_whole_statement_on_rows() {
     for expr in [
         "JSON '{\"a\": [1, 2]}'",
         "[1, 2, 3]",
-        "STRUCT<a INT64, b STRING>(1, 'x')",
+        // A bare STRUCT cannot be a result column in Spanner; ARRAY<STRUCT> can.
+        "[STRUCT<a INT64, b STRING>(1, 'x')]",
     ] {
         let query = format!("SELECT id, {expr} AS nested FROM corpus ORDER BY id");
         let src = source(&emu.host, "nested", &query, 2, true).await;
@@ -311,7 +312,7 @@ async fn a_parent_context_binds_like_the_row_path() {
         return;
     };
     corpus(&emu.host, "context").await;
-    let query = "SELECT id, s FROM corpus WHERE id >= ${parent.id} ORDER BY id";
+    let query = "SELECT id, s FROM corpus WHERE id >= {parent.id} ORDER BY id";
     let columnar = source(&emu.host, "context", query, 2, true).await;
     let rows = source(&emu.host, "context", query, 2, false).await;
     let ctx: HashMap<String, Value> = HashMap::from([("parent.id".to_string(), json!(4))]);

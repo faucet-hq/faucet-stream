@@ -30,7 +30,7 @@ const CORPUS: &str = "SELECT i::BIGINT AS id,
     i::DECIMAL(18,0) AS dec0,
     DATE '2026-01-01' + (i % 400)::INTEGER AS dt,
     TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) SECOND AS ts,
-    TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) SECOND AS tstz,
+    (TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) SECOND)::TIMESTAMPTZ AS tstz,
     TIME '12:30:00' + INTERVAL (i % 3600) SECOND AS tm,
     printf('00000000-0000-0000-0000-%012d', i)::UUID AS uu,
     encode('b' || i) AS bl,
@@ -187,7 +187,7 @@ async fn an_empty_result_emits_no_page() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bound_context_values_read_like_the_row_path() {
-    let query = "SELECT i::BIGINT AS id FROM range(3000) AS r(i) WHERE i >= ${min} ORDER BY id";
+    let query = "SELECT i::BIGINT AS id FROM range(3000) AS r(i) WHERE i >= {min} ORDER BY id";
     let src = source(query, 1000, true).await;
     let ctx = HashMap::from([("min".to_owned(), json!(500))]);
     let rows = src.fetch_with_context(&ctx).await.expect("rows");

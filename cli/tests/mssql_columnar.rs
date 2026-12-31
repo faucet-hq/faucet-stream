@@ -142,7 +142,9 @@ async fn read(path: &Path) -> (ParquetFields, Vec<Value>) {
     (fields, rows)
 }
 
-#[tokio::test]
+// Multi-thread: `cli_run` blocks the test thread on the child process, and the
+// scripted TDS endpoint must keep answering it from another worker.
+#[tokio::test(flavor = "multi_thread")]
 async fn mssql_scalar_parquet_equals_the_row_parquet() {
     let server = server(TYPES).await;
     let dir = tempfile::tempdir().unwrap();
@@ -159,7 +161,9 @@ async fn mssql_scalar_parquet_equals_the_row_parquet() {
     );
 }
 
-#[tokio::test]
+// Multi-thread: `cli_run` blocks the test thread on the child process, and the
+// scripted TDS endpoint must keep answering it from another worker.
+#[tokio::test(flavor = "multi_thread")]
 async fn mssql_reads_rows_when_the_shape_has_no_scalar_kind() {
     let mut types = TYPES.to_vec();
     types[4].1 = "sql_variant";
