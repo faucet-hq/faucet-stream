@@ -20,6 +20,7 @@ use faucet_core::FaucetError;
 use gcp_bigquery_client::Client;
 use gcp_bigquery_client::error::BQError;
 
+pub mod cancel;
 pub mod raw;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
