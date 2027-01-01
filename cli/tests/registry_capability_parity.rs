@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 
 use faucet_cli::auth_catalog::AuthCatalog;
 use faucet_cli::registry;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// A connector whose `new()` tries to reach a live endpoint could block on a
@@ -73,131 +73,12 @@ fn config_override(key: &str) -> Option<Value> {
     Some(v)
 }
 
-/// Recursive deep-merge: object values merge key-by-key, everything else in
-/// `overlay` replaces `base`.
-fn deep_merge(base: &mut Value, overlay: Value) {
-    match (base, overlay) {
-        (Value::Object(b), Value::Object(o)) => {
-            for (k, v) in o {
-                deep_merge(b.entry(k).or_insert(Value::Null), v);
-            }
-        }
-        (b, o) => *b = o,
-    }
-}
-
-/// Synthesize a minimal, type-valid config instance from a connector's JSON
-/// Schema: resolve `$ref`, take the first `enum`/`oneOf` variant, and fill every
-/// `required` field with a field-name-aware placeholder. Enough to satisfy
-/// `serde` + a lazily-constructing `new()`.
-fn synthesize(schema: &Value, defs: &Map<String, Value>, field: &str, depth: u32) -> Value {
-    if depth > 12 {
-        return Value::Null;
-    }
-    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-        let name = r.rsplit('/').next().unwrap_or(r);
-        return match defs.get(name) {
-            Some(target) => synthesize(target, defs, field, depth + 1),
-            None => Value::Null,
-        };
-    }
-    if let Some(c) = schema.get("const") {
-        return c.clone();
-    }
-    if let Some(first) = schema
-        .get("enum")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        return first.clone();
-    }
-    for combinator in ["oneOf", "anyOf", "allOf"] {
-        if let Some(first) = schema
-            .get(combinator)
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-        {
-            return synthesize(first, defs, field, depth + 1);
-        }
-    }
-
-    let ty = schema.get("type").and_then(|t| match t {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|s| *s != "null")
-            .map(String::from),
-        _ => None,
-    });
-
-    let is_object =
-        ty.as_deref() == Some("object") || (ty.is_none() && schema.get("properties").is_some());
-    if is_object {
-        let props = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let required: Vec<String> = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut obj = Map::new();
-        for name in &required {
-            if let Some(prop) = props.get(name) {
-                obj.insert(name.clone(), synthesize(prop, defs, name, depth + 1));
-            }
-        }
-        return Value::Object(obj);
-    }
-
-    match ty.as_deref() {
-        Some("string") => Value::String(placeholder_string(field)),
-        Some("integer") | Some("number") => json!(1),
-        Some("boolean") => json!(false),
-        Some("array") => json!([]),
-        _ => Value::Null,
-    }
-}
-
-/// A plausible placeholder for a required string field, keyed off its name so a
-/// lazily-validating `new()` (URL / host parsing) still accepts it.
-fn placeholder_string(field: &str) -> String {
-    let f = field.to_ascii_lowercase();
-    if f.contains("broker") || f.contains("bootstrap") {
-        "localhost:9092".into()
-    } else if f.contains("url") || f.contains("uri") || f.contains("endpoint") {
-        "http://localhost:1/".into()
-    } else if f.contains("host") {
-        "localhost".into()
-    } else if f.contains("path") || f.contains("file") {
-        "/tmp/faucet_parity_probe".into()
-    } else if f.contains("region") {
-        "us-east-1".into()
-    } else {
-        "x".into()
-    }
-}
+#[path = "support/synth.rs"]
+mod synth;
+use synth::minimal_config_with;
 
 fn minimal_config(kind_key: &str, schema: &Value) -> Value {
-    let empty = Map::new();
-    let defs = schema
-        .get("$defs")
-        .or_else(|| schema.get("definitions"))
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let mut cfg = synthesize(schema, defs, "", 0);
-    if let Some(overlay) = config_override(kind_key) {
-        deep_merge(&mut cfg, overlay);
-    }
-    cfg
+    minimal_config_with(schema, config_override(kind_key))
 }
 
 /// Try to build a sink and, if it builds, assert allowlist == trait on all three

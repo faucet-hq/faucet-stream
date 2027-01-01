@@ -199,6 +199,8 @@ jobs:
         run: |
           python3 scripts/test_decimal_f64.py
           python3 scripts/decimal-f64.py
+      - name: Check the columnar benchmark harness binds loopback and uses no fixed password (#1190)
+        run: python3 benchmarks/sql-columnar/run.py --self-check
       - name: Check every selecting connector config variant has an integration test (#967)
         run: |
           python3 scripts/test_variant_coverage.py
