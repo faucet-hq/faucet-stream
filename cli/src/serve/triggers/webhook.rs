@@ -614,4 +614,75 @@ mod tests {
             SharedWindow::Held { .. }
         ));
     }
+
+    fn debounced_webhook(name: &str) -> crate::serve::triggers::compiled::CompiledTrigger {
+        use crate::serve::triggers::spec::{PipelineRef, RunTemplate, TriggerSpec};
+        crate::serve::triggers::compiled::CompiledTrigger {
+            spec: TriggerSpec {
+                name: name.into(),
+                enabled: true,
+                config: Some(PipelineRef::Path("x.yaml".into())),
+                template: None,
+                tenants: None,
+                run: RunTemplate::default(),
+                kind: TriggerKind::Webhook {
+                    methods: vec!["POST".into()],
+                    dedupe_header: None,
+                    debounce_secs: 60,
+                    content_types: crate::serve::triggers::spec::default_webhook_content_types(),
+                },
+            },
+            webhook_path: Some(format!("/v1/triggers/{name}")),
+        }
+    }
+
+    async fn post(
+        state: &ServerState,
+        name: &str,
+    ) -> Result<(StatusCode, Json<serde_json::Value>), ServeError> {
+        handle(
+            State(state.clone()),
+            Path(name.to_string()),
+            Method::POST,
+            HeaderMap::new(),
+            RawQuery(None),
+            String::new(),
+        )
+        .await
+    }
+
+    /// A request inside another replica's window: told to retry while that
+    /// fire is in flight, answered `coalesced` once it committed (and then
+    /// from the local window, without another history call).
+    #[tokio::test]
+    async fn a_request_inside_another_replicas_window_is_retried_then_coalesced() {
+        let handle =
+            crate::serve::triggers::health::TriggersHandle::from_compiled(&[debounced_webhook(
+                "hook",
+            )]);
+        let state = crate::serve::test_support::clustered_state_with_triggers(handle);
+        let now = chrono::Utc::now().timestamp_millis();
+        // Another replica claims the shared window; its fire is in flight.
+        let SharedWindow::Mine { stamp, previous } =
+            claim_shared_window(&state, "hook", 60, now).await.unwrap()
+        else {
+            panic!("the first claim takes the window");
+        };
+        let err = post(&state, "hook").await.unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unavailable(m) if m.contains("another replica")),
+            "{err:?}"
+        );
+        // Its fire committed: this replica coalesces, and learns the stamp.
+        settle_shared_window(&state, "hook", stamp, previous, true).await;
+        let (status, Json(body)) = post(&state, "hook").await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "coalesced");
+        // Now the local window answers on its own.
+        let (status, Json(body)) = post(&state, "hook").await.unwrap();
+        assert_eq!(
+            (status, body["status"].as_str()),
+            (StatusCode::OK, Some("coalesced"))
+        );
+    }
 }

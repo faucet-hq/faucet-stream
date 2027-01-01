@@ -1057,6 +1057,48 @@ async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<
 mod tests {
     use super::*;
 
+    /// An allow-list entry is written in its canonical form, or refused with a
+    /// reason that names the entry.
+    #[test]
+    fn allow_host_entries_are_canonicalised_or_refused() {
+        assert_eq!(
+            canonical_allow_host(" Example.COM. ").unwrap(),
+            "example.com"
+        );
+        assert_eq!(canonical_allow_host("10.0.0.1").unwrap(), "10.0.0.1");
+        assert_eq!(canonical_allow_host("[::1]").unwrap(), "::1");
+        for bad in [
+            "",
+            "https://a.example",
+            "a.example:8080",
+            "u@a.example",
+            "a b",
+            "a/b",
+        ] {
+            let err = canonical_allow_host(bad).unwrap_err();
+            assert!(err.contains("--callback-allow-host"), "{bad}: {err}");
+        }
+        // A name that is no host at all is refused as such.
+        let err = canonical_allow_host("a<b").unwrap_err();
+        assert!(err.contains("is not a valid host"), "{err}");
+    }
+
+    /// The well-known metadata names are internal by name, without a lookup.
+    #[test]
+    fn metadata_host_names_are_internal() {
+        for host in [
+            "metadata",
+            "METADATA.google.internal",
+            "metadata.goog",
+            "instance-data",
+        ] {
+            assert!(is_link_local(host), "{host}");
+            assert!(is_internal(host), "{host}");
+        }
+        assert!(is_internal("169.254.169.254"));
+        assert!(!is_internal("hooks.example.com"));
+    }
+
     fn spec(url: &str) -> CallbackSpec {
         CallbackSpec {
             url: url.into(),

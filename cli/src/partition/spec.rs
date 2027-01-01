@@ -339,4 +339,18 @@ mod tests {
         assert!(off.token_names().contains(&"offset"));
         assert!(!off.token_names().contains(&"start"));
     }
+
+    #[test]
+    fn a_discovered_bound_exposes_its_probe() {
+        let mut s = parse(
+            "kind: integer\nfrom: 0\nto:\n  from_source: {type: csv, config: {path: m.csv}}\n  value_path: $.max_id\nchunk_size: 10\nbounds: inclusive\n",
+        )
+        .unwrap();
+        assert_eq!(s.probe().unwrap().value_path, "$.max_id");
+        s.probe_mut().unwrap().value_path = "$.other".into();
+        assert_eq!(s.probe().unwrap().value_path, "$.other");
+        let literal =
+            parse("kind: integer\nfrom: 0\nto: 100\nchunk_size: 10\nbounds: inclusive\n").unwrap();
+        assert!(literal.probe().is_none());
+    }
 }

@@ -271,6 +271,25 @@ pub async fn report(state: &ServerState) -> usize {
     }
 }
 
+/// A single server's orphan scan: one read per open intent; an index entry
+/// whose record stayed missing for the grace is dropped.
+async fn reap_single(state: &ServerState, me: usize, ids: &[String]) {
+    for id in ids {
+        if let Ok(None) = state.history().meta_get(&intent_key(id)).await
+            && orphan_expired(me, id)
+        {
+            tracing::warn!(id, "reaping a rollback intent whose record is gone");
+            let id = id.clone();
+            let _ = update_index(state, |ids| {
+                let before = ids.len();
+                ids.retain(|i| *i != id);
+                Ok(ids.len() != before)
+            })
+            .await;
+        }
+    }
+}
+
 /// Finish the open intents a clustered server can finish (#1168 O3): each one
 /// whose run stored its config is completed through the runtime's rollback
 /// with `resume` (which itself clears an intent whose failure left no partly
@@ -302,20 +321,7 @@ pub async fn resume_open(state: &ServerState) {
         // A single server only reports, and looks for orphans rarely: one
         // read per open intent, off the per-tick path.
         if single_scan_due() {
-            for id in &ids {
-                if let Ok(None) = state.history().meta_get(&intent_key(id)).await
-                    && orphan_expired(me, id)
-                {
-                    tracing::warn!(id, "reaping a rollback intent whose record is gone");
-                    let id = id.clone();
-                    let _ = update_index(state, |ids| {
-                        let before = ids.len();
-                        ids.retain(|i| *i != id);
-                        Ok(ids.len() != before)
-                    })
-                    .await;
-                }
-            }
+            reap_single(state, me, &ids).await;
         }
         return;
     }

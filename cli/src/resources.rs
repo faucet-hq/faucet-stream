@@ -46,10 +46,15 @@ pub(crate) fn schemas(kind: &str) -> Arc<Vec<Value>> {
     found
 }
 
-/// Entries in the connector schema cache (tests).
+/// Whether the connector schema cache holds `kind` (tests). Other tests
+/// fill the cache at the same time, so a test asks about its own kinds
+/// rather than counting entries.
 #[cfg(test)]
-pub(crate) fn schema_cache_len() -> usize {
-    schema_cache().lock().map(|c| c.len()).unwrap_or(0)
+pub(crate) fn schema_cached(kind: &str) -> bool {
+    schema_cache()
+        .lock()
+        .map(|c| c.contains_key(kind))
+        .unwrap_or(false)
 }
 
 /// The resources a `kind` connector's `config` names through annotated
@@ -342,11 +347,12 @@ mod tests {
     /// #1190 SERVE-CORE-L1: a kind chosen by a caller is not remembered.
     #[test]
     fn unknown_kinds_do_not_grow_the_schema_cache() {
-        let before = schema_cache_len();
         for i in 0..2_000 {
             assert!(schemas(&format!("no-such-kind-{i}")).is_empty());
         }
-        assert_eq!(schema_cache_len(), before);
+        for i in 0..2_000 {
+            assert!(!schema_cached(&format!("no-such-kind-{i}")));
+        }
         let _ = crate::registry::cached_schema(
             crate::sql_bind::ConfigRole::Source,
             "no-such-kind-registry",

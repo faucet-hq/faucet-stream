@@ -342,4 +342,27 @@ mod tests {
         assert!(text.contains("register_source_described"), "{text}");
         assert!(text.contains("with_host_identity"), "{text}");
     }
+
+    /// A partition bound probe, the mirror snapshot source, the DLQ sink and
+    /// the reconcile count probe are all listed as connectors.
+    #[test]
+    fn probes_and_side_connectors_are_listed() {
+        let mut cfg: PipelineConfig = crate::yaml::from_str(
+            "version: 1\npipeline:\n  source: {type: csv, config: {path: in.csv}}\n  sink: {type: jsonl, config: {path: out.jsonl}}\n  dlq:\n    sink: {type: jsonl, config: {path: dlq.jsonl}}\nreconcile:\n  count: {type: csv, config: {path: c.csv}}\n",
+        )
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        // The partition is attached after expansion: a discovered bound is
+        // resolved by the run, and only its probe connector matters here.
+        cfg.partition = Some(
+            crate::yaml::from_str(
+                "kind: integer\nfrom: 0\nto:\n  from_source: {type: csv, config: {path: m.csv}}\n  value_path: $.max\nchunk_size: 10\nbounds: inclusive\n",
+            )
+            .unwrap(),
+        );
+        let ats: Vec<String> = connectors(&cfg, &nodes).into_iter().map(|c| c.at).collect();
+        assert!(ats.iter().any(|a| a == "partition bound probe"), "{ats:?}");
+        assert!(ats.iter().any(|a| a == "pipeline dlq sink"), "{ats:?}");
+        assert!(ats.iter().any(|a| a == "reconcile count probe"), "{ats:?}");
+    }
 }

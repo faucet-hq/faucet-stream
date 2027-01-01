@@ -638,4 +638,18 @@ mod tests {
         let schema = serde_json::to_value(schemars::schema_for!(FeedsFile)).unwrap();
         assert!(schema.to_string().contains("deliveries"));
     }
+
+    /// A delivery's run timeout must be one the runner accepts.
+    #[test]
+    fn a_delivery_timeout_outside_the_runner_limit_is_a_problem() {
+        let mut v = good();
+        v["deliveries"][0]["timeout_secs"] = json!(crate::serve::runner::MAX_RUN_TIMEOUT_SECS + 1);
+        let found = problems(&feed(v), Source::Console);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("delivery 'lake'") && p.contains("timeout_secs")),
+            "{found:?}"
+        );
+    }
 }
