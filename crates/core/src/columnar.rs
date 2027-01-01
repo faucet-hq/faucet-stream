@@ -301,6 +301,22 @@ pub(crate) fn masked_string_columns(
         .collect()
 }
 
+/// `schema` without the named top-level columns (shares the `Arc` when none
+/// match). Used after `on_drift: ignore` removed fields from a page so the
+/// re-encode does not add them back as all-null columns.
+pub(crate) fn project_out(schema: &SchemaRef, names: &[String]) -> SchemaRef {
+    if names.is_empty() || !schema.fields().iter().any(|f| names.contains(f.name())) {
+        return Arc::clone(schema);
+    }
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .filter(|f| !names.contains(f.name()))
+        .map(|f| f.as_ref().clone())
+        .collect();
+    Arc::new(Schema::new(fields).with_metadata(schema.metadata().clone()))
+}
+
 /// `schema` with the named top-level columns as nullable Utf8.
 pub(crate) fn widen_to_utf8(
     schema: &SchemaRef,
@@ -1010,6 +1026,25 @@ mod slice_bytes_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn project_out_removes_named_columns_and_shares_when_none_match() {
+        let schema = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("extra", DataType::Utf8, true),
+            ])
+            .with_metadata([("k".to_string(), "v".to_string())].into()),
+        );
+        let same = project_out(&schema, &["nope".to_string()]);
+        assert!(Arc::ptr_eq(&same, &schema));
+        let cut = project_out(&schema, &["extra".to_string()]);
+        let names: Vec<_> = cut.fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(names, vec!["id"]);
+        assert_eq!(cut.metadata().get("k").map(String::as_str), Some("v"));
+        let none = project_out(&schema, &["id".to_string(), "extra".to_string()]);
+        assert!(none.fields().is_empty());
+    }
 
     #[test]
     fn a_fractional_number_in_an_integer_column_is_refused() {

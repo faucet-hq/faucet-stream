@@ -1776,6 +1776,7 @@ where
                 // removes rows cannot silently re-type a column via inference —
                 // except the columns masking rewrote into strings, which are
                 // widened to Utf8.
+                let schema = crate::columnar::project_out(&schema, &gov.ignored_fields);
                 let schema = crate::columnar::widen_to_utf8(&schema, &widened);
                 crate::governance::GovernedBatch::encode(&gov.records, schema)?
             } else {

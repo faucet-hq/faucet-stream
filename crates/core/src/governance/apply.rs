@@ -90,6 +90,10 @@ pub(crate) struct GovernanceOutcome {
     /// when there is nothing to defer; with no DLQ configured the error is
     /// returned directly instead.
     pub deferred_abort: Option<FaucetError>,
+    /// Top-level fields `on_drift: ignore` removed from the page. The columnar
+    /// path re-encodes against the incoming schema, so it projects these out
+    /// rather than handing the sink an all-null column for each.
+    pub ignored_fields: Vec<String>,
 }
 
 /// Run the per-page governance passes in their load-bearing order —
@@ -258,6 +262,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
 
     // ── Schema-drift pass ───────────────────────────────────────────────────
     let mut drift_envelopes: Vec<Value> = Vec::new();
+    let mut ignored_fields: Vec<String> = Vec::new();
     let (records, drift_abort): (Vec<Value>, Option<FaucetError>) = if let Some(policy) =
         specs.schema_drift.filter(|_| !records.is_empty())
     {
@@ -329,6 +334,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
                         row,
                         &mut state.dest_schema_cache,
                         &mut drift_envelopes,
+                        &mut ignored_fields,
                         &mut state.warned_drift,
                     )
                     .await?
@@ -359,6 +365,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
         page_indices,
         envelopes: GovernedEnvelopes::sealed(envelopes),
         deferred_abort: drift_abort,
+        ignored_fields,
     })
 }
 
@@ -430,6 +437,7 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
     row: &str,
     dest_schema_cache: &mut Option<Option<Value>>,
     drift_envelopes: &mut Vec<Value>,
+    ignored_fields: &mut Vec<String>,
     warned_drift: &mut bool,
 ) -> Result<(Vec<Value>, Option<FaucetError>), FaucetError> {
     use crate::drift::{OnDrift, OnIncompatible};
@@ -500,19 +508,26 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
             // matching rule; a case variant of a column is kept for the write
             // path to map.
             let columns = crate::drift::destination_columns(dest);
+            let mut dropped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             let trimmed = records
                 .into_iter()
                 .map(|r| match r {
                     Value::Object(map) => Value::Object(
                         map.into_iter()
                             .filter(|(k, _)| {
-                                crate::columns::column_for_field(k, &columns, matching).is_some()
+                                let keep = crate::columns::column_for_field(k, &columns, matching)
+                                    .is_some();
+                                if !keep && !dropped.contains(k) {
+                                    dropped.insert(k.clone());
+                                }
+                                keep
                             })
                             .collect(),
                     ),
                     other => other,
                 })
                 .collect();
+            ignored_fields.extend(dropped);
             Ok((trimmed, None))
         }
         OnDrift::Quarantine => {
@@ -823,6 +838,7 @@ mod tests {
                 "",
                 &mut cache,
                 &mut envelopes,
+                &mut Vec::new(),
                 &mut warned,
             )
             .await
@@ -865,6 +881,7 @@ mod tests {
             "",
             &mut None,
             &mut envelopes,
+            &mut Vec::new(),
             &mut false,
         )
         .await

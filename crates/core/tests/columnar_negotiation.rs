@@ -1437,6 +1437,85 @@ async fn a_drift_failure_on_the_columnar_path_keeps_the_quarantined_rows() {
     assert_eq!(dlq_seen.lock().unwrap().len(), 1);
 }
 
+/// A columnar sink reporting `{id, name}` and recording each batch's columns.
+struct IdNameSink(Arc<std::sync::Mutex<Vec<(Vec<String>, usize)>>>);
+
+#[async_trait]
+impl Sink for IdNameSink {
+    async fn write_batch(&self, _records: &[Value]) -> Result<usize, FaucetError> {
+        Err(FaucetError::Sink("value path must not be used".into()))
+    }
+    fn supports_columnar(&self) -> bool {
+        true
+    }
+    async fn write_batch_columnar(
+        &self,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
+        let names = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        self.0.lock().unwrap().push((names, batch.num_rows()));
+        Ok(batch.num_rows())
+    }
+    async fn current_schema(&self) -> Result<Option<Value>, FaucetError> {
+        Ok(Some(json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "name": {"type": ["string", "null"]}}
+        })))
+    }
+}
+
+/// `on_drift: ignore` on the columnar path hands the sink no column for the
+/// ignored field (it used to arrive as an all-null column).
+#[tokio::test]
+async fn ignore_drops_the_ignored_columns_on_the_columnar_path() {
+    use faucet_core::drift::{SchemaDriftPolicy, SchemaDriftSpec};
+    let source = ColumnarOnlySource {
+        rows: vec![
+            json!({"id": 1, "name": "a", "extra": "x"}),
+            json!({"id": 2, "name": "b", "extra": "y"}),
+        ],
+    };
+    let drift: SchemaDriftSpec = serde_json::from_value(json!({"on_drift": "ignore"})).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Pipeline::new(&source, &IdNameSink(Arc::clone(&seen)))
+        .with_schema_drift(SchemaDriftPolicy::compile(&drift))
+        .run()
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let mut names = seen[0].0.clone();
+    names.sort();
+    assert_eq!(names, vec!["id", "name"]);
+    assert_eq!(seen[0].1, 2);
+}
+
+/// When every field is ignored the sink still sees every row (as `{}`), the
+/// same as the Value path.
+#[tokio::test]
+async fn ignoring_every_column_keeps_the_row_count() {
+    use faucet_core::drift::{SchemaDriftPolicy, SchemaDriftSpec};
+    let source = ColumnarOnlySource {
+        rows: vec![json!({"zz": 1}), json!({"zz": 2}), json!({"zz": 3})],
+    };
+    let drift: SchemaDriftSpec = serde_json::from_value(json!({"on_drift": "ignore"})).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Pipeline::new(&source, &IdNameSink(Arc::clone(&seen)))
+        .with_schema_drift(SchemaDriftPolicy::compile(&drift))
+        .run()
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].0.is_empty());
+    assert_eq!(seen[0].1, 3);
+}
+
 /// A cancel before the first batch stops the columnar path at once.
 #[tokio::test]
 async fn a_cancelled_columnar_run_writes_nothing() {
