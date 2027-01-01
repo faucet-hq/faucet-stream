@@ -99,7 +99,11 @@ where
 
 /// [`call_once`] for a client call that keeps its typed `BQError`; the context
 /// running out (deadline, cancel) comes back as a non-transient `BQError`.
-async fn call_once_bq<T, Fut>(calls: &CallContext, op: &'static str, fut: Fut) -> Result<T, BQError>
+pub(crate) async fn call_once_bq<T, Fut>(
+    calls: &CallContext,
+    op: &'static str,
+    fut: Fut,
+) -> Result<T, BQError>
 where
     Fut: std::future::Future<Output = Result<T, BQError>>,
 {

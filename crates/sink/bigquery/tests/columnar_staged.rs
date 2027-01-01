@@ -335,6 +335,65 @@ async fn a_load_job_past_job_timeout_is_cancelled() {
     );
 }
 
+async fn insert_answers(status: u16) -> (MockServer, BigQuerySink) {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/upload/storage/v1/b/{BUCKET}/o")))
+        .respond_with(EchoDeclaredCrc)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{PROJECT_ID}/jobs")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+            "error": {"code": status, "message": "insert answered", "errors": []}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let sink = build_sink(&server).await;
+    (server, sink)
+}
+
+async fn deletes(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .count()
+}
+
+/// A `jobs.insert` the server refused created no job: the staged object is
+/// deleted instead of being left behind.
+#[tokio::test]
+async fn a_refused_jobs_insert_deletes_the_staged_object() {
+    let (server, sink) = insert_answers(400).await;
+    let err = sink
+        .write_batch_columnar(&one_column_batch(vec!["1"]))
+        .await
+        .expect_err("the insert is refused");
+    assert!(err.to_string().contains("jobs.insert failed"), "{err}");
+    assert_eq!(deletes(&server).await, 1, "the staged object is deleted");
+}
+
+/// A `jobs.insert` with an unknown outcome (5xx) may have started a job that
+/// still reads the object: it is kept.
+#[tokio::test]
+async fn an_unknown_jobs_insert_keeps_the_staged_object() {
+    let (server, sink) = insert_answers(503).await;
+    let err = sink
+        .write_batch_columnar(&one_column_batch(vec!["1"]))
+        .await
+        .expect_err("the insert fails");
+    assert!(err.to_string().contains("jobs.insert failed"), "{err}");
+    assert_eq!(deletes(&server).await, 0, "the object may still be read");
+}
+
 /// The public `write_columnar` entry point stages nothing for an empty batch.
 #[tokio::test]
 async fn write_columnar_with_an_empty_batch_is_a_no_op() {
