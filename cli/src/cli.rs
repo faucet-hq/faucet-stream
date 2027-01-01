@@ -2564,9 +2564,23 @@ pub struct ReferenceArgs {
     )]
     pub allow_secret_scheme: Vec<String>,
     /// Confine the local paths of a config submitted for a tenant to
-    /// `<DIR>/<tenant id>`.
+    /// `<DIR>/<tenant id>`. Default: `<data dir>/tenants` (`$FAUCET_DATA_DIR`,
+    /// else `~/.faucet`), so a tenant never shares a directory with another
+    /// tenant or with the server's working and temp directories.
     #[arg(long = "tenant-path-root", value_name = "DIR")]
     pub tenant_path_root: Option<PathBuf>,
+    /// Host or CIDR network (`10.1.0.0/16`) that a tenant's runs may reach
+    /// although it is loopback or private. Repeatable or comma-separated;
+    /// exact hosts and CIDR networks only, no wildcards. Default: none — a
+    /// tenant's config cannot reach the network the server runs in. Separate
+    /// from `--allow-url-host`, which lists hosts for every submitted config.
+    #[arg(
+        long = "tenant-allow-internal-host",
+        value_name = "HOST|CIDR",
+        value_delimiter = ',',
+        env = "FAUCET_SERVE_TENANT_ALLOW_INTERNAL_HOST"
+    )]
+    pub tenant_allow_internal_host: Vec<String>,
     /// Let a submitted config turn off certificate or host-key verification
     /// (`insecure_skip_verify`, `trust_server_certificate`, an SFTP
     /// `known_hosts: {mode: insecure}`, …). Default: refused. Never for a

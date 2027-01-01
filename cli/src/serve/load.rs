@@ -2145,7 +2145,7 @@ fn caller_params_error(
     lines.sort();
     lines.dedup();
     let tenant_note = if for_tenant {
-        " (a tenant is confined to --tenant-path-root/<tenant>)"
+        " (a tenant is confined to --tenant-path-root/<tenant>, by default <data dir>/tenants/<tenant>)"
     } else {
         ""
     };
@@ -2215,7 +2215,7 @@ pub fn refuse_request_path_with(
              operator can allow it with --allow-path-root{}",
             e.reason,
             if for_tenant {
-                " (a tenant is confined to --tenant-path-root/<tenant>)"
+                " (a tenant is confined to --tenant-path-root/<tenant>, by default <data dir>/tenants/<tenant>)"
             } else {
                 ""
             }

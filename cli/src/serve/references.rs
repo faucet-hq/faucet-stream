@@ -47,6 +47,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 pub struct ServeReferencePolicy {
     caller: ReferencePolicy,
     tenant_root: Option<PathBuf>,
+    tenant_allow_hosts: Vec<faucet_core::resolve::LocalAllow>,
     trust_caller_attributes: bool,
 }
 
@@ -88,6 +89,14 @@ impl ServeReferencePolicy {
                 return Err(format!("{flag} takes a non-empty value"));
             }
         }
+        let tenant_allow_hosts = args
+            .tenant_allow_internal_host
+            .iter()
+            .map(|h| {
+                faucet_core::resolve::LocalAllow::parse(h)
+                    .map_err(|e| format!("--tenant-allow-internal-host: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let roots = if args.allow_path_root.is_empty() {
             default_path_roots()
         } else {
@@ -120,7 +129,15 @@ impl ServeReferencePolicy {
         }
         Ok(Self {
             caller,
-            tenant_root: args.tenant_path_root.clone(),
+            // A tenant is always confined to `<root>/<tenant id>`: the
+            // default root is the data directory's `tenants`, never the
+            // server's working or temp directory (#1190, SERVE-CORE-L5).
+            tenant_root: Some(
+                args.tenant_path_root
+                    .clone()
+                    .unwrap_or_else(|| crate::serve::config::default_data_dir().join("tenants")),
+            ),
+            tenant_allow_hosts,
             trust_caller_attributes: args.policy_trust_caller_attributes,
         })
     }
@@ -164,7 +181,9 @@ impl ServeReferencePolicy {
                     .with_pinned_servers(self.caller.pins_servers() || tenant.is_some())
                     .with_host_credentials(host_credentials);
                 if tenant.is_some() {
-                    p = p.with_listen([]);
+                    p = p
+                        .with_listen([])
+                        .with_local_hosts_refused(self.tenant_allow_hosts.clone());
                 }
                 if let (Some(root), Some(t)) = (&self.tenant_root, tenant) {
                     p = p.with_path_roots([root.join(t)]);
@@ -221,15 +240,22 @@ pub fn installed() -> Arc<ServeReferencePolicy> {
 
 pub use crate::resources::{connector_resources, state_resources};
 
+/// The lineage transport schema, generated once per process (#1190,
+/// SERVE-CORE-L11).
+#[cfg(feature = "lineage")]
+pub(crate) fn lineage_transport_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::to_value(schemars::schema_for!(faucet_lineage::Transport)).unwrap_or_default()
+    })
+}
+
 /// The resources a lineage transport (`{type, config}`, its `config` given
 /// here) names through the transport schema's annotated fields, with
 /// pointers relative to that `config`.
 #[cfg(feature = "lineage")]
 pub fn lineage_transport_resources(kind: &str, config: &Value) -> Vec<ResourceRef> {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    let schema = SCHEMA.get_or_init(|| {
-        serde_json::to_value(schemars::schema_for!(faucet_lineage::Transport)).unwrap_or_default()
-    });
+    let schema = lineage_transport_schema();
     let whole = serde_json::json!({ "type": kind, "config": config });
     annotated_resources(schema, &whole)
         .into_iter()
@@ -252,10 +278,8 @@ pub fn connector_follows_servers(kind: &str, config: &Value) -> bool {
 /// [`connector_follows_servers`] for a lineage transport.
 #[cfg(feature = "lineage")]
 pub fn lineage_transport_follows_servers(kind: &str, config: &Value) -> bool {
-    let schema =
-        serde_json::to_value(schemars::schema_for!(faucet_lineage::Transport)).unwrap_or_default();
     faucet_core::resolve::follows_servers(
-        &schema,
+        lineage_transport_schema(),
         &serde_json::json!({ "type": kind, "config": config }),
     )
 }
@@ -267,6 +291,15 @@ mod tests {
     use super::*;
     use crate::cli::ReferenceArgs;
     use faucet_core::resolve::ResourceKind;
+
+    #[cfg(feature = "lineage")]
+    #[test]
+    fn the_lineage_transport_schema_is_built_once() {
+        assert!(std::ptr::eq(
+            lineage_transport_schema(),
+            lineage_transport_schema()
+        ));
+    }
 
     #[cfg(feature = "transform-sql")]
     #[test]
@@ -307,7 +340,70 @@ mod tests {
         assert!(c.check_url("https://api.example.com").is_ok());
         assert!(c.check_url("http://169.254.169.254/").is_err());
         assert!(!c.allows_subprocess());
-        assert!(p.tenant_root().is_none());
+        // #1190 SERVE-CORE-L5: the test used to assert "no tenant root" (the
+        // defect); a tenant is always confined to `<data dir>/tenants/<id>`.
+        assert_eq!(
+            p.tenant_root(),
+            Some(
+                crate::serve::config::default_data_dir()
+                    .join("tenants")
+                    .as_path()
+            )
+        );
+        let tenant = p.for_origin(
+            BodyOrigin::Caller {
+                allow_subprocess: false,
+            },
+            Some("acme"),
+        );
+        let own = crate::serve::config::default_data_dir()
+            .join("tenants/acme/in.csv")
+            .display()
+            .to_string();
+        assert!(tenant.check_path(&own).is_ok());
+        assert!(tenant.check_path(&tmp.display().to_string()).is_err());
+    }
+
+    /// #1190 SERVE-CORE-M2: a tenant refuses private hosts unless listed; an
+    /// operator's `--allow-url-host` does not open them for tenants.
+    #[test]
+    fn tenants_refuse_private_hosts_unless_listed() {
+        let p = ServeReferencePolicy::default();
+        let caller = BodyOrigin::Caller {
+            allow_subprocess: false,
+        };
+        let tenant = p.for_origin(caller, Some("acme"));
+        assert!(tenant.check_url("http://127.0.0.1:8080/x").is_err());
+        assert!(tenant.check_url("http://10.0.0.5/x").is_err());
+        assert!(tenant.check_url("https://api.example.com/x").is_ok());
+        let plain = p.for_origin(caller, None);
+        assert!(plain.check_url("http://10.0.0.5/x").is_ok());
+
+        let args = ReferenceArgs {
+            tenant_allow_internal_host: vec!["10.0.0.0/8".into(), "billing.internal".into()],
+            allow_url_host: vec!["10.9.9.9".into(), "api.example.com".into()],
+            ..Default::default()
+        };
+        let p = ServeReferencePolicy::from_args(&args).unwrap();
+        let tenant = p.for_origin(caller, Some("acme"));
+        assert!(
+            tenant.check_url("http://10.0.0.5/x").is_err(),
+            "not on --allow-url-host"
+        );
+        assert!(
+            tenant.check_url("http://10.9.9.9/x").is_ok(),
+            "10/8 is allowed for tenants and listed"
+        );
+        assert!(tenant.check_url("https://api.example.com/").is_ok());
+        assert!(tenant.check_url("http://billing.internal/x").is_ok());
+
+        for bad in ["*.internal", "10.0.0.0/40", ""] {
+            let args = ReferenceArgs {
+                tenant_allow_internal_host: vec![bad.into()],
+                ..Default::default()
+            };
+            assert!(ServeReferencePolicy::from_args(&args).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -319,6 +415,7 @@ mod tests {
             allow_env: vec!["APP_*".into()],
             allow_secret_scheme: vec!["vault".into()],
             tenant_path_root: Some("/srv/tenants".into()),
+            tenant_allow_internal_host: Vec::new(),
             allow_unverified_tls: true,
             allow_host_credentials: false,
             allow_listen: vec!["[::]:9000".into(), "[::1]:9100-9199".into()],

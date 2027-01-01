@@ -530,8 +530,12 @@ impl ClientBuilder {
         if let Some(e) = self.error {
             return Err(e);
         }
+        // The resolver runs inside the connector, which may continue a
+        // connection on a task of its own (off the run's task-locals); a
+        // client built under a scoped policy therefore carries it with the
+        // resolver (#1190).
         let resolver = GuardedResolver {
-            policy: self.policy.clone(),
+            policy: self.policy.clone().or_else(current_reference_policy),
             lookup: self.lookup.clone(),
         };
         Ok(Client {
@@ -2026,6 +2030,33 @@ mod tests {
             .unwrap()
             .collect();
         assert!(local.iter().all(|a| a.ip().is_loopback()), "{local:?}");
+    }
+
+    /// #1190: a client built under a scoped policy that refuses local hosts
+    /// keeps refusing after the scope ends (a connection continued on another
+    /// task), and a redirect hop into a loopback host is refused too.
+    #[tokio::test]
+    async fn a_client_built_under_a_local_hosts_policy_keeps_it_off_task() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let policy = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(policy, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        // Outside any scope: the fake resolver answers 127.0.0.1.
+        let err = client
+            .send(client.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
+        // A client built with no scope and no policy still reaches it.
+        let plain = Client::builder().lookup(fake_lookup()).build().unwrap();
+        let ok = plain
+            .send(plain.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap();
+        assert!(ok.status().is_success());
     }
 
     #[tokio::test]

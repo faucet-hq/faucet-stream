@@ -305,6 +305,15 @@ serve:
     previousKeys: []
     #  - existingSecret: faucet-vault-old
     #    existingSecretKey: FAUCET_VAULT_KEY
+    # Hosts or CIDR networks a tenant's config may reach although they are
+    # loopback or private (--tenant-allow-internal-host; exact hosts and CIDRs,
+    # no wildcards). Default: none, so a tenant cannot reach the network the
+    # server runs in. A tenant's local files live under
+    # <serve.persistence.mountPath>/tenants/<tenant id>: a tenant that writes
+    # local files needs serve.persistence.enabled (or a volume there).
+    allowInternalHosts: []
+    #  - billing.internal
+    #  - 10.1.0.0/16
     # Execution pools this release's replicas serve (#957): `--pool` per entry.
     # A run carries one pool (the request's `pool`, else the config's `pool:`,
     # else `default`) and only a replica serving it claims the run. Empty =
