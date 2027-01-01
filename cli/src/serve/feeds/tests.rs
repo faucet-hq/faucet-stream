@@ -915,3 +915,34 @@ async fn the_24_hour_bytes_are_counted_once_per_ttl() {
     // Another feed has its own figure; an unreadable store gives none.
     assert_eq!(rt.bytes_24h("f2", counted(None)).await, (None, None));
 }
+
+/// PR #1194 review: the unreadable-rows gauge has one series per source, so
+/// the token and tenant reads of a refresh no longer overwrite the feed count.
+#[test]
+fn unreadable_rows_are_counted_per_source() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    ::metrics::with_local_recorder(&recorder, || {
+        crate::serve::feeds::metrics::unreadable_rows("feed", 2);
+        crate::serve::feeds::metrics::unreadable_rows("feed_token", 0);
+        crate::serve::feeds::metrics::unreadable_rows("tenant", 0);
+    });
+    let gauge = |kind: &str| {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| {
+                k.key().name() == "faucet_serve_history_unreadable"
+                    && k.key().labels().any(|l| l.key() == "kind" && l.value() == kind)
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => g.into_inner(),
+                _ => f64::NAN,
+            })
+    };
+    assert_eq!(gauge("feed"), Some(2.0));
+    assert_eq!(gauge("feed_token"), Some(0.0));
+    assert_eq!(gauge("tenant"), Some(0.0));
+}

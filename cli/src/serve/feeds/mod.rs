@@ -1012,7 +1012,7 @@ impl FeedsRuntime {
             .feed_list_lenient()
             .await
             .map_err(|e| e.to_string())?;
-        metrics::unreadable_rows(listed.unreadable.len());
+        metrics::unreadable_rows("feed", listed.unreadable.len());
         let mut unreadable_feeds: HashSet<String> = HashSet::new();
         for bad in &listed.unreadable {
             unreadable_feeds.insert(bad.key.clone());
@@ -1026,7 +1026,7 @@ impl FeedsRuntime {
             .feed_token_list_lenient(None)
             .await
             .map_err(|e| e.to_string())?;
-        metrics::unreadable_rows(token_list.unreadable.len());
+        metrics::unreadable_rows("feed_token", token_list.unreadable.len());
         for bad in &token_list.unreadable {
             tracing::warn!(token = %bad.key, error = %bad.error, "a stored feed token cannot be read on this server");
         }
@@ -1044,7 +1044,7 @@ impl FeedsRuntime {
                 .tenant_list_lenient()
                 .await
                 .map_err(|e| e.to_string())?;
-            metrics::unreadable_rows(listed.unreadable.len());
+            metrics::unreadable_rows("tenant", listed.unreadable.len());
             for bad in &listed.unreadable {
                 tracing::warn!(tenant = %bad.key, error = %bad.error, "a stored tenant cannot be read on this server");
                 unreadable_tenants.insert(bad.key.clone());

@@ -181,9 +181,11 @@ pub fn maintenance_behind(feed: &str, behind: bool) {
     });
 }
 
-/// Stored feed rows the last refresh could not decode.
-pub fn unreadable_rows(n: usize) {
-    crate::serve::metrics::history_unreadable("feed", n);
+/// Stored rows of one source (`feed`, `feed_token`, `tenant`) the last
+/// refresh could not decode. Each source has its own series, so a later
+/// read in the same refresh never overwrites an earlier one's count.
+pub fn unreadable_rows(kind: &'static str, n: usize) {
+    crate::serve::metrics::history_unreadable(kind, n);
 }
 
 pub fn store_moved(feed: &str, moved: bool) {
