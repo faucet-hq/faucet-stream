@@ -1430,7 +1430,7 @@ pub const RETIRED_TOKEN_KEEP: chrono::TimeDelta = chrono::TimeDelta::days(30);
 /// Delete the tokens of `feed` that were revoked or expired more than
 /// [`RETIRED_TOKEN_KEEP`] ago (compare-and-delete: one used since is left).
 /// A failure is logged and retried at the next pass.
-async fn purge_retired_tokens(state: &ServerState, snapshot: &Snapshot, feed: &Feed) {
+pub async fn purge_retired_tokens(state: &ServerState, snapshot: &Snapshot, feed: &Feed) {
     let before = chrono::Utc::now() - RETIRED_TOKEN_KEEP;
     for token in snapshot.retired_tokens(feed.uid.as_str(), before) {
         if let Err(e) = state.history().feed_token_delete(&token).await {

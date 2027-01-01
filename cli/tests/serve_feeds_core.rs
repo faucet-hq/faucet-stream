@@ -5095,3 +5095,91 @@ async fn the_byte_threshold_alone_starts_a_run_at_the_boundary() {
     .await;
     assert_eq!(ids(&out), vec![1, 2, 3]);
 }
+
+/// PR #1194 review (A-2, SERVE-AUTO-L25): a feed holds at most 50 usable
+/// tokens, and a token revoked or expired for more than the keep window is
+/// deleted by the maintenance pass (a token retired recently, and a usable
+/// one, stay).
+#[tokio::test]
+async fn a_feed_caps_its_usable_tokens_and_purges_retired_ones() {
+    use faucet_cli::serve::history::feeds::FeedTokenRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    service::create(&srv.state, &admin(), None, feed_spec("orders", json!([])))
+        .await
+        .unwrap();
+
+    let mut first = None;
+    for i in 0..service::MAX_ACTIVE_TOKENS_PER_FEED {
+        let (token, _) =
+            service::token_create(&srv.state, &admin(), None, "orders", &format!("t{i}"), None)
+                .await
+                .unwrap();
+        first.get_or_insert(token.id);
+    }
+    let over = service::token_create(&srv.state, &admin(), None, "orders", "one-more", None).await;
+    assert!(
+        message(over.unwrap_err()).contains("at most 50"),
+        "the 51st usable token is refused"
+    );
+    service::token_revoke(&srv.state, &admin(), None, "orders", &first.unwrap())
+        .await
+        .unwrap();
+    service::token_create(&srv.state, &admin(), None, "orders", "one-more", None)
+        .await
+        .expect("a revoked token frees a slot");
+
+    // Retired tokens of different ages, written straight to the history.
+    let found = service::find(&srv.state, None, "orders").await.unwrap();
+    let uid = found.feed.uid.as_str().to_string();
+    let now = chrono::Utc::now();
+    let record =
+        |id: &str, revoked: Option<chrono::Duration>, expires: Option<chrono::Duration>| {
+            FeedTokenRecord {
+                id: id.into(),
+                feed: uid.clone(),
+                name: id.into(),
+                hash: format!("{id:0>64}"),
+                prefix: "fdt_".into(),
+                created_at: now - chrono::Duration::days(90),
+                created_by: "alice".into(),
+                expires_at: expires.map(|d| now - d),
+                revoked_at: revoked.map(|d| now - d),
+                revoked_by: revoked.map(|_| "alice".into()),
+                last_used_at: None,
+            }
+        };
+    for r in [
+        record("old-revoked", Some(chrono::Duration::days(40)), None),
+        record("old-expired", None, Some(chrono::Duration::days(40))),
+        record("new-revoked", Some(chrono::Duration::days(1)), None),
+    ] {
+        assert!(srv.state.history().feed_token_insert(&r).await.unwrap());
+    }
+    let snapshot = srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+    let mut due: Vec<_> = snapshot
+        .retired_tokens(&uid, now - chrono::Duration::days(30))
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    due.sort();
+    assert_eq!(due, vec!["old-expired", "old-revoked"]);
+
+    runner::purge_retired_tokens(&srv.state, &snapshot, &found.feed).await;
+    let left: std::collections::BTreeSet<String> = srv
+        .state
+        .history()
+        .feed_token_list(Some(&uid))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(left.contains("new-revoked"), "recently retired stays");
+    assert!(!left.contains("old-revoked") && !left.contains("old-expired"));
+    assert_eq!(
+        left.len(),
+        service::MAX_ACTIVE_TOKENS_PER_FEED + 2,
+        "the 50 usable tokens, the revoked first one and the recent revoked one"
+    );
+}

@@ -231,6 +231,9 @@ pub struct Snapshot {
     by_key: HashMap<String, Arc<Feed>>,
     by_uid: HashMap<String, Arc<Feed>>,
     tokens: HashMap<String, FeedTokenRecord>,
+    /// Tokens that stopped being usable (revoked or expired): nothing accepts
+    /// them; the maintenance pass deletes them once they are old enough.
+    retired: Vec<FeedTokenRecord>,
     pub tenant_limits: HashMap<String, TenantLimits>,
     /// Stored feeds with a removal to finish: deleted ones, and ones that
     /// dropped a delivery.
@@ -269,6 +272,7 @@ impl Snapshot {
                 .map(|f| (f.uid.as_str().to_string(), f.clone()))
                 .collect(),
             tokens: tokens.into_iter().map(|t| (t.hash.clone(), t)).collect(),
+            retired: Vec::new(),
             feeds,
             tenant_limits,
             unfinished: Vec::new(),
@@ -319,8 +323,8 @@ impl Snapshot {
         feed_uid: &str,
         before: chrono::DateTime<chrono::Utc>,
     ) -> Vec<FeedTokenRecord> {
-        self.tokens
-            .values()
+        self.retired
+            .iter()
             .filter(|t| t.feed == feed_uid)
             .filter(|t| {
                 let ended = t.revoked_at.into_iter().chain(t.expires_at).min();
@@ -1139,10 +1143,12 @@ impl FeedsRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|uid, _| seen_uids.contains(uid));
         let now = chrono::Utc::now();
-        let tokens = tokens
+        // A retired token is kept apart from the usable ones: nothing accepts
+        // it, but the maintenance pass still has to find it to delete it.
+        let (tokens, retired): (Vec<_>, Vec<_>) = tokens
             .into_iter()
-            .filter(|t| t.usable(now) && !deleted.contains(&t.feed))
-            .collect();
+            .filter(|t| !deleted.contains(&t.feed))
+            .partition(|t| t.usable(now));
         // Check that each feed's store holds its rows (a store that cannot
         // be opened now is checked on a later pass; until then nothing hands
         // it out for the feed).
@@ -1167,6 +1173,7 @@ impl FeedsRuntime {
             }
         }
         let mut snapshot = Snapshot::new(feeds, tokens, tenant_limits);
+        snapshot.retired = retired;
         snapshot.unfinished = unfinished;
         snapshot.unprepared = unprepared;
         snapshot.token_unreadable = token_unreadable;
