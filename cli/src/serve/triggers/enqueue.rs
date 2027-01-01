@@ -1274,6 +1274,27 @@ mod tests {
         }
     }
 
+    /// A server that is draining cannot take the run: the fire is kept for a
+    /// later attempt, reported as dropped for `draining`.
+    #[tokio::test]
+    async fn a_fire_on_a_draining_server_is_kept_not_run() {
+        let state = crate::serve::test_support::test_state();
+        state.set_draining();
+        let mut c = compiled_webhook();
+        c.spec.config = Some(PipelineRef::Inline(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "csv", "config": {"path": "/tmp/in.csv"}},
+                "sink": {"type": "jsonl", "config": {"path": "/tmp/out.jsonl"}}
+            }
+        })));
+        let outcome = fire_one(&state, &c, &v2_object(), "f", None).await;
+        assert!(
+            matches!(outcome, FireOutcome::Dropped("draining")),
+            "{outcome:?}"
+        );
+    }
+
     #[cfg(all(feature = "source-kafka", feature = "sink-jsonl"))]
     fn kafka_trigger(brokers: &str, params: Option<serde_json::Value>) -> CompiledTrigger {
         let mut doc = serde_json::json!({

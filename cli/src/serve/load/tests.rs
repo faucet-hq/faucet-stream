@@ -2964,3 +2964,72 @@ fn the_dns_memo_keeps_the_grammar_apart() {
     assert_ne!(plain, dns_memo_key(ResourceKind::Path, None, v));
     assert_eq!(plain, dns_memo_key(ResourceKind::Url, None, v));
 }
+
+/// `**` walks zero or more directories, a literal segment is followed only
+/// when it exists, and a pattern that names nothing is clear.
+#[cfg(unix)]
+#[test]
+fn a_recursive_glob_walks_every_directory_below_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    let deep = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("f.csv"), "x").unwrap();
+    std::fs::write(dir.path().join("top.csv"), "x").unwrap();
+    let r = resolved().expect("the protected set is ready");
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/**/*.csv")),
+        Walked::Clear
+    ));
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/missing/*.csv")),
+        Walked::Clear
+    ));
+    // An invalid segment pattern matches nothing.
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/[/x")),
+        Walked::Clear
+    ));
+    // A symlink to a system file below a `**` is found.
+    std::os::unix::fs::symlink("/dev/zero", deep.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/**/escape")),
+        Walked::Escapes
+    ));
+}
+
+/// A glob too wide to screen is refused for a caller and left to the
+/// per-file guard for a trusted body; memo keys tell accesses apart.
+#[cfg(unix)]
+#[test]
+fn an_exhausted_glob_is_refused_only_for_a_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    std::fs::write(dir.path().join("a.csv"), "x").unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*.csv");
+    with_screen_memo(|| {
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(glob_match_escapes(&r, &pattern, true));
+        assert!(!glob_match_escapes(&r, &pattern, false));
+    });
+    assert!(
+        !glob_match_escapes(&r, &pattern, true),
+        "a fresh walk is clear"
+    );
+    with_screen_memo(|| {
+        screen_memo_put("p", Access::Read { recursive: false }, true, true);
+        screen_memo_put("p", Access::Read { recursive: true }, true, false);
+        screen_memo_put("p", Access::Write, true, true);
+        assert_eq!(
+            screen_memo_get("p", Access::Read { recursive: false }, true),
+            Some(true)
+        );
+        assert_eq!(
+            screen_memo_get("p", Access::Read { recursive: true }, true),
+            Some(false)
+        );
+        assert_eq!(screen_memo_get("p", Access::Write, true), Some(true));
+        assert_eq!(screen_memo_get("p", Access::Write, false), None);
+    });
+}

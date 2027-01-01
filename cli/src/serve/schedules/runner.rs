@@ -1071,9 +1071,20 @@ pub async fn run_with(state: ServerState, shutdown: CancellationToken, step_limi
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::serve::history::memory::MemoryHistory;
     use serde_json::json;
+
+    /// An unreadable stored schedule is reported once per key, not once per
+    /// reconcile.
+    #[test]
+    fn an_unreadable_schedule_is_noted_once_per_key() {
+        let key = format!("bad-{}", uuid::Uuid::new_v4());
+        assert!(noted_unreadable(&key));
+        assert!(!noted_unreadable(&key));
+        assert!(noted_unreadable(&format!("{key}-other")));
+    }
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()

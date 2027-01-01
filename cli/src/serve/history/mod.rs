@@ -4264,6 +4264,20 @@ pub(crate) async fn assert_list_filters_agree(h: &dyn RunHistory) {
 
 #[cfg(test)]
 mod tests {
+    /// A run a `dataset_updated` trigger started counts at least one hop even
+    /// when its depth label is missing or unreadable.
+    #[test]
+    fn a_triggered_run_has_a_chain_depth_of_at_least_one() {
+        let mut labels = BTreeMap::new();
+        let upstream = vec!["run-1".to_string()];
+        assert_eq!(chain_depth(&labels, &[]), 0);
+        assert_eq!(chain_depth(&labels, &upstream), 1);
+        labels.insert("trigger_depth".into(), "not-a-number".into());
+        assert_eq!(chain_depth(&labels, &upstream), 1);
+        labels.insert("trigger_depth".into(), "4".into());
+        assert_eq!(chain_depth(&labels, &upstream), 4);
+    }
+
     use super::*;
 
     /// A backend implementing only the required methods, so the tenant

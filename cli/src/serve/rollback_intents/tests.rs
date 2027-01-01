@@ -368,3 +368,58 @@ fn an_orphaned_id_is_reaped_only_after_the_grace() {
     assert!(!orphan_expired(me, "o:inv-o"));
     orphans().lock().unwrap().remove(&(me, "o:inv-o".into()));
 }
+
+/// Backdate the first sighting of a missing record so its grace has passed.
+fn age_orphan(state: &ServerState, id: &str) {
+    let me = history_key(state);
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(600);
+    orphans().lock().unwrap().insert((me, id.to_string()), past);
+}
+
+async fn put_index(state: &ServerState, ids: &[&str]) {
+    state
+        .history()
+        .meta_put(INDEX_KEY, &serde_json::to_string(ids).unwrap())
+        .await
+        .unwrap();
+}
+
+/// A single server's scan drops an entry whose record is gone once its grace
+/// passed, and keeps one whose record exists or whose grace is running.
+#[tokio::test]
+async fn a_single_server_reaps_only_expired_orphans() {
+    let state = crate::serve::test_support::test_state();
+    record(&state, &intent("live")).await.unwrap();
+    put_index(&state, &["live:inv-live", "gone:inv-gone"]).await;
+    let me = history_key(&state);
+    let ids = read_ids(&state).await.unwrap();
+    // First sighting starts the clock: nothing is reaped yet.
+    reap_single(&state, me, &ids).await;
+    assert_eq!(read_ids(&state).await.unwrap().len(), 2);
+    age_orphan(&state, "gone:inv-gone");
+    reap_single(&state, me, &ids).await;
+    assert_eq!(
+        read_ids(&state).await.unwrap(),
+        vec!["live:inv-live".to_string()]
+    );
+}
+
+/// A clustered server leaves an unparseable record alone and reaps a missing
+/// one after its grace.
+#[tokio::test]
+async fn a_cluster_member_leaves_unreadable_records_and_reaps_missing_ones() {
+    let state = crate::serve::test_support::test_state_clustered();
+    state
+        .history()
+        .meta_put(&intent_key("bad:inv-bad"), "{not json")
+        .await
+        .unwrap();
+    put_index(&state, &["bad:inv-bad", "gone:inv-gone"]).await;
+    age_orphan(&state, "gone:inv-gone");
+    resume_open(&state).await;
+    assert_eq!(
+        read_ids(&state).await.unwrap(),
+        vec!["bad:inv-bad".to_string()],
+        "the unreadable record stays, the missing one is reaped"
+    );
+}

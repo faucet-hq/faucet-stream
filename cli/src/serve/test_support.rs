@@ -82,6 +82,26 @@ pub fn state_from(config: &ServeConfig) -> ServerState {
     )
 }
 
+/// A clustered server whose trigger handle is `triggers` (the webhook route
+/// looks its trigger up there).
+#[cfg(feature = "triggers")]
+pub fn clustered_state_with_triggers(
+    triggers: crate::serve::triggers::health::TriggersHandle,
+) -> ServerState {
+    let mut config = test_config();
+    config.cluster.enabled = true;
+    let history = Arc::new(MemoryHistory::new(config.idempotency_retention)) as Arc<dyn RunHistory>;
+    ServerState::new(
+        &config,
+        None,
+        CancellationToken::new(),
+        history,
+        crate::serve::logs::LogHub::new(),
+        None,
+        triggers,
+    )
+}
+
 /// The common case: a single-instance server on an in-memory store.
 pub fn test_state() -> ServerState {
     state_from(&test_config())

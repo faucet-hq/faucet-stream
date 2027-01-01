@@ -587,6 +587,27 @@ mod tests {
     }
 
     /// Comments and key order do not change the hash; content does.
+    /// A full memo starts over: an entry stored before the cap is recomputed.
+    #[test]
+    fn a_full_hash_memo_starts_over() {
+        let mut calls = 0;
+        let first_body = "name: cap-first\n";
+        memoized(b'z', first_body, || {
+            calls += 1;
+            Ok("a".into())
+        })
+        .unwrap();
+        for i in 0..8_300 {
+            memoized(b'z', &format!("name: cap-{i}\n"), || Ok("x".into())).unwrap();
+        }
+        memoized(b'z', first_body, || {
+            calls += 1;
+            Ok("a".into())
+        })
+        .unwrap();
+        assert_eq!(calls, 2, "the memo was cleared when it filled");
+    }
+
     /// PR #1194 review (GAP5-L4): a hash is computed once per body text and
     /// kind; an invalid body is an error every time, never memoized.
     #[test]

@@ -382,6 +382,21 @@ mod tests {
         }
     }
 
+    /// A resolved `${env:...}` directive is always a string: a number written
+    /// as digits is accepted, anything else is refused naming the field.
+    #[test]
+    fn a_whole_number_may_be_written_as_a_string_of_digits() {
+        let ok = "version: \" 1 \"\norigins:\n  - name: a\n    source: {type: github, config: {repo: o/r, ref: main, path: t/}}\n    interval_secs: \"30\"\n";
+        let f: SyncFile = crate::yaml::from_str(ok).unwrap();
+        assert_eq!((f.version, f.origins[0].interval_secs), (1, Some(30)));
+        let bad = ok.replace("\"30\"", "\"soon\"");
+        let err = crate::yaml::from_str::<SyncFile>(&bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interval_secs"), "{err}");
+        assert!(!err.contains("soon"), "{err}");
+    }
+
     #[test]
     fn parses_the_rfc_example_shape() {
         let yaml = r#"
