@@ -395,7 +395,22 @@ mod tests {
             "10/8 is allowed for tenants and listed"
         );
         assert!(tenant.check_url("https://api.example.com/").is_ok());
-        assert!(tenant.check_url("http://billing.internal/x").is_ok());
+        // `--tenant-allow-internal-host` only lifts the private-network
+        // refusal; the operator's `--allow-url-host` list still decides which
+        // hosts a caller may name, and `billing.internal` is not on it.
+        assert!(tenant.check_url("http://billing.internal/x").is_err());
+        let args = ReferenceArgs {
+            tenant_allow_internal_host: vec!["billing.internal".into()],
+            allow_url_host: vec!["billing.internal".into()],
+            ..Default::default()
+        };
+        let listed = ServeReferencePolicy::from_args(&args).unwrap();
+        assert!(
+            listed
+                .for_origin(caller, Some("acme"))
+                .check_url("http://billing.internal/x")
+                .is_ok()
+        );
 
         for bad in ["*.internal", "10.0.0.0/40", ""] {
             let args = ReferenceArgs {
