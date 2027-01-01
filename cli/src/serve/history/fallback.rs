@@ -1454,6 +1454,9 @@ impl RunHistory for FallbackHistory {
     async fn schedule_list(&self) -> Result<Vec<super::schedules::ScheduleRecord>, HistoryError> {
         strict!(self, p => p.schedule_list(), f => f.schedule_list())
     }
+    async fn schedule_stamps(&self) -> Result<Option<Vec<(String, String)>>, HistoryError> {
+        strict!(self, p => p.schedule_stamps(), f => f.schedule_stamps())
+    }
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         strict!(self, p => p.schedule_delete(name), f => f.schedule_delete(name))
     }

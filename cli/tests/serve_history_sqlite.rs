@@ -3036,6 +3036,38 @@ async fn schedules_round_trip_through_sqlite() {
     assert!(h.schedule_get("acme-nightly").await.unwrap().is_none());
 }
 
+/// PR #1194 review (AUTO-L11): a stored schedule's change stamp moves with
+/// every replace, including one that leaves `updated_at` alone (giving a
+/// legacy row its id), and a deleted schedule leaves the list.
+#[tokio::test]
+async fn schedule_stamps_move_with_every_replace() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "stamps.db").await;
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "nightly", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+    assert!(h.schedule_insert(&rec).await.unwrap());
+    let first = h.schedule_stamps().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "nightly");
+    assert_eq!(h.schedule_stamps().await.unwrap().unwrap(), first);
+
+    // Same `updated_at`, a longer body: still a different stamp.
+    let mut with_id = rec.clone();
+    with_id.id = uuid::Uuid::new_v4().to_string();
+    with_id.revision += 1;
+    assert!(h.schedule_replace(&rec, &with_id).await.unwrap());
+    let second = h.schedule_stamps().await.unwrap().unwrap();
+    assert_ne!(second, first);
+
+    assert!(h.schedule_delete("nightly").await.unwrap());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+}
+
 /// Leases and expiry use the database's clock: a lease the database still
 /// sees as live is never reclaimed, whatever this process's clock says, and a
 /// lease its owner wrote on its own clock (a member that does not advertise

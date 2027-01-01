@@ -3473,6 +3473,14 @@ pub trait RunHistory: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// One change stamp per stored schedule, `(name, stamp)` sorted by name,
+    /// without reading any body: the stamp moves whenever the row is replaced
+    /// (#1190, SERVE-AUTO-L11). `None` when the backend keeps none, and the
+    /// caller reads the list.
+    async fn schedule_stamps(&self) -> Result<Option<Vec<(String, String)>>, HistoryError> {
+        Ok(None)
+    }
+
     /// [`schedule_list`](Self::schedule_list) where a row that does not decode
     /// (a newer release's field, damage) is reported beside the rows that do,
     /// instead of failing the whole read (#1190, SERVE-HIST-M2). Default: the

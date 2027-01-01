@@ -522,6 +522,35 @@ fn noted_unreadable(key: &str) -> bool {
     seen.insert(key.to_string())
 }
 
+/// The stored schedules: the whole list is read only when a stored row changed
+/// since the last read (its stamp moved), or the backend keeps no stamps.
+async fn stored_list(
+    state: &ServerState,
+) -> Result<crate::serve::history::Lenient<crate::serve::history::schedules::ScheduleRecord>, String>
+{
+    let history = state.history();
+    let rt = state.schedules();
+    // A stamp read that fails falls back to reading the list, which reports
+    // the error itself if the history is really down.
+    let stamps = history.schedule_stamps().await.ok().flatten();
+    if let Some(stamps) = &stamps
+        && let Some(cached) = rt.stored_if(stamps)
+    {
+        return Ok(cached.list);
+    }
+    // Stamps first: a write between the two reads leaves the cache one step
+    // behind, so the next reload sees a moved stamp and reads again.
+    let list = history
+        .schedule_list_lenient()
+        .await
+        .map_err(|e| e.to_string())?;
+    rt.remember_stored(stamps.map(|stamps| super::StoredList {
+        stamps,
+        list: list.clone(),
+    }));
+    Ok(list)
+}
+
 /// Every schedule this server should tick: the file's, then the stored ones.
 /// A stored schedule never shadows a file one (the API refuses the name).
 pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
@@ -535,11 +564,7 @@ pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
     // One row that does not decode (a newer release's field, damage) must not
     // stop every other schedule: it is not ticked on this replica (a peer that
     // understands it does), counted, and logged once (#1190, SERVE-HIST-M2).
-    let listed = state
-        .history()
-        .schedule_list_lenient()
-        .await
-        .map_err(|e| e.to_string())?;
+    let listed = stored_list(state).await?;
     crate::serve::metrics::history_unreadable("schedule", listed.unreadable.len());
     for bad in &listed.unreadable {
         if noted_unreadable(&bad.key) {

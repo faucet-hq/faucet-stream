@@ -2329,6 +2329,8 @@ pub struct Stmts {
     pub schedule_replace: String,
     pub schedule_select: String,
     pub schedule_list: String,
+    /// `(name, stamp)` of every stored schedule, no bodies (#1190, SERVE-AUTO-L11).
+    pub schedule_stamps: String,
     pub schedule_delete: String,
     /// Delete the tokens of a tenant's feeds, then the feeds (#1034). Param: tenant.
     pub tenant_delete_feed_tokens: String,
@@ -3561,6 +3563,9 @@ impl Stmts {
                 .into(),
             schedule_select: "SELECT body FROM faucet_serve_schedules WHERE name=$1".into(),
             schedule_list: "SELECT body FROM faucet_serve_schedules ORDER BY name".into(),
+            schedule_stamps: "SELECT name, updated_at || '~' || CAST(length(body) AS TEXT) AS stamp \
+                FROM faucet_serve_schedules ORDER BY name"
+                .into(),
             schedule_delete: "DELETE FROM faucet_serve_schedules WHERE name=$1".into(),
             tenant_delete_feed_tokens: "DELETE FROM faucet_feed_tokens WHERE feed IN (SELECT uid FROM faucet_feeds WHERE tenant=$1)"
                 .into(),
@@ -4408,6 +4413,9 @@ impl Stmts {
                 .into(),
             schedule_select: "SELECT body FROM faucet_serve_schedules WHERE name=?".into(),
             schedule_list: "SELECT body FROM faucet_serve_schedules ORDER BY name".into(),
+            schedule_stamps: "SELECT name, updated_at || '~' || CAST(length(body) AS TEXT) AS stamp \
+                FROM faucet_serve_schedules ORDER BY name"
+                .into(),
             schedule_delete: "DELETE FROM faucet_serve_schedules WHERE name=?".into(),
             tenant_delete_feed_tokens: "DELETE FROM faucet_feed_tokens WHERE feed IN (SELECT uid FROM faucet_feeds WHERE tenant=?)"
                 .into(),
@@ -10861,6 +10869,25 @@ macro_rules! impl_sql_history {
 
             async fn schedule_list(&self) -> Result<Vec<$crate::serve::history::schedules::ScheduleRecord>, $crate::serve::history::HistoryError> {
                 self.select_bodies(&self.stmts.schedule_list, &[], "schedule").await
+            }
+
+            async fn schedule_stamps(
+                &self,
+            ) -> Result<Option<Vec<(String, String)>>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let rows = sqlx::query(&self.stmts.schedule_stamps)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    out.push((
+                        r.try_get("name").map_err(backend)?,
+                        r.try_get("stamp").map_err(backend)?,
+                    ));
+                }
+                Ok(Some(out))
             }
 
             async fn schedule_list_lenient(
