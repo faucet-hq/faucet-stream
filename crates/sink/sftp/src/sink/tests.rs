@@ -55,6 +55,20 @@ fn dataset_uri_has_no_credentials() {
 }
 
 #[test]
+fn dataset_uri_includes_the_file_name_template() {
+    let mut a = cfg();
+    a.file_name = Some("a-{part}.jsonl".into());
+    let mut b = cfg();
+    b.file_name = Some("b-{part}.jsonl".into());
+    let (ua, ub) = (
+        SftpSink::new(a).unwrap().dataset_uri(),
+        SftpSink::new(b).unwrap().dataset_uri(),
+    );
+    assert_eq!(ua, "sftp://h:22/out/a-{part}.jsonl");
+    assert_ne!(ua, ub);
+}
+
+#[test]
 fn write_modes_and_capabilities() {
     let sink = SftpSink::new(cfg()).unwrap();
     assert!(!sink.supports_idempotent_writes());

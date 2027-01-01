@@ -40,12 +40,23 @@ impl SftpSink {
             .scratch_dir(config.scratch_dir.as_deref().map(std::path::Path::new))
             .build(base, &template)?;
         let identity = SftpIdentity {
-            dataset_uri: format!(
-                "sftp://{}:{}/{}",
-                config.connection.host,
-                config.connection.port,
-                config.path.trim_start_matches('/')
-            ),
+            // The file-name template is part of the identity: two pipelines
+            // writing different files into one directory are different datasets.
+            dataset_uri: match config.file_name.as_deref() {
+                Some(name) => format!(
+                    "sftp://{}:{}/{}/{}",
+                    config.connection.host,
+                    config.connection.port,
+                    config.path.trim_matches('/'),
+                    name.trim_start_matches('/')
+                ),
+                None => format!(
+                    "sftp://{}:{}/{}",
+                    config.connection.host,
+                    config.connection.port,
+                    config.path.trim_start_matches('/')
+                ),
+            },
         };
         Ok(Self {
             inner: FileSink::build(settings, template, Arc::new(backend), identity)?,

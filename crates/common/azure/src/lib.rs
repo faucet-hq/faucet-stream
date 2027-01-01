@@ -182,10 +182,26 @@ impl AzureCredentials {
 }
 
 fn validate_authority_host(raw: &str) -> Result<(), FaucetError> {
+    // Only scheme://host[:port] is ever echoed: the raw value may carry
+    // credentials in its userinfo.
+    let shown = url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| match u.port() {
+                    Some(p) => format!("{}://{h}:{p}", u.scheme()),
+                    None => format!("{}://{h}", u.scheme()),
+                })
+        })
+        .unwrap_or_default();
     let bad = |why: &str| {
-        FaucetError::Config(format!(
-            "azure: service_principal authority_host '{raw}' {why}"
-        ))
+        if shown.is_empty() {
+            FaucetError::Config(format!("azure: service_principal authority_host {why}"))
+        } else {
+            FaucetError::Config(format!(
+                "azure: service_principal authority_host '{shown}' {why}"
+            ))
+        }
     };
     let url = url::Url::parse(raw.trim()).map_err(|e| bad(&format!("is not a URL: {e}")))?;
     let loopback = match url.host() {
@@ -333,11 +349,11 @@ pub struct AzureConnection {
     pub use_emulator: bool,
     /// Seconds one request (including reading its body) may take. Unset (the
     /// default) means no limit, since a blob body is read at the pace of the
-    /// sink and a total deadline would cut long reads off mid-body.
+    /// sink and a total deadline would cut long reads off mid-body. `0` is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: Option<u64>,
-    /// Seconds to wait for a connection to the storage endpoint. Defaults to 10.
+    /// Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.
     #[serde(default = "default_connect_timeout_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
@@ -396,13 +412,29 @@ impl AzureConnection {
                     .into(),
             ));
         }
+        if self.timeout_secs == Some(0) || self.connect_timeout_secs == 0 {
+            return Err(FaucetError::Config(
+                "azure: timeout_secs and connect_timeout_secs must be at least 1 (omit \
+                 timeout_secs for no limit)"
+                    .into(),
+            ));
+        }
         self.auth.validate()
     }
 
     /// The HTTP client options and retry policy [`build_store`] applies.
     pub fn client_settings(&self) -> (object_store::ClientOptions, object_store::RetryConfig) {
-        let mut options = object_store::ClientOptions::new()
-            .with_connect_timeout(Duration::from_secs(self.connect_timeout_secs));
+        self.client_settings_over(object_store::ClientOptions::new())
+    }
+
+    /// [`client_settings`](Self::client_settings) on top of `base` (the client
+    /// options the environment supplied): the typed timeouts win over it.
+    fn client_settings_over(
+        &self,
+        base: object_store::ClientOptions,
+    ) -> (object_store::ClientOptions, object_store::RetryConfig) {
+        let mut options =
+            base.with_connect_timeout(Duration::from_secs(self.connect_timeout_secs));
         options = match self.timeout_secs {
             Some(secs) => options.with_timeout(Duration::from_secs(secs)),
             None => options.with_timeout_disabled(),
@@ -568,6 +600,18 @@ fn check_host_identity(
     Ok(())
 }
 
+/// The client options the environment supplied (`AZURE_ALLOW_HTTP`, proxy,
+/// CA certificate, user agent ...), from the `Client(_)` entries of `env`.
+fn env_client_options(env: &[(AzureConfigKey, String)]) -> object_store::ClientOptions {
+    let mut options = object_store::ClientOptions::new();
+    for (key, value) in env {
+        if let AzureConfigKey::Client(client_key) = key {
+            options = options.with_config(*client_key, value.clone());
+        }
+    }
+    options
+}
+
 fn configured_builder(conn: &AzureConnection) -> Result<MicrosoftAzureBuilder, FaucetError> {
     configured_builder_with(conn, process_env())
 }
@@ -585,12 +629,16 @@ fn configured_builder_with(
         ));
     }
 
-    let (options, retry) = conn.client_settings();
-    let base = env_layer(&conn.auth, vars)
+    // Client settings from the environment (allow-http, proxy, CA, user agent)
+    // are folded into the options first and the typed settings go on top:
+    // `with_client_options` replaces, so the builder must receive the merged
+    // value once.
+    let env = env_layer(&conn.auth, vars);
+    let (options, retry) = conn.client_settings_over(env_client_options(&env));
+    let base = env
         .into_iter()
-        .fold(MicrosoftAzureBuilder::new(), |b, (k, v)| {
-            b.with_config(k, v)
-        });
+        .filter(|(k, _)| !matches!(k, AzureConfigKey::Client(_)))
+        .fold(MicrosoftAzureBuilder::new(), |b, (k, v)| b.with_config(k, v));
     let mut builder = base
         .with_container_name(&conn.container)
         .with_client_options(options)
@@ -1193,7 +1241,13 @@ mod tests {
                 .auth(principal(Some(host)));
             match build_store(&conn) {
                 Err(FaucetError::Config(msg)) => {
-                    assert!(msg.contains(why) && msg.contains(host), "{host}: {msg}")
+                    // The echoed value is only scheme://host[:port]: a URL's
+                    // credentials and an unparseable value are never shown.
+                    assert!(msg.contains(why), "{host}: {msg}");
+                    assert!(!msg.contains("user:pw"), "{host}: {msg}");
+                    if !host.contains("user:pw") && !host.starts_with("login") && !host.starts_with("unix") {
+                        assert!(msg.contains("login.microsoftonline.us"), "{host}: {msg}");
+                    }
                 }
                 other => panic!("{host}: expected a Config error, got {:?}", other.err()),
             }
@@ -1315,6 +1369,48 @@ mod tests {
                     authority_host: None,
                 });
         assert!(build_store(&conn).is_ok());
+    }
+
+    #[test]
+    fn environment_client_settings_reach_the_client_options() {
+        use object_store::ClientConfigKey;
+        let env = env_layer(
+            &AzureCredentials::Default,
+            vec![("AZURE_ALLOW_HTTP".to_string(), "true".to_string())],
+        );
+        let options = env_client_options(&env);
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            Some("true")
+        );
+        // The typed timeouts go on top of it.
+        let mut conn = AzureConnection::new("c");
+        conn.connect_timeout_secs = 3;
+        let (merged, _) = conn.client_settings_over(options);
+        assert_eq!(
+            merged.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            merged
+                .get_config_value(&ClientConfigKey::ConnectTimeout)
+                .as_deref(),
+            Some("3s")
+        );
+    }
+
+    #[test]
+    fn zero_timeouts_and_credentialed_authority_hosts_are_refused_without_echoing_secrets() {
+        let mut conn = AzureConnection::new("c").account("acct");
+        conn.connect_timeout_secs = 0;
+        assert!(conn.validate().is_err());
+        let mut conn = AzureConnection::new("c").account("acct");
+        conn.timeout_secs = Some(0);
+        assert!(conn.validate().is_err());
+        let err = validate_authority_host("https://user:pass@login.example.com").unwrap_err();
+        assert!(!err.to_string().contains("pass"), "{err}");
+        let err = validate_authority_host("not a url with secret").unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
     }
 
     #[test]

@@ -38,6 +38,22 @@ pub const COMMIT_LEDGER_SUFFIX: &str = ".commits";
 pub const COMMIT_LEDGER_FILE: &str = "last";
 /// Digits in a part number (`00001`).
 pub const PART_WIDTH: usize = 5;
+/// What the SFTP backend appends to a file's name while it replaces it on a
+/// server without `posix-rename`. Between its two renames the copy under this
+/// name is the only copy of the old version, so a writer never sweeps it (it
+/// is not scratch); readers skip it.
+pub const REPLACED_SUFFIX: &str = ".faucet-replaced";
+
+/// Whether `name` is a replaced-file aside (see [`REPLACED_SUFFIX`]).
+pub fn is_replaced_aside(name: &str) -> bool {
+    name.ends_with(REPLACED_SUFFIX)
+}
+
+/// Whether `name` (a file name, no directory) is unfinished output a reader
+/// must skip: a scratch file or a replaced-file aside.
+pub fn is_unfinished_output_name(name: &str) -> bool {
+    is_scratch_name(name) || is_replaced_aside(name)
+}
 
 /// Whether `name` (a file name, no directory) is a scratch file of the
 /// shared writer: a file still being written, or one of its siblings. A
@@ -60,14 +76,14 @@ pub fn is_unfinished_output_key(key: &str) -> bool {
     let Some(name) = parts.pop() else {
         return false;
     };
-    is_scratch_name(name) || parts.into_iter().any(is_swap_dir_name)
+    is_unfinished_output_name(name) || parts.into_iter().any(is_swap_dir_name)
 }
 
 /// [`is_unfinished_output_key`] for a local path.
 pub fn is_unfinished_output_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(is_scratch_name)
+        .is_some_and(is_unfinished_output_name)
         || path
             .parent()
             .into_iter()
@@ -269,6 +285,15 @@ pub(crate) fn io_err(what: &str, path: &Path, e: std::io::Error) -> FaucetError 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replaced_aside_is_hidden_from_readers_but_never_swept_as_scratch() {
+        assert!(is_replaced_aside("part-00001.jsonl.faucet-replaced"));
+        assert!(is_unfinished_output_name("part-00001.jsonl.faucet-replaced"));
+        assert!(is_unfinished_output_key("dir/part-00001.jsonl.faucet-replaced"));
+        assert!(!is_scratch_name("part-00001.jsonl.faucet-replaced"));
+        assert!(!is_unfinished_output_name("part-00001.jsonl"));
+    }
+
     use super::*;
 
     fn t(path: &str, rolls: bool) -> (String, NameTemplate) {

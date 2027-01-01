@@ -152,7 +152,7 @@ async fn sftp_directory_selection_reads_an_entry_still_untyped_after_stat_as_a_f
         let mut attempts = Vec::new();
         let files = select_directory_files(entries, |path: String| {
             attempts.push(path.to_owned());
-            std::future::ready(Ok(entry_metadata(permissions)))
+            std::future::ready(Ok(Some(entry_metadata(permissions))))
         })
         .await
         .unwrap();
@@ -181,7 +181,7 @@ async fn sftp_directory_selection_respects_reported_target_types() {
             "/data/pipe-link.jsonl" => 0o010640,
             _ => panic!("unexpected STAT for {path}"),
         };
-        std::future::ready(Ok(entry_metadata(Some(mode))))
+        std::future::ready(Ok(Some(entry_metadata(Some(mode)))))
     })
     .await
     .unwrap();
@@ -214,6 +214,18 @@ async fn sftp_directory_selection_propagates_stat_errors() {
         result,
         Err(FaucetError::Source(message)) if message == "STAT failed for '/data/a.jsonl'"
     ));
+}
+
+#[tokio::test]
+async fn sftp_directory_selection_skips_a_vanished_entry() {
+    let entries = vec![
+        listed_entry("gone.jsonl", Some(0o120777)),
+        listed_entry("b.jsonl", Some(0o100644)),
+    ];
+    let files = select_directory_files(entries, |_path: String| std::future::ready(Ok(None)))
+        .await
+        .unwrap();
+    assert_eq!(files, ["/data/b.jsonl"]);
 }
 
 #[cfg(feature = "arrow")]
