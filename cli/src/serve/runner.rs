@@ -7040,6 +7040,207 @@ mod tests {
             );
         }
 
+        /// A cluster state on SQLite whose only live member advertises `caps`.
+        async fn member_with(state: &ServerState, caps: Vec<String>) {
+            state
+                .history()
+                .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                    started_at: Utc::now(),
+                    listen: None,
+                    max_concurrent: 4,
+                    in_flight: 0,
+                    state_format: faucet_core::state_version::STATE_FORMAT,
+                    pools: crate::serve::pools::default_only(),
+                    capabilities: caps,
+                    clock_offset_ms: None,
+                })
+                .await
+                .unwrap();
+            state.cluster().set_live_members(
+                state
+                    .history()
+                    .live_instances(state.cluster().member_ttl())
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        fn keyed_request(
+            key: &str,
+            callback: Option<&str>,
+            config: &str,
+            doctor_first: bool,
+        ) -> SubmitRequest {
+            let mut body = serde_json::json!({
+                "config": config,
+                "idempotency_key": key,
+                "doctor_first": doctor_first,
+            });
+            if let Some(url) = callback {
+                body["callback"] = serde_json::json!({ "url": url });
+            }
+            let mut req: SubmitRequest = serde_json::from_value(body).unwrap();
+            req.trusted_config = true;
+            req
+        }
+
+        const CSV_TO_JSONL: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: x.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n";
+
+        /// PR #1194 review (D-9, SERVE-CORE-L9 upgrade directions): while a
+        /// live member lacks `idem_callback` the callback is not folded (an
+        /// old replica could not reproduce it); a claim stored that way still
+        /// replays after every member upgraded, and claims made after the
+        /// upgrade are folded, so a changed callback is a conflict.
+        #[tokio::test]
+        async fn claims_made_before_the_callback_fold_keep_replaying_after_the_upgrade() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+
+            // A member without the capability: claims are stored unfolded.
+            member_with(&state, Vec::new()).await;
+            let a = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let other = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                other.run_id, a.run_id,
+                "unfolded: the callback is not part of the claim yet"
+            );
+
+            // Every member upgraded.
+            member_with(
+                &state,
+                crate::serve::history::INSTANCE_CAPABILITIES
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+            )
+            .await;
+            let again = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(again.run_id, a.run_id, "the unfolded claim still replays");
+
+            // A claim made now is folded: another callback is a conflict,
+            // the same one (and none at all, for a key without one) replays.
+            let fresh = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let changed = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(changed, ServeError::Conflict(_)), "{changed:?}");
+            let same = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(same.run_id, fresh.run_id);
+        }
+
+        /// PR #1194 review (D-10, SERVE-CORE-L13): a replay never probes, and a
+        /// failed probe releases the claim so the same key probes again once
+        /// the config is fixed.
+        #[cfg(feature = "source-rest")]
+        #[tokio::test]
+        async fn a_replay_does_not_probe_and_a_failed_probe_releases_its_claim() {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let yaml = format!(
+                "version: 1\npipeline:\n  source: {{ type: rest, config: {{ base_url: \"{}\", path: /rows }} }}\n  sink: {{ type: jsonl, config: {{ path: out.jsonl }} }}\n",
+                server.uri()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+            let probes = || async { server.received_requests().await.unwrap().len() };
+
+            let first = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let after_first = probes().await;
+            assert!(after_first >= 1, "the fresh request probed");
+            let replay = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay.run_id, first.run_id);
+            assert_eq!(probes().await, after_first, "a replay never probes");
+
+            // A failing probe is a 422 that gives the key back.
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            let refused = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, ServeError::Unprocessable { .. }),
+                "{refused:?}"
+            );
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let retried = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .expect("the released key probes again and is accepted");
+            assert_ne!(retried.run_id, first.run_id);
+            assert!(probes().await >= 1, "the retry probed again");
+        }
+
         #[tokio::test]
         async fn the_sweep_queues_the_parents_completion_callback() {
             use wiremock::matchers::method;
