@@ -384,6 +384,35 @@ fn field_for<'a>(
 /// Project `records` onto `table` (matched case-insensitively). Keys the table
 /// does not have are reported, never dropped.
 pub fn build_matrix(records: &[Value], table: &[TableColumn]) -> Result<Matrix, FaucetError> {
+    build_matrix_inner(records, table, None).map(|(m, _)| m)
+}
+
+/// [`build_matrix`] for a write: a `GENERATED ALWAYS` column (an identity or
+/// generated column the table computes and refuses an explicit value for) is
+/// never offered, so a record's value for it is dropped and the write does not
+/// fail on it (the table still knows the column, so it is not "missing"). A
+/// `key` column is kept: a keyed write matches on it. Returns the names of the
+/// generated columns whose values were dropped (for a warning); a record that
+/// carries only generated columns is refused, because it would insert nothing.
+pub fn build_matrix_writable(
+    records: &[Value],
+    table: &[TableColumn],
+    key: &[String],
+) -> Result<(Matrix, Vec<String>), FaucetError> {
+    build_matrix_inner(records, table, Some(key))
+}
+
+fn build_matrix_inner(
+    records: &[Value],
+    table: &[TableColumn],
+    skip_generated: Option<&[String]>,
+) -> Result<(Matrix, Vec<String>), FaucetError> {
+    let skipped = |c: &TableColumn| {
+        skip_generated.is_some_and(|key| {
+            c.generated_always && !key.iter().any(|k| k.eq_ignore_ascii_case(&c.name))
+        })
+    };
+    let mut dropped: Vec<String> = Vec::new();
     let mut present = vec![false; table.len()];
     let mut unknown: Vec<String> = Vec::new();
     let mut column_of: std::collections::HashMap<&str, Option<usize>> =
@@ -392,18 +421,35 @@ pub fn build_matrix(records: &[Value], table: &[TableColumn]) -> Result<Matrix, 
         let obj = r.as_object().ok_or_else(|| {
             FaucetError::Sink("databricks sink: records must be JSON objects".into())
         })?;
+        let mut writable = obj.is_empty();
         for k in obj.keys() {
             let column = *column_of
                 .entry(k.as_str())
                 .or_insert_with(|| table.iter().position(|c| c.name.eq_ignore_ascii_case(k)));
             match column {
-                Some(i) => present[i] = true,
+                Some(i) if skipped(&table[i]) => {
+                    if !dropped.contains(&table[i].name) {
+                        dropped.push(table[i].name.clone());
+                    }
+                }
+                Some(i) => {
+                    present[i] = true;
+                    writable = true;
+                }
                 None => {
+                    writable = true;
                     if !unknown.contains(k) {
                         unknown.push(k.clone());
                     }
                 }
             }
+        }
+        if !writable {
+            return Err(FaucetError::Sink(
+                "databricks sink: a record carries only GENERATED ALWAYS columns, which the \
+                 table computes, so nothing of it can be written"
+                    .into(),
+            ));
         }
     }
     if !unknown.is_empty() {
@@ -456,7 +502,7 @@ pub fn build_matrix(records: &[Value], table: &[TableColumn]) -> Result<Matrix, 
                 .collect()
         })
         .collect();
-    Ok(Matrix { columns, rows })
+    Ok((Matrix { columns, rows }, dropped))
 }
 
 /// A Databricks complex type, as far as nested-key checks need it.
@@ -1399,6 +1445,38 @@ mod tests {
         );
         assert_eq!(m.row_sizes(), vec![5 + 5 + 4 + 4, 5 + 4 + 9 + 4]);
         assert_eq!(m.estimated_bytes(), 18 + 22);
+    }
+
+    #[test]
+    fn a_write_never_offers_a_generated_column_but_keeps_a_key() {
+        let mut id = TableColumn::new("id", "bigint");
+        id.generated_always = true;
+        let table = vec![id, TableColumn::new("amount", "double")];
+        let recs = [
+            json!({"id": 1, "amount": 1.5}),
+            json!({"ID": 2}),
+            json!({"amount": 3.5}),
+        ];
+        // The second record carries only the generated column: refused.
+        assert!(
+            build_matrix_writable(&recs, &table, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("only GENERATED ALWAYS")
+        );
+        let (m, dropped) = build_matrix_writable(&[recs[0].clone(), recs[2].clone()], &table, &[]).unwrap();
+        assert_eq!(dropped, vec!["id".to_string()], "once, however many records carry it");
+        assert_eq!(
+            m.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["amount"]
+        );
+        // A key column is matched on, so it stays.
+        let (m, dropped) =
+            build_matrix_writable(&[recs[0].clone()], &table, &["id".to_string()]).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(m.columns.len(), 2);
+        // The plain projection is unchanged.
+        assert_eq!(build_matrix(&[recs[0].clone()], &table).unwrap().columns.len(), 2);
     }
 
     #[test]

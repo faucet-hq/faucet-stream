@@ -108,6 +108,17 @@ auth:
 # …then in the sink config:  auth: { ref: databricks_sp }
 ```
 
+## Generated columns
+
+A `GENERATED ALWAYS` column (an identity or generated column) is computed by the
+table, which refuses an explicit value. The sink never offers one to an `INSERT`,
+`COPY INTO` or `MERGE`: a record's value for it is dropped (one warning per
+column), the column stays a known column (it is not treated as missing or added
+by `on_drift: evolve`), and a record that carries only generated columns is
+refused. A configured `key` column is kept, because a keyed write matches on it.
+`delivery: exactly_once` on a table with a generated column is still refused
+(`REPLACE WHERE` must give every column a value); use a keyed write mode.
+
 ## Load paths
 
 | Path | Append | Upsert / delete | Exactly-once append |
