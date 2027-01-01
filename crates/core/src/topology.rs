@@ -390,6 +390,13 @@ pub struct NodeReport {
     /// Additive on a `#[non_exhaustive]` struct, so a minor bump under the
     /// declared semver contract.
     pub error_kind: Option<NodeErrorKind>,
+    /// Rows this sink node routed to its dead-letter queue (sink nodes only; 0
+    /// elsewhere and with no DLQ). They were offered and not written, so a
+    /// caller reporting what the node wrote can tell quarantined rows from
+    /// written ones.
+    ///
+    /// Additive on a `#[non_exhaustive]` struct, so a minor bump.
+    pub quarantined: u64,
 }
 
 /// A topology run with per-node attribution.
@@ -448,6 +455,8 @@ enum NodeOutcome {
     Sink {
         node_id: String,
         records: usize,
+        /// Rows this node sent to its DLQ.
+        quarantined: u64,
         bookmark: Option<Value>,
         /// Kept so a fully successful graph can finalize it (#753).
         sink: Box<dyn Sink>,
@@ -1272,9 +1281,16 @@ impl Topology {
                 let err = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 let complete = err.is_none() && !externally_cancelled();
                 let finish = finish_sinks(&outcomes, complete).await;
-                let (result, per_source) = aggregate(outcomes);
+                let (result, per_source, quarantined) = aggregate(outcomes);
                 let failed = failures.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                let nodes = reports(&order, &result, &per_source, &failed, &facts.ancestors);
+                let nodes = reports(
+                    &order,
+                    &result,
+                    &per_source,
+                    &quarantined,
+                    &failed,
+                    &facts.ancestors,
+                );
                 let run = TopologyRun {
                     result,
                     nodes,
@@ -1303,9 +1319,16 @@ impl Topology {
                 }
                 let complete = errs.is_empty() && !externally_cancelled();
                 let finish = finish_sinks(&ok, complete).await;
-                let (mut result, per_source) = aggregate(ok);
+                let (mut result, per_source, quarantined) = aggregate(ok);
                 result.errors = errs;
-                let nodes = reports(&order, &result, &per_source, &failed, &facts.ancestors);
+                let nodes = reports(
+                    &order,
+                    &result,
+                    &per_source,
+                    &quarantined,
+                    &failed,
+                    &facts.ancestors,
+                );
                 let run = TopologyRun {
                     result,
                     nodes,
@@ -1603,6 +1626,7 @@ fn reports(
     order: &[(String, &'static str)],
     sinks: &TopologyResult,
     per_source: &HashMap<String, usize>,
+    quarantined: &HashMap<String, u64>,
     errors: &[(String, String, NodeErrorKind)],
     ancestors: &HashMap<String, HashSet<String>>,
 ) -> Vec<NodeReport> {
@@ -1640,6 +1664,7 @@ fn reports(
                 bookmark: sinks.bookmarks.get(id).cloned().flatten(),
                 error,
                 error_kind,
+                quarantined: quarantined.get(id).copied().unwrap_or(0),
             }
         })
         .collect()
@@ -1730,17 +1755,22 @@ async fn abort_quietly(sink: &dyn Sink) {
 
 /// Aggregate node outcomes into a [`TopologyResult`] plus the per-source counts
 /// (which live on [`TopologyRun`], not the result).
-fn aggregate(outcomes: Vec<NodeOutcome>) -> (TopologyResult, HashMap<String, usize>) {
+fn aggregate(
+    outcomes: Vec<NodeOutcome>,
+) -> (TopologyResult, HashMap<String, usize>, HashMap<String, u64>) {
     let mut result = TopologyResult::default();
     let mut per_source = HashMap::new();
+    let mut quarantined = HashMap::new();
     for o in outcomes {
         match o {
             NodeOutcome::Sink {
                 node_id,
                 records,
+                quarantined: dlq,
                 bookmark,
                 ..
             } => {
+                quarantined.insert(node_id.clone(), dlq);
                 result.records_written += records;
                 result.per_sink.insert(node_id.clone(), records);
                 result.bookmarks.insert(node_id, bookmark);
@@ -1751,7 +1781,7 @@ fn aggregate(outcomes: Vec<NodeOutcome>) -> (TopologyResult, HashMap<String, usi
             NodeOutcome::Other => {}
         }
     }
-    (result, per_source)
+    (result, per_source, quarantined)
 }
 
 fn cfg(msg: impl Into<String>) -> FaucetError {
@@ -2819,6 +2849,7 @@ async fn run_sink_node(
     Ok(NodeOutcome::Sink {
         node_id,
         records: result.records_written,
+        quarantined: result.dlq.as_ref().map_or(0, |d| d.records_dlq as u64),
         bookmark: result.bookmark,
         sink,
         deferred,
@@ -2958,6 +2989,7 @@ mod tests {
         let outcome = |name: &'static str| NodeOutcome::Sink {
             node_id: name.into(),
             records: 1,
+            quarantined: 0,
             bookmark: Some(json!(1)),
             sink: Box::new(Ovw(name, log.clone())),
             deferred: Some(DeferredState {
@@ -2970,6 +3002,30 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FaucetError::State(_)), "{err}");
         assert_eq!(*log.lock().unwrap(), vec!["commit:a", "abort:b"]);
+    }
+
+    #[test]
+    fn a_sink_node_report_carries_the_rows_its_dlq_took() {
+        let order = vec![("out".to_string(), "sink"), ("src".to_string(), "source")];
+        let per_sink: HashMap<String, usize> = [("out".to_string(), 7)].into_iter().collect();
+        let sinks = TopologyResult {
+            records_written: 7,
+            per_sink,
+            ..Default::default()
+        };
+        let quarantined: HashMap<String, u64> = [("out".to_string(), 2)].into_iter().collect();
+        let nodes = reports(
+            &order,
+            &sinks,
+            &HashMap::new(),
+            &quarantined,
+            &[],
+            &HashMap::new(),
+        );
+        let out = nodes.iter().find(|n| n.node_id == "out").unwrap();
+        assert_eq!((out.records, out.quarantined), (7, 2));
+        let src = nodes.iter().find(|n| n.node_id == "src").unwrap();
+        assert_eq!(src.quarantined, 0, "only sink nodes have a DLQ");
     }
 
     // ── Mock connectors ───────────────────────────────────────────────────────
