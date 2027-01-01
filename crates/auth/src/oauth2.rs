@@ -655,10 +655,7 @@ pub async fn wait_for_refreshes(timeout: std::time::Duration) -> bool {
         if IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return true;
         }
-        if tokio::time::timeout_at(deadline, notified)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
             return IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0;
         }
     }

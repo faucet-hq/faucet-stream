@@ -1034,14 +1034,15 @@ mod api_l_soap_tests {
     use super::*;
 
     fn soap(action: Option<&str>, ns: &[(&str, &str)], version: SoapVersion) -> SoapConfig {
-        let mut s = SoapConfig::default();
-        s.version = version;
-        s.action = action.map(str::to_string);
-        s.namespaces = ns
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
-        s
+        SoapConfig {
+            version,
+            action: action.map(str::to_string),
+            namespaces: ns
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
