@@ -85,7 +85,7 @@ fn validate_cleanup_columns(
 /// nothing and turn a delete into a no-op.
 pub(crate) fn bind_value<'q>(
     q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    v: &Value,
+    v: &'q Value,
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     match v {
         Value::Null => q.bind(None::<String>),
@@ -102,7 +102,8 @@ pub(crate) fn bind_value<'q>(
                 q.bind(n.to_string())
             }
         }
-        Value::String(s) => q.bind(s.clone()),
+        // Borrowed for the query's lifetime: no copy per cell (SQL-SINK-L9).
+        Value::String(s) => q.bind(s.as_str()),
         // Arrays/objects have no scalar SQL representation — bind their JSON
         // text (suitable for TEXT columns).
         other => q.bind(other.to_string()),
@@ -124,7 +125,7 @@ pub(crate) fn has_text_affinity(declared: &str) -> bool {
 /// journal and earlier releases address.
 pub(crate) fn bind_param<'q>(
     q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    p: &faucet_common_sql::Param<'_>,
+    p: &'q faucet_common_sql::Param<'_>,
     key: &[String],
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     if let (Value::Number(n), Some(declared)) = (p.value.as_ref(), p.sql_type)

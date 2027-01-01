@@ -108,35 +108,42 @@ pub(crate) fn split_writable(
 /// keeps its quotes and objects/arrays round-trip); the `::jsonb` cast then
 /// parses it. For every other type the scalar's plain text form is bound and
 /// the column's input function parses it via the cast.
-pub(crate) fn pg_bind_text(value: Option<&Value>, udt: &str) -> Option<String> {
+pub(crate) fn pg_bind_text<'a>(
+    value: Option<&'a Value>,
+    udt: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
     pg_bind_text_with(value, udt, BinaryEncoding::Auto).unwrap_or_default()
 }
 
 /// [`pg_bind_text`] with an explicit [`BinaryEncoding`] for `bytea` columns.
 /// `Err` only under `binary_encoding: base64` for a string that is not base64.
-pub(crate) fn pg_bind_text_with(
-    value: Option<&Value>,
+/// A string that needs no conversion is returned borrowed from the record, so
+/// a cell is not copied on its way to the driver (SQL-SINK-L9).
+pub(crate) fn pg_bind_text_with<'a>(
+    value: Option<&'a Value>,
     udt: &str,
     binary: BinaryEncoding,
-) -> Result<Option<String>, String> {
+) -> Result<Option<std::borrow::Cow<'a, str>>, String> {
+    use std::borrow::Cow;
     Ok(match value {
         None | Some(Value::Null) => None,
         Some(v) => {
             if udt.eq_ignore_ascii_case("json") || udt.eq_ignore_ascii_case("jsonb") {
-                Some(v.to_string())
+                Some(Cow::Owned(v.to_string()))
             } else if let (true, Value::String(s)) = (udt.eq_ignore_ascii_case("bytea"), v) {
                 Some(bytea_text(s, binary)?)
             } else {
                 match v {
-                    Value::Bool(b) => Some(b.to_string()),
-                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(Cow::Owned(b.to_string())),
+                    Value::Number(n) => Some(Cow::Owned(n.to_string())),
                     Value::String(s) => Some(
-                        faucet_common_sql::naive_temporal_text(udt, s).unwrap_or_else(|| s.clone()),
+                        faucet_common_sql::naive_temporal_text(udt, s)
+                            .map_or(Cow::Borrowed(s.as_str()), Cow::Owned),
                     ),
                     // Arrays/objects have no scalar text form for a non-JSON
                     // column; bind their JSON text so the `::<type>` cast fails
                     // loudly rather than silently coercing.
-                    other => Some(other.to_string()),
+                    other => Some(Cow::Owned(other.to_string())),
                 }
             }
         }
@@ -151,15 +158,16 @@ pub(crate) fn pg_bind_text_with(
 /// hex input form, or that is not base64, is passed through as before. Under
 /// `text` the string's own bytes are stored; under `base64` every value is
 /// decoded.
-fn bytea_text(s: &str, binary: BinaryEncoding) -> Result<String, String> {
+fn bytea_text(s: &str, binary: BinaryEncoding) -> Result<std::borrow::Cow<'_, str>, String> {
+    use std::borrow::Cow;
     if binary == BinaryEncoding::Auto && s.starts_with("\\x") {
-        return Ok(s.to_string());
+        return Ok(Cow::Borrowed(s));
     }
-    Ok(match binary.resolve(s)? {
+    Ok(Cow::Owned(match binary.resolve(s)? {
         BinaryValue::Bytes(bytes) => hex_bytea(&bytes),
         BinaryValue::Text(t) if binary == BinaryEncoding::Text => hex_bytea(t.as_bytes()),
         BinaryValue::Text(t) => t.to_string(),
-    })
+    }))
 }
 
 fn hex_bytea(bytes: &[u8]) -> String {
@@ -718,7 +726,7 @@ impl SqlExecutor for PgExec<'_> {
                         FaucetError::Sink(format!("cleanup: scope column {}: {e}", p.column))
                     })?
                 }
-                _ => p.value.as_str().map(str::to_string),
+                _ => p.value.as_str().map(std::borrow::Cow::Borrowed),
             });
         }
         let context = match stmt.kind {
@@ -1891,11 +1899,32 @@ mod tests {
         }
     }
 
+    /// SQL-SINK-L9: a string that needs no conversion reaches the driver
+    /// borrowed from the record; conversions and scalars are owned.
+    #[test]
+    fn plain_strings_are_bound_without_a_copy() {
+        use super::pg_bind_text;
+        use std::borrow::Cow;
+        let text = json!("hello");
+        assert!(matches!(pg_bind_text(Some(&text), "text"), Some(Cow::Borrowed("hello"))));
+        let hex = json!(r"\x0a");
+        assert!(matches!(pg_bind_text(Some(&hex), "bytea"), Some(Cow::Borrowed(_))));
+        assert!(matches!(pg_bind_text(Some(&json!(5)), "int4"), Some(Cow::Owned(_))));
+        assert!(matches!(pg_bind_text(Some(&json!({"a": 1})), "jsonb"), Some(Cow::Owned(_))));
+        assert_eq!(pg_bind_text(Some(&json!(null)), "text"), None);
+        assert_eq!(pg_bind_text(None, "text"), None);
+    }
+
     #[test]
     fn bytea_follows_binary_encoding() {
         use super::{BinaryEncoding, pg_bind_text_with};
         let v = json!("SGVsbG8=");
-        let bind = |v: &serde_json::Value, e| pg_bind_text_with(Some(v), "bytea", e);
+        fn bind(
+            v: &serde_json::Value,
+            e: BinaryEncoding,
+        ) -> Result<Option<std::borrow::Cow<'_, str>>, String> {
+            pg_bind_text_with(Some(v), "bytea", e)
+        }
         assert_eq!(
             bind(&v, BinaryEncoding::Auto).unwrap().as_deref(),
             Some(r"\x48656c6c6f")

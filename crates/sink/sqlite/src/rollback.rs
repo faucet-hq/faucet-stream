@@ -1259,7 +1259,10 @@ impl SqliteDriver {
 
 type KeyQuery<'a> = sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>;
 
-fn bind_tuple<'a>(mut q: KeyQuery<'a>, tuple: &faucet_core::write_mode::KeyTuple) -> KeyQuery<'a> {
+fn bind_tuple<'a>(
+    mut q: KeyQuery<'a>,
+    tuple: &'a faucet_core::write_mode::KeyTuple,
+) -> KeyQuery<'a> {
     for (_, value) in &tuple.0 {
         q = crate::sink::bind_value(q, value);
     }

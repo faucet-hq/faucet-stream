@@ -326,7 +326,7 @@ fn validate_cleanup_columns(
 /// nothing and turn a delete into a no-op.
 pub(crate) fn bind_value<'q>(
     q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-    v: &Value,
+    v: &'q Value,
 ) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
     match v {
         Value::Null => q.bind(None::<String>),
@@ -343,7 +343,8 @@ pub(crate) fn bind_value<'q>(
                 q.bind(n.to_string())
             }
         }
-        Value::String(s) => q.bind(s.clone()),
+        // Encoded straight from the record: no copy per cell (SQL-SINK-L9).
+        Value::String(s) => q.bind(s.as_str()),
         // Arrays/objects have no scalar SQL representation — bind their JSON
         // text (suitable for TEXT / JSON columns).
         other => q.bind(other.to_string()),
@@ -799,7 +800,7 @@ pub(crate) fn bind_binary<'q>(
 /// Bind a key value: decoded when its column is binary, else natively.
 pub(crate) fn bind_key<'q>(
     q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-    v: &Value,
+    v: &'q Value,
     binary_column: bool,
     binary: BinaryEncoding,
 ) -> Result<sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>, String> {

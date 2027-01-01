@@ -153,7 +153,7 @@ impl MysqlDriver {
     fn bind_key_tuple<'q>(
         &self,
         mut q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-        tuple: &[(String, Value)],
+        tuple: &'q [(String, Value)],
         binary: &[bool],
     ) -> Result<sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>, FaucetError> {
         for (i, (column, v)) in tuple.iter().enumerate() {
@@ -386,9 +386,12 @@ impl MysqlDriver {
                 "SELECT count(*) AS n FROM {table_ref} WHERE {predicate} AND NOT ({c} <=> ?)",
                 c = quote_ident_mysql(run_col)
             );
+            // The key values live as long as the query: they are bound by
+            // reference, not copied.
+            let tuples: Vec<_> = chunk.iter().map(|e| e.tuple(key)).collect();
             let mut q = sqlx::query(&count_sql);
-            for e in chunk {
-                q = self.bind_key_tuple(q, &e.tuple(key).0, &binary)?;
+            for t in &tuples {
+                q = self.bind_key_tuple(q, &t.0, &binary)?;
             }
             q = q.bind(run_id);
             let row = q
@@ -435,9 +438,12 @@ impl MysqlDriver {
         for chunk in restorable.chunks(per) {
             let (predicate, _) = sql.keys_in(key, chunk.len(), 0);
             let count_sql = format!("SELECT count(*) AS n FROM {table_ref} WHERE {predicate}");
+            // The key values live as long as the query: they are bound by
+            // reference, not copied.
+            let tuples: Vec<_> = chunk.iter().map(|e| e.tuple(key)).collect();
             let mut q = sqlx::query(&count_sql);
-            for e in chunk {
-                q = self.bind_key_tuple(q, &e.tuple(key).0, &binary)?;
+            for t in &tuples {
+                q = self.bind_key_tuple(q, &t.0, &binary)?;
             }
             let row = q
                 .fetch_one(&mut *conn)
