@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -24,7 +25,10 @@ HERE = Path(__file__).resolve().parent
 PAGE = 65_536
 COLS = ["id", "small_value", "int_value", "big_value", "amount", "ratio",
         "short_text", "long_text", "happened_at", "happened_on", "active"]
-PASSWORD = "Bench_Pass1xyz"
+# A fresh password per run (alphanumeric, so every client and URL takes it as is):
+# the containers are throwaway, but a fixed, published password would let anything
+# that reaches a bound port in.
+PASSWORD = "Bn" + secrets.token_hex(10) + "A1"
 
 
 def sh(cmd, stdin=None, check=True, timeout=None):
@@ -34,15 +38,21 @@ def sh(cmd, stdin=None, check=True, timeout=None):
     return r
 
 
-def docker_run(name, image, ports, env=(), extra=()):
-    sh(["docker", "rm", "-f", name], check=False)
+def docker_cmd(name, image, ports, env=(), extra=()):
+    """The `docker run` arguments: every published port binds to loopback only."""
     cmd = ["docker", "run", "-d", "--name", name]
     for p in ports:
-        cmd += ["-p", p]
+        host_port_only = p.count(":") == 1
+        cmd += ["-p", f"127.0.0.1:{p}" if host_port_only else p]
     for e in env:
         cmd += ["-e", e]
     cmd += list(extra) + [image]
-    sh(cmd)
+    return cmd
+
+
+def docker_run(name, image, ports, env=(), extra=()):
+    sh(["docker", "rm", "-f", name], check=False)
+    sh(docker_cmd(name, image, ports, env, extra))
 
 
 def wait_for(probe, what, seconds=600):
@@ -88,7 +98,7 @@ class Postgres:
     kind = "real"
 
     def start(self):
-        docker_run(self.container, self.image, ["55432:5432"], ["POSTGRES_PASSWORD=bench"],
+        docker_run(self.container, self.image, ["55432:5432"], [f"POSTGRES_PASSWORD={PASSWORD}"],
                    ["--shm-size=1g"])
         wait_for(lambda: sh(["docker", "exec", self.container, "pg_isready", "-U", "postgres"], check=False).returncode == 0
                  and sh(["docker", "exec", self.container, "psql", "-U", "postgres", "-c", "select 1"], check=False).returncode == 0,
@@ -99,7 +109,7 @@ class Postgres:
            stdin=pg_sql(rows))
 
     def source(self, query):
-        return {"type": "postgres", "config": {"connection_url": "postgresql://postgres:bench@127.0.0.1:55432/postgres",
+        return {"type": "postgres", "config": {"connection_url": f"postgresql://postgres:{PASSWORD}@127.0.0.1:55432/postgres",
                                                "query": query, "batch_size": PAGE}}
 
     def query(self):
@@ -112,14 +122,14 @@ class Redshift(Postgres):
     kind = "proxy"
 
     def start(self):
-        docker_run(self.container, self.image, ["55433:5432"], ["POSTGRES_PASSWORD=bench"], ["--shm-size=1g"])
+        docker_run(self.container, self.image, ["55433:5432"], [f"POSTGRES_PASSWORD={PASSWORD}"], ["--shm-size=1g"])
         wait_for(lambda: sh(["docker", "exec", self.container, "psql", "-U", "postgres", "-c", "select 1"], check=False).returncode == 0,
                  "postgres")
 
     def source(self, query):
         return {"type": "redshift", "config": {
             "host": "127.0.0.1", "port": 55433, "database": "postgres", "user": "postgres", "tls": False,
-            "credentials": {"type": "password", "config": {"password": "bench"}},
+            "credentials": {"type": "password", "config": {"password": PASSWORD}},
             "query": query, "batch_size": PAGE}}
 
 
@@ -131,8 +141,8 @@ class Mysql:
 
     def start(self):
         docker_run(self.container, self.image, ["53306:3306"],
-                   ["MYSQL_ROOT_PASSWORD=bench", "MYSQL_DATABASE=bench"])
-        wait_for(lambda: sh(["docker", "exec", self.container, "mysql", "-uroot", "-pbench", "-h127.0.0.1", "bench", "-e", "select 1"],
+                   [f"MYSQL_ROOT_PASSWORD={PASSWORD}", "MYSQL_DATABASE=bench"])
+        wait_for(lambda: sh(["docker", "exec", self.container, "mysql", "-uroot", f"-p{PASSWORD}", "-h127.0.0.1", "bench", "-e", "select 1"],
                             check=False).returncode == 0, "mysql")
 
     def load(self, rows):
@@ -152,10 +162,10 @@ SELECT n, n % 30000, n % 2000000000, n * 1000000007,
 FROM s;
 ANALYZE TABLE bench;
 """
-        sh(["docker", "exec", "-i", self.container, "mysql", "-uroot", "-pbench", "-h127.0.0.1", "bench"], stdin=sql)
+        sh(["docker", "exec", "-i", self.container, "mysql", "-uroot", f"-p{PASSWORD}", "-h127.0.0.1", "bench"], stdin=sql)
 
     def source(self, query):
-        return {"type": "mysql", "config": {"connection_url": "mysql://root:bench@127.0.0.1:53306/bench",
+        return {"type": "mysql", "config": {"connection_url": f"mysql://root:{PASSWORD}@127.0.0.1:53306/bench",
                                             "query": query, "batch_size": PAGE}}
 
     def query(self):
@@ -252,8 +262,8 @@ class Oracle:
 
     def start(self):
         docker_run(self.container, self.image, ["51521:1521"],
-                   ["ORACLE_PASSWORD=bench", "APP_USER=app", "APP_USER_PASSWORD=app"])
-        wait_for(lambda: sh(["docker", "exec", "-i", self.container, "sqlplus", "-s", "app/app@//localhost/FREEPDB1"],
+                   [f"ORACLE_PASSWORD={PASSWORD}", "APP_USER=app", f"APP_USER_PASSWORD={PASSWORD}"])
+        wait_for(lambda: sh(["docker", "exec", "-i", self.container, "sqlplus", "-s", f"app/{PASSWORD}@//localhost/FREEPDB1"],
                             stdin="select 1 from dual;\nexit\n", check=False).stdout.strip().endswith("1"),
                  "oracle", 900)
 
@@ -280,11 +290,11 @@ COMMIT;
 EXEC DBMS_STATS.GATHER_TABLE_STATS(USER, 'BENCH');
 EXIT
 """
-        sh(["docker", "exec", "-i", self.container, "sqlplus", "-s", "app/app@//localhost/FREEPDB1"], stdin=sql, timeout=3600)
+        sh(["docker", "exec", "-i", self.container, "sqlplus", "-s", f"app/{PASSWORD}@//localhost/FREEPDB1"], stdin=sql, timeout=3600)
 
     def source(self, query):
         return {"type": "oracle", "config": {"host": "127.0.0.1", "port": 51521, "service_name": "FREEPDB1",
-                                             "username": "app", "password": "app", "query": query, "batch_size": PAGE}}
+                                             "username": "app", "password": PASSWORD, "query": query, "batch_size": PAGE}}
 
     def query(self):
         return f"SELECT {', '.join(c.upper() for c in self.cols)} FROM BENCH ORDER BY ID"
@@ -362,9 +372,10 @@ class Duckdb:
 
     def load(self, rows):
         import duckdb
-        Duckdb.path = str(Path(tempfile.gettempdir()) / "colbench.duckdb")
-        if os.path.exists(Duckdb.path):
-            os.unlink(Duckdb.path)
+        # A private directory (0700, unpredictable name), not a fixed path in
+        # the shared temp dir that another user could pre-create or link.
+        Duckdb.dir = tempfile.mkdtemp(prefix="colbench-duck-")
+        Duckdb.path = str(Path(Duckdb.dir) / "colbench.duckdb")
         con = duckdb.connect(Duckdb.path)
         con.execute(f"""
 CREATE TABLE bench AS SELECT n::BIGINT AS id, (n % 30000)::SMALLINT AS small_value,
@@ -381,6 +392,8 @@ FROM range(1, {rows} + 1) t(n)""")
     def stop(self):
         if Duckdb.path and os.path.exists(Duckdb.path):
             os.unlink(Duckdb.path)
+        if getattr(Duckdb, "dir", None):
+            shutil.rmtree(Duckdb.dir, ignore_errors=True)
 
     def source(self, query):
         return {"type": "duckdb", "config": {"database": Duckdb.path, "read_only": True, "query": query,
@@ -448,7 +461,26 @@ def timed(command, env, expect_columnar=None):
     return elapsed, int(m[1]) * (1 if darwin else 1024)
 
 
+def self_check():
+    """`run.py --self-check`: no Docker needed. Every published port binds to
+    loopback, and no source carries a fixed password."""
+    cmd = docker_cmd("x", "img", ["55432:5432", "0.0.0.0:1:1", "127.0.0.1:2:2"])
+    ports = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-p"]
+    assert ports[0] == "127.0.0.1:55432:5432", ports
+    assert ports[1:] == ["0.0.0.0:1:1", "127.0.0.1:2:2"], ports  # already explicit: untouched
+    assert PASSWORD not in ("bench", "app", "Bench_Pass1xyz") and len(PASSWORD) >= 20
+    text = Path(__file__).read_text().split("def self_check")[0]
+    for fixed in ("PASSWORD=bench", "PASSWORD=app", ":bench@", "-pbench", '"password": "bench"',
+                  '"password": "app"', "app/app@"):
+        assert fixed not in text, f"a fixed password is still in the harness: {fixed}"
+    assert "colbench.duckdb" in text and "gettempdir()) / \"colbench.duckdb\"" not in text
+    print("self-check ok")
+    return 0
+
+
 def main():
+    if "--self-check" in sys.argv:
+        sys.exit(self_check())
     ap = argparse.ArgumentParser()
     ap.add_argument("source", choices=sorted(SOURCES))
     ap.add_argument("--faucet", required=True, type=lambda p: Path(p).resolve())

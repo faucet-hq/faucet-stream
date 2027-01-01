@@ -111,6 +111,16 @@ impl PostgresSource {
             // went away.
             .map_err(|e| FaucetError::Config(format!("PostgreSQL connection failed: {e}")))?;
 
+        // A build without `arrow` cannot read columns: say so once instead of
+        // silently reading rows (the other SQL sources do the same).
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                connector = "postgres",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
+
         Ok(Self {
             config,
             pool,
