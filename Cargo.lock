@@ -6703,6 +6703,7 @@ dependencies = [
  "base64 0.22.1",
  "faucet-conformance",
  "faucet-core",
+ "faucet-source-grpc",
  "futures",
  "futures-core",
  "prost 0.13.5",

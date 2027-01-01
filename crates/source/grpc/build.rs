@@ -9,6 +9,12 @@
 //! generated client/server module is written to `$OUT_DIR/faucet.test.echo.rs`.
 //! Integration tests resolve both paths via `env!("OUT_DIR")`.
 
+#[cfg(not(feature = "test-protos"))]
+fn main() {
+    // Only the crate's own tests need the generated code.
+}
+
+#[cfg(feature = "test-protos")]
 #[allow(unsafe_code)] // sets PROTOC for prost-build
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
