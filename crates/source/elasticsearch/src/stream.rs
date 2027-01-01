@@ -427,25 +427,43 @@ impl faucet_core::Source for ElasticsearchSource {
             );
         }
 
-        let mut datasets = Vec::with_capacity(entries.len());
-        for (index, doc_count, kind) in entries {
-            // One index whose mapping cannot be read (closed, permission) is
-            // skipped with a warning instead of failing discovery for the
-            // whole cluster (#789 MSG-83).
-            match self.read_mapping(&index, &auth).await {
-                Ok(body) => {
-                    let mut d = descriptor_for_index(&index, doc_count, &body);
-                    d.kind = kind.to_string();
-                    datasets.push(d);
+        // Mappings are read a few at a time (read-only requests), results in
+        // the catalog's order.
+        let entries: Vec<(String, Option<u64>, String)> = entries
+            .into_iter()
+            .map(|(i, c, k)| (i, c, k.to_string()))
+            .collect();
+        let read = faucet_core::batching::map_concurrent(
+            entries,
+            DISCOVER_CONCURRENCY,
+            |(index, doc_count, kind)| {
+                let auth = &auth;
+                async move {
+                    // One index whose mapping cannot be read (closed, permission)
+                    // is skipped with a warning instead of failing discovery for
+                    // the whole cluster (#789 MSG-83).
+                    Ok(match self.read_mapping(&index, auth).await {
+                        Ok(body) => {
+                            let mut d = descriptor_for_index(&index, doc_count, &body);
+                            d.kind = kind;
+                            Some(d)
+                        }
+                        Err(e) => {
+                            tracing::warn!(index = %index, error = %e, "elasticsearch discover: skipping an index whose mapping could not be read");
+                            None
+                        }
+                    })
                 }
-                Err(e) => {
-                    tracing::warn!(index = %index, error = %e, "elasticsearch discover: skipping an index whose mapping could not be read")
-                }
-            }
-        }
+            },
+        )
+        .await?;
+        let datasets: Vec<_> = read.into_iter().flatten().collect();
         Ok(datasets)
     }
 }
+
+/// Index mappings read at once by discovery.
+const DISCOVER_CONCURRENCY: usize = 8;
 
 impl ElasticsearchSource {
     async fn read_mapping(
