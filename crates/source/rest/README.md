@@ -247,6 +247,7 @@ net). Requires `replication_method: incremental` + `replication_key`.
 | `template` | string | `${bookmark}` | Rendered with `${bookmark}` → the formatted value, e.g. `"gte\|${bookmark}"`, `"[${bookmark} TO *]"`. |
 | `format` | `raw \| iso8601 \| epoch_s \| epoch_ms \| date` | `raw` | Value formatting (string↔epoch conversion via a parsed instant; a numeric bookmark under `epoch_s` / `epoch_ms` is taken to be in that unit already). |
 | `advance_from` | string / null | `null` | JSONPath into the **response** to advance the bookmark from, instead of `max(record[replication_key])`. |
+| `encode_path` | bool | `true` | `into: path` only: percent-encode the bookmark text placed in the URL path (`/`, `?`, `#` and spaces cannot change the path; `:` and `+` and an existing `%XX` are kept; `.` and `..` are refused). `false` substitutes it as written. |
 
 ```yaml
 replication_method: { type: Incremental }
