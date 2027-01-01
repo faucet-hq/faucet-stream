@@ -704,35 +704,69 @@ macro_rules! migrate {
             }
             let dialect = $crate::serve::history::sql::dialect_of(&*$pool);
             for stmt in $crate::serve::history::sql::post_migration_statements(dialect) {
-                // A `CREATE INDEX CONCURRENTLY` that was interrupted leaves an
-                // INVALID index that `IF NOT EXISTS` would then accept: drop it
-                // so the statement rebuilds it.
-                if dialect == $crate::serve::history::sql::Dialect::Postgres
-                    && let Some(name) = $crate::serve::history::sql::created_index_name(&stmt)
-                {
-                    let invalid: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
-                         WHERE c.relname = $1 AND NOT i.indisvalid",
-                    )
-                    .bind(name)
-                    .fetch_optional($pool)
+                if dialect != $crate::serve::history::sql::Dialect::Postgres {
+                    $crate::serve::history::sql::run_ddl!(
+                        $pool,
+                        stmt.as_str(),
+                        "creating run-history schema"
+                    )?;
+                    continue;
+                }
+                // `CREATE INDEX CONCURRENTLY` waits for every older
+                // transaction, and that wait obeys `lock_timeout`: on one
+                // connection of its own it gets a generous timeout, and an
+                // attempt that gave up (or an interrupted build) leaves an
+                // INVALID index that `IF NOT EXISTS` would accept, so the
+                // check-and-drop runs before every attempt.
+                let mut conn = $pool
+                    .acquire()
                     .await
-                    .map_err(|e| ctx("checking for an interrupted index build", e))?;
-                    if invalid.is_some() {
-                        tracing::warn!(index = name, "run history: dropping an index left invalid by an interrupted build; it is rebuilt");
-                        let drop = format!("DROP INDEX CONCURRENTLY IF EXISTS {name}");
-                        $crate::serve::history::sql::run_ddl!(
-                            $pool,
-                            drop.as_str(),
-                            "dropping an invalid run-history index"
-                        )?;
+                    .map_err(|e| ctx("creating run-history schema", e))?;
+                sqlx::query(&format!(
+                    "SET lock_timeout = '{}ms'",
+                    $crate::serve::history::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS
+                ))
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| ctx("creating run-history schema", e))?;
+                let name = $crate::serve::history::sql::created_index_name(&stmt)
+                    .map(str::to_string);
+                let attempts = $crate::serve::history::sql::ddl_lock_attempts().max(1);
+                let mut attempt = 1u32;
+                loop {
+                    if let Some(name) = &name {
+                        let invalid: Option<i32> = sqlx::query_scalar(
+                            "SELECT 1 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+                             WHERE c.relname = $1 AND NOT i.indisvalid",
+                        )
+                        .bind(name)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|e| ctx("checking for an interrupted index build", e))?;
+                        if invalid.is_some() {
+                            tracing::warn!(index = %name, "run history: dropping an index left invalid by an interrupted build; it is rebuilt");
+                            sqlx::query(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+                                .execute(&mut *conn)
+                                .await
+                                .map_err(|e| ctx("dropping an invalid run-history index", e))?;
+                        }
+                    }
+                    match sqlx::query(stmt.as_str()).execute(&mut *conn).await {
+                        Ok(_) => break,
+                        Err(e) => match $crate::serve::history::sql::ddl_failure(
+                            e,
+                            "creating run-history schema",
+                            attempt,
+                            attempts,
+                        ) {
+                            $crate::serve::history::sql::DdlStep::Retry => {
+                                $crate::serve::history::sql::lock_backoff(attempt).await;
+                                attempt += 1;
+                            }
+                            $crate::serve::history::sql::DdlStep::Fail(err) => return Err(err),
+                        },
                     }
                 }
-                $crate::serve::history::sql::run_ddl!(
-                    $pool,
-                    stmt.as_str(),
-                    "creating run-history schema"
-                )?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -939,6 +973,11 @@ pub fn migration_lock_timeout_ms() -> u64 {
     }
     3_000
 }
+
+/// The `lock_timeout` of the connection a `CREATE INDEX CONCURRENTLY` runs on,
+/// in milliseconds: far above the migration pool's, because the build waits
+/// for every older transaction and a timeout leaves an invalid index.
+pub const CONCURRENT_INDEX_LOCK_TIMEOUT_MS: u64 = 600_000;
 
 /// Whether a driver error is Postgres's `lock_not_available` (55P03).
 pub fn is_lock_timeout(e: &sqlx::Error) -> bool {
@@ -13259,6 +13298,13 @@ mod tests {
         let (count, count_binds) = stmts.catalog_count_query(&filter);
         assert!(count.contains("kind=? AND lower(uri) LIKE ?"), "{count}");
         assert_eq!(count_binds, binds);
+    }
+
+    #[test]
+    fn concurrent_index_builds_wait_longer_than_the_migration_lock_timeout() {
+        assert!(
+            super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS > super::migration_lock_timeout_ms() * 10
+        );
     }
 
     #[test]

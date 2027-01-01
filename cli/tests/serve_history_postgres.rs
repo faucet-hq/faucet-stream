@@ -2173,3 +2173,40 @@ async fn postgres_dataset_events_are_numbered_in_commit_order_and_swept() {
         Some(before.to_string())
     );
 }
+
+/// PR #1194 review: an index left invalid (an interrupted or timed-out
+/// `CREATE INDEX CONCURRENTLY`) is dropped and rebuilt by the next migration,
+/// never accepted by `IF NOT EXISTS`.
+#[tokio::test]
+async fn migration_rebuilds_an_invalid_post_migration_index() {
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let connect = || {
+        PostgresHistory::connect(
+            &url,
+            Duration::from_secs(3600),
+            Duration::from_secs(30),
+            "pg-invalid-index".into(),
+        )
+    };
+    drop(connect().await.unwrap());
+    exec(
+        &url,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = \
+         'faucet_serve_runs_pool_idx'::regclass",
+    )
+    .await;
+    drop(connect().await.unwrap());
+    assert_eq!(
+        text(
+            &url,
+            "SELECT indisvalid::text FROM pg_index \
+             WHERE indexrelid = 'faucet_serve_runs_pool_idx'::regclass"
+        )
+        .await
+        .as_deref(),
+        Some("true")
+    );
+}
