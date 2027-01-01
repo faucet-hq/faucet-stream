@@ -387,6 +387,9 @@ impl MysqlCdcSource {
             let mut xa_warned: std::collections::BTreeSet<crate::query::XaId> =
                 std::collections::BTreeSet::new();
             let mut last_event = std::time::Instant::now();
+            // What a rows event needs to know about its table, derived once
+            // per table map (CDC-L5).
+            let mut tables = TableCache::default();
 
             // emit!(ready) — yield each finished page with its bookmark.
             macro_rules! emit {
@@ -487,6 +490,12 @@ impl MysqlCdcSource {
                         match event_data {
                             Some(EventData::RotateEvent(re)) => {
                                 current_file = re.name().into_owned();
+                                tables.clear();
+                            }
+                            // A table map (re)defines its id: what was derived
+                            // for the old definition is stale.
+                            Some(EventData::TableMapEvent(t)) => {
+                                tables.forget(t.table_id());
                             }
                             Some(EventData::GtidEvent(_g)) => {
                                 // A GtidEvent precedes BEGIN in GTID mode.
@@ -606,12 +615,15 @@ impl MysqlCdcSource {
                                         "mysql-cdc: missing TableMapEvent for table_id={table_id}"
                                     )))?;
 
-                                let db = tme.database_name().into_owned();
-                                let table = tme.table_name().into_owned();
-
-                                if !self.config.table_included(&db, &table) {
+                                let info = tables.get(
+                                    table_id,
+                                    tme,
+                                    &self.config,
+                                );
+                                if !info.included {
                                     continue;
                                 }
+                                let (db, table) = (&info.db, &info.table);
                                 // Only captured changes keep the cycle alive:
                                 // a busy server whose changes are all filtered
                                 // out still reaches `idle_timeout`.
@@ -619,12 +631,8 @@ impl MysqlCdcSource {
 
                                 let op = op_from_rows_event(&re);
                                 let lsn = json!({ "file": &current_file, "pos": log_pos });
-                                let hints = column_hints(tme);
-                                let key_columns = if self.config.include_columns {
-                                    Vec::new()
-                                } else {
-                                    primary_key_columns(tme)
-                                };
+                                let hints = &info.hints;
+                                let key_columns = &info.key_columns;
 
                                 for row_result in re.rows(tme) {
                                     let (before_row, after_row) = row_result.map_err(|e| {
@@ -635,25 +643,25 @@ impl MysqlCdcSource {
 
                                     let before_json = match &before_row {
                                         Some(r) if self.config.include_columns => {
-                                            binlog_row_to_json_hinted(r, &hints)?
+                                            binlog_row_to_json_hinted(r, hints)?
                                         }
                                         // Without before-images a delete still
                                         // needs its key, or nothing downstream can
                                         // apply it (#789 SQL-117).
                                         Some(r) if after_row.is_none() => key_image(
-                                            binlog_row_to_json_hinted(r, &hints)?,
+                                            binlog_row_to_json_hinted(r, hints)?,
                                             r,
-                                            &key_columns,
+                                            key_columns,
                                         ),
                                         _ => Value::Null,
                                     };
                                     let after_json = match &after_row {
-                                        Some(r) => binlog_row_to_json_hinted(r, &hints)?,
+                                        Some(r) => binlog_row_to_json_hinted(r, hints)?,
                                         None => Value::Null,
                                     };
 
                                     let envelope = build_envelope(
-                                        op, ts_ms, &db, &table,
+                                        op, ts_ms, db, table,
                                         before_json, after_json,
                                         lsn.clone(), txid,
                                     );
@@ -1428,6 +1436,64 @@ fn interval_covered(have: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 fn touch_if_open(last_event: &mut std::time::Instant, buffer: &[Value], now: std::time::Instant) {
     if !buffer.is_empty() {
         *last_event = now;
+    }
+}
+
+/// What a rows event needs to know about its table.
+pub(crate) struct TableInfo {
+    included: bool,
+    db: String,
+    table: String,
+    hints: Vec<crate::convert::ColumnHint>,
+    key_columns: Vec<usize>,
+}
+
+/// Per `table_id` cache of [`TableInfo`] (CDC-L5). A `TableMapEvent` for an id
+/// (or a rotate) drops the entry, so a redefined table is always re-derived;
+/// a table the filters exclude is stored as such and costs no allocation per
+/// event.
+#[derive(Default)]
+pub(crate) struct TableCache(std::collections::HashMap<u64, TableInfo>);
+
+impl TableCache {
+    pub(crate) fn forget(&mut self, table_id: u64) {
+        self.0.remove(&table_id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn get(
+        &mut self,
+        table_id: u64,
+        tme: &mysql_async::binlog::events::TableMapEvent<'_>,
+        config: &crate::config::MysqlCdcSourceConfig,
+    ) -> &TableInfo {
+        self.0.entry(table_id).or_insert_with(|| {
+            let db = tme.database_name();
+            let table = tme.table_name();
+            if !config.table_included(&db, &table) {
+                return TableInfo {
+                    included: false,
+                    db: String::new(),
+                    table: String::new(),
+                    hints: Vec::new(),
+                    key_columns: Vec::new(),
+                };
+            }
+            TableInfo {
+                included: true,
+                db: db.into_owned(),
+                table: table.into_owned(),
+                hints: column_hints(tme),
+                key_columns: if config.include_columns {
+                    Vec::new()
+                } else {
+                    primary_key_columns(tme)
+                },
+            }
+        })
     }
 }
 

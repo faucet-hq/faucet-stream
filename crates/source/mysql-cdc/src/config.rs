@@ -143,11 +143,16 @@ impl MysqlCdcSourceConfig {
 
     /// Whether a `db.table` passes the include/exclude filters (allowlist wins).
     pub fn table_included(&self, db: &str, table: &str) -> bool {
-        let q = format!("{db}.{table}");
+        // `db.table` compared without building the joined string.
+        let names = |t: &String| {
+            t.strip_prefix(db)
+                .and_then(|r| r.strip_prefix('.'))
+                .is_some_and(|r| r == table)
+        };
         if !self.include_tables.is_empty() {
-            return self.include_tables.iter().any(|t| t == &q);
+            return self.include_tables.iter().any(names);
         }
-        !self.exclude_tables.iter().any(|t| t == &q)
+        !self.exclude_tables.iter().any(names)
     }
 }
 
@@ -222,6 +227,21 @@ mod tests {
         let mut c = minimal();
         c.include_tables = vec!["users".into()];
         assert!(c.validate().is_err());
+    }
+
+    /// CDC-L5: the filter compares without building `db.table`, and agrees
+    /// with the joined-string rule on names that contain dots or prefixes.
+    #[test]
+    fn table_filter_matches_exactly_the_joined_name() {
+        let mut c = minimal();
+        c.include_tables = vec!["a.b.c".into(), "db.users".into()];
+        assert!(c.table_included("a", "b.c"));
+        assert!(c.table_included("a.b", "c"));
+        assert!(c.table_included("db", "users"));
+        assert!(!c.table_included("db", "user"));
+        assert!(!c.table_included("d", "b.users"));
+        assert!(!c.table_included("db", "users2"));
+        assert!(!c.table_included("db.users", ""));
     }
 
     #[test]
