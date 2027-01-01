@@ -121,6 +121,12 @@ pub struct SubmitRequest {
     /// for the template's params, held to the caller reference policy.
     #[serde(skip)]
     pub caller_fields: crate::params::CallerFields,
+    /// Set in-process by [`crate::runtime::server::submit`], never accepted
+    /// from a client: the digest of this request ([`request_digest`]), stored
+    /// with its idempotency claim once the run is recorded so a replay is
+    /// answered before its config is loaded (#1190, SERVE-CORE-L13).
+    #[serde(skip)]
+    pub request_digest: Option<String>,
     /// Set in-process where the server writes the whole idempotency key (a
     /// trigger fire, a schedule tick, a backfill unit, an approved change),
     /// never accepted from a client: only such a key may use a reserved
@@ -1811,6 +1817,7 @@ pub(crate) async fn enqueue(
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();
+    rec.operator_hosts = principal.operator_hosts().to_vec();
     rec.caller_params = req.caller_fields.clone();
     rec.pool = req
         .pool
@@ -1874,7 +1881,9 @@ pub(crate) async fn enqueue(
             .insert_new_confirming(&rec, scoped_key.as_deref())
             .await
         {
-            Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+            Ok(crate::serve::history::AdmitOutcome::Inserted) => {
+                store_request_digest(&state, scoped_key.as_deref(), &run_id, &req).await;
+            }
             Ok(crate::serve::history::AdmitOutcome::Exists) => {
                 if req.sealed_params.is_some() {
                     crate::serve::sealed::forget(&state, &run_id).await;
@@ -1947,7 +1956,9 @@ pub(crate) async fn enqueue(
         .insert_new_confirming(&rec, scoped_key.as_deref())
         .await
     {
-        Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+        Ok(crate::serve::history::AdmitOutcome::Inserted) => {
+            store_request_digest(&state, scoped_key.as_deref(), &run_id, &req).await;
+        }
         Ok(crate::serve::history::AdmitOutcome::Exists) => {
             release_orphaned_claim(&state, &req, &run_id).await;
             return Err(ServeError::Internal(format!(
@@ -2086,7 +2097,58 @@ pub(crate) async fn run_doctor_first(
 }
 
 /// Build the replay response for an idempotency hit (the existing run's status).
-async fn replay_response(
+/// The digest of a keyed request: everything that makes the request what it is
+/// (its body and every field that changes the run it starts), the origin the
+/// body was trusted under, and the server's `--default-config`. Two requests
+/// with one digest under one key are the same request, so a replay may be
+/// answered from the run the first one made without loading the config again
+/// (#1190, SERVE-CORE-L13). `None` without a key.
+pub(crate) fn request_digest(
+    state: &ServerState,
+    principal: &crate::runtime::Principal,
+    req: &SubmitRequest,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    req.idempotency_key.as_ref()?;
+    let mut body = serde_json::to_value(req).ok()?;
+    if let Some(o) = body.as_object_mut() {
+        // Only the key's owner can replay it; the callback's headers are part
+        // of the request but never stored, only hashed with the rest.
+        o.remove("idempotency_key");
+    }
+    let tagged = serde_json::json!({
+        "v": 1,
+        "request": body,
+        "caller_body": principal.caller_body(),
+        "trusted_config": req.trusted_config,
+        "server_file": req.server_file,
+        "default_base": state.default_base_digest(),
+    });
+    let bytes = serde_json::to_vec(&tagged).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Tag the claim of a run just recorded with its request's digest. Best
+/// effort: a claim without one is simply replayed on the full path.
+async fn store_request_digest(
+    state: &ServerState,
+    scoped_key: Option<&str>,
+    run_id: &str,
+    req: &SubmitRequest,
+) {
+    let (Some(key), Some(digest)) = (scoped_key, req.request_digest.as_deref()) else {
+        return;
+    };
+    if let Err(e) = state
+        .history()
+        .idempotency_set_digest(key, run_id, digest)
+        .await
+    {
+        tracing::debug!(run_id, error = %e, "idempotency request digest not stored");
+    }
+}
+
+pub(crate) async fn replay_response(
     state: &ServerState,
     actor: &AuthContext,
     run_id: &str,
@@ -4892,6 +4954,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
@@ -5021,6 +5084,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
@@ -5447,6 +5511,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,

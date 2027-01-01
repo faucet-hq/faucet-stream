@@ -1150,7 +1150,10 @@ pub async fn notify_tenant(state: &ServerState, tenant: &str, event: crate::noti
                 return;
             }
         };
-    match crate::notify::Notifier::from_specs(&specs) {
+    // Outside any run, so the tenant's private-network refusal rides the
+    // notifier's own client.
+    let policy = Some(std::sync::Arc::new(state.references().tenant_runtime()));
+    match crate::notify::Notifier::from_specs_under(&specs, policy) {
         Ok(Some(n)) => n.emit(event).await,
         Ok(None) => {}
         Err(e) => tracing::warn!(tenant, error = %e, "tenant notifications skipped"),
@@ -1165,6 +1168,42 @@ pub fn validate_notifications(list: &[Value]) -> Result<(), String> {
     crate::notify::Notifier::from_specs(&specs)
         .map(|_| ())
         .map_err(|e| format!("notifications: {e}"))
+}
+
+/// Refuse a tenant `notifications:` list whose channel URLs the tenant
+/// private-network refusal does not allow (a literal private or loopback
+/// host, or a name that resolves to one), so the server never sends a
+/// tenant's notification into its own network. A URL whose host is still a
+/// `${…}` token is judged when it is sent, by the notifier's own policy.
+#[cfg(feature = "notify")]
+pub fn screen_notifications(state: &ServerState, list: &[Value]) -> Result<(), String> {
+    let specs: Vec<crate::notify::NotificationSpec> =
+        serde_json::from_value(Value::Array(list.to_vec()))
+            .map_err(|e| format!("notifications: {e}"))?;
+    let policy = state.references().tenant_runtime();
+    let mut refused = Vec::new();
+    for s in &specs {
+        let Some(url) = s.channel.target_url() else {
+            continue;
+        };
+        if let Err(e) = crate::serve::load::check_url_resolving(&policy, url) {
+            refused.push(format!(
+                "notifications `{}` ({}): {}",
+                s.name,
+                s.channel.kind(),
+                e.reason
+            ));
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    refused.sort();
+    Err(format!(
+        "a tenant's notification channels may not send into the server's private network: {}; \
+         the operator can allow a host with --tenant-allow-internal-host",
+        refused.join("; ")
+    ))
 }
 
 /// What deleting a tenant removed.

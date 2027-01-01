@@ -864,6 +864,60 @@ pub(crate) fn check_replay_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The run a request with `digest` under `key` replays, when the server can
+/// tell without loading the config: every member records and trusts request
+/// digests, the key's claim is this request's, and its run is still there
+/// and visible to the caller. Any failure falls back to the full path.
+async fn replay_by_digest(
+    state: &ServerState,
+    principal: &Principal,
+    key: &str,
+    digest: &str,
+) -> Option<SubmitResponse> {
+    match members_have(state, crate::serve::history::CAP_IDEM_REQUEST_DIGEST).await {
+        Ok(true) => {}
+        _ => return None,
+    }
+    let scoped = runner::idempotency_scope(principal.tenant(), key);
+    let run_id = match state
+        .history()
+        .idempotency_by_digest(&scoped, digest, state.idempotency_retention())
+        .await
+    {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::debug!(error = %e, "idempotency digest lookup failed; taking the full path");
+            return None;
+        }
+    };
+    let replay = runner::replay_response(state, &principal.actor(), &run_id)
+        .await
+        .ok()?;
+    crate::serve::metrics::record_idempotency_hit();
+    Some(replay)
+}
+
+/// The hosts an operator wrote into the body of `req` when it is a tenant's
+/// run of an operator's template; `None` for any other run.
+fn operator_hosts_of(principal: &Principal, req: &SubmitRequest) -> Option<Vec<String>> {
+    if principal.tenant().is_none()
+        || principal.caller_body()
+        || !req.trusted_config
+        || req.server_file
+        || !matches!(principal.origin(), Origin::Trusted)
+    {
+        return None;
+    }
+    let doc: serde_json::Value = match ConfigFormat::from(req.config_format) {
+        ConfigFormat::Json => serde_json::from_str(&req.config).ok()?,
+        ConfigFormat::Yaml => crate::yaml::from_str(&req.config).ok()?,
+    };
+    Some(crate::serve::load::operator_written_hosts(
+        &doc,
+        &req.caller_fields,
+    ))
+}
+
 /// Submit a run: approval first (a change request instead, when one is
 /// required), then every stage, then the run is queued — or stored pending
 /// for a cluster peer — and executed through [`super::run`].
@@ -971,6 +1025,29 @@ pub async fn submit(
             crate::run_deps::LABEL_DEPENDS_ON.to_string(),
             crate::serve::history::labels::clamp_value(&deps.canonical()),
         );
+    }
+    // A tenant's run of the operator's template may reach the hosts the
+    // operator wrote into it although they are private; a host a param or a
+    // tenant connection supplied stays refused.
+    let hosts = operator_hosts_of(principal, &req);
+    let hosted;
+    let principal = match hosts {
+        Some(h) => {
+            hosted = principal.clone().with_operator_hosts(h);
+            &hosted
+        }
+        None => principal,
+    };
+    // A replay of a request the server already accepted is answered from its
+    // stored digest, before the config is loaded, its secrets fetched or the
+    // tenant's admission counted (#1190, SERVE-CORE-L13). Only an exact digest
+    // match for the run that made the claim short-circuits; anything else
+    // takes the full path, whose claim decides replay or conflict.
+    req.request_digest = runner::request_digest(state, principal, &req);
+    if let (Some(digest), Some(key)) = (&req.request_digest, &req.idempotency_key)
+        && let Some(replay) = replay_by_digest(state, principal, key, digest).await
+    {
+        return Ok(SubmitOutcome::Accepted(replay));
     }
     let admitted = admit(
         state,
@@ -2708,6 +2785,7 @@ mod templates {
             } else {
                 materialized.caller_fields.clone()
             },
+            request_digest: None,
             server_key: body.server_key,
             feed: body.feed.clone(),
             pipeline_name_suffix: body.pipeline_name_suffix.clone(),

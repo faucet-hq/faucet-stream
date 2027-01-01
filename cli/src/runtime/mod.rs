@@ -36,6 +36,8 @@ mod principal;
 #[cfg(feature = "serve")]
 pub mod server;
 
+#[cfg(feature = "serve")]
+pub use principal::record_reference_policy;
 pub use principal::{Origin, Principal};
 
 use crate::error::CliResult;

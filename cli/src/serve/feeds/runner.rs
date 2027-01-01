@@ -412,6 +412,7 @@ pub async fn submit(
         server_file: true,
         sealed_params: None,
         caller_fields: Default::default(),
+        request_digest: None,
         server_key: true,
         feed: Some(RunFeedBinding::of(binding)),
         pipeline_name_suffix: Some(suffix),

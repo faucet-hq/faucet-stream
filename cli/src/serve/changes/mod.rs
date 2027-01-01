@@ -1381,7 +1381,10 @@ async fn notify_requested(state: &ServerState, change: &ChangeRequest) {
         .name
         .clone()
         .unwrap_or_else(|| "serve".to_string());
-    match crate::notify::Notifier::from_specs(&loaded.cfg.notifications) {
+    match crate::notify::Notifier::from_specs_under(
+        &loaded.cfg.notifications,
+        principal.reference_policy(),
+    ) {
         Ok(Some(n)) => {
             let event = crate::notify::NotifyEvent::change_requested(
                 pipeline,

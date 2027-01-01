@@ -779,6 +779,10 @@ impl ClickHouseDriver {
                 // The INSERT may have been applied (a read timeout or a reset
                 // after the body was sent): the page fails whole and typed, so
                 // nothing is dead-lettered or resent and the bookmark stays.
+                // Groups an earlier INSERT confirmed are not reported as
+                // per-row `Ok`s with the unknown rows as per-row errors: the
+                // pipeline dead-letters per-row errors of any type, which would
+                // put rows of unknown fate in the DLQ. The page replays whole.
                 self.poison(&e);
                 Err(outcome_unknown(&e))
             }

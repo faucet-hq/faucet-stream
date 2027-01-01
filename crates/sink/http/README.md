@@ -308,8 +308,8 @@ the rows, as a login page or an ingress does), and a `307` / `308` to another or
 error naming the status and the target origin, and the rows are not counted as
 delivered (nothing is resent). A same-origin `307` / `308` replays the method and
 body. Point `url` at the final address (`https` when the endpoint redirects from
-`http`). The ClickHouse, Elasticsearch, Databricks and Snowflake sinks apply the
-same rule.
+`http`). The ClickHouse and Elasticsearch sinks apply the same rule. The Databricks
+and Snowflake sinks follow no redirect at all: any `3xx` answer to a write fails it.
 
 ## License
 

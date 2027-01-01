@@ -481,6 +481,97 @@ async fn oauth_m2m_provider_is_used_and_refreshed_on_401() {
     assert_eq!(r.statement_id.as_deref(), Some("m"));
 }
 
+/// A shared provider whose token another holder already rotated: a `401` for
+/// the token this request sent names that token, so the provider's
+/// compare-and-set refreshes nothing (PR #1194 review, B1-12). Naming the
+/// provider's current token would force a second rotation.
+#[derive(Debug, Default)]
+struct Rotating {
+    token: std::sync::Mutex<u32>,
+    refreshes: AtomicUsize,
+}
+
+impl Rotating {
+    fn current(&self) -> faucet_core::Credential {
+        faucet_core::Credential::Bearer(format!("t{}", *self.token.lock().unwrap()))
+    }
+    fn rotate_if(&self, stale: &faucet_core::Credential) {
+        let mut t = self.token.lock().unwrap();
+        if *stale == faucet_core::Credential::Bearer(format!("t{t}")) {
+            *t += 1;
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[faucet_core::async_trait]
+impl faucet_core::AuthProvider for Rotating {
+    async fn credential(&self) -> Result<faucet_core::Credential, FaucetError> {
+        Ok(self.current())
+    }
+    async fn invalidate(
+        &self,
+        stale: &faucet_core::Credential,
+    ) -> Result<faucet_core::Credential, FaucetError> {
+        self.rotate_if(stale);
+        Ok(self.current())
+    }
+    fn provider_name(&self) -> &'static str {
+        "rotating"
+    }
+}
+
+/// Answers `401` to the first token and, while doing so, lets another holder
+/// rotate the provider (as a concurrent row would).
+struct RejectAndRotate(Arc<Rotating>);
+
+impl Respond for RejectAndRotate {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        if req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer t0")
+        {
+            self.0
+                .rotate_if(&faucet_core::Credential::Bearer("t0".into()));
+            ResponseTemplate::new(401)
+        } else {
+            ResponseTemplate::new(200).set_body_json(ok("rotated"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_401_names_the_credential_that_was_sent_not_the_current_one() {
+    let provider = Arc::new(Rotating::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(RejectAndRotate(provider.clone()))
+        .mount(&server)
+        .await;
+    let shared: faucet_core::SharedAuthProvider = provider.clone();
+    let c = StatementClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        "wh",
+        AuthSpec::Inline(DatabricksAuth::Pat {
+            token: "unused".into(),
+        }),
+        Some(shared),
+        opts(),
+        ErrorSide::Sink,
+    );
+    let r = c.execute(&StatementRequest::new("SELECT 1")).await.unwrap();
+    assert_eq!(r.statement_id.as_deref(), Some("rotated"));
+    assert_eq!(
+        provider.refreshes.load(Ordering::SeqCst),
+        1,
+        "the other holder's rotation is adopted, not rotated again"
+    );
+}
+
 #[tokio::test]
 async fn a_spent_call_context_ends_the_poll_and_cancels_the_statement() {
     let server = MockServer::start().await;

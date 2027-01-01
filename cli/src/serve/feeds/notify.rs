@@ -108,7 +108,11 @@ pub async fn send(state: &ServerState, feed: &Feed, event: FeedEvent) {
         if !sent.insert(serde_json::to_string(specs).unwrap_or_default()) {
             continue;
         }
-        match Notifier::from_specs(specs) {
+        // A tenant's feed notifies under the tenant's private-network refusal.
+        let policy = feed
+            .tenant()
+            .map(|_| std::sync::Arc::new(state.references().tenant_runtime()));
+        match Notifier::from_specs_under(specs, policy) {
             Ok(Some(n)) => n.emit(notify.clone()).await,
             Ok(None) => {}
             Err(e) => {

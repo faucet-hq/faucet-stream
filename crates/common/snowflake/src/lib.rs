@@ -232,6 +232,21 @@ pub fn http_client() -> Result<reqwest::Client, FaucetError> {
         .map_err(|e| FaucetError::Config(format!("snowflake: cannot build HTTP client: {e}")))
 }
 
+/// [`http_client`] for a sink: it follows no redirect, so a statement
+/// submitted with `POST` is never replayed by the client (a same-origin
+/// `307` / `308` would re-send the body, and a `301` / `302` / `303` would turn
+/// the statement into a `GET` whose `2xx` proves nothing). The redirect answer
+/// itself is the statement's definite failure: the handler did not run.
+pub fn http_client_for_writes() -> Result<reqwest::Client, FaucetError> {
+    faucet_core::http::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .max_redirects(0)
+        .configure(|b| b.gzip(true))
+        .build_reqwest()
+        .map_err(|e| FaucetError::Config(format!("snowflake: cannot build HTTP client: {e}")))
+}
+
 /// Best-effort `POST {statements_url}/{handle}/cancel`, so an abandoned
 /// statement stops running (and billing) on the warehouse. `statements_url`
 /// is the `…/api/v2/statements` endpoint. A failure — a transport error or a

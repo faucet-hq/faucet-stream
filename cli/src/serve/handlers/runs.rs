@@ -40,6 +40,8 @@ pub(crate) fn redact_record(rec: &mut RunRecord, actor: &AuthContext) {
     rec.policy_projection = None;
     rec.dynamic_rows_digest = None;
     rec.default_base_digest = None;
+    // The operator's internal host names, for the run's own network policy.
+    rec.operator_hosts = Vec::new();
 }
 
 /// Why a tenant-scoped principal may not submit a config of its own: loading

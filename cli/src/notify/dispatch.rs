@@ -94,7 +94,23 @@ impl Notifier {
     /// when the list is empty (no overhead / no client). Validates the rules
     /// fail-fast (duplicate names, empty channel fields).
     pub fn from_specs(specs: &[NotificationSpec]) -> CliResult<Option<Arc<Notifier>>> {
-        Self::build(specs, DEFAULT_TIMEOUT)
+        Self::build(
+            specs,
+            DEFAULT_TIMEOUT,
+            faucet_core::http::current_reference_policy(),
+        )
+    }
+
+    /// [`Self::from_specs`] whose requests, redirect hops and DNS answers are
+    /// held to `policy` wherever the notifier is used. A notifier outlives the
+    /// run scope it is built in (it delivers from a background queue, on a
+    /// peer, or for a tenant outside any run), so the policy is carried by the
+    /// client itself rather than read from the task.
+    pub fn from_specs_under(
+        specs: &[NotificationSpec],
+        policy: Option<Arc<faucet_core::resolve::ReferencePolicy>>,
+    ) -> CliResult<Option<Arc<Notifier>>> {
+        Self::build(specs, DEFAULT_TIMEOUT, policy)
     }
 
     /// [`Self::from_specs`] with a chosen per-attempt timeout (tests).
@@ -103,18 +119,26 @@ impl Notifier {
         specs: &[NotificationSpec],
         timeout: Duration,
     ) -> CliResult<Option<Arc<Notifier>>> {
-        Self::build(specs, timeout)
+        Self::build(specs, timeout, None)
     }
 
-    fn build(specs: &[NotificationSpec], timeout: Duration) -> CliResult<Option<Arc<Notifier>>> {
+    fn build(
+        specs: &[NotificationSpec],
+        timeout: Duration,
+        policy: Option<Arc<faucet_core::resolve::ReferencePolicy>>,
+    ) -> CliResult<Option<Arc<Notifier>>> {
         if specs.is_empty() {
             return Ok(None);
         }
         validate_all(specs)?;
-        let client = faucet_core::http::Client::builder()
+        let mut builder = faucet_core::http::Client::builder()
             // A generous ceiling; the per-attempt `timeout` below is the real
             // bound. Never let a hung notifier wedge the process on drop.
-            .timeout(timeout * MAX_ATTEMPTS + Duration::from_secs(5))
+            .timeout(timeout * MAX_ATTEMPTS + Duration::from_secs(5));
+        if let Some(p) = policy {
+            builder = builder.reference_policy(p);
+        }
+        let client = builder
             .build()
             .map_err(|e| crate::error::CliError::Internal(format!("notify http client: {e}")))?;
         Ok(Some(Arc::new(Notifier {
@@ -1384,5 +1408,46 @@ mod tests {
             })
             .sum();
         assert!(dropped >= 1, "{dropped}");
+    }
+
+    /// #1194 review (S3): a notifier built under a tenant's private-network
+    /// refusal never sends to a loopback receiver, whatever task it runs on;
+    /// the same notifier without the policy does.
+    #[tokio::test]
+    async fn a_notifier_under_a_private_network_refusal_sends_nothing_there() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut r = rule("w", vec![], hook_to(&server));
+        r.on = vec![EventKind::RunFailure];
+        let refusing = std::sync::Arc::new(
+            faucet_core::resolve::ReferencePolicy::open().with_local_hosts_refused([]),
+        );
+        let n = Notifier::from_specs_under(std::slice::from_ref(&r), Some(refusing))
+            .unwrap()
+            .unwrap();
+        let out = n
+            .emit_report(NotifyEvent::run_failure("p", "", "s", "m"))
+            .await;
+        assert!(out[0].error.is_some(), "{out:?}");
+        assert!(
+            out[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("reference policy"),
+            "{out:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let open = Notifier::from_specs_under(std::slice::from_ref(&r), None)
+            .unwrap()
+            .unwrap();
+        let out = open
+            .emit_report(NotifyEvent::run_failure("p", "", "s", "m"))
+            .await;
+        assert!(out[0].error.is_none(), "{out:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

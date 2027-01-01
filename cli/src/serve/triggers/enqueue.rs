@@ -182,6 +182,7 @@ pub fn build_submit_request(
         server_file: true,
         sealed_params: None,
         caller_fields: Default::default(),
+        request_digest: None,
         server_key: true,
         feed: None,
         pipeline_name_suffix: None,

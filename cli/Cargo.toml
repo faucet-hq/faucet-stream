@@ -549,7 +549,7 @@ mcp = ["serve", "tokio/io-std", "tokio/io-util"]
 # webhook trigger (reuses serve's axum). Per-backend sub-features add the polling
 # watchers + their client deps. Implies `serve`. CLI-only.
 triggers = ["serve"]
-triggers-object-store = ["triggers", "dep:object_store"]
+triggers-object-store = ["triggers", "dep:object_store", "faucet-core/object-path"]
 triggers-redis = ["triggers", "dep:redis"]
 triggers-kafka = ["triggers", "dep:rdkafka"]
 
@@ -579,11 +579,11 @@ feeds = ["serve", "templates", "schedule", "source-feed", "faucet-common-feed/sq
 # need `object_store`, so they sit behind the second feature like the
 # `triggers-object-store` watcher does.
 templates-sync = ["templates", "dep:base64"]
-templates-sync-object-store = ["templates-sync", "dep:object_store"]
+templates-sync-object-store = ["templates-sync", "dep:object_store", "faucet-core/object-path"]
 
 [dependencies]
 regex = { workspace = true, optional = true }
-faucet-core = { workspace = true, features = ["time-zones", "object-path"] }
+faucet-core = { workspace = true, features = ["time-zones"] }
 faucet-auth.workspace = true
 faucet-registry.workspace = true
 faucet-source-rest = { workspace = true, optional = true }

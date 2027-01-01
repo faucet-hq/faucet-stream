@@ -528,6 +528,22 @@ impl RunHistory for FallbackHistory {
     ) -> Result<super::AdmitOutcome, HistoryError> {
         strict!(self, p => p.insert_new_confirming(rec, idem_key), f => f.insert_new_confirming(rec, idem_key))
     }
+    async fn idempotency_set_digest(
+        &self,
+        key: &str,
+        run_id: &str,
+        digest: &str,
+    ) -> Result<(), HistoryError> {
+        strict!(self, p => p.idempotency_set_digest(key, run_id, digest), f => f.idempotency_set_digest(key, run_id, digest))
+    }
+    async fn idempotency_by_digest(
+        &self,
+        key: &str,
+        digest: &str,
+        window: Duration,
+    ) -> Result<Option<String>, HistoryError> {
+        strict!(self, p => p.idempotency_by_digest(key, digest, window), f => f.idempotency_by_digest(key, digest, window))
+    }
     async fn claim_idempotency_confirmed(
         &self,
         key: &str,

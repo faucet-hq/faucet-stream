@@ -1809,7 +1809,7 @@ fn check_typed(
                     .unwrap_or("");
                 Some(p.check_azure_conn_with_hosts(string, hosts))
             }
-            (policy, _) => policy.map(|p| p.check(&r)),
+            (policy, _) => policy.map(|p| check_resolving(p, &r)),
         };
         if let Some(Err(e)) = checked {
             let text = match r.kind {
@@ -2567,6 +2567,94 @@ fn is_absolute_url(value: &str) -> bool {
     })
 }
 
+/// [`ReferencePolicy::check`] for a resource a connector dials itself: under a
+/// policy that refuses private hosts (a tenant's), the URL's host names are
+/// also resolved and a name that points at a private or loopback address is
+/// refused at submit, as `faucet_core::http::Client` refuses it at connect
+/// time. Connectors that dial with their own driver (a database, a broker)
+/// are covered by this check alone; a name re-pointed between this check and
+/// the dial is the residual (#1194 review, S3). Answers are memoized per
+/// screening pass.
+fn check_resolving(
+    policy: &ReferencePolicy,
+    r: &faucet_core::resolve::ResourceRef,
+) -> Result<(), faucet_core::resolve::Refusal> {
+    policy.check(r)?;
+    if !policy.refuses_local_hosts() {
+        return Ok(());
+    }
+    let key = format!("dns:{}", r.value);
+    if screen_memo_get(&key, Access::Write, true) == Some(false) {
+        return Ok(());
+    }
+    let answer = offload(|| policy.check_resolved(r));
+    screen_memo_put(&key, Access::Write, true, answer.is_err());
+    answer
+}
+
+/// [`check_resolving`] for a URL written as a plain string.
+pub(crate) fn check_url_resolving(
+    policy: &ReferencePolicy,
+    url: &str,
+) -> Result<(), faucet_core::resolve::Refusal> {
+    policy.check_url(url)?;
+    if !policy.refuses_local_hosts() {
+        return Ok(());
+    }
+    let key = format!("dns:{url}");
+    if screen_memo_get(&key, Access::Write, true) == Some(false) {
+        return Ok(());
+    }
+    let answer = offload(|| policy.check_url_resolved(url));
+    screen_memo_put(&key, Access::Write, true, answer.is_err());
+    answer
+}
+
+/// The most hosts [`operator_written_hosts`] returns: a body naming more is
+/// not a body an operator wrote by hand, and the rest stay refused.
+const MAX_OPERATOR_HOSTS: usize = 256;
+
+/// The hosts of the absolute URLs an operator wrote into a template body
+/// `doc` (the materialized document of a tenant's run): every URL outside the
+/// values `fields` says a caller supplied for params. A host that comes from
+/// a token, or from a param (the pointer is in `fields`), is never listed, so
+/// a tenant cannot widen what its own run may reach by choosing a value. The
+/// run's private-network refusal lets the listed hosts through
+/// ([`crate::serve::references::ServeReferencePolicy::tenant_runtime_with`]).
+pub fn operator_written_hosts(doc: &Value, fields: &crate::params::CallerFields) -> Vec<String> {
+    fn walk(
+        v: &Value,
+        ptr: &str,
+        fields: &crate::params::CallerFields,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if out.len() >= MAX_OPERATOR_HOSTS {
+            return;
+        }
+        match v {
+            Value::String(s) if is_absolute_url(s) && !fields.covers(ptr) => {
+                for host in faucet_core::resolve::url_hosts(s) {
+                    if !host.contains("${") && out.len() < MAX_OPERATOR_HOSTS {
+                        out.insert(faucet_core::resolve::canonical_host(&host));
+                    }
+                }
+            }
+            Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, x)| walk(x, &format!("{ptr}/{i}"), fields, out)),
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, x)| walk(x, &crate::params::caller::child(ptr, k), fields, out)),
+            _ => {}
+        }
+    }
+    let fields = propagate_caller_fields(doc, fields);
+    let mut out = std::collections::BTreeSet::new();
+    walk(doc, "", &fields, &mut out);
+    out.into_iter().collect()
+}
+
 /// Every absolute URL anywhere in `doc` (the ones `scope` wants) checked
 /// against its policy; a URL whose host comes from a `${…}` token cannot be
 /// checked and is refused.
@@ -2603,7 +2691,7 @@ fn url_findings(doc: &Value, scope: &Scope<'_>, found: &mut Findings) {
                 field_name("", &ptr)
             );
             found.add(scope, "", &ptr, &s, Why::TokenHost, text);
-        } else if let Err(e) = policy.check_url(&s) {
+        } else if let Err(e) = check_url_resolving(policy, &s) {
             let text = format!("`{}` ({})", field_name("", &ptr), e.reason);
             found.add(scope, "", &ptr, &s, Why::Policy(e.reason), text);
         }
@@ -2896,7 +2984,10 @@ fn provider_findings(spec: &Value, at: (&str, &str), scope: &Scope<'_>, found: &
                 }
             }
             _ => {
-                if let Some(Err(e)) = scope.policy.map(|p| p.check(&r.to_resource_ref())) {
+                if let Some(Err(e)) = scope
+                    .policy
+                    .map(|p| check_resolving(p, &r.to_resource_ref()))
+                {
                     let text = format!("`{at}` ({})", e.reason);
                     found.add(scope, base, ptr, &r.value, Why::Policy(e.reason), text);
                 }

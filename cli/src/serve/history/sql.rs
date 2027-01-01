@@ -76,7 +76,7 @@ pub fn upstream_like(id: &str) -> String {
 /// in `faucet_serve_schema`. A database stamped with a newer version is
 /// refused at startup instead of being written by code that does not know
 /// its columns.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// The oldest binary schema version that can still read a database this
 /// binary writes, kept as the `min_readable` row of `faucet_serve_schema`.
@@ -125,6 +125,12 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     // The datasets a shard wrote, as JSON (`[]` when it wrote none): NULL only
     // from a release that does not record them (#1184).
     (13, "faucet_serve_shards", "datasets"),
+    // The digest of the request that made an idempotency claim, tagged with the
+    // run it was written for (`<run id>:<digest>`), so a replay can be answered
+    // before its config is loaded (#1190, SERVE-CORE-L13). Nullable: an older
+    // binary never writes it, and its takeover changes the run id, which
+    // orphans the tag.
+    (14, "faucet_serve_idem", "request_digest"),
 ];
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
@@ -2204,6 +2210,12 @@ pub struct Stmts {
     /// In-doubt takeover of an unconfirmed claim (binds: run id, fingerprint,
     /// claimed_at, key, old claimed_at).
     pub takeover_idem_in_doubt: String,
+    /// Tag a confirmed idempotency claim with its request digest (binds: the
+    /// `<run id>:<digest>` tag, key, run id).
+    pub idem_set_digest: String,
+    /// The run of an unexpired claim whose stored tag is `<its run id>:<digest>`
+    /// (binds: key, digest, oldest `claimed_at` still live).
+    pub idem_by_digest: String,
     /// Whether a run row exists (bind: run id).
     pub run_exists: String,
     /// Delete a run's shard rows (paired with [`delete`](Self::delete) so a
@@ -3130,7 +3142,7 @@ impl Stmts {
             select_idem: "SELECT run_id,fingerprint,claimed_at,phase FROM faucet_serve_idem WHERE key=$1"
                 .into(),
             takeover_idem: "UPDATE faucet_serve_idem \
-                SET run_id=$1,fingerprint=$2,claimed_at=$3,phase='claimed' \
+                SET run_id=$1,fingerprint=$2,claimed_at=$3,phase='claimed',request_digest=NULL \
                 WHERE key=$4 AND claimed_at=$5"
                 .into(),
             delete_idem_by_run: "DELETE FROM faucet_serve_idem WHERE run_id=$1".into(),
@@ -3364,8 +3376,14 @@ impl Stmts {
                 WHERE key = $2 AND run_id = $3"
                 .into(),
             takeover_idem_in_doubt: "UPDATE faucet_serve_idem \
-                SET run_id=$1,fingerprint=$2,claimed_at=$3,phase='claimed' \
+                SET run_id=$1,fingerprint=$2,claimed_at=$3,phase='claimed',request_digest=NULL \
                 WHERE key=$4 AND claimed_at=$5 AND phase='claimed'"
+                .into(),
+            idem_set_digest: "UPDATE faucet_serve_idem SET request_digest = $1 \
+                WHERE key = $2 AND run_id = $3"
+                .into(),
+            idem_by_digest: "SELECT run_id FROM faucet_serve_idem \
+                WHERE key = $1 AND request_digest = run_id || ':' || $2 AND claimed_at > $3"
                 .into(),
             run_exists: "SELECT run_id FROM faucet_serve_runs WHERE run_id = $1".into(),
             delete_shards_by_run: "DELETE FROM faucet_serve_shards WHERE run_id = $1".into(),
@@ -3986,7 +4004,7 @@ impl Stmts {
             select_idem: "SELECT run_id,fingerprint,claimed_at,phase FROM faucet_serve_idem WHERE key=?"
                 .into(),
             takeover_idem: "UPDATE faucet_serve_idem \
-                SET run_id=?,fingerprint=?,claimed_at=?,phase='claimed' \
+                SET run_id=?,fingerprint=?,claimed_at=?,phase='claimed',request_digest=NULL \
                 WHERE key=? AND claimed_at=?"
                 .into(),
             delete_idem_by_run: "DELETE FROM faucet_serve_idem WHERE run_id=?".into(),
@@ -4214,8 +4232,14 @@ impl Stmts {
                 WHERE key = ? AND run_id = ?"
                 .into(),
             takeover_idem_in_doubt: "UPDATE faucet_serve_idem \
-                SET run_id=?,fingerprint=?,claimed_at=?,phase='claimed' \
+                SET run_id=?,fingerprint=?,claimed_at=?,phase='claimed',request_digest=NULL \
                 WHERE key=? AND claimed_at=? AND phase='claimed'"
+                .into(),
+            idem_set_digest: "UPDATE faucet_serve_idem SET request_digest = ? \
+                WHERE key = ? AND run_id = ?"
+                .into(),
+            idem_by_digest: "SELECT run_id FROM faucet_serve_idem \
+                WHERE key = ? AND request_digest = run_id || ':' || ? AND claimed_at > ?"
                 .into(),
             run_exists: "SELECT run_id FROM faucet_serve_runs WHERE run_id = ?".into(),
             delete_shards_by_run: "DELETE FROM faucet_serve_shards WHERE run_id = ?".into(),
@@ -6784,6 +6808,46 @@ macro_rules! impl_sql_history {
             ) -> Result<$crate::serve::history::Claim, $crate::serve::history::HistoryError> {
                 self.claim_idem_inner(key, fingerprint, run_id, window, Some(policy))
                     .await
+            }
+
+            async fn idempotency_set_digest(
+                &self,
+                key: &str,
+                run_id: &str,
+                digest: &str,
+            ) -> Result<(), $crate::serve::history::HistoryError> {
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                sqlx::query(&self.stmts.idem_set_digest)
+                    .bind(format!("{run_id}:{digest}"))
+                    .bind(key)
+                    .bind(run_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                Ok(())
+            }
+
+            async fn idempotency_by_digest(
+                &self,
+                key: &str,
+                digest: &str,
+                window: std::time::Duration,
+            ) -> Result<Option<String>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let now = self.read_db_now().await?;
+                let oldest = now
+                    - chrono::Duration::from_std(window).unwrap_or_else(|_| chrono::Duration::days(3650));
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.idem_by_digest)
+                    .bind(key)
+                    .bind(digest)
+                    .bind(sql::fmt_ts(oldest))
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                row.map(|r| r.try_get::<String, _>(0).map_err(backend))
+                    .transpose()
             }
 
             async fn insert_new_confirming(

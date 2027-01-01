@@ -330,7 +330,8 @@ serve:
     # Hosts or CIDR networks a tenant's config may reach although they are
     # loopback or private (--tenant-allow-internal-host; exact hosts and CIDRs,
     # no wildcards). Default: none, so a tenant cannot reach the network the
-    # server runs in. A tenant's local files live under
+    # server runs in, except for the private hosts an operator's template names
+    # in its own body. A tenant's local files live under
     # <serve.persistence.mountPath>/tenants/<tenant id>: a tenant that writes
     # local files needs serve.persistence.enabled (or a volume there).
     allowInternalHosts: []

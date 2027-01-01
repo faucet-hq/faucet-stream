@@ -27,6 +27,9 @@ struct IdemEntry {
     run_id: String,
     fingerprint: String,
     claimed_at: DateTime<Utc>,
+    /// The digest of the request that made the claim (set once its run is
+    /// recorded); a takeover builds a new entry, so it never outlives its run.
+    digest: Option<String>,
 }
 
 /// In-memory Data Movement Catalog state (#279). One `Mutex` guards the whole
@@ -503,6 +506,7 @@ impl RunHistory for MemoryHistory {
                         run_id: run_id.to_string(),
                         fingerprint: fingerprint.to_string(),
                         claimed_at: now,
+                        digest: None,
                     });
                     Ok(Claim::Fresh)
                 } else if e.get().fingerprint == fingerprint {
@@ -516,10 +520,37 @@ impl RunHistory for MemoryHistory {
                     run_id: run_id.to_string(),
                     fingerprint: fingerprint.to_string(),
                     claimed_at: now,
+                    digest: None,
                 });
                 Ok(Claim::Fresh)
             }
         }
+    }
+
+    async fn idempotency_set_digest(
+        &self,
+        key: &str,
+        run_id: &str,
+        digest: &str,
+    ) -> Result<(), HistoryError> {
+        if let Some(mut e) = self.idem.get_mut(key)
+            && e.run_id == run_id
+        {
+            e.digest = Some(digest.to_string());
+        }
+        Ok(())
+    }
+
+    async fn idempotency_by_digest(
+        &self,
+        key: &str,
+        digest: &str,
+        window: Duration,
+    ) -> Result<Option<String>, HistoryError> {
+        Ok(self.idem.get(key).and_then(|e| {
+            (!is_expired(e.claimed_at, Utc::now(), window) && e.digest.as_deref() == Some(digest))
+                .then(|| e.run_id.clone())
+        }))
     }
 
     fn set_file_pins(&self, pins: Vec<templates::Pin>) {
@@ -3382,6 +3413,65 @@ mod tests {
         assert_eq!(
             h.claim_idempotency("k", "fp2", "run3", w).await.unwrap(),
             Claim::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_claim_keeps_its_request_digest() {
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let w = Duration::from_secs(3600);
+        assert_eq!(
+            h.claim_idempotency("k", "fp", "run1", w).await.unwrap(),
+            Claim::Fresh
+        );
+        // A claim with no digest (a release that predates them) replays nothing
+        // by digest.
+        assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+        h.idempotency_set_digest("k", "run1", "d1").await.unwrap();
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run1")
+        );
+        assert_eq!(h.idempotency_by_digest("k", "d2", w).await.unwrap(), None);
+        assert_eq!(
+            h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+            None
+        );
+        // A digest written for another run than the claim's is refused.
+        h.idempotency_set_digest("k", "run9", "d9").await.unwrap();
+        assert_eq!(h.idempotency_by_digest("k", "d9", w).await.unwrap(), None);
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run1")
+        );
+        // An expired claim replays nothing, and a takeover of it (another run, its
+        // own request) never matches the digest of the run it replaced.
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", Duration::ZERO)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            h.claim_idempotency("k", "fp2", "run2", Duration::ZERO)
+                .await
+                .unwrap(),
+            Claim::Fresh
+        );
+        assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+        h.idempotency_set_digest("k", "run2", "d2").await.unwrap();
+        assert_eq!(
+            h.idempotency_by_digest("k", "d2", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run2")
         );
     }
 
