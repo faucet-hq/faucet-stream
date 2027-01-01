@@ -432,9 +432,11 @@ impl CallContext {
                 None => std::future::pending().await,
             }
         };
-        let end = Instant::now() + duration;
+        // A duration too large to add to an instant is an unbounded wait that
+        // only the cancel token or the deadline ends (it must not panic).
+        let end = Instant::now().checked_add(duration);
         match self.inner.deadline {
-            Some(deadline) if deadline < end => {
+            Some(deadline) if end.is_none_or(|e| deadline < e) => {
                 tokio::select! {
                     biased;
                     _ = cancelled => Err(cancelled_error("wait")),
@@ -445,7 +447,12 @@ impl CallContext {
                 tokio::select! {
                     biased;
                     _ = cancelled => Err(cancelled_error("wait")),
-                    _ = tokio::time::sleep_until(end) => Ok(()),
+                    _ = async {
+                        match end {
+                            Some(end) => tokio::time::sleep_until(end).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Ok(()),
                 }
             }
         }
@@ -853,6 +860,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_overflowing_wait_ends_on_cancel_or_deadline_and_never_panics() {
+        let token = CancellationToken::new();
+        let ctx = CallContext::new().with_cancel(token.clone());
+        let t = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            t.cancel();
+        });
+        assert!(matches!(
+            ctx.wait(Duration::MAX).await,
+            Err(FaucetError::Cancelled { .. })
+        ));
+        let ctx = CallContext::new().with_deadline(Instant::now() + Duration::from_millis(20));
+        assert!(matches!(
+            ctx.wait(Duration::MAX).await,
+            Err(FaucetError::Timeout { .. })
+        ));
+    }
+
     use crate::observability::RoundtripSide;
     use crate::resilience::BackoffKind;
     use std::sync::atomic::{AtomicU32, Ordering};

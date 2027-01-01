@@ -106,16 +106,22 @@ pub fn open_unlinked(path: &Path) -> std::io::Result<(std::path::PathBuf, std::f
     let fd = rustix::fs::openat(
         &dir,
         name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )?;
     let file = std::fs::File::from(fd);
     if !file.metadata()?.is_file() {
+        // A FIFO opened with NONBLOCK returns at once; it is refused here
+        // instead of hanging the open.
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    // The returned file must not carry the flag used only to make the open
+    // non-blocking.
+    let flags = rustix::fs::fcntl_getfl(&file)?;
+    rustix::fs::fcntl_setfl(&file, flags & !OFlags::NONBLOCK)?;
     Ok((resolved, file))
 }
 
@@ -181,6 +187,34 @@ fn search_flag() -> rustix::fs::OFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_at_open_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_unlinked(&fifo).map(|_| ()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open must not block");
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        // A regular file still opens, with a blocking descriptor.
+        let f = dir.path().join("f");
+        std::fs::write(&f, b"x").unwrap();
+        let (_, file) = open_unlinked(&f).unwrap();
+        let flags = rustix::fs::fcntl_getfl(&file).unwrap();
+        assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+    }
 
     #[cfg(unix)]
     #[test]

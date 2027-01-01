@@ -236,11 +236,9 @@ fn plain_path(p: &str) -> Option<(Vec<&str>, bool)> {
         return Some((Vec::new(), wildcard));
     }
     let segments: Vec<&str> = rest.strip_prefix('.')?.split('.').collect();
-    let ident = |s: &&str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
+    // The names the generic evaluator accepts as a member: a letter or `_`,
+    // then letters, digits and `_` (no `-`, no leading digit).
+    let ident = |s: &&str| member_name_len(s) == s.len();
     segments.iter().all(ident).then_some((segments, wildcard))
 }
 
@@ -779,6 +777,8 @@ fn is_secret_kv_key(key: &str, strong: bool) -> bool {
         "oauthcode",
         "jwt",
         "accesskeyid",
+        "sessid",
+        "phpsessid",
     ];
     const SUFFIXES: &[&str] = &[
         "token",
@@ -795,6 +795,13 @@ fn is_secret_kv_key(key: &str, strong: bool) -> bool {
         "accountkey",
         "sharedaccesskey",
         "signingkey",
+        "subscriptionkey",
+        "passphrase",
+        "sessionid",
+        "sessionkey",
+        "appkey",
+        "clientkey",
+        "licensekey",
     ];
     // Pagination and sync cursors end in `token` but name a position, not a
     // credential, and a dataset URI may carry one.

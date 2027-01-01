@@ -963,3 +963,33 @@ fn secret_names_are_matched_in_every_spelling() {
         "https://h/x?a%=1"
     );
 }
+
+#[test]
+fn extract_records_owned_rejects_what_the_evaluator_rejects() {
+    for path in ["$.data-x[*]", "$.2data[*]"] {
+        let body = json!({"data-x": [1], "2data": [2]});
+        assert_eq!(
+            extract_records_owned(body.clone(), Some(path)).is_ok(),
+            extract_records(&body, Some(path)).is_ok(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn more_credential_parameter_names_are_masked_and_identity_names_are_not() {
+    for name in [
+        "subscription-key",
+        "passphrase",
+        "sessionId",
+        "appKey",
+        "licenseKey",
+    ] {
+        let out = redact_uri_credentials(&format!("https://h/p?{name}=sekret"));
+        assert!(!out.contains("sekret"), "{name}: {out}");
+    }
+    for name in ["sid", "key", "code"] {
+        let out = redact_uri_credentials(&format!("oracle://h/p?{name}=ORCL"));
+        assert!(out.contains("ORCL"), "{name}: {out}");
+    }
+}
