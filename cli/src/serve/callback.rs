@@ -700,11 +700,7 @@ enum Gate {
     Busy,
 }
 
-fn gate(
-    claim: &ClaimedCompletion,
-    limiter: &std::sync::Arc<HostLimiter>,
-    per_host: usize,
-) -> Gate {
+fn gate(claim: &ClaimedCompletion, limiter: &std::sync::Arc<HostLimiter>, per_host: usize) -> Gate {
     match &claim.delivery {
         Ok(delivery) if (1..=DELIVERY_ATTEMPTS).contains(&claim.attempts) => {
             match limiter.try_enter(&delivery_host(delivery), per_host.max(1)) {
@@ -1214,6 +1210,7 @@ mod tests {
     /// claiming until a delivery finishes, instead of claiming and handing
     /// back every due row of that receiver.
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
     async fn a_busy_receiver_does_not_make_the_worker_claim_its_whole_backlog() {
         let dir = tempfile::tempdir().unwrap();
         let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;

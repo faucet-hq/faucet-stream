@@ -151,7 +151,11 @@ mod tests {
         };
         let port = pg.get_host_port_ipv4(5432).await.expect("postgres port");
         let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-        let pool = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
         let mut holder = pool.acquire().await.unwrap();
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(MIGRATION_LOCK)
@@ -163,7 +167,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("held it for longer than the wait allows"),
+            err.to_string()
+                .contains("held it for longer than the wait allows"),
             "{err}"
         );
         assert!(started.elapsed() < Duration::from_secs(30));

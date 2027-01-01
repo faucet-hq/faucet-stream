@@ -1193,9 +1193,7 @@ pub const TENANT_RUNTIME_POLICY_REFUSAL: &str = "tenant runs unavailable: a clus
 /// ([`crate::serve::history::RunRecord::operator_hosts`]): a tenant's run of
 /// an operator's body.
 fn needs_tenant_runtime_policy(principal: &Principal) -> bool {
-    principal.tenant().is_some()
-        && !principal.caller_body()
-        && principal.operator_hosts().is_some()
+    principal.tenant().is_some() && !principal.caller_body() && principal.operator_hosts().is_some()
 }
 
 pub const POLICY_PIN_REFUSAL: &str = "policy unavailable: a cluster member does not enforce the \

@@ -184,7 +184,11 @@ struct Tracked {
 impl Tracked {
     /// Fold a write-side poll into the stall timer: progress (or an error)
     /// disarms it, `Pending` arms it, and the timer firing fails the write.
-    fn write_poll<T>(&mut self, cx: &mut Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    fn write_poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
         match polled {
             Poll::Ready(r) => {
                 self.write_wait = None;
@@ -529,9 +533,9 @@ mod tests {
             )
             .route(
                 "/upload",
-                axum::routing::post(|body: axum::body::Bytes| async move {
-                    body.len().to_string()
-                }),
+                axum::routing::post(
+                    |body: axum::body::Bytes| async move { body.len().to_string() },
+                ),
             )
             .route(
                 "/big",
@@ -683,8 +687,7 @@ mod tests {
                 break;
             }
             let mut b = [0u8; 256];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(5), s.read(&mut b)).await
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(5), s.read(&mut b)).await
             {
                 answer.extend_from_slice(&b[..n]);
                 if n == 0 || !answer.is_empty() {
@@ -698,7 +701,10 @@ mod tests {
             started.elapsed()
         );
         let text = String::from_utf8_lossy(&answer).to_string();
-        assert!(!text.ends_with("100"), "the body was never complete: {text}");
+        assert!(
+            !text.ends_with("100"),
+            "the body was never complete: {text}"
+        );
         stop.cancel();
         handle.await.unwrap();
     }
@@ -789,7 +795,10 @@ mod tests {
         assert!(counts.enter(ip, 2).is_none(), "over the cap");
         assert!(counts.enter(ip, 0).is_some(), "0 means no cap");
         drop((a, b));
-        assert!(counts.0.lock().unwrap().is_empty(), "idle peers are forgotten");
+        assert!(
+            counts.0.lock().unwrap().is_empty(),
+            "idle peers are forgotten"
+        );
     }
 
     #[tokio::test]

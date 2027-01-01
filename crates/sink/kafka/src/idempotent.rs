@@ -819,7 +819,9 @@ mod tests {
 
         let config = config_with_extras(serde_json::json!({
             "made.up.round2.key": "1",
-            "transactional.id": "not-allowed",
+            "security.protocol": "SASL_PLAINTEXT",
+            "sasl.kerberos.principal": "x; id #",
+            "sasl.kerberos.keytab": "/dev/null",
         }));
         assert!(client_config_base(&config).is_err());
         assert!(!was_warned_not_layered("h:9092", "made.up.round2.key"));

@@ -872,6 +872,7 @@ mod tests {
             |p, _| {
                 let n = live.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(n, Ordering::SeqCst);
+                #[allow(clippy::disallowed_methods)] // a blocking probe double, on its own thread
                 std::thread::sleep(Duration::from_millis(5));
                 live.fetch_sub(1, Ordering::SeqCst);
                 Ok(p)
@@ -880,7 +881,10 @@ mod tests {
         .unwrap();
         assert_eq!(out.len(), 50);
         assert_eq!(*out[49].as_ref().unwrap(), 49, "order is kept");
-        assert!(peak.load(Ordering::SeqCst) <= 16, "never a thread per partition");
+        assert!(
+            peak.load(Ordering::SeqCst) <= 16,
+            "never a thread per partition"
+        );
         assert_eq!(asked, 4, "the deadline is asked before each chunk");
         let err = watermark_chunks(&parts, 16, || Err("deadline".into()), |p, _| Ok(p));
         assert_eq!(err.err().as_deref(), Some("deadline"));

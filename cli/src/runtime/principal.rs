@@ -390,7 +390,10 @@ mod tests {
         rec.tenant = Some("acme".into());
         rec.operator_hosts = Some(vec!["billing.internal".into()]);
         let stored = Principal::stored(&state, crate::serve::rbac::AuthContext::runtime(), &rec);
-        assert_eq!(stored.operator_hosts(), Some(&["billing.internal".to_string()][..]));
+        assert_eq!(
+            stored.operator_hosts(),
+            Some(&["billing.internal".to_string()][..])
+        );
         let policy = stored.reference_policy().unwrap();
         assert!(policy.check_url("http://billing.internal/x").is_ok());
         assert!(policy.check_url("http://10.9.9.9/x").is_err());

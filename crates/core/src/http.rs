@@ -693,10 +693,12 @@ const PRECHECK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// reuses a freed one's address.
 #[derive(Default)]
 struct PrecheckCache {
-    entries: std::sync::Mutex<
-        std::collections::HashMap<String, Vec<(std::sync::Weak<ReferencePolicy>, Instant)>>,
-    >,
+    entries: std::sync::Mutex<PrecheckEntries>,
 }
+
+/// Per host: the policies that found it allowed, and when.
+type PrecheckEntries =
+    std::collections::HashMap<String, Vec<(std::sync::Weak<ReferencePolicy>, Instant)>>;
 
 impl PrecheckCache {
     fn allowed(&self, policy: &Arc<ReferencePolicy>, host: &str, now: Instant) -> bool {
@@ -981,8 +983,7 @@ impl Client {
             if let Some(p) = policy.as_ref()
                 && (!self.direct_only || p.refuses_local_hosts())
             {
-                screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops)
-                    .await?;
+                screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops).await?;
             }
             let template = current.try_clone();
             let method = current.method().clone();
@@ -2268,7 +2269,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(count.load(Ordering::SeqCst), 1, "one lookup serves three checks");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "one lookup serves three checks"
+        );
         for _ in 0..2 {
             assert!(
                 screen_through_proxy(&lookup, &cache, &policy, &url("meta.test"), 0)
@@ -2281,7 +2286,11 @@ mod tests {
         screen_through_proxy(&lookup, &cache, &other, &url("ok.test"), 0)
             .await
             .unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 4, "another policy looks up again");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            4,
+            "another policy looks up again"
+        );
         tokio::time::advance(PRECHECK_TTL + Duration::from_millis(1)).await;
         screen_through_proxy(&lookup, &cache, &policy, &url("ok.test"), 0)
             .await

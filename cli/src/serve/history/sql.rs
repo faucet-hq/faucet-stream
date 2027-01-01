@@ -13605,7 +13605,10 @@ mod tests {
         assert_ne!(short, long);
         assert_eq!(
             short,
-            format!("SET lock_timeout = '{}ms'", super::migration_lock_timeout_ms())
+            format!(
+                "SET lock_timeout = '{}ms'",
+                super::migration_lock_timeout_ms()
+            )
         );
     }
 

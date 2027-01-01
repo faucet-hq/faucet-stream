@@ -2780,13 +2780,6 @@ fn spawn_run(
     });
 }
 
-/// The queued→running→finalize execution tail, shared by the submit path
-/// (`spawn_run`) and the cluster claim path (`resume_claimed_run`). Assumes the
-/// caller already holds an execution permit and has registered `run_token`.
-/// `from_queue` is `true` when the run consumed a local queue slot (submit path)
-/// and `false` for a cluster claim-path run that never reserved one (#228).
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
 /// Screen a tenant run's config again under its run-time reference policy:
 /// the hosts its connectors dial with their own drivers are resolved now, so a
 /// name re-pointed while the run waited (queue, approval) is refused. Not
@@ -2807,9 +2800,18 @@ pub(crate) fn rescreen_tenant_hosts(
         return Ok(());
     }
     crate::serve::load::refuse_server_paths_with(cfg, nodes, principal.body_origin(), &policy)
-        .map_err(|e| format!("a host the run connects to no longer passes the tenant network policy: {e}"))
+        .map_err(|e| {
+            format!("a host the run connects to no longer passes the tenant network policy: {e}")
+        })
 }
 
+/// The queued→running→finalize execution tail, shared by the submit path
+/// (`spawn_run`) and the cluster claim path (`resume_claimed_run`). Assumes the
+/// caller already holds an execution permit and has registered `run_token`.
+/// `from_queue` is `true` when the run consumed a local queue slot (submit path)
+/// and `false` for a cluster claim-path run that never reserved one (#228).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
 async fn execute_run(
     state: ServerState,
     principal: crate::runtime::Principal,

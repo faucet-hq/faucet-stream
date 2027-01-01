@@ -2514,9 +2514,7 @@ async fn postgres_schedule_stamps_move_with_every_replace() {
 /// statement directly and checks what it returns.
 #[tokio::test]
 async fn postgres_slim_edge_statement_runs_and_strips_writer_facets() {
-    use faucet_cli::serve::history::catalog::{
-        CatalogUpdate, DatasetObservation, DatasetRole,
-    };
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
     use sqlx::Row as _;
     let Some((_pg, url)) = postgres().await else {
         return;

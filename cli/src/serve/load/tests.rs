@@ -2922,7 +2922,10 @@ fn the_dns_memo_keeps_the_grammar_apart() {
     use faucet_core::resolve::{ResourceKind, UrlSyntax};
     let v = "db.example.com:5432";
     let plain = dns_memo_key(ResourceKind::Url, None, v);
-    assert_ne!(plain, dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v));
+    assert_ne!(
+        plain,
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
     assert_ne!(
         dns_memo_key(ResourceKind::Url, Some(UrlSyntax::Ado), v),
         dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)

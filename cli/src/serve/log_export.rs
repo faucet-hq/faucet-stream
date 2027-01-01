@@ -1194,7 +1194,10 @@ mod idle_tests {
         let kept = (0..DAMAGE_CHECKED_CAP + 10)
             .filter(|i| export.was_damage_checked(&format!("run-{i}")))
             .count();
-        assert_eq!(kept, DAMAGE_CHECKED_CAP, "one in, one out, never a wholesale clear");
+        assert_eq!(
+            kept, DAMAGE_CHECKED_CAP,
+            "one in, one out, never a wholesale clear"
+        );
         export.note_damage_checked("again");
         assert!(export.was_damage_checked("again"));
         export.forget_damage_checked("again");
