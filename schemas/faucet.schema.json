@@ -25546,6 +25546,26 @@
         }
       ]
     },
+    "sink_stdout__EscapeControl": {
+      "description": "When control characters in CSV and TSV text cells are written as visible\nescapes (`\\x1b`, `\\u{85}`) instead of raw bytes.",
+      "oneOf": [
+        {
+          "description": "Escape only when the destination stream is a terminal, where a raw\nescape sequence in data is executed as a command (default). Piped and\nredirected bytes are unchanged.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Always escape.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Never escape.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
     "sink_parquet__ParquetDestination": {
       "description": "Where the sink writes Parquet files.",
       "oneOf": [
@@ -71270,6 +71290,18 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "escape_control": {
+                          "description": "Write control characters (ESC, C1, BEL, NUL, ...) in CSV and TSV text\ncells as visible escapes. `auto` escapes only when writing to a\nterminal, so a record cannot inject terminal commands while piped\noutput keeps its exact bytes. Tab, newline and carriage return keep\ntheir layout handling. JSON formats always escape controls.",
+                          "default": "auto",
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/sink_stdout__EscapeControl"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       }
                     },
@@ -83187,6 +83219,18 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "escape_control": {
+                              "description": "Write control characters (ESC, C1, BEL, NUL, ...) in CSV and TSV text\ncells as visible escapes. `auto` escapes only when writing to a\nterminal, so a record cannot inject terminal commands while piped\noutput keeps its exact bytes. Tab, newline and carriage return keep\ntheir layout handling. JSON formats always escape controls.",
+                              "default": "auto",
+                              "anyOf": [
+                                {
+                                  "$ref": "#/$defs/sink_stdout__EscapeControl"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
