@@ -270,12 +270,27 @@ async fn read_inner(
                 if want.is_some_and(|want| rows.len() >= want) {
                     break 'outer;
                 }
-                if bytes >= bounds.max_bytes {
+                // The budget is a bound on what is returned: a record that
+                // would take the answer past it is the one left out (the first
+                // record is always kept, so an answer is never empty only
+                // because one record is large). #1190, G-SERVE-M3.
+                let size = approx_bytes(&record);
+                if !rows.is_empty() && bytes.saturating_add(size) > bounds.max_bytes {
                     capped_by = Some(Capped::Bytes);
                     break 'outer;
                 }
-                bytes += approx_bytes(&record);
+                bytes = bytes.saturating_add(size);
                 rows.push(record);
+            }
+            // With the budget spent no further page is pulled: a page arrives
+            // whole, so reading one more would hold it all in memory only to
+            // drop it. Whether more exists past the budget is not read to
+            // find out, so the answer says it was capped (it may have ended
+            // exactly here); a single page larger than the budget is bounded
+            // by its source, not by this loop.
+            if bytes >= bounds.max_bytes {
+                capped_by = Some(Capped::Bytes);
+                break;
             }
             // Checked between pages: a bound that can only be observed after a
             // page completes is still a bound, and it keeps the check off the
@@ -621,6 +636,68 @@ mod tests {
         assert!(page.rows.len() < 500, "the read must stop before EOF");
         assert!(!page.rows.is_empty(), "…but still return what it read");
         assert!(page.truncated());
+    }
+
+    #[tokio::test]
+    async fn the_byte_budget_stops_pulling_pages_and_the_answer_stays_within_it() {
+        // #1190 G-SERVE-M3: across pages, the budget ends the read (no further
+        // page is pulled once it is spent) and the returned rows never exceed
+        // it, except that the first record is always kept.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("paged.jsonl");
+        let blob = "x".repeat(1024);
+        let body: String = (0..400)
+            .map(|i| format!("{{\"i\":{i},\"blob\":\"{blob}\"}}\n"))
+            .collect();
+        std::fs::write(&p, body).unwrap();
+        let req = PreviewRequest {
+            kind: "jsonl".into(),
+            config: serde_json::json!({
+                "path": p.to_string_lossy(), "batch_size": 10, "limit": 0,
+            }),
+            rows: RowCap::Unlimited,
+        };
+        let bounds = Bounds {
+            max_bytes: 32 * 1024,
+            ..Bounds::default()
+        };
+        let page = read_capped_with(&req, &AuthCatalog::new(), bounds)
+            .await
+            .unwrap();
+        assert_eq!(page.capped_by, Some(Capped::Bytes));
+        assert!(page.truncated());
+        let total: usize = page.rows.iter().map(approx_bytes).sum();
+        assert!(total <= bounds.max_bytes, "{total} past the budget");
+        assert!(
+            page.pages_read <= 4,
+            "pages stop being pulled once the budget is spent: {}",
+            page.pages_read
+        );
+        assert!(!page.rows.is_empty() && page.rows.len() < 400);
+    }
+
+    #[tokio::test]
+    async fn one_record_larger_than_the_budget_is_still_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big.jsonl");
+        let blob = "x".repeat(4096);
+        std::fs::write(
+            &p,
+            format!("{{\"blob\":\"{blob}\"}}\n{{\"blob\":\"{blob}\"}}\n"),
+        )
+        .unwrap();
+        let page = read_capped_with(
+            &unlimited_request(&p.to_string_lossy()),
+            &AuthCatalog::new(),
+            Bounds {
+                max_bytes: 64,
+                ..Bounds::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.rows.len(), 1, "the first record alone, never none");
+        assert_eq!(page.capped_by, Some(Capped::Bytes));
     }
 
     #[tokio::test]
