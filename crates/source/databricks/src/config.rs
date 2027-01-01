@@ -264,7 +264,11 @@ impl DatabricksSourceConfig {
                         .into(),
                 ));
             }
-            if faucet_core::replication::cursor::strict_comparison(&self.sql, BOOKMARK_TOKEN) {
+            if faucet_core::replication::cursor::strict_comparison_in(
+                &self.sql,
+                BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Databricks,
+            ) {
                 return Err(FaucetError::Config(format!(
                     "databricks: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source \
                      re-reads the bookmark value and drops the rows it already emitted, and a \

@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use faucet_common_redshift::data_api::{self, DataColumn, Effect};
 use faucet_common_redshift::{DataApiClient, RedshiftPool};
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, trim_statement};
 use faucet_core::util::{quote_ident, substitute_context_bind_params};
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use serde_json::Value;
@@ -201,14 +202,16 @@ impl RedshiftSource {
             return (sql, binds);
         };
         let cast = bookmark_cast(cast, &ctx.start.value);
-        if sql.contains(BOOKMARK_TOKEN) {
-            let marker = format!("CAST(${} AS {cast})", binds.len() + 1);
-            sql = sql.replace(BOOKMARK_TOKEN, &marker);
+        let marker = format!("CAST(${} AS {cast})", binds.len() + 1);
+        let (rewritten, found) =
+            replace_code_token(&sql, BOOKMARK_TOKEN, Lex::Redshift, |_| marker.clone());
+        if found > 0 {
+            sql = rewritten;
             binds.push(ctx.start.value.clone());
         }
         binds.push(ctx.start.value.clone());
         let c = quote_ident(&ctx.column);
-        let inner = sql.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        let inner = trim_statement(&sql, Lex::Redshift);
         (
             format!(
                 "SELECT * FROM ({inner}\n) AS q WHERE q.{c} >= CAST(${n} AS {cast}) ORDER BY q.{c}",
@@ -252,7 +255,8 @@ impl RedshiftSource {
     ) -> Result<Vec<(String, String, Option<bool>)>, FaucetError> {
         use sqlx::Executor;
         let (probe, binds) = self.resolve_query(context, None, "");
-        let probe = probe.replace(BOOKMARK_TOKEN, "NULL");
+        let (probe, _) =
+            replace_code_token(&probe, BOOKMARK_TOKEN, Lex::Redshift, |_| "NULL".into());
         let calls = self.calls.get();
         match &self.backend {
             Backend::Wire(pool) => {
@@ -278,7 +282,7 @@ impl RedshiftSource {
                     .collect())
             }
             Backend::DataApi(api) => {
-                let inner = probe.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+                let inner = trim_statement(&probe, Lex::Redshift);
                 let sql = format!("SELECT * FROM ({inner}\n) AS q LIMIT 0");
                 let (columns, _) = api
                     .query(&calls, &data_api::named_parameters(&sql, &binds))

@@ -269,6 +269,13 @@ pub const BOOKMARK_TOKEN: &str = "@bookmark";
 /// `> TIMESTAMP(@bookmark)`, `> CAST(@bookmark AS NUMERIC)`, `@bookmark < c`).
 fn strict_bookmark_comparison(query: &str) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // Literals and comments are blanked first: a token inside one is not a
+    // predicate.
+    let masked = faucet_core::util::sql_scan::mask_non_code(
+        query,
+        faucet_core::util::sql_scan::Lex::GoogleSql,
+    );
+    let query = masked.as_str();
     let mut unwrapped = String::with_capacity(query.len());
     let mut rest = query;
     while let Some(i) = rest.find(BOOKMARK_TOKEN) {
@@ -303,7 +310,11 @@ fn strict_bookmark_comparison(query: &str) -> bool {
         rest = &rest[stop..];
     }
     unwrapped.push_str(rest);
-    faucet_core::replication::cursor::strict_comparison(&unwrapped, BOOKMARK_TOKEN)
+    faucet_core::replication::cursor::strict_comparison_in(
+        &unwrapped,
+        BOOKMARK_TOKEN,
+        faucet_core::util::sql_scan::Lex::GoogleSql,
+    )
 }
 
 #[cfg(test)]

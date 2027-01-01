@@ -1004,8 +1004,15 @@ fn replace_bookmark_token(query: &str, with: &str) -> String {
     .0
 }
 
+/// `q` ready to sit before the `)` of a derived table: a trailing `;` or
+/// `-- comment` is dropped, and the closing parenthesis starts a new line.
+fn subquery_inner(q: &str) -> String {
+    faucet_core::util::sql_scan::terminate_for_subquery(q, faucet_core::util::sql_scan::Lex::Mysql)
+}
+
 /// `inner` filtered to `column >= ?`.
 fn cursor_filter(inner: &str, column: &str, binary: bool) -> String {
+    let inner = subquery_inner(inner);
     let bound = if binary { "FROM_BASE64(?)" } else { "?" };
     format!(
         "SELECT * FROM ({inner}) AS q WHERE q.{c} >= {bound}",
@@ -1546,7 +1553,11 @@ impl faucet_core::Source for MysqlSource {
                     .await?
             }
         };
-        let bounds_sql = pk_bounds_query(&base, &quote_ident_mysql(&shard_cfg.key), "SIGNED");
+        let bounds_sql = pk_bounds_query(
+            &subquery_inner(&base),
+            &quote_ident_mysql(&shard_cfg.key),
+            "SIGNED",
+        );
         let row = self
             .calls
             .call_once(
@@ -1604,7 +1615,7 @@ impl faucet_core::Source for MysqlSource {
                     .await?
             }
         };
-        let inner = bounds.wrap(&base, quote_ident_mysql);
+        let inner = bounds.wrap(&subquery_inner(&base), quote_ident_mysql);
         let sql = digest_query(&inner, key, columns);
         let row = self
             .calls
@@ -2189,8 +2200,22 @@ mod tests {
         assert_eq!(binds, vec![serde_json::json!(5), serde_json::json!("x")]);
         assert_eq!(
             cursor_order(&cursor_filter("SELECT 1", "ts", false), "ts"),
-            "SELECT * FROM (SELECT 1) AS q WHERE q.`ts` >= ? ORDER BY q.`ts`"
+            "SELECT * FROM (SELECT 1\n) AS q WHERE q.`ts` >= ? ORDER BY q.`ts`"
         );
+    }
+
+    #[test]
+    fn cursor_filter_survives_a_trailing_comment_or_semicolon() {
+        for q in [
+            "SELECT 1 -- keep",
+            "SELECT 1;",
+            "SELECT 1 # keep",
+            "SELECT '#' /* x */",
+        ] {
+            let w = cursor_filter(q, "ts", false);
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep") && !w.contains("/* x"), "{w}");
+        }
     }
 
     #[test]

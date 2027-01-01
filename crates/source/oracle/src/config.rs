@@ -159,9 +159,10 @@ impl OracleSourceConfig {
                     "oracle incremental replication requires a non-null `initial_value`".into(),
                 ));
             }
-            if faucet_core::replication::cursor::strict_comparison(
+            if faucet_core::replication::cursor::strict_comparison_in(
                 &self.query.to_ascii_lowercase(),
                 BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Oracle,
             ) {
                 return Err(FaucetError::Config(format!(
                     "oracle: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source re-reads \

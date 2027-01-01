@@ -14,6 +14,9 @@ use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
 use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
+use faucet_core::util::sql_scan::{
+    Lex, replace_code_token, terminate_for_subquery, trim_statement,
+};
 use faucet_core::{FaucetError, Source, StreamPage};
 use futures::{Stream, StreamExt};
 use gcloud_googleapis::spanner::v1::TypeCode;
@@ -104,7 +107,7 @@ impl SpannerSource {
     /// (they bind by name, not by position in the text).
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, quote_ident_spanner),
+            Some(bounds) => bounds.wrap(&spanner_subquery(&query), quote_ident_spanner),
             None => query,
         }
     }
@@ -348,8 +351,14 @@ fn cursor_wrap(query: &str, column: &str, ty: &str) -> String {
     } else {
         format!("CAST(@{CURSOR_PARAM} AS {ty})")
     };
-    let inner = query.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+    let inner = trim_statement(query, Lex::GoogleSql);
     format!("SELECT * FROM ({inner}\n) AS q WHERE q.{c} >= {bookmark} ORDER BY q.{c}")
+}
+
+/// `q` ready to sit before the `)` of a derived table (a trailing `;` or
+/// `-- comment` dropped).
+fn spanner_subquery(q: &str) -> String {
+    terminate_for_subquery(q, Lex::GoogleSql)
 }
 
 /// Named statement parameters.
@@ -429,7 +438,7 @@ fn build_query_and_params(
             let start = start_bookmark
                 .cloned()
                 .unwrap_or_else(|| CursorBookmark::initial(initial_value.clone()));
-            if query.contains(BOOKMARK_TOKEN) {
+            if replace_code_token(&query, BOOKMARK_TOKEN, Lex::GoogleSql, |_| String::new()).1 > 0 {
                 params.push(("bookmark".to_string(), start.value.clone()));
             }
             Some(IncrementalCtx {
@@ -757,7 +766,7 @@ impl Source for SpannerSource {
         let (inner, params, _incr) =
             build_query_and_params(&self.config, &HashMap::new(), start.as_ref());
         let key = quote_ident_spanner(&shard_cfg.key);
-        let bounds_sql = pk_bounds_query(&inner, &key, "INT64");
+        let bounds_sql = pk_bounds_query(&spanner_subquery(&inner), &key, "INT64");
 
         let map_err = |e: String| {
             FaucetError::Source(format!(
@@ -1069,6 +1078,32 @@ mod tests {
         assert!(sql.contains("(SELECT * FROM t) AS _faucet_shard"), "{sql}");
         assert!(sql.contains("`id` >= 100"), "backtick-quoted key: {sql}");
         assert!(sql.contains("`id` < 200"), "half-open upper bound: {sql}");
+    }
+
+    #[test]
+    fn wrappers_survive_trailing_comments_and_bookmark_lookalikes() {
+        for q in [
+            "SELECT * FROM t -- keep",
+            "SELECT * FROM t # keep",
+            "SELECT * FROM t;",
+        ] {
+            let w = cursor_wrap(q, "c", "INT64");
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep"), "{w}");
+            assert!(spanner_subquery(q).ends_with('\n'));
+            assert!(!spanner_subquery(q).contains("keep"));
+        }
+        let mut cfg = base();
+        cfg.query = "SELECT '@bookmark' AS a, @bookmark_old AS b FROM t".into();
+        cfg.replication = SpannerReplication::Incremental {
+            column: "c".into(),
+            initial_value: json!(1),
+        };
+        let (_, params, _) = build_query_and_params(&cfg, &HashMap::new(), None);
+        assert!(
+            params.iter().all(|(n, _)| n != "bookmark"),
+            "a token in a literal or a longer name binds nothing: {params:?}"
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use faucet_common_clickhouse::{apply_auth, query_params, quote_ident, sql_literal};
 use faucet_core::check::{CheckContext, CheckReport, Probe};
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, terminate_for_subquery};
 use faucet_core::util::{DEFAULT_ERROR_BODY_MAX_LEN, check_http_response};
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use futures::StreamExt;
@@ -69,7 +70,7 @@ fn cursor_wrap_with(
         return query;
     };
     let c = quote_ident(&ctx.column);
-    let inner = query.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+    let inner = terminate_for_subquery(&query, Lex::ClickHouse);
     if let Some(lit) = literal {
         return format!("SELECT * FROM ({inner}) AS q WHERE q.{c} >= {lit} ORDER BY q.{c}");
     }
@@ -191,7 +192,7 @@ impl ClickHouseSource {
         let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&ctx.start.value)? else {
             return Ok(None);
         };
-        let inner = query.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        let inner = terminate_for_subquery(query, Lex::ClickHouse);
         let describe = format!("DESCRIBE TABLE ({inner}) FORMAT JSONEachRow");
         let resp = self
             .client
@@ -475,8 +476,12 @@ fn build_effective_query_with(
                 .unwrap_or_else(|| CursorBookmark::initial(initial_value.clone()));
             // The cursor also applies where the user wrote `@bookmark`; the
             // outer `>=` filter ([`cursor_wrap`]) always applies.
-            if template.contains(BOOKMARK_TOKEN) {
-                template = template.replace(BOOKMARK_TOKEN, &format!("{{{BOOKMARK_KEY}}}"));
+            let (rewritten, found) =
+                replace_code_token(&template, BOOKMARK_TOKEN, Lex::ClickHouse, |_| {
+                    format!("{{{BOOKMARK_KEY}}}")
+                });
+            if found > 0 {
+                template = rewritten;
                 literals.insert(
                     BOOKMARK_KEY.to_owned(),
                     Value::String(literal.map_or_else(|| sql_literal(&start.value), str::to_owned)),
@@ -1097,6 +1102,41 @@ mod tests {
     }
 
     #[test]
+    fn cursor_wrap_survives_a_trailing_comment_and_keeps_bookmark_lookalikes() {
+        let ctx = IncrementalCtx {
+            column: "c".into(),
+            start: CursorBookmark::initial(json!(5)),
+        };
+        for q in [
+            "SELECT 1 -- keep",
+            "SELECT 1 # keep",
+            "SELECT '-- x' /* y */",
+        ] {
+            let w = cursor_wrap(q.into(), Some(&ctx), true);
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep") && !w.contains("/* y"), "{w}");
+        }
+        let cfg = ClickHouseSourceConfig::new(
+            "http://h:8123",
+            "SELECT '@bookmark', @bookmark_old, @bookmark FROM t WHERE c >= @bookmark",
+        );
+        let mut cfg = cfg;
+        cfg.replication = ClickHouseReplication::Incremental {
+            column: "c".into(),
+            initial_value: json!(5),
+        };
+        let (q, _) = build_effective_query(&cfg, &HashMap::new(), None);
+        assert_eq!(
+            q,
+            "SELECT '@bookmark', @bookmark_old, 5 FROM t WHERE c >= 5"
+        );
+        // a query without the token gets no bookmark literal at all
+        cfg.query = "SELECT '@bookmark' FROM t".into();
+        let (q, _) = build_effective_query(&cfg, &HashMap::new(), None);
+        assert_eq!(q, "SELECT '@bookmark' FROM t");
+    }
+
+    #[test]
     fn cursor_wrap_filters_with_ge_and_orders() {
         let ctx = IncrementalCtx {
             column: "up`d".into(),
@@ -1104,7 +1144,7 @@ mod tests {
         };
         assert_eq!(
             cursor_wrap("SELECT * FROM t;".into(), Some(&ctx), true),
-            "SELECT * FROM (SELECT * FROM t) AS q WHERE q.\"up`d\" >= '2026-10-20 12:00:00' \
+            "SELECT * FROM (SELECT * FROM t\n) AS q WHERE q.\"up`d\" >= '2026-10-20 12:00:00' \
              ORDER BY q.\"up`d\""
         );
         assert_eq!(cursor_wrap("SELECT 1".into(), None, true), "SELECT 1");

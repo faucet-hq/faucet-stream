@@ -13,6 +13,7 @@ use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
 use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
+use faucet_core::util::sql_scan::{Lex, terminate_for_subquery};
 use faucet_core::{FaucetError, Source, StreamPage};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
@@ -254,7 +255,10 @@ impl MssqlSource {
                 tracing::debug!(error = %e, "MSSQL cannot describe the incremental query; probing with TOP 0");
             }
         }
-        let probe = format!("SELECT TOP 0 * FROM ({inner}) AS q");
+        let probe = format!(
+            "SELECT TOP 0 * FROM ({}) AS q",
+            terminate_for_subquery(inner, Lex::Mssql)
+        );
         let (typed, cut) = {
             let owned: Vec<OwnedParam> = values.iter().map(OwnedParam::from_value).collect();
             let refs: Vec<&dyn ToSql> = owned.iter().map(OwnedParam::as_tosql).collect();
@@ -372,6 +376,7 @@ fn cursor_wrap(
     };
     let c = bracket_quote(&ctx.column);
     values.push(ctx.start.value.clone());
+    let inner = terminate_for_subquery(&inner, Lex::Mssql);
     let filtered = format!(
         "SELECT * FROM ({inner}) AS q WHERE q.{c} >= @P{n}",
         n = values.len()
@@ -1538,13 +1543,30 @@ mod tests {
         let (q, v) = cursor_wrap("SELECT * FROM t".into(), vec![json!("p")], Some(&ctx), true);
         assert_eq!(
             q,
-            "SELECT * FROM (SELECT * FROM t) AS q WHERE q.[up]]d] >= @P2 ORDER BY q.[up]]d]"
+            "SELECT * FROM (SELECT * FROM t\n) AS q WHERE q.[up]]d] >= @P2 ORDER BY q.[up]]d]"
         );
         assert_eq!(v, vec![json!("p"), json!(10)]);
         let (q, _) = cursor_wrap("SELECT 1".into(), vec![], Some(&ctx), false);
         assert!(!q.contains("ORDER BY"), "{q}");
         let (q, v) = cursor_wrap("SELECT 1".into(), vec![json!(1)], None, true);
         assert_eq!((q.as_str(), v), ("SELECT 1", vec![json!(1)]));
+    }
+
+    #[test]
+    fn cursor_wrap_survives_a_trailing_comment_or_semicolon() {
+        let ctx = IncrementalCtx {
+            column: "c".into(),
+            start: CursorBookmark::initial(json!(1)),
+        };
+        for q in [
+            "SELECT * FROM t -- keep",
+            "SELECT * FROM t;",
+            "SELECT '--' FROM t /* x */",
+        ] {
+            let (w, _) = cursor_wrap(q.into(), vec![], Some(&ctx), true);
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep") && !w.contains("/* x"), "{w}");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use faucet_common_databricks::{
     ErrorSide, StatementClient, StatementOptions, resolve_authorization, value_to_param_string,
 };
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, trim_statement};
 use faucet_core::{FaucetError, SharedAuthProvider, Source, Stream, StreamPage};
 use reqwest::Client;
 use serde::Deserialize;
@@ -355,9 +356,12 @@ impl DatabricksSource {
         // Incremental: `${bookmark}` → the `:_faucet_bookmark` named param,
         // and the outer `>=` cursor filter + order on the same param.
         if let Some(ctx) = incr {
-            sql = sql.replace(BOOKMARK_TOKEN, ":_faucet_bookmark");
+            sql = replace_code_token(&sql, BOOKMARK_TOKEN, Lex::Databricks, |_| {
+                ":_faucet_bookmark".to_owned()
+            })
+            .0;
             let c = quote_ident(&ctx.column);
-            let inner = sql.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+            let inner = trim_statement(&sql, Lex::Databricks);
             sql = match purpose {
                 Body::Describe => format!("SELECT * FROM ({inner}\n) AS q LIMIT 0"),
                 Body::Read(_) => format!(
