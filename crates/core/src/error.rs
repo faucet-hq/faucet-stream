@@ -262,6 +262,9 @@ impl FaucetError {
     pub fn is_retriable(&self) -> bool {
         match self {
             // reqwest errors: connection timeouts, DNS failures, etc. are retriable.
+            // A request that could not be built (an invalid rendered header or
+            // URL) or that the redirect policy refused fails on every attempt.
+            FaucetError::Http(e) if e.is_builder() || e.is_redirect() => false,
             FaucetError::Http(e) => {
                 // If it's a status error that leaked through, check the code.
                 if let Some(status) = e.status() {
@@ -537,5 +540,23 @@ mod tests {
         let s = err.to_string();
         assert!(s.contains("5"));
         assert!(s.contains("Circuit open"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // a raw client only to make a builder error
+mod builder_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_cannot_be_built_is_not_retriable() {
+        let e = reqwest::Client::new()
+            .get("http://a b/")
+            .build()
+            .unwrap_err();
+        assert!(e.is_builder());
+        let err = FaucetError::Http(e);
+        assert!(!err.is_retriable());
+        assert!(crate::resilience::classify(&err).is_none());
     }
 }

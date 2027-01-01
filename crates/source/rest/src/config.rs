@@ -892,6 +892,8 @@ impl RestStreamConfig {
                     .into(),
             ));
         }
+        faucet_core::http::validate_credential_hosts(&self.trusted_hosts)
+            .map_err(|e| faucet_core::FaucetError::Config(format!("rest: trusted_hosts: {e}")))?;
         match &self.pagination {
             PaginationStyle::Offset { limit: 0, .. }
             | PaginationStyle::OffsetInBody { limit: 0, .. } => {
@@ -2326,6 +2328,31 @@ mod api_l_limit_tests {
         let ok: RestStreamConfig = serde_json::from_value(serde_json::json!({
             "base_url": "http://x",
             "pagination": {"type": "Offset", "offset_param": "o", "limit_param": "l", "limit": 10},
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod api_l_trusted_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_that_can_never_match_is_refused_at_load() {
+        for bad in ["files.example.com/v1", "*.example.com:8443", "user@host"] {
+            let cfg: RestStreamConfig = serde_json::from_value(
+                serde_json::json!({"base_url": "http://x", "trusted_hosts": [bad]}),
+            )
+            .unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(bad) && err.contains("can never match"),
+                "{err}"
+            );
+        }
+        let ok: RestStreamConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://x", "trusted_hosts": ["files.example.com", "*.cdn.example.com", "https://a.b:8443"],
         }))
         .unwrap();
         assert!(ok.validate().is_ok());

@@ -138,36 +138,52 @@ impl CredentialHost {
     /// Parse `host`, `host:port`, `*.suffix`, or any of them behind
     /// `scheme://`; `None` for anything else.
     pub fn parse(entry: &str) -> Option<Self> {
+        Self::check(entry).ok()
+    }
+
+    /// [`parse`](Self::parse) that says why an entry is refused.
+    pub fn check(entry: &str) -> Result<Self, String> {
         let entry = entry.trim().to_ascii_lowercase();
         let (scheme, rest) = match entry.split_once("://") {
             Some((scheme, rest)) => (Some(scheme.to_string()), rest),
             None => (None, entry.as_str()),
         };
         if scheme.as_deref().is_some_and(str::is_empty) {
-            return None;
+            return Err("the scheme before `://` is empty".into());
         }
         let rest = rest.strip_suffix('/').unwrap_or(rest);
-        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
-            return None;
+        if rest.is_empty() {
+            return Err("it names no host".into());
+        }
+        if rest.contains(['/', '?', '#', '@']) {
+            return Err("it contains a path, query or `@`".into());
         }
         if let Some(suffix) = rest.strip_prefix("*.") {
-            if suffix.is_empty() || suffix.contains([':', '*']) {
-                return None;
+            if suffix.is_empty() {
+                return Err("the wildcard has no suffix".into());
             }
-            return Some(Self {
+            if suffix.contains([':', '*']) {
+                return Err("a wildcard takes no port and only one `*`".into());
+            }
+            return Ok(Self {
                 scheme,
                 host: HostPattern::Suffix(suffix.to_string()),
                 port: None,
             });
         }
-        let (host, port) = split_authority(rest)?;
+        let (host, port) =
+            split_authority(rest).ok_or_else(|| "it is not `host` or `host:port`".to_string())?;
         let url = Url::parse(&format!(
             "{}://{host}",
             scheme.as_deref().unwrap_or("https")
         ))
-        .ok()?;
-        Some(Self {
-            host: HostPattern::Exact(url.host_str()?.to_string()),
+        .map_err(|_| "it is not a valid host".to_string())?;
+        Ok(Self {
+            host: HostPattern::Exact(
+                url.host_str()
+                    .ok_or_else(|| "it names no host".to_string())?
+                    .to_string(),
+            ),
             port,
             scheme,
         })
@@ -360,11 +376,16 @@ impl ClientBuilder {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.credential_hosts.extend(
-            hosts
-                .into_iter()
-                .filter_map(|h| CredentialHost::parse(h.as_ref())),
-        );
+        for h in hosts {
+            match CredentialHost::check(h.as_ref()) {
+                Ok(host) => self.credential_hosts.push(host),
+                Err(reason) => tracing::warn!(
+                    entry = h.as_ref(),
+                    reason,
+                    "credential host ignored: it can never match"
+                ),
+            }
+        }
         self
     }
 
@@ -1002,6 +1023,10 @@ impl Client {
             let method = current.method().clone();
             let url = current.url().clone();
             let headers = current.headers().clone();
+            // A hop rebuilt as a fresh GET would otherwise lose the request's
+            // own timeout and HTTP version.
+            let timeout = current.timeout().copied();
+            let version = current.version();
             let resp = match WRAPPED_REDIRECTS
                 .scope((), self.inner.execute(current))
                 .await
@@ -1062,7 +1087,7 @@ impl Client {
             }
             let next_url_seen = next_url.clone();
             let keep_headers = keeps_headers(&self.credential_hosts, &from, &next_url);
-            let Some(next) = redirect_request(
+            let Some(mut next) = redirect_request(
                 status,
                 method,
                 &from,
@@ -1078,6 +1103,10 @@ impl Client {
                 return Ok(resp);
             };
             hops += 1;
+            if next.timeout().is_none() {
+                *next.timeout_mut() = timeout;
+            }
+            *next.version_mut() = version;
             current = next;
         }
     }
@@ -1120,6 +1149,17 @@ impl Client {
         request: RequestBuilder,
     ) -> Result<Response, FaucetError> {
         let mut original = Some(request.build().map_err(transport_error)?);
+        // A streamed body cannot be sent twice: run it under a context that
+        // never retries, so the real failure of the one attempt is the error
+        // (instead of "a streamed request body cannot be sent again").
+        let replayable = original.as_ref().is_some_and(|r| r.try_clone().is_some());
+        let single;
+        let ctx = if replayable {
+            ctx
+        } else {
+            single = ctx.clone().without_retry();
+            &single
+        };
         ctx.call(op, || {
             let attempt = original
                 .as_ref()
@@ -1157,6 +1197,16 @@ impl Client {
     pub async fn json<T: DeserializeOwned>(&self, resp: Response) -> Result<T, FaucetError> {
         let bytes = self.bytes(resp).await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// [`json`](Self::json) that decodes a body of [`BLOCKING_DECODE_BYTES`] or
+    /// more on a blocking thread, so a large document does not hold an async
+    /// worker. Plain `serde_json` semantics (no fidelity rendering).
+    pub async fn json_typed<T>(&self, resp: Response) -> Result<T, FaucetError>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        decode_json(self.bytes(resp).await?).await
     }
 
     /// A JSON response body as a `Value` with exact numbers: a literal the
@@ -1297,6 +1347,25 @@ fn redirect_request(
     };
     *next.headers_mut() = headers;
     Some(next)
+}
+
+/// Refuse a credential-host list holding an entry that could never match
+/// (a path, a port on a wildcard, ...): the builder drops such entries, so the
+/// credentials are then stripped on a redirect with no hint why.
+pub fn validate_credential_hosts<I, S>(entries: I) -> Result<(), FaucetError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for entry in entries {
+        let entry = entry.as_ref();
+        CredentialHost::check(entry).map_err(|reason| {
+            FaucetError::Config(format!(
+                "credential host `{entry}` can never match: {reason}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether `b` is a different origin from `a`: another scheme, host or port.
@@ -2863,7 +2932,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("cannot be sent again"), "{err}");
+        // The one attempt's own failure is the error (CORE-IO-L15), not a
+        // synthetic "cannot be sent again" that hid it.
+        assert!(matches!(err, FaucetError::Http(_)), "{err:?}");
         let err = refused
             .call(&ctx, "get", refused.get("http://127.0.0.1:1/x"))
             .await
@@ -3194,5 +3265,27 @@ mod tests {
         let resp = raw.post(&direct).body("rows").send().await.unwrap();
         assert!(refuse_followed_redirect(&direct, &resp).is_ok());
         assert!(refuse_followed_redirect("not a url", &resp).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod credential_host_reason_tests {
+    use super::*;
+
+    #[test]
+    fn check_says_why_and_parse_agrees() {
+        for (entry, why) in [
+            ("a.b/v1", "path"),
+            ("*.a.b:8443", "port"),
+            ("https://", "no host"),
+            ("://a.b", "scheme"),
+        ] {
+            let err = CredentialHost::check(entry).err().unwrap_or_default();
+            assert!(err.contains(why), "{entry}: {err}");
+            assert!(CredentialHost::parse(entry).is_none());
+        }
+        assert!(CredentialHost::check("*.a.b").is_ok());
+        assert!(validate_credential_hosts(["a.b", "*.c.d"]).is_ok());
+        assert!(validate_credential_hosts(["a.b/x"]).is_err());
     }
 }

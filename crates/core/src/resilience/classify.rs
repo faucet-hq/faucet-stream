@@ -88,6 +88,9 @@ pub fn classify(err: &FaucetError) -> Option<RetryClass> {
         FaucetError::HttpStatus { status, .. } if *status >= 500 => Some(RetryClass::Http5xx),
         FaucetError::RateLimited(_) => Some(RetryClass::RateLimited),
         FaucetError::Timeout { .. } => Some(RetryClass::Timeout),
+        // A request that could not be built, or that the redirect policy
+        // refused, fails the same way on every attempt.
+        FaucetError::Http(e) if e.is_builder() || e.is_redirect() => None,
         FaucetError::Http(e) => classify_transport(
             e.is_timeout(),
             e.status().map(|s| s.as_u16()),
