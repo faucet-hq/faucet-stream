@@ -547,6 +547,18 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
         #[allow(unused_mut)]
         let mut on: Vec<(bool, F)> = vec![
             (self.schema_drift.is_some(), F::SchemaDrift),
+            (
+                self.schema_drift
+                    .as_ref()
+                    .is_some_and(|p| p.on_drift == crate::drift::OnDrift::Fail),
+                F::SchemaDriftFail,
+            ),
+            (
+                self.schema_drift
+                    .as_ref()
+                    .is_some_and(|p| p.on_drift == crate::drift::OnDrift::Evolve),
+                F::SchemaDriftEvolve,
+            ),
             (self.adaptive.is_some(), F::Adaptive),
             (self.resilience.is_some(), F::Resilience),
             (self.cleanup.is_some(), F::Cleanup),
@@ -909,6 +921,27 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                      would not apply"
                         .into(),
                 ));
+            }
+            // The combinations `compat::RULES` refuses are refused again here, so
+            // an embedder that skips the CLI's load-time gate cannot run one
+            // (CORE-PIPE-L5). Nothing has been staged or written yet.
+            // Cleanup against a sink without it keeps its own check below (the
+            // policy may be inert for a source that gives no completeness signal).
+            if let Some((_, _, reason)) = crate::compat::refusals(
+                &self.compat_features(
+                    wrapped_sink.is_overwrite(),
+                    wrapped_sink.dedups_by_key(),
+                    wrapped_sink.batch_atomicity() == crate::dlq::BatchAtomicity::PerRow,
+                ),
+                Some(&wrapped_sink.capabilities()),
+            )
+            .iter()
+            .find(|(f, t, _)| {
+                !(*f == crate::compat::Feature::Cleanup
+                    && matches!(t, crate::compat::Target::Capability(_)))
+            })
+            {
+                return Err(FaucetError::Config((*reason).to_owned()));
             }
             if let Some(dlq) = &self.dlq {
                 crate::dlq::check_dlq_all_policy(
@@ -3524,6 +3557,36 @@ mod tests {
         );
     }
 
+    /// CORE-PIPE-L5: `compat::RULES` refusals hold for a library caller too.
+    #[tokio::test]
+    async fn run_refuses_drift_fail_on_a_sink_that_drops_unknown_fields() {
+        struct Drops(Arc<std::sync::Mutex<usize>>);
+        #[async_trait]
+        impl Sink for Drops {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                *self.0.lock().unwrap() += records.len();
+                Ok(records.len())
+            }
+            fn capabilities(&self) -> crate::capabilities::Capabilities {
+                crate::capabilities::Capabilities::builder()
+                    .schema_report(crate::capabilities::SchemaReport::DropsUnknownFields)
+                    .build()
+            }
+        }
+        let written = Arc::new(std::sync::Mutex::new(0));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let spec: crate::drift::SchemaDriftSpec =
+            serde_json::from_value(json!({"on_drift": "fail"})).unwrap();
+        let policy = crate::drift::SchemaDriftPolicy::compile(&spec);
+        let err = Pipeline::new(&source, &Drops(written.clone()))
+            .with_schema_drift(policy)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FaucetError::Config(_)), "{err}");
+        assert_eq!(*written.lock().unwrap(), 0, "nothing is written");
+    }
+
     /// CORE-PIPE-L6: a swap that fails leaves staging behind, so the run
     /// discards it and still returns the commit error.
     #[tokio::test]
@@ -3536,6 +3599,15 @@ mod tests {
             }
             fn is_overwrite(&self) -> bool {
                 true
+            }
+            fn supported_write_modes(&self) -> &'static [crate::write_mode::WriteMode] {
+                &[
+                    crate::write_mode::WriteMode::Append,
+                    crate::write_mode::WriteMode::Overwrite,
+                ]
+            }
+            async fn begin_overwrite(&self) -> Result<(), FaucetError> {
+                Ok(())
             }
             async fn commit_overwrite(&self) -> Result<(), FaucetError> {
                 self.0.lock().unwrap().push("commit".into());
