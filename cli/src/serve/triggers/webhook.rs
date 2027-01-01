@@ -95,17 +95,29 @@ pub async fn handle(
     // The window is cluster-wide when the history is shared: the local window
     // is the fast path, the history's stamp arbitrates between replicas
     // (#1190, SERVE-AUTO-L22).
-    let mut shared_stamp: Option<Option<String>> = None;
+    let mut shared: Option<(i64, Option<String>)> = None;
     if let Some(a) = armed.as_mut() {
         match claim_shared_window(&state, &name, debounce_secs, a.at).await? {
-            SharedWindow::Mine { previous } => shared_stamp = Some(previous),
+            SharedWindow::Mine { previous, stamp } => shared = Some((stamp, previous)),
             SharedWindow::NotShared => {}
-            SharedWindow::Held(stamp) => {
-                // Another replica fired inside the window. Undo the local arm,
-                // then learn the stored stamp so the rest of the window is
-                // answered here without another history call.
+            SharedWindow::Held {
+                local_stamp,
+                in_flight,
+            } => {
+                // Another replica fired inside the window. Undo the local arm.
                 drop(armed.take());
-                state.triggers().adopt_stamp(&name, stamp);
+                if in_flight {
+                    // Its fire may still fail: coalescing into it could
+                    // acknowledge an event that never runs. Ask for a retry,
+                    // as the local window does.
+                    return Err(ServeError::Unavailable(format!(
+                        "webhook trigger '{name}' is still submitting the fire this request \
+                         would join on another replica; retry shortly"
+                    )));
+                }
+                // Committed: learn the stored stamp so the rest of the window
+                // is answered here without another history call.
+                state.triggers().adopt_stamp(&name, local_stamp);
                 crate::serve::triggers::metrics::coalesced(&name);
                 return Ok((StatusCode::OK, Json(json!({ "status": "coalesced" }))));
             }
@@ -152,12 +164,11 @@ pub async fn handle(
             let outcome = enqueue::fire(&state, &compiled, event, &fired_at).await;
             if let Some(mut a) = armed {
                 a.committed = outcome.committed();
-                // A fire that did not go through gives the shared window back,
-                // only while the stamp is still this request's.
-                if !a.committed
-                    && let Some(previous) = shared_stamp
-                {
-                    release_shared_window(&state, &a.name, a.at, previous).await;
+                // The shared window settles with the fire: a fire that did not
+                // go through gives it back (only while the stamp is still this
+                // request's); one that did clears its in-flight marker.
+                if let Some((stamp, previous)) = shared {
+                    settle_shared_window(&state, &a.name, stamp, previous, a.committed).await;
                 }
             }
             outcome
@@ -205,24 +216,37 @@ fn window_key(name: &str) -> String {
     format!("trigger_debounce:{name}")
 }
 
+/// The key marking a shared-window fire that is still being submitted. Kept
+/// apart from the stamp itself, which older replicas parse as a bare number.
+fn pending_key(name: &str) -> String {
+    format!("trigger_debounce_pending:{name}")
+}
+
 /// What the cluster-wide window said about a request the local window let through.
 enum SharedWindow {
     /// The history is not shared: the local window is the whole answer.
     NotShared,
-    /// This request's stamp was stored; `previous` is what it replaced.
-    Mine { previous: Option<String> },
-    /// Another replica's stamp (ms) is inside the window.
-    Held(i64),
+    /// This request's stamp (database clock, ms) was stored; `previous` is what
+    /// it replaced.
+    Mine {
+        stamp: i64,
+        previous: Option<String>,
+    },
+    /// Another replica's stamp is inside the window. `local_stamp` is its
+    /// database-clock instant on this replica's clock; `in_flight` says its
+    /// fire has not settled yet.
+    Held { local_stamp: i64, in_flight: bool },
 }
 
 /// Take the cluster-wide window with a compare-and-set on the history, or
-/// learn that another replica holds it. A history error answers 503: nothing
-/// is admitted that the cluster cannot arbitrate.
+/// learn that another replica holds it. The window is measured on the
+/// database's clock, so replicas with skewed clocks agree on it. A history
+/// error answers 503: nothing is admitted that the cluster cannot arbitrate.
 async fn claim_shared_window(
     state: &ServerState,
     name: &str,
     debounce_secs: u64,
-    now_ms: i64,
+    local_now_ms: i64,
 ) -> Result<SharedWindow, ServeError> {
     if !state.persistent_history() && !state.cluster().enabled() {
         return Ok(SharedWindow::NotShared);
@@ -232,13 +256,28 @@ async fn claim_shared_window(
     let unavailable = |e: crate::serve::history::HistoryError| {
         ServeError::Unavailable(format!("webhook trigger '{name}': {e}"))
     };
+    let now_ms = state
+        .history()
+        .db_now()
+        .await
+        .map_err(unavailable)?
+        .timestamp_millis();
+    let offset = now_ms.saturating_sub(local_now_ms);
     for _ in 0..3 {
         let stored = state.history().meta_get(&key).await.map_err(unavailable)?;
         if let Some(stamp) = stored.as_deref().and_then(|s| s.parse::<i64>().ok())
             && now_ms.saturating_sub(stamp) < window_ms
             && stamp <= now_ms.saturating_add(window_ms)
         {
-            return Ok(SharedWindow::Held(stamp));
+            let pending = state
+                .history()
+                .meta_get(&pending_key(name))
+                .await
+                .map_err(unavailable)?;
+            return Ok(SharedWindow::Held {
+                local_stamp: stamp.saturating_sub(offset),
+                in_flight: pending.as_deref() == Some(stamp.to_string().as_str()),
+            });
         }
         if state
             .history()
@@ -246,7 +285,18 @@ async fn claim_shared_window(
             .await
             .map_err(unavailable)?
         {
-            return Ok(SharedWindow::Mine { previous: stored });
+            // Marked in flight until the fire settles. A failure to mark is a
+            // 503: without the marker another replica could coalesce into a
+            // fire that fails.
+            state
+                .history()
+                .meta_put(&pending_key(name), &now_ms.to_string())
+                .await
+                .map_err(unavailable)?;
+            return Ok(SharedWindow::Mine {
+                stamp: now_ms,
+                previous: stored,
+            });
         }
     }
     Err(ServeError::Unavailable(format!(
@@ -254,13 +304,27 @@ async fn claim_shared_window(
     )))
 }
 
-/// Give the shared window back after a fire that did not go through: the
-/// stamp returns to what it replaced, but only while it is still ours.
-async fn release_shared_window(state: &ServerState, name: &str, at: i64, previous: Option<String>) {
-    let restored = previous.unwrap_or_else(|| i64::MIN.to_string());
+/// End a fire that held the shared window: clear its in-flight marker and, when
+/// the fire did not go through, give the window back (the stamp returns to
+/// what it replaced, but only while it is still ours).
+async fn settle_shared_window(
+    state: &ServerState,
+    name: &str,
+    stamp: i64,
+    previous: Option<String>,
+    committed: bool,
+) {
+    if !committed {
+        let restored = previous.unwrap_or_else(|| i64::MIN.to_string());
+        let _ = state
+            .history()
+            .meta_compare_and_set(&window_key(name), Some(&stamp.to_string()), &restored)
+            .await;
+    }
+    // Only this fire's marker is cleared; a later one's is left alone.
     let _ = state
         .history()
-        .meta_compare_and_set(&window_key(name), Some(&at.to_string()), &restored)
+        .meta_compare_and_set(&pending_key(name), Some(&stamp.to_string()), "0")
         .await;
 }
 
@@ -345,5 +409,85 @@ mod tests {
         assert_eq!(q["bad"], "%zz");
         assert_eq!(q["tail"], "%4");
         assert_eq!(q["u"], "%éx");
+    }
+
+    /// PR #1194 review (A-7): a request inside another replica's window is
+    /// told to retry while that fire is in flight, coalesced once it
+    /// committed, and takes the window over when the fire failed.
+    #[tokio::test]
+    async fn the_shared_window_never_coalesces_into_an_in_flight_fire() {
+        let state = crate::serve::test_support::test_state_clustered();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // Replica A claims the window: its fire is in flight.
+        let SharedWindow::Mine { stamp, previous } =
+            claim_shared_window(&state, "hook", 60, now).await.unwrap()
+        else {
+            panic!("the first request takes the window");
+        };
+        assert_eq!(previous, None);
+        match claim_shared_window(&state, "hook", 60, now).await.unwrap() {
+            SharedWindow::Held { in_flight, .. } => {
+                assert!(in_flight, "another replica's request must not coalesce")
+            }
+            _ => panic!("the window is held"),
+        }
+
+        // A's fire committed: later requests coalesce.
+        settle_shared_window(&state, "hook", stamp, previous, true).await;
+        match claim_shared_window(&state, "hook", 60, now).await.unwrap() {
+            SharedWindow::Held { in_flight, .. } => assert!(!in_flight),
+            _ => panic!("the window is still held"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_fire_gives_the_shared_window_back() {
+        let state = crate::serve::test_support::test_state_clustered();
+        let now = chrono::Utc::now().timestamp_millis();
+        let SharedWindow::Mine { stamp, previous } =
+            claim_shared_window(&state, "hook", 60, now).await.unwrap()
+        else {
+            panic!("the first request takes the window");
+        };
+        settle_shared_window(&state, "hook", stamp, previous, false).await;
+        assert!(
+            matches!(
+                claim_shared_window(&state, "hook", 60, now).await.unwrap(),
+                SharedWindow::Mine { .. }
+            ),
+            "a failed fire leaves the window free"
+        );
+        // A later fire's marker is not cleared by an earlier fire's settle.
+        assert!(
+            state
+                .history()
+                .meta_get(&pending_key("hook"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The window is measured on the database clock: a replica whose own
+    /// clock is an hour slow still sees a fresh stamp as inside the window.
+    #[tokio::test]
+    async fn the_shared_window_uses_the_database_clock() {
+        let state = crate::serve::test_support::test_state_clustered();
+        let db_now = state.history().db_now().await.unwrap().timestamp_millis();
+        let slow_local = db_now - 3_600_000;
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 60, slow_local)
+                .await
+                .unwrap(),
+            SharedWindow::Mine { .. }
+        ));
+        // Another replica with a correct clock, moments later, is inside it.
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 60, db_now)
+                .await
+                .unwrap(),
+            SharedWindow::Held { .. }
+        ));
     }
 }
