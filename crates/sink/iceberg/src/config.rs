@@ -340,7 +340,10 @@ fn is_valid_transform(t: &str) -> bool {
         if let Some(rest) = t.strip_prefix(prefix)
             && let Some(n_str) = rest.strip_suffix(']')
         {
-            return n_str.parse::<u64>().map(|n| n > 0).unwrap_or(false);
+            // `N` is a `u32` in the Iceberg spec; iceberg's own parser is the
+            // single source of truth for what it accepts.
+            return n_str.parse::<u32>().is_ok_and(|n| n > 0)
+                && t.parse::<iceberg::spec::Transform>().is_ok();
         }
     }
     false
@@ -409,6 +412,9 @@ impl IcebergSinkConfig {
         // Catalog connection: required URI + a warehouse scheme faucet can serve. (#181)
         faucet_common_iceberg::CatalogConfig::from(&self.catalog).validate_connection()?;
 
+        // Parquet compression codec: named at load time, not on the first write.
+        crate::writer::compression_from_str(&self.parquet.compression)?;
+
         // Target file size: 0 would make iceberg's rolling writer roll a new
         // (tiny) data file on every batch — almost certainly a misconfiguration.
         if self.target_file_size_mb == 0 {
@@ -448,6 +454,29 @@ impl IcebergSinkConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bucket_and_truncate_widths_are_u32_and_checked_by_iceberg() {
+        assert!(is_valid_transform("bucket[16]"));
+        assert!(is_valid_transform("truncate[10]"));
+        assert!(!is_valid_transform("bucket[0]"));
+        assert!(!is_valid_transform("bucket[4294967296]"));
+        assert!(!is_valid_transform("truncate[-1]"));
+        assert!(!is_valid_transform("bucket[x]"));
+        assert!(is_valid_transform("bucket[4294967295]"));
+    }
+
+    #[test]
+    fn an_unknown_parquet_compression_is_a_config_error_at_validate() {
+        let mut cfg: IcebergSinkConfig = serde_json::from_value(serde_json::json!({
+            "catalog": {"type": "rest", "uri": "http://localhost:8181", "warehouse": "s3://w/"},
+            "namespace": ["n"],
+            "table": "t"
+        }))
+        .unwrap();
+        assert!(cfg.validate().is_ok());
+        cfg.parquet.compression = "snappyy".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("snappyy"));
+    }
 
     #[test]
     fn snapshot_properties_reserve_watermark_keys() {

@@ -69,6 +69,14 @@ impl DeltaSourceConfig {
                 "delta source: `version` and `timestamp` are mutually exclusive".to_string(),
             );
         }
+        if let Some(ts) = &self.timestamp
+            && chrono::DateTime::parse_from_rfc3339(ts).is_err()
+        {
+            return Err(format!(
+                "delta source: `timestamp` {ts:?} is not an RFC 3339 instant \
+                 (for example 2024-06-01T00:00:00Z)"
+            ));
+        }
         validate_batch_size(self.batch_size)
             .map_err(|e| format!("delta source: invalid batch_size: {e}"))?;
         Ok(())
@@ -77,6 +85,17 @@ impl DeltaSourceConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timestamp_must_be_rfc3339() {
+        let mut c = DeltaSourceConfig::new("/tmp/t");
+        c.timestamp = Some("2024-06-01T00:00:00Z".into());
+        assert!(c.validate().is_ok());
+        c.timestamp = Some("yesterday".into());
+        assert!(c.validate().unwrap_err().contains("RFC 3339"));
+        c.timestamp = Some("2024-06-01".into());
+        assert!(c.validate().is_err());
+    }
+
     use super::*;
     use serde_json::json;
 
