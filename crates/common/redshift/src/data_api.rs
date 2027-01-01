@@ -609,17 +609,19 @@ pub fn row_to_json(
 /// as base64. A text value that does not parse as its column's temporal type
 /// (`infinity`) is kept as text.
 pub fn field_to_json(column: &DataColumn, field: &Field) -> Result<Value, FaucetError> {
-    let ty = column.type_name.to_ascii_lowercase();
+    // Only a double or a text field reads the type name, so the folded copy is
+    // made for those alone.
+    let folded = || column.type_name.to_ascii_lowercase();
     Ok(match field {
         Field::IsNull(true) => Value::Null,
         Field::IsNull(false) => {
             return Err(unreadable(column, "an isNull field that is false"));
         }
         Field::LongValue(v) => Value::from(*v),
-        Field::DoubleValue(v) => floating(&ty, *v),
+        Field::DoubleValue(v) => floating(&folded(), *v),
         Field::BooleanValue(v) => Value::Bool(*v),
         Field::BlobValue(b) => faucet_core::fidelity::binary(b.as_ref()),
-        Field::StringValue(s) => text_value(column, &ty, s)?,
+        Field::StringValue(s) => text_value(column, &folded(), s)?,
         _ => return Err(unreadable(column, "a field of an unknown kind")),
     })
 }
