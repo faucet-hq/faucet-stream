@@ -443,6 +443,10 @@ pub fn start_of(start: crate::serve::history::feeds::StartSpec) -> Start {
     }
 }
 
+/// A stored feed's runnable form with the revision and update time it was
+/// built from.
+type BuiltFeed = (u64, chrono::DateTime<chrono::Utc>, Arc<Feed>);
+
 /// The feeds runtime a server carries.
 pub struct FeedsRuntime {
     settings: FeedSettings,
@@ -461,6 +465,11 @@ pub struct FeedsRuntime {
     refreshing: tokio::sync::Mutex<()>,
     readiness: Mutex<Readiness>,
     bytes: Mutex<HashMap<String, (FeedBytes, Instant)>>,
+    /// The runnable form of each stored feed by uid, with the revision and
+    /// update time it was built from: a record changes only when written, so
+    /// an unchanged one is not cloned and its secret not opened again on every
+    /// refresh (#1190, SERVE-AUTO-L6).
+    built: Mutex<HashMap<String, BuiltFeed>>,
     /// The last 24 hours' stored bytes per feed (an unbounded `SUM` over the
     /// feed's events), computed at most once per [`BYTES_24H_TTL`] however
     /// many views ask (#1190, SERVE-AUTO-L7).
@@ -557,6 +566,7 @@ impl FeedsRuntime {
             refreshing: tokio::sync::Mutex::new(()),
             readiness: Mutex::new(Readiness::default()),
             bytes: Mutex::new(HashMap::new()),
+            built: Mutex::new(HashMap::new()),
             bytes_24h: Mutex::new(HashMap::new()),
             guarantees: Mutex::new(HashMap::new()),
             bound: Mutex::new(HashMap::new()),
@@ -1095,6 +1105,7 @@ impl FeedsRuntime {
         }
         let mut unfinished = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
+        let mut seen_uids: HashSet<String> = HashSet::new();
         for record in stored {
             if !record.live() {
                 deleted.insert(record.uid.clone());
@@ -1114,14 +1125,19 @@ impl FeedsRuntime {
                 unprepared.insert(record.key());
                 continue;
             }
-            match feed_of_record(state, &record) {
-                Ok(feed) => feeds.push(Arc::new(feed)),
+            match self.built_feed(state, &record) {
+                Ok(feed) => feeds.push(feed),
                 Err(e) => {
                     unprepared.insert(record.key());
                     tracing::warn!(feed = %record.name(), error = %e, "skipping a stored feed that cannot be read")
                 }
             }
+            seen_uids.insert(record.uid.clone());
         }
+        self.built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|uid, _| seen_uids.contains(uid));
         let now = chrono::Utc::now();
         let tokens = tokens
             .into_iter()
@@ -1160,6 +1176,26 @@ impl FeedsRuntime {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot.clone();
         Ok(snapshot)
+    }
+
+    /// [`feed_of_record`], reusing the last build of an unchanged record.
+    fn built_feed(&self, state: &ServerState, record: &FeedRecord) -> Result<Arc<Feed>, String> {
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((revision, updated, feed)) = built.get(&record.uid)
+            && *revision == record.revision
+            && *updated == record.updated_at
+        {
+            return Ok(feed.clone());
+        }
+        let feed = Arc::new(feed_of_record(state, record)?);
+        built.insert(
+            record.uid.clone(),
+            (record.revision, record.updated_at, feed.clone()),
+        );
+        Ok(feed)
     }
 
     async fn file_feed_resolved(

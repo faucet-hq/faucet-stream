@@ -916,6 +916,31 @@ async fn the_24_hour_bytes_are_counted_once_per_ttl() {
     assert_eq!(rt.bytes_24h("f2", counted(None)).await, (None, None));
 }
 
+/// PR #1194 review (AUTO-L6): an unchanged stored record is built once; a new
+/// revision is built again.
+#[test]
+fn an_unchanged_stored_feed_is_built_once() {
+    let state = crate::serve::test_support::test_state();
+    let rt = FeedsRuntime::new(
+        Default::default(),
+        spec::LoadedFile::default(),
+        stores::Stores::from_config(&crate::serve::test_support::test_config()),
+    );
+    let spec: FeedSpec = serde_json::from_value(json!({
+        "name": "orders", "ingest": {"auth": {"tokens": "managed"}}
+    }))
+    .unwrap();
+    let mut record = FeedRecord::new(spec, "alice", Utc::now());
+    let first = rt.built_feed(&state, &record).unwrap();
+    let again = rt.built_feed(&state, &record).unwrap();
+    assert!(Arc::ptr_eq(&first, &again), "reused, not rebuilt");
+    record.revision += 1;
+    record.updated_at += chrono::Duration::seconds(1);
+    let next = rt.built_feed(&state, &record).unwrap();
+    assert!(!Arc::ptr_eq(&first, &next), "a new revision is rebuilt");
+    assert_eq!(next.revision, record.revision);
+}
+
 /// PR #1194 review: the unreadable-rows gauge has one series per source, so
 /// the token and tenant reads of a refresh no longer overwrite the feed count.
 #[test]
