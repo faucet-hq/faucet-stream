@@ -131,6 +131,11 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     // binary never writes it, and its takeover changes the run id, which
     // orphans the tag.
     (14, "faucet_serve_idem", "request_digest"),
+    // The receiver host of a completion callback (canonical, as the host
+    // limiter compares it), so the claim can leave out a host at its limit
+    // (#1194 round 4, R4-4). Nullable: an older binary never writes it and a
+    // NULL row is claimed like any other.
+    (14, "faucet_serve_completion_callbacks", "host"),
 ];
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
@@ -1667,17 +1672,22 @@ impl CallbackStmts {
             Dialect::Postgres => sql.to_owned(),
             Dialect::Sqlite => sql.replace('$', "?"),
         };
-        let (lock, now) = match dialect {
+        let (lock, now, pos) = match dialect {
             Dialect::Postgres => (
                 " FOR KEY SHARE",
                 "CAST(extract(epoch FROM clock_timestamp()) * 1000000 AS BIGINT)",
+                "strpos",
             ),
-            Dialect::Sqlite => ("", "CAST(unixepoch('subsec') * 1000000 AS INTEGER)"),
+            Dialect::Sqlite => (
+                "",
+                "CAST(unixepoch('subsec') * 1000000 AS INTEGER)",
+                "instr",
+            ),
         };
         Self {
             insert: query(&format!(
-                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body) \
-                 VALUES ($1, $2, 'pending', {now}, $3) ON CONFLICT (run_id) DO NOTHING",
+                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body, host) \
+                 VALUES ($1, $2, 'pending', {now}, $3, $4) ON CONFLICT (run_id) DO NOTHING",
             )),
             claim: query(&format!(
                 "UPDATE faucet_serve_completion_callbacks \
@@ -1686,6 +1696,7 @@ impl CallbackStmts {
                  WHERE run_id = (SELECT run_id FROM faucet_serve_completion_callbacks \
                      WHERE state = 'pending' AND due_at <= {now} \
                        AND (lease_until IS NULL OR lease_until <= {now}) \
+                       AND (host IS NULL OR {pos}($4, ',' || host || ',') = 0) \
                      ORDER BY due_at, run_id LIMIT 1) \
                    AND state = 'pending' AND due_at <= {now} \
                    AND (lease_until IS NULL OR lease_until <= {now}) \
@@ -5866,6 +5877,7 @@ macro_rules! impl_sql_history {
                         .bind(&rec.run_id)
                         .bind(&rec.tenant)
                         .bind(sql::encode_json(&delivery, "completion callback")?)
+                        .bind($crate::serve::callback::delivery_host_column(&delivery))
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
@@ -8301,6 +8313,13 @@ macro_rules! impl_sql_history {
             async fn claim_completion_callback(
                 &self,
             ) -> Result<Option<$crate::serve::callback::ClaimedCompletion>, $crate::serve::history::HistoryError> {
+                self.claim_completion_callback_excluding(&[]).await
+            }
+
+            async fn claim_completion_callback_excluding(
+                &self,
+                busy_hosts: &[String],
+            ) -> Result<Option<$crate::serve::callback::ClaimedCompletion>, $crate::serve::history::HistoryError> {
                 use sqlx::Row as _;
                 use $crate::serve::{callback, history::sql};
                 let backend = sql::classify_backend_error;
@@ -8309,6 +8328,7 @@ macro_rules! impl_sql_history {
                     .bind(&claim)
                     .bind(callback::CLAIM_LEASE_MICROS)
                     .bind(callback::DELIVERY_ATTEMPTS)
+                    .bind($crate::serve::pools::bind_list(busy_hosts))
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(backend)?;

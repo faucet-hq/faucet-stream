@@ -1981,6 +1981,20 @@ pub trait RunHistory: Send + Sync {
         Ok(None)
     }
 
+    /// [`claim_completion_callback`](Self::claim_completion_callback) skipping
+    /// every row whose receiver host is in `busy_hosts` (a host this replica
+    /// already delivers to at its limit), so a backlog of one hung receiver
+    /// is never claimed and handed back row by row (#1194 round 4, R4-4).
+    /// A row stored without a host (an older release) is never skipped.
+    /// Default: the unfiltered claim.
+    async fn claim_completion_callback_excluding(
+        &self,
+        busy_hosts: &[String],
+    ) -> Result<Option<super::callback::ClaimedCompletion>, HistoryError> {
+        let _ = busy_hosts;
+        self.claim_completion_callback().await
+    }
+
     async fn settle_completion_callback(
         &self,
         _run_id: &str,

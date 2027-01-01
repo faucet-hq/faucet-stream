@@ -2530,54 +2530,152 @@ fn refuse_server_paths_inner(
     findings_error(found)
 }
 
-/// Screen only the HOSTS the connectors of `nodes` dial (the literal host
-/// and the addresses a name resolves to) against `policy`'s private-network
-/// refusal. No path, listener or other resource is looked at: this is the
-/// run-start half of the tenant network policy, which must not re-judge what
-/// the submit already admitted. The error names the connector field and the
-/// host.
-pub fn refuse_dialled_hosts(
+/// How long the run-start screen waits for one name to resolve before it
+/// refuses the run (fail closed).
+const RUN_START_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One asynchronous name resolution.
+pub(crate) type ResolveFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>,
+>;
+
+/// The resolver the run-start screen uses: tokio's (on its blocking pool,
+/// never on a runtime worker), or in a test the one the test installed
+/// ([`set_test_lookup`]).
+fn resolve_host_async(host: String) -> ResolveFuture {
+    #[cfg(test)]
+    if let Some(lookup) = TEST_LOOKUP.with(|l| l.borrow().clone()) {
+        let answer = lookup(&host);
+        return Box::pin(std::future::ready(answer));
+    }
+    Box::pin(async move {
+        tokio::net::lookup_host((host.as_str(), 0))
+            .await
+            .map(|a| a.collect())
+    })
+}
+
+/// Screen only the HOSTS the connectors (and a non-default state store) of
+/// `nodes` dial (the literal host and the addresses a name resolves to)
+/// against `policy`'s private-network refusal. No path, listener or other
+/// resource is looked at: this is the run-start half of the tenant network
+/// policy, which must not re-judge what the submit already admitted. The
+/// error names the connector field and the host.
+///
+/// Names are resolved concurrently, off the runtime workers, each under a
+/// timeout. Unlike the submit, a name that does not resolve (or does not
+/// answer in time) is refused here: the driver is about to resolve it itself
+/// and an answer withheld from this check must not pass (#1194 round 4,
+/// R4-2, R4-3).
+pub async fn refuse_dialled_hosts(
     nodes: &[ExpandedNode],
     policy: &ReferencePolicy,
 ) -> Result<(), String> {
-    offload(|| {
-        with_screen_memo(|| {
-            let connectors = nodes.iter().flat_map(|n| {
-                let mut v = vec![
-                    (&n.source.kind, &n.source.config),
-                    (&n.sink.kind, &n.sink.config),
-                ];
-                if let Some(d) = &n.dlq {
-                    v.push((&d.sink.kind, &d.sink.config));
-                }
-                v
-            });
-            for (kind, config) in connectors {
-                for r in crate::resources::connector_resources(kind, config) {
-                    let dials = r.kind == ResourceKind::Url
-                        || (r.kind == ResourceKind::Path && local_path(&r.value).is_none());
-                    if !dials {
-                        continue;
-                    }
-                    if let Err(e) = check_resolving(policy, &r) {
-                        let hosts = faucet_core::resolve::url_hosts_as(&r.value, r.syntax);
-                        return Err(format!(
-                            "`{kind}{}` connects to host {} which no longer passes the tenant \
-                             network policy: {}",
-                            r.pointer,
-                            hosts
-                                .iter()
-                                .map(|h| format!("`{h}`"))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            e.reason
-                        ));
-                    }
-                }
+    refuse_dialled_hosts_with(nodes, policy, resolve_host_async, RUN_START_LOOKUP_TIMEOUT).await
+}
+
+pub(crate) async fn refuse_dialled_hosts_with(
+    nodes: &[ExpandedNode],
+    policy: &ReferencePolicy,
+    resolver: impl Fn(String) -> ResolveFuture,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut dialled: Vec<(String, faucet_core::resolve::ResourceRef)> = Vec::new();
+    for n in nodes {
+        let mut connectors = vec![
+            (&n.source.kind, &n.source.config),
+            (&n.sink.kind, &n.sink.config),
+        ];
+        if let Some(d) = &n.dlq {
+            connectors.push((&d.sink.kind, &d.sink.config));
+        }
+        for (kind, config) in connectors {
+            for r in crate::resources::connector_resources(kind, config) {
+                dialled.push((kind.clone(), r));
             }
-            Ok(())
-        })
-    })
+        }
+        // A tenant's own state store (a redis / postgres URL) is dialled by a
+        // driver too; the server's default store is a local path.
+        if let Some(st) = n
+            .state
+            .as_ref()
+            .filter(|st| !is_default_state(&st.kind, &st.config))
+        {
+            for r in crate::resources::state_resources(&st.kind, &st.config) {
+                dialled.push((st.kind.clone(), r));
+            }
+        }
+    }
+    dialled.retain(|(_, r)| {
+        r.kind == ResourceKind::Url
+            || (r.kind == ResourceKind::Path && local_path(&r.value).is_none())
+    });
+    // Every distinct bare host, resolved once, concurrently, under a timeout.
+    let mut hosts = std::collections::BTreeSet::new();
+    for (_, r) in &dialled {
+        let syntax = (r.kind == ResourceKind::Url).then_some(r.syntax).flatten();
+        for h in faucet_core::resolve::url_hosts_as(&r.value, syntax) {
+            let bare = h.trim_start_matches('[').trim_end_matches(']').to_string();
+            if !h.contains("${") && bare.parse::<std::net::IpAddr>().is_err() {
+                hosts.insert(bare);
+            }
+        }
+    }
+    let answers: std::collections::HashMap<String, std::io::Result<Vec<std::net::SocketAddr>>> =
+        futures::future::join_all(hosts.into_iter().map(|h| {
+            let fut = resolver(h.clone());
+            async move {
+                let answer = match tokio::time::timeout(timeout, fut).await {
+                    Ok(a) => a,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the lookup did not answer in time",
+                    )),
+                };
+                (h, answer)
+            }
+        }))
+        .await
+        .into_iter()
+        .collect();
+    for (kind, r) in &dialled {
+        let unresolved = std::cell::RefCell::new(None::<String>);
+        let lookup = |host: &str| match answers.get(host) {
+            Some(Ok(a)) => Ok(a.clone()),
+            Some(Err(e)) => {
+                unresolved
+                    .borrow_mut()
+                    .get_or_insert_with(|| format!("{host}: {e}"));
+                Err(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            None => Err(std::io::Error::other("not resolved")),
+        };
+        let hosts_text = || {
+            faucet_core::resolve::url_hosts_as(&r.value, r.syntax)
+                .iter()
+                .map(|h| format!("`{h}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Err(e) = policy.check_resolved_with(r, &lookup) {
+            return Err(format!(
+                "`{kind}{}` connects to host {} which no longer passes the tenant \
+                 network policy: {}",
+                r.pointer,
+                hosts_text(),
+                e.reason
+            ));
+        }
+        if let Some(why) = unresolved.into_inner() {
+            return Err(format!(
+                "`{kind}{}` connects to host {} which could not be resolved at run start \
+                 ({why}); the tenant network policy refuses a host it cannot verify",
+                r.pointer,
+                hosts_text(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The refusal a screening pass's findings amount to, if any.

@@ -1497,6 +1497,62 @@ async fn postgres_claim_scans_and_completion_delivery() {
 /// start, and every fenced write compares them NULL-safely (`IS NOT DISTINCT
 /// FROM`): a token never matches another claim, and an unclaimed write fails
 /// closed against a claimed row. Runs and shards.
+/// PR #1194 round 4 (R4-4): the Postgres claim leaves a busy host's rows out
+/// of the statement itself and still reaches a row stored without a host.
+#[tokio::test]
+async fn postgres_callback_claim_excludes_busy_hosts() {
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "busy-hosts".into(),
+    )
+    .await
+    .unwrap();
+    for i in 0..50 {
+        exec(
+            &url,
+            &format!("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('a{i}', 'pending', 0, 'x', 0, 'hung.test')"),
+        )
+        .await;
+    }
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('b', 'pending', 1, 'x', 0, 'other.test')").await;
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('legacy', 'pending', 2, 'x', 0, NULL)").await;
+    let busy = ["hung.test".to_string()];
+    let first = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.run_id, "b");
+    let second = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.run_id, "legacy");
+    assert!(
+        h.claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        text(
+            &url,
+            "SELECT COUNT(*)::text FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND (attempts <> 0 OR claim IS NOT NULL)"
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn postgres_claim_fence_is_null_safe_for_runs_and_shards() {
     use sqlx::Row as _;

@@ -574,6 +574,15 @@ impl HostLimiter {
         })
     }
 
+    /// The hosts already at `limit` deliveries in flight.
+    pub(crate) fn saturated(&self, limit: usize) -> Vec<String> {
+        let map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, n)| **n >= limit)
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
     #[cfg(test)]
     fn hosts(&self) -> usize {
         self.in_flight.lock().unwrap().len()
@@ -598,13 +607,18 @@ impl Drop for HostPermit {
 
 /// The receiver host a stored delivery goes to, canonical as the allow-list
 /// compares it.
-fn delivery_host(delivery: &CompletionDelivery) -> String {
+pub(crate) fn delivery_host(delivery: &CompletionDelivery) -> String {
     delivery
         .spec
         .parse_url()
         .ok()
         .and_then(|u| u.host_str().map(canonical_url_host))
         .unwrap_or_default()
+}
+
+/// The host as stored beside the row (`None` for an unparseable URL).
+pub(crate) fn delivery_host_column(delivery: &CompletionDelivery) -> Option<String> {
+    Some(delivery_host(delivery)).filter(|h| !h.is_empty())
 }
 
 const DEFER_DELAY: Duration = Duration::from_secs(2);
@@ -631,7 +645,10 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
             let mut skips = 0usize;
             let mut saturated = false;
             while set.len() < limits.overall.max(1) && !saturated {
-                let Some(claim) = claim_next(history.as_ref()).await else {
+                // A host already at its limit is left out of the claim itself,
+                // so its backlog is not claimed and handed back row by row.
+                let busy = limiter.saturated(limits.per_host.max(1));
+                let Some(claim) = claim_next(history.as_ref(), &busy).await else {
                     idle = true;
                     break;
                 };
@@ -671,8 +688,11 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
 }
 
 /// Claim the next due completion callback, if any.
-async fn claim_next(history: &dyn crate::serve::history::RunHistory) -> Option<ClaimedCompletion> {
-    match callback_history(history.claim_completion_callback()).await {
+async fn claim_next(
+    history: &dyn crate::serve::history::RunHistory,
+    busy_hosts: &[String],
+) -> Option<ClaimedCompletion> {
+    match callback_history(history.claim_completion_callback_excluding(busy_hosts)).await {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(%error, "could not claim a completion callback");
@@ -688,7 +708,7 @@ pub(crate) async fn deliver_next(
     state: &crate::serve::state::ServerState,
     history: &dyn crate::serve::history::RunHistory,
 ) -> bool {
-    let Some(claim) = claim_next(history).await else {
+    let Some(claim) = claim_next(history, &[]).await else {
         return false;
     };
     let limiter = std::sync::Arc::new(HostLimiter::default());
@@ -1196,7 +1216,7 @@ mod tests {
         let _in_flight = limiter
             .try_enter(&delivery_host(&delivery), 1)
             .expect("the receiver is busy");
-        let claim = claim_next(history.as_ref()).await.expect("due");
+        let claim = claim_next(history.as_ref(), &[]).await.expect("due");
         assert_eq!(claim.attempts, 1);
         assert!(deliver_claimed(&state, history.as_ref(), claim, &limiter, 1).await);
         let status = history
@@ -1310,6 +1330,138 @@ mod tests {
             delivered,
             "the other receiver's row is delivered while the hung receiver's first delivery is still in flight"
         );
+    }
+
+    /// PR #1194 round 4 (R4-4): a host at its limit is excluded by the claim
+    /// statement itself, so its backlog is neither claimed nor deferred row by
+    /// row; another receiver's row and a row stored without a host are still
+    /// reached, and the excluded rows burn no attempt.
+    #[tokio::test]
+    async fn a_busy_hosts_backlog_is_excluded_by_the_claim_itself() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        for i in 0..200 {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', 0, 'x', 0, 'hung.test')")
+                .bind(format!("a{i}"))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        for (id, due, host) in [("b", 1, Some("other.test")), ("legacy", 2, None)] {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', ?, 'x', 0, ?)")
+                .bind(id)
+                .bind(due)
+                .bind(host)
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let busy = ["hung.test".to_string()];
+        let first = history
+            .claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .expect("the other receiver is reached at once");
+        assert_eq!(first.run_id, "b");
+        let second = history
+            .claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .expect("a row without a host is never excluded");
+        assert_eq!(second.run_id, "legacy");
+        assert!(
+            history
+                .claim_completion_callback_excluding(&busy)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the busy host's rows are left"
+        );
+        let touched: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND (attempts <> 0 OR claim IS NOT NULL)",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        assert_eq!(touched, 0, "the busy host's backlog was never claimed");
+        assert_eq!(
+            history
+                .claim_completion_callback()
+                .await
+                .unwrap()
+                .expect("unfiltered, the backlog is claimable")
+                .run_id[..1],
+            *"a"
+        );
+    }
+
+    /// R4-4 through the worker: with a hung receiver's large backlog stored
+    /// with its host, another receiver is delivered promptly and only the one
+    /// delivery in flight holds an attempt.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
+    async fn a_large_hung_backlog_does_not_delay_another_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) =
+            sqlite_worker(dir.path(), vec!["127.0.0.1".into(), "localhost".into()]).await;
+        let slow = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .mount(&slow)
+            .await;
+        let fast = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&fast)
+            .await;
+        let fast_url = fast.uri().replace("127.0.0.1", "localhost");
+        let rows = (0..300).map(|i| (format!("a{i}"), slow.uri(), 0)).chain([(
+            "b0".to_string(),
+            fast_url,
+            1,
+        )]);
+        for (id, url, due) in rows {
+            let delivery = CompletionDelivery {
+                spec: spec(&url),
+                body: Value::Null,
+                tenant: None,
+            };
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', ?, ?, 0, ?)")
+                .bind(id)
+                .bind(due)
+                .bind(serde_json::to_string(&delivery).unwrap())
+                .bind(delivery_host_column(&delivery))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        let mut delivered = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let of_b: String = sqlx::query_scalar(
+                "SELECT state FROM faucet_serve_completion_callbacks WHERE run_id = 'b0'",
+            )
+            .fetch_one(history.pool())
+            .await
+            .unwrap();
+            if of_b == "delivered" {
+                delivered = true;
+                break;
+            }
+        }
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND attempts > 0",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+        assert!(delivered, "the other receiver is reached within 2 s");
+        assert_eq!(used, 1, "no deferral churn: one delivery holds an attempt");
     }
 
     #[tokio::test]
