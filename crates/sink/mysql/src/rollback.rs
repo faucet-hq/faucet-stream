@@ -1070,6 +1070,19 @@ fn positional_key_select(table_ref: &str, key: &[String], row_expr: &str, rows: 
     )
 }
 
+/// Clears the journal-columns cache when dropped (see
+/// `invalidating_journal_columns`).
+pub(crate) struct JournalColumnsGuard<'a>(&'a std::sync::Mutex<Option<Vec<JournalColumn>>>);
+
+impl Drop for JournalColumnsGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,18 +1168,5 @@ mod tests {
             sql.insert(1)
         );
         assert!(sql.insert(2).ends_with("(?, ?, ?, ?), (?, ?, ?, ?)"));
-    }
-}
-
-/// Clears the journal-columns cache when dropped (see
-/// `invalidating_journal_columns`).
-pub(crate) struct JournalColumnsGuard<'a>(&'a std::sync::Mutex<Option<Vec<JournalColumn>>>);
-
-impl Drop for JournalColumnsGuard<'_> {
-    fn drop(&mut self) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }

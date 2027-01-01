@@ -10689,6 +10689,8 @@ mod scalar_fallback_reason_tests {
         }
     }
 
+    // The lock only serialises tests that share the process-wide recorder.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_sink_that_takes_no_batches_is_counted_as_the_reason() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
