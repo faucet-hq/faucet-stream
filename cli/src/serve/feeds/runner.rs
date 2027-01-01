@@ -181,12 +181,14 @@ pub fn classify(e: ServeError) -> Refusal {
         ServeError::TooManyRequests(m) => Refusal::Transient(m),
         e @ ServeError::Unavailable(_) => Refusal::Transient(e.api_error().error.message),
         ServeError::NotFound => Refusal::Blocked("the template was not found".into()),
-        e @ ServeError::Conflict(_) => Refusal::Blocked(e.api_error().error.message),
-        ServeError::Unprocessable { message, .. }
-            if message.to_ascii_lowercase().contains("polic") =>
-        {
-            Refusal::Blocked(message)
+        // The same key with another payload is final; every other 409 is a
+        // state someone fixes elsewhere (a suspended tenant, a connection
+        // that needs re-authorization).
+        ServeError::Conflict(m) if m == crate::serve::runner::IDEMPOTENCY_CONFLICT => {
+            Refusal::Permanent(m)
         }
+        e @ ServeError::Conflict(_) => Refusal::Blocked(e.api_error().error.message),
+        e if e.is_policy_refusal() => Refusal::Blocked(e.api_error().error.message),
         other => Refusal::Permanent(other.api_error().error.message),
     }
 }

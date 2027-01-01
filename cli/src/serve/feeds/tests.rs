@@ -236,12 +236,20 @@ fn a_refusal_that_passes_with_time_is_not_counted() {
         ServeError::NotFound,
         ServeError::Conflict("the connection needs re-authorization".into()),
         ServeError::Conflict("tenant 'acme' is suspended".into()),
+        ServeError::policy_refusal("1 violation(s)", None),
+    ] {
+        assert!(matches!(runner::classify(e), Refusal::Blocked(_)));
+    }
+    // PR #1194 review: a permanent 409, and an unrelated 422 that merely
+    // mentions a policy, are not held.
+    for e in [
+        ServeError::Conflict(crate::serve::runner::IDEMPOTENCY_CONFLICT.into()),
         ServeError::Unprocessable {
-            message: "policy refusal".into(),
+            message: "the pagination policy is invalid".into(),
             details: None,
         },
     ] {
-        assert!(matches!(runner::classify(e), Refusal::Blocked(_)));
+        assert!(matches!(runner::classify(e), Refusal::Permanent(_)));
     }
     assert_eq!(
         runner::classify(ServeError::NotFound),

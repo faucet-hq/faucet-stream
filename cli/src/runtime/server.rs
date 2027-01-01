@@ -501,9 +501,9 @@ async fn policy_gate(
                 "denied",
             )
             .await;
-            return Err(ServeError::Unprocessable {
-                message: format!(
-                    "policy: {} violation(s) — {}",
+            return Err(ServeError::policy_refusal(
+                format!(
+                    "{} violation(s) — {}",
                     report.violations,
                     report
                         .all_violations()
@@ -511,8 +511,8 @@ async fn policy_gate(
                         .collect::<Vec<_>>()
                         .join("; ")
                 ),
-                details: serde_json::to_value(&report).ok(),
-            });
+                serde_json::to_value(&report).ok(),
+            ));
         }
     }
     #[cfg(not(feature = "policy"))]

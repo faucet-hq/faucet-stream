@@ -68,7 +68,25 @@ pub enum ServeError {
     Internal(String),
 }
 
+/// The text every policy refusal of a submission starts with.
+const POLICY_REFUSAL_PREFIX: &str = "policy: ";
+
 impl ServeError {
+    /// A 422 refusing a submission under the data-flow policy: the one way
+    /// one is built, so [`ServeError::is_policy_refusal`] recognises it
+    /// without reading free text.
+    pub fn policy_refusal(text: impl std::fmt::Display, details: Option<serde_json::Value>) -> Self {
+        ServeError::Unprocessable {
+            message: format!("{POLICY_REFUSAL_PREFIX}{text}"),
+            details,
+        }
+    }
+
+    /// Whether this is a policy refusal built by [`ServeError::policy_refusal`].
+    pub fn is_policy_refusal(&self) -> bool {
+        matches!(self, ServeError::Unprocessable { message, .. } if message.starts_with(POLICY_REFUSAL_PREFIX))
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             ServeError::Unauthorized => StatusCode::UNAUTHORIZED,

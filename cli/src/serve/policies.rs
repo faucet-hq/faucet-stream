@@ -380,10 +380,10 @@ fn record_merge_failure(tenant: &str) {
 
 /// The server and tenant layers declare the same rule.
 fn layers_conflict(e: String) -> ServeError {
-    ServeError::Unprocessable {
-        message: format!("policy: the server and tenant policies conflict: {e}"),
-        details: None,
-    }
+    ServeError::policy_refusal(
+        format!("the server and tenant policies conflict: {e}"),
+        None,
+    )
 }
 
 // ── Drafts ───────────────────────────────────────────────────────────────────
@@ -1195,10 +1195,7 @@ pub async fn check_template(
     })?;
     let (layer, _) = effective(state, tenant, None).await?;
     let spec = match (cfg.policy.clone(), layer) {
-        (Some(own), Some(l)) => Some(own.merge(l).map_err(|e| ServeError::Unprocessable {
-            message: format!("policy: {e}"),
-            details: None,
-        })?),
+        (Some(own), Some(l)) => Some(own.merge(l).map_err(|e| ServeError::policy_refusal(e, None))?),
         (own, l) => own.or(l),
     };
     let Some(spec) = spec else {
