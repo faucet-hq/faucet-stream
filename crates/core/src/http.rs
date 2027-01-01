@@ -682,7 +682,9 @@ const PRECHECK_TTL: Duration = Duration::from_secs(5);
 /// Hosts remembered at once; past it the oldest entry goes.
 const PRECHECK_CAP: usize = 256;
 /// The longest the pre-check waits for a name to resolve under a policy that
-/// refuses private hosts; past it the request is refused.
+/// refuses private hosts; past it the request is refused. The blocking
+/// resolver thread behind a hung name is not freed by this (a dropped
+/// `getaddrinfo` keeps running), so it bounds the request, not the thread.
 const PRECHECK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Allowed answers of [`screen_through_proxy`], per (policy, host), for
@@ -839,7 +841,7 @@ async fn screen_through_proxy(
     }
     let looked_up = if policy.refuses_local_hosts() {
         // Fail closed: a resolver that does not answer must not leave a pooled
-        // connection unchecked (and must not hold a blocking thread forever).
+        // connection unchecked. The request waits at most the timeout.
         match tokio::time::timeout(PRECHECK_LOOKUP_TIMEOUT, lookup(host.to_string())).await {
             Ok(answer) => answer,
             Err(_) => {
@@ -853,8 +855,19 @@ async fn screen_through_proxy(
     } else {
         lookup(host.to_string()).await
     };
-    let Ok(addrs) = looked_up else {
-        return Ok(());
+    let addrs = match looked_up {
+        Ok(addrs) => addrs,
+        // Under a private-network refusal a name that cannot be resolved here
+        // fails closed, as a timeout does: the proxy may resolve it to a
+        // private address this check never saw.
+        Err(_) if policy.refuses_local_hosts() => {
+            return Err(FaucetError::Config(format!(
+                "{what} to {} refused: host `{}` could not be resolved to check it",
+                crate::util::redact_uri_credentials(url.as_str()),
+                crate::resolve::canonical_host(host)
+            )));
+        }
+        Err(_) => return Ok(()),
     };
     if addrs.iter().any(|a| crate::resolve::is_metadata_ip(a.ip())) {
         return Err(FaucetError::Config(format!(
@@ -2306,6 +2319,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("took too long"), "{err}");
+    }
+
+    /// PR #1194 round 3 (R3-9): a resolver error fails closed under a policy
+    /// that refuses private hosts (as a timeout does) and open without one.
+    #[tokio::test]
+    async fn a_resolver_error_fails_closed_under_a_private_host_refusal() {
+        let lookup: Lookup = Arc::new(|_host: String| {
+            Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such host",
+                ))
+            })
+        });
+        let cache = PrecheckCache::default();
+        let url = Url::parse("http://gone.test/x").unwrap();
+        let refusing = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let err = screen_through_proxy(&lookup, &cache, &refusing, &url, 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("could not be resolved"), "{err}");
+        let open = Arc::new(ReferencePolicy::open());
+        screen_through_proxy(&lookup, &cache, &open, &url, 0)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

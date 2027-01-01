@@ -374,7 +374,25 @@ async fn refuse(mut stream: TcpStream, _slot: tokio::sync::OwnedSemaphorePermit)
     .await;
 }
 
-/// Connections held per peer address.
+/// The key a peer is counted under: an IPv4-mapped IPv6 address counts as its
+/// IPv4 address (a dual-stack socket reports either form for one host), and an
+/// IPv6 address as its /64, the smallest block a single subscriber holds, so
+/// one customer cannot spread across the addresses of its prefix.
+fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(_) => ip,
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => {
+                let mut o = v6.octets();
+                o[8..].fill(0);
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(o))
+            }
+        },
+    }
+}
+
+/// Connections held per peer (see [`peer_key`]).
 #[derive(Default)]
 struct PeerCounts(std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>);
 
@@ -387,6 +405,7 @@ impl PeerCounts {
     /// One more connection for `ip`, unless it already holds `limit`
     /// (`0` = no limit).
     fn enter(self: &Arc<Self>, ip: std::net::IpAddr, limit: usize) -> Option<PeerSlot> {
+        let ip = peer_key(ip);
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let n = map.entry(ip).or_insert(0);
         if limit != 0 && *n >= limit {
@@ -798,6 +817,30 @@ mod tests {
         assert!(
             counts.0.lock().unwrap().is_empty(),
             "idle peers are forgotten"
+        );
+    }
+
+    /// PR #1194 round 3 (R3-6): the two forms of one dual-stack host, and the
+    /// addresses of one /64, share a count.
+    #[test]
+    fn the_peer_counter_keys_on_the_host_not_the_address_form() {
+        let counts = Arc::new(PeerCounts::default());
+        let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        let _a = counts.enter(v4, 1).expect("first");
+        assert!(
+            counts.enter(mapped, 1).is_none(),
+            "mapped form is the same peer"
+        );
+
+        let one: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let two: std::net::IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let other: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let _b = counts.enter(one, 1).expect("first in the /64");
+        assert!(counts.enter(two, 1).is_none(), "same /64 is the same peer");
+        assert!(
+            counts.enter(other, 1).is_some(),
+            "another /64 is another peer"
         );
     }
 
