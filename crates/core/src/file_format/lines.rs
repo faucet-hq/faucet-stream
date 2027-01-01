@@ -60,6 +60,12 @@ impl<R: AsyncRead + Unpin> JsonLines<R> {
             let text = std::str::from_utf8(&self.buf).map_err(|e| {
                 JsonLineError::Read(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             })?;
+            // A UTF-8 byte-order mark opens the file, not each line.
+            let text = if self.line == 1 {
+                text.strip_prefix('\u{feff}').unwrap_or(text)
+            } else {
+                text
+            };
             let text = text.trim();
             if text.is_empty() {
                 continue;
@@ -137,6 +143,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_byte_order_mark_is_skipped_on_the_first_line_only() {
+        let mut first = json_lines("\u{feff}{\"a\":1}\n{\"a\":2}\n".as_bytes(), 1 << 20);
+        assert_eq!(first.next_value().await.unwrap(), Some(serde_json::json!({"a": 1})));
+        let mut later = json_lines("{\"a\":1}\n\u{feff}{\"a\":2}\n".as_bytes(), 1 << 20);
+        later.next_value().await.unwrap();
+        assert!(matches!(
+            later.next_value().await,
+            Err(JsonLineError::Parse { line: 2, .. })
+        ));
     }
 
     #[tokio::test]

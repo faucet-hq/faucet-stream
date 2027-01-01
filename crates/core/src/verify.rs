@@ -98,6 +98,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for VerifyingReader<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A zero-capacity buffer reads zero bytes without meaning EOF: do not
+        // finalize the checks on it (CORE-DATA-L2).
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -190,6 +195,19 @@ mod tests {
             }
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// CORE-DATA-L2: a read into a zero-length buffer is not EOF, so it must not
+    /// run the final checks early.
+    #[tokio::test]
+    async fn an_empty_buffer_read_does_not_finalize() {
+        let data: &[u8] = &[1, 2, 3];
+        let mut reader = VerifyingReader::new(data, vec![Box::new(SumCheck::new(6))]);
+        let mut empty: [u8; 0] = [];
+        assert_eq!(reader.read(&mut empty).await.unwrap(), 0);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, vec![1, 2, 3]);
     }
 
     #[tokio::test]
