@@ -122,6 +122,39 @@ impl Default for SoapConfig {
     }
 }
 
+/// Escape `text` for an XML attribute value written in double quotes: the
+/// markup characters and control characters become references, so a URI with
+/// `&` or `"` cannot make the envelope ill-formed.
+fn xml_escape_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push_str(&format!("&#{};", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` as an RFC 7230 quoted-string (`\` and `"` backslash-escaped).
+fn quoted_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 impl SoapConfig {
     /// Assemble the SOAP request envelope wrapping `body_inner` inside
     /// `<soap:Body>`, declaring the version namespace plus any user-declared
@@ -139,7 +172,7 @@ impl SoapConfig {
             .collect();
         prefixes.sort_by(|a, b| a.0.cmp(b.0));
         for (prefix, uri) in prefixes {
-            attrs.push_str(&format!(" xmlns:{prefix}=\"{uri}\""));
+            attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", xml_escape_attr(uri)));
         }
         format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
@@ -155,7 +188,10 @@ impl SoapConfig {
             SoapVersion::Soap11 => "text/xml; charset=utf-8".to_string(),
             SoapVersion::Soap12 => match &self.action {
                 Some(action) => {
-                    format!("application/soap+xml; charset=utf-8; action=\"{action}\"")
+                    format!(
+                        "application/soap+xml; charset=utf-8; action={}",
+                        quoted_string(action)
+                    )
                 }
                 None => "application/soap+xml; charset=utf-8".to_string(),
             },
@@ -166,7 +202,7 @@ impl SoapConfig {
     /// SOAP 1.2, which carries the action inside `Content-Type` instead.
     pub fn soap_action_header(&self) -> Option<String> {
         match self.version {
-            SoapVersion::Soap11 => self.action.as_ref().map(|action| format!("\"{action}\"")),
+            SoapVersion::Soap11 => self.action.as_ref().map(|action| quoted_string(action)),
             SoapVersion::Soap12 => None,
         }
     }
@@ -487,6 +523,17 @@ impl XmlStreamConfig {
     /// configs are unaffected.
     pub fn validate(&self) -> Result<(), FaucetError> {
         faucet_core::validate_batch_size(self.batch_size)?;
+        for (name, value) in [
+            ("timeout", self.timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value == Some(std::time::Duration::ZERO) {
+                return Err(FaucetError::Config(format!(
+                    "{}: {name} must be at least 1 second (null for no limit); 0 expires every request at once",
+                    "xml"
+                )));
+            }
+        }
         match &self.pagination {
             Some(XmlPagination::Offset { limit: 0, .. }) => {
                 return Err(FaucetError::Config(
@@ -515,6 +562,25 @@ impl XmlStreamConfig {
             _ => {}
         }
         if let Some(soap) = &self.soap {
+            if soap
+                .action
+                .as_deref()
+                .is_some_and(|a| a.chars().any(char::is_control))
+            {
+                return Err(FaucetError::Config(
+                    "xml: soap.action must not contain control characters".into(),
+                ));
+            }
+            for prefix in soap.namespaces.keys() {
+                let mut chars = prefix.chars();
+                let ncname = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                if !ncname || prefix == "xmlns" || prefix == "xml" {
+                    return Err(FaucetError::Config(format!(
+                        "xml: soap.namespaces prefix `{prefix}` is not a valid XML prefix"
+                    )));
+                }
+            }
             if self.body.is_some() && soap.body_inner.is_some() {
                 return Err(FaucetError::Config(
                     "xml: set either the top-level `body` or `soap.body_inner`, not both \
@@ -949,9 +1015,64 @@ mod api_l_limit_tests {
     }
 
     #[test]
+    fn a_zero_timeout_is_refused() {
+        let mut c = cfg(serde_json::json!(null));
+        c.timeout = Some(std::time::Duration::ZERO);
+        assert!(c.validate().unwrap_err().to_string().contains("timeout"));
+    }
+
+    #[test]
     fn an_oversized_batch_is_refused() {
         let mut c = cfg(serde_json::json!(null));
         c.batch_size = 1_000_001;
         assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod api_l_soap_tests {
+    use super::*;
+
+    fn soap(action: Option<&str>, ns: &[(&str, &str)], version: SoapVersion) -> SoapConfig {
+        let mut s = SoapConfig::default();
+        s.version = version;
+        s.action = action.map(str::to_string);
+        s.namespaces = ns
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        s
+    }
+
+    #[test]
+    fn a_namespace_uri_with_markup_characters_keeps_the_envelope_well_formed() {
+        let env = soap(
+            None,
+            &[("a", "http://x/ns?a=1&b=\"2\"<")],
+            SoapVersion::Soap11,
+        )
+        .build_envelope("<a:x/>");
+        assert!(
+            env.contains("xmlns:a=\"http://x/ns?a=1&amp;b=&quot;2&quot;&lt;\""),
+            "{env}"
+        );
+        assert!(crate::convert::xml_to_json(&env).is_ok());
+    }
+
+    #[test]
+    fn the_action_is_a_quoted_string_in_both_versions() {
+        let v12 = soap(Some("urn:a\"b\\c"), &[], SoapVersion::Soap12);
+        assert_eq!(
+            v12.content_type(),
+            "application/soap+xml; charset=utf-8; action=\"urn:a\\\"b\\\\c\""
+        );
+        let v11 = soap(Some("urn:a\"b"), &[], SoapVersion::Soap11);
+        assert_eq!(v11.soap_action_header().unwrap(), "\"urn:a\\\"b\"");
+        assert_eq!(
+            soap(Some("plain"), &[], SoapVersion::Soap11)
+                .soap_action_header()
+                .unwrap(),
+            "\"plain\""
+        );
     }
 }

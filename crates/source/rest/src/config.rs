@@ -886,6 +886,12 @@ impl RestStreamConfig {
         // Static custom headers: reject an invalid header name/value at load
         // time rather than panicking on the first request (#539).
         build_header_map(&self.headers)?;
+        if self.timeout == Some(std::time::Duration::ZERO) {
+            return Err(faucet_core::FaucetError::Config(
+                "rest: timeout must be at least 1 second (null for no limit); 0 expires every request at once"
+                    .into(),
+            ));
+        }
         match &self.pagination {
             PaginationStyle::Offset { limit: 0, .. }
             | PaginationStyle::OffsetInBody { limit: 0, .. } => {
@@ -2294,6 +2300,14 @@ mod tests {
 #[cfg(test)]
 mod api_l_limit_tests {
     use super::*;
+
+    #[test]
+    fn a_zero_timeout_is_refused_at_load() {
+        let cfg: RestStreamConfig =
+            serde_json::from_value(serde_json::json!({"base_url": "http://x", "timeout": 0}))
+                .unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("timeout"));
+    }
 
     #[test]
     fn a_zero_page_limit_is_refused_at_load() {

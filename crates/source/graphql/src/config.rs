@@ -477,6 +477,17 @@ impl GraphqlStreamConfig {
     /// out-of-range `batch_size` (`> MAX_BATCH_SIZE`) and an empty `endpoint` or
     /// `query`.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        for (name, value) in [
+            ("timeout", self.timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value == Some(std::time::Duration::ZERO) {
+                return Err(FaucetError::Config(format!(
+                    "{}: {name} must be at least 1 second (null for no limit); 0 expires every request at once",
+                    "graphql"
+                )));
+            }
+        }
         if self.endpoint.trim().is_empty() {
             return Err(FaucetError::Config(
                 "GraphQL source requires a non-empty `endpoint`".into(),
@@ -1118,6 +1129,16 @@ mod api_l_pagination_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("cursor_varable"), "{err}");
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused() {
+        for key in ["timeout", "connect_timeout"] {
+            let c: GraphqlStreamConfig =
+                serde_json::from_value(json!({"endpoint": "http://x", "query": "{a}", key: 0}))
+                    .unwrap();
+            assert!(c.validate().unwrap_err().to_string().contains(key));
+        }
     }
 
     #[test]
