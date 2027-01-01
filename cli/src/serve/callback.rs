@@ -293,15 +293,9 @@ fn is_link_local_ip(ip: std::net::IpAddr) -> bool {
 
 /// Whether an address belongs to the server's own host or network: core's
 /// local-address rule (loopback, private, shared, unique-local, unspecified,
-/// link-local, metadata, embedded forms) plus the broadcast address.
+/// broadcast, link-local, metadata, in every embedded IPv6 form).
 fn is_internal_ip(ip: std::net::IpAddr) -> bool {
-    if faucet_core::resolve::is_local_ip(ip) {
-        return true;
-    }
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_broadcast(),
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_broadcast()),
-    }
+    faucet_core::resolve::is_local_ip(ip)
 }
 
 /// Whether `host` names the server's own host or network.
@@ -615,6 +609,10 @@ fn delivery_host(delivery: &CompletionDelivery) -> String {
 
 const DEFER_DELAY: Duration = Duration::from_secs(2);
 
+/// How many claims one pass hands back because their receiver is at the host
+/// limit before the worker stops claiming until the next poll.
+const MAX_BUSY_SKIPS_PER_PASS: usize = 64;
+
 pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     let shutdown = state.shutdown_token();
     let history = state.history();
@@ -624,9 +622,13 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
         let mut set = tokio::task::JoinSet::new();
         loop {
             let mut idle = false;
-            // Set when a claim found its receiver at the host limit: claiming
-            // more would only hand each due row back again, so the worker
-            // waits for a running delivery to finish first.
+            // A claim that finds its receiver at the host limit is handed back
+            // (deferred, attempt returned) and the loop goes on, so one hung
+            // receiver's backlog never stops another receiver's rows being
+            // reached: the deferral moves the busy row behind the others. The
+            // number of such hand-backs per pass is bounded; past it the
+            // worker waits (polling) instead of churning the backlog.
+            let mut skips = 0usize;
             let mut saturated = false;
             while set.len() < limits.overall.max(1) && !saturated {
                 let Some(claim) = claim_next(history.as_ref()).await else {
@@ -641,7 +643,8 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
                         });
                     }
                     Gate::Busy => {
-                        saturated = true;
+                        skips += 1;
+                        saturated = skips >= MAX_BUSY_SKIPS_PER_PASS;
                         let _ = deliver_busy(history.as_ref(), claim).await;
                     }
                 }
@@ -649,7 +652,7 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
             metrics::gauge!("faucet_serve_callbacks_in_flight").set(set.len() as f64);
             if set.is_empty() {
                 let _ = faucet_core::CallContext::new().wait(DELIVERY_POLL).await;
-            } else if idle {
+            } else if idle || saturated {
                 let ctx = faucet_core::CallContext::new();
                 tokio::select! {
                     _ = set.join_next() => {}
@@ -1211,7 +1214,7 @@ mod tests {
     /// back every due row of that receiver.
     #[tokio::test]
     #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
-    async fn a_busy_receiver_does_not_make_the_worker_claim_its_whole_backlog() {
+    async fn a_busy_receiver_gives_its_backlog_back_without_using_attempts() {
         let dir = tempfile::tempdir().unwrap();
         let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
         let receiver = wiremock::MockServer::start().await;
@@ -1233,25 +1236,79 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("CREATE TABLE claim_log (run_id TEXT)")
-            .execute(history.pool())
-            .await
-            .unwrap();
-        sqlx::query("CREATE TRIGGER log_claim AFTER UPDATE OF claim ON faucet_serve_completion_callbacks WHEN NEW.claim IS NOT NULL BEGIN INSERT INTO claim_log VALUES (NEW.run_id); END")
-            .execute(history.pool())
-            .await
-            .unwrap();
         let worker = tokio::spawn(run_outbox(state.clone()));
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claim_log")
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE state = 'pending' AND attempts > 0",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+        assert_eq!(
+            used, 1,
+            "only the delivery in flight holds an attempt; the rest were handed back"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
+    async fn a_hung_receivers_backlog_does_not_delay_another_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) =
+            sqlite_worker(dir.path(), vec!["127.0.0.1".into(), "localhost".into()]).await;
+        let slow = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .mount(&slow)
+            .await;
+        let fast = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&fast)
+            .await;
+        // The same mock reached under another host name: another receiver.
+        let fast_url = fast.uri().replace("127.0.0.1", "localhost");
+        for (id, url, due) in [
+            ("a0", slow.uri(), 0),
+            ("a1", slow.uri(), 0),
+            ("a2", slow.uri(), 0),
+            ("b0", fast_url, 1),
+        ] {
+            let delivery = CompletionDelivery {
+                spec: spec(&url),
+                body: Value::Null,
+                tenant: None,
+            };
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES (?, 'pending', ?, ?, 0)")
+                .bind(id)
+                .bind(due)
+                .bind(serde_json::to_string(&delivery).unwrap())
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        let mut delivered = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let of_b: String = sqlx::query_scalar(
+                "SELECT state FROM faucet_serve_completion_callbacks WHERE run_id = 'b0'",
+            )
             .fetch_one(history.pool())
             .await
             .unwrap();
+            if of_b == "delivered" {
+                delivered = true;
+                break;
+            }
+        }
         state.shutdown_token().cancel();
         worker.await.unwrap();
         assert!(
-            claims <= 2,
-            "one delivery in flight plus one deferral, not the backlog: {claims}"
+            delivered,
+            "the other receiver's row is delivered while the hung receiver's first delivery is still in flight"
         );
     }
 

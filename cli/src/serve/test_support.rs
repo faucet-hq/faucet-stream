@@ -221,6 +221,9 @@ impl RunHistory for Flaky {
         value: &str,
     ) -> Result<bool, HErr> {
         self.check()?;
+        if self.writes_down.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(HErr::Unreachable("connection refused".into()));
+        }
         self.inner.meta_compare_and_set(key, expected, value).await
     }
     async fn policy_version_insert(&self, record: &PolicyRecord) -> Result<bool, HErr> {
@@ -249,7 +252,7 @@ pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
 }
 
 /// [`flaky_state`] with the settings-write flag returned too: while it is set
-/// only `meta_put` fails.
+/// `meta_put` and `meta_compare_and_set` fail.
 pub fn flaky_state_with_writes() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
     let (state, _, writes_down) = flaky_state_with_flags(true);
     (state, writes_down)
