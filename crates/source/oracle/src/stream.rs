@@ -326,11 +326,7 @@ impl OracleSource {
             sql,
             params: planned.params.clone(),
             bookmark: planned.bookmark.clone(),
-            array_size: if batch == 0 {
-                1000
-            } else {
-                batch.min(u32::MAX as usize) as u32
-            },
+            array_size: self.config.effective_fetch_array_size(),
             chunk: if batch == 0 { usize::MAX } else { batch },
             json_columns: self.config.json_columns.clone(),
             timeout: call_timeout(self.config.statement_timeout_secs),

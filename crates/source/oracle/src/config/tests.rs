@@ -91,3 +91,30 @@ fn debug_masks_password() {
     assert!(!dbg.contains("hunter2"));
     assert!(dbg.contains("SELECT 1 FROM DUAL"));
 }
+
+#[test]
+fn fetch_array_size_is_decoupled_from_batch_size() {
+    let mut c = OracleSourceConfig::new(conn(), "SELECT 1 FROM dual");
+    c.batch_size = 50_000;
+    assert_eq!(
+        c.effective_fetch_array_size(),
+        1000,
+        "a big page does not multiply driver memory"
+    );
+    c.batch_size = 200;
+    assert_eq!(c.effective_fetch_array_size(), 200);
+    c.batch_size = 0;
+    assert_eq!(c.effective_fetch_array_size(), 1000);
+    c.fetch_array_size = Some(25_000);
+    assert_eq!(c.effective_fetch_array_size(), 25_000);
+    assert!(c.validate().is_ok());
+    c.fetch_array_size = Some(0);
+    assert!(
+        c.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("fetch_array_size")
+    );
+    c.fetch_array_size = Some(MAX_FETCH_ARRAY_SIZE + 1);
+    assert!(c.validate().is_err());
+}
