@@ -265,6 +265,43 @@ async fn concurrent_writers_resolve_commit_conflict_via_refresh() {
     );
 }
 
+/// Two first writers of a table that does not exist yet: both pass the
+/// existence check, one creates it, and the other must load theirs rather than
+/// fail with `TableAlreadyExists` (or `NamespaceAlreadyExists`). Both writers'
+/// rows land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_first_writers_both_succeed_when_they_race_to_create_the_table() {
+    let dir = TempDir::new().expect("tempdir");
+    let a = IcebergSink::new(sink_config(&dir, "fresh"))
+        .await
+        .expect("sink a");
+    let b = IcebergSink::new(sink_config(&dir, "fresh"))
+        .await
+        .expect("sink b");
+    let rows = |base: u64| -> Vec<serde_json::Value> {
+        (base..base + 5)
+            .map(|i| json!({ "id": i, "name": format!("r{i}") }))
+            .collect()
+    };
+    let (ra, rb) = (rows(100), rows(200));
+    let (wa, wb) = tokio::join!(a.write_batch(&ra), b.write_batch(&rb));
+    wa.expect("writer a must not fail on a lost create race");
+    wb.expect("writer b must not fail on a lost create race");
+    a.flush().await.expect("flush a");
+    b.flush().await.expect("flush b");
+
+    let reader = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).expect("ns"),
+        "fresh".to_string(),
+    );
+    let table = reader.load_table(&tid).await.expect("load table");
+    assert!(
+        table.metadata().snapshots().count() >= 2,
+        "both writers' data landed"
+    );
+}
+
 /// A snapshot commit that fails (here: the table is dropped out from under the
 /// sink before flush) propagates as an error so the run aborts without
 /// advancing the bookmark — and because a "table vanished" outcome is ambiguous

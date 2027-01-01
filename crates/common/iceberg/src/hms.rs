@@ -30,7 +30,6 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::net::ToSocketAddrs;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -103,7 +102,7 @@ impl HmsCommitCatalog {
             .load(name, props)
             .await
             .map_err(|e| FaucetError::Config(format!("iceberg: HMS catalog init failed: {e}")))?;
-        let client = metastore_client(&address, framed)?;
+        let client = metastore_client(&address, framed).await?;
         Ok(Self {
             inner,
             client,
@@ -368,12 +367,25 @@ async fn pause(d: Duration) {
     tokio::time::sleep(d).await;
 }
 
-fn metastore_client(
+/// Bound on resolving the metastore address: a name server that never answers
+/// must not hold a runtime worker (or the catalog build) indefinitely.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn metastore_client(
     address: &str,
     framed: bool,
 ) -> std::result::Result<ThriftHiveMetastoreClient, FaucetError> {
-    let socket = address
-        .to_socket_addrs()
+    // Resolved on the async resolver (not a blocking `to_socket_addrs` on the
+    // worker) and bounded, so other tasks on the runtime keep running.
+    let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(address))
+        .await
+        .map_err(|_| {
+            FaucetError::Config(format!(
+                "iceberg: HMS address {address:?}: resolving took longer than {}s",
+                RESOLVE_TIMEOUT.as_secs()
+            ))
+        })?;
+    let socket = resolved
         .map_err(|e| FaucetError::Config(format!("iceberg: HMS address {address:?}: {e}")))?
         .next()
         .ok_or_else(|| {
@@ -887,9 +899,9 @@ mod tests {
         assert!(!exc.retryable());
     }
 
-    #[test]
-    fn an_unresolvable_address_is_a_config_error() {
-        match metastore_client("", false) {
+    #[tokio::test]
+    async fn an_unresolvable_address_is_a_config_error() {
+        match metastore_client("", false).await {
             Err(FaucetError::Config(msg)) => assert!(msg.contains("HMS address"), "{msg}"),
             Err(other) => panic!("expected a Config error, got {other:?}"),
             Ok(_) => panic!("an empty address must not build a client"),
