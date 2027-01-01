@@ -145,41 +145,7 @@ impl SinkIdentity for FileIdentity {
 }
 
 fn probe_dir(dir: &Path, create_dirs: bool) -> faucet_core::check::Probe {
-    use faucet_core::check::Probe;
-    let start = std::time::Instant::now();
-    let mut target = dir.to_path_buf();
-    if !target.is_dir() {
-        if !create_dirs {
-            return Probe::fail_hint(
-                "io",
-                start.elapsed(),
-                format!("directory {} does not exist", dir.display()),
-                "create it, or set `create_dirs: true`",
-            );
-        }
-        while !target.is_dir() {
-            match target.parent() {
-                Some(p) if !p.as_os_str().is_empty() => target = p.to_path_buf(),
-                _ => {
-                    target = PathBuf::from(".");
-                    break;
-                }
-            }
-        }
-    }
-    let probe_file = target.join(format!(".faucet_doctor_probe-{}", std::process::id()));
-    match std::fs::write(&probe_file, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe_file);
-            Probe::pass("io", start.elapsed())
-        }
-        Err(e) => Probe::fail_hint(
-            "io",
-            start.elapsed(),
-            format!("cannot write to directory {}: {e}", target.display()),
-            "make the directory writable by the current user",
-        ),
-    }
+    faucet_core::check::probe_writable_dir(dir, create_dirs)
 }
 
 #[allow(deprecated)] // the tests drive the 1.x lifecycle hooks directly (RFC 0014)
