@@ -862,6 +862,44 @@ async fn the_policy_dry_run_checks_one_row_samples_and_no_policy() {
     assert_eq!(none["loaded"], false, "{none}");
 }
 
+/// A template that declares a rule the server's policy also declares cannot be
+/// checked under both: the dry run is refused as a policy conflict (422), not
+/// answered with one of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn checking_a_template_whose_policy_clashes_with_the_servers_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    spawn_server(
+        port,
+        dir.path(),
+        Store {
+            file: Some(POLICY_V1),
+            ..IN_MEMORY
+        },
+    )
+    .await;
+    let api = Api::new(port);
+    let body = format!(
+        "{}policy:\n  version: 1\n  rules:\n    - name: pii-to-eu-only\n      \
+         when: {{ label: pii.email }}\n      deny: true\n",
+        config(dir.path(), "clash", "eu")
+    );
+    let (s, reg) = api
+        .post(
+            "alice-tok",
+            "/v1/templates",
+            json!({ "config": body, "launch": true }),
+        )
+        .await;
+    assert_eq!(s, 201, "{reg}");
+    let id = reg["id"].as_str().unwrap().to_string();
+    let (s, e) = api
+        .post("oscar-tok", "/v1/policy/check", json!({ "template": id }))
+        .await;
+    assert_eq!(s, 422, "{e}");
+    assert!(e.to_string().contains("pii-to-eu-only"), "{e}");
+}
+
 /// The audit entries of `action`, whichever shape the listing takes.
 async fn audit_entries(api: &Api, action: &str) -> Vec<Value> {
     let (_, audit) = api

@@ -99,6 +99,21 @@ class TestModuleLinesTests(unittest.TestCase):
         ])
         self.assertEqual(ic.test_module_lines(src), {1, 2, 3, 4, 5})
 
+    def test_a_test_module_gated_further_is_still_a_test_module(self):
+        src = "\n".join([
+            '#[cfg(all(test, feature = "a", feature = "b"))]',  # 1
+            "mod tests {",                                      # 2
+            "    fn t() {}",                                    # 3
+            "}",                                                # 4
+            '#[cfg(all(feature = "a", test))]',                 # 5 (not matched: test is not first)
+            "mod other {",                                      # 6
+            "}",                                                # 7
+            '#[cfg(feature = "test")]',                         # 8
+            "mod feature_named_test {",                         # 9
+            "}",                                                # 10
+        ])
+        self.assertEqual(ic.test_module_lines(src), {1, 2, 3, 4})
+
     def test_cfg_test_on_a_function_is_not_a_module(self):
         self.assertEqual(ic.test_module_lines("#[cfg(test)]\nfn helper() {}\n"), set())
 
