@@ -376,6 +376,7 @@ impl Decimal {
     }
 
     /// Whether the value has no fractional part.
+    #[cfg_attr(not(feature = "contract"), allow(dead_code))]
     pub(crate) fn is_integral(&self) -> bool {
         self.digits.is_empty() || self.exp >= i64::try_from(self.digits.len()).unwrap_or(i64::MAX)
     }

@@ -1295,10 +1295,7 @@ impl RestDriver {
             .as_deref()
             .map(ReplicationKey::parse)
             .transpose()?;
-        let calls = CallSlot::new(match config.timeout {
-            Some(t) => CallContext::new().with_timeout(t),
-            None => CallContext::new(),
-        });
+        let calls = CallSlot::new(CallContext::new().with_request_timeout(config.timeout));
         Ok(Self {
             config,
             client: builder.build()?,

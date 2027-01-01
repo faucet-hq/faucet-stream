@@ -89,10 +89,6 @@ fn retry_policy(max_retries: usize, idempotent: bool) -> faucet_core::RetryPolic
     }
 }
 
-/// Added to the configured request timeout for the attempt bound, so reqwest's
-/// own timeout fires first and the context bound is only a backstop.
-const ATTEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// True for the methods RFC 9110 defines as idempotent.
 fn is_idempotent(method: &reqwest::Method) -> bool {
     use reqwest::Method;
@@ -358,11 +354,9 @@ impl HttpDriver for Endpoint {
     /// retried (#1168 R252).
     fn call_context(&self) -> CallContext {
         let idempotent = self.treats_as_idempotent();
-        let ctx = CallContext::new().with_retry(retry_policy(self.config.max_retries, idempotent));
-        let ctx = match self.config.timeout {
-            Some(t) => ctx.with_timeout(t + ATTEMPT_GRACE),
-            None => ctx.without_timeout(),
-        };
+        let ctx = CallContext::new()
+            .with_retry(retry_policy(self.config.max_retries, idempotent))
+            .with_request_timeout(self.config.timeout);
         if idempotent {
             ctx
         } else {

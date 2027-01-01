@@ -121,6 +121,11 @@ pub fn record_unknown_outcome(connector: &'static str) {
 /// short enough that a hung connection cannot stall a run for good.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Extra time an attempt is given beyond an HTTP client's own timeout, so the
+/// client reports its typed timeout error before the call context's bound cuts
+/// the attempt off (see [`CallContext::with_request_timeout`]).
+pub const ATTEMPT_GRACE: Duration = Duration::from_secs(5);
+
 /// A redaction function: takes text, returns it with every known secret
 /// replaced. See [`crate::redact`].
 pub type CallRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -178,6 +183,17 @@ impl CallContext {
     fn edit(mut self, f: impl FnOnce(&mut Inner)) -> Self {
         f(Arc::make_mut(&mut self.inner));
         self
+    }
+
+    /// Bound each attempt the way an HTTP client's own `timeout` does: `Some(t)`
+    /// bounds an attempt at `t` plus [`ATTEMPT_GRACE`], so the client's typed
+    /// timeout error fires first; `None` lifts the per-attempt bound (the
+    /// run's deadline and cancel token still apply).
+    pub fn with_request_timeout(self, timeout: Option<Duration>) -> Self {
+        match timeout {
+            Some(t) => self.with_timeout(t.saturating_add(ATTEMPT_GRACE)),
+            None => self.without_timeout(),
+        }
     }
 
     /// Bound each attempt by `timeout`. An attempt that runs out fails with a
@@ -820,6 +836,19 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CallReader<R> {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    #[test]
+    fn a_request_timeout_is_honoured_above_the_default_and_lifted_by_none() {
+        let long = CallContext::new().with_request_timeout(Some(Duration::from_secs(600)));
+        assert_eq!(
+            long.timeout(),
+            Some(Duration::from_secs(600) + ATTEMPT_GRACE)
+        );
+        let none = CallContext::new().with_request_timeout(None);
+        assert_eq!(none.timeout(), None);
+        let huge = CallContext::new().with_request_timeout(Some(Duration::MAX));
+        assert_eq!(huge.timeout(), Some(Duration::MAX));
+    }
+
     use super::*;
     use crate::observability::RoundtripSide;
     use crate::resilience::BackoffKind;

@@ -889,7 +889,9 @@ impl SourceDriver for GraphqlDriver {
     /// deadline (#880). Meters `request` round trips and throttling (#638,
     /// #734).
     fn call_context(&self) -> CallContext {
-        CallContext::new().with_retry(self.retry_policy.clone())
+        CallContext::new()
+            .with_retry(self.retry_policy.clone())
+            .with_request_timeout(self.config.timeout)
     }
 
     async fn fetch(

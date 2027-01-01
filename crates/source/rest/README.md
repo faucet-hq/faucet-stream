@@ -1174,7 +1174,7 @@ Nothing else (no exactly-once replay, no sharding). `faucet list --json` prints 
 ## Timeouts, cancellation and redirects
 
 Every request runs through the pipeline's `CallContext` (#880): each attempt is
-bounded by `timeout` (300 s when `timeout` is unset), the run's cancel token
+bounded by `timeout` (no per-attempt limit when it is `null`; a `timeout` above 300 s is honoured), the run's cancel token
 stops an in-flight request or backoff, and any caller deadline ends the call.
 `max_retries` / `retry_backoff` (or an injected `resilience:` policy) and the
 "a `429` waits its `Retry-After` without using a retry, at most ten in a row"
