@@ -71,6 +71,10 @@ pub struct SnowflakeSinkConfig {
     /// never buffers the whole run in memory. `0` means no row limit. A
     /// failed group commit keeps its uncommitted rows for the retry.
     ///
+    /// Under `bulk_load` the columnar path accumulates Arrow batches into one
+    /// Parquet file and `COPY INTO` per group only when either threshold is set
+    /// (with neither, each batch is its own file, as before).
+    ///
     /// Only the append path accumulates: `delivery: exactly_once` and the DLQ
     /// path commit per page, because a watermark must land with its own page
     /// and a DLQ must report which rows of *this* page failed.

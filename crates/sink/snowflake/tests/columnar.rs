@@ -77,6 +77,14 @@ fn loaded(rows: u64) -> serde_json::Value {
 }
 
 fn staged_sink(server: &MockServer, stage_dir: &std::path::Path) -> SnowflakeSink {
+    staged_sink_with(server, stage_dir, |_| {})
+}
+
+fn staged_sink_with(
+    server: &MockServer,
+    stage_dir: &std::path::Path,
+    tune: impl FnOnce(&mut SnowflakeSinkConfig),
+) -> SnowflakeSink {
     let url = format!("file://{}/", stage_dir.to_str().unwrap());
     let config = SnowflakeSinkConfig::new(
         "xy12345",
@@ -96,9 +104,27 @@ fn staged_sink(server: &MockServer, stage_dir: &std::path::Path) -> SnowflakeSin
         purge: false,
         credentials: Default::default(),
     });
+    let mut config = config;
+    tune(&mut config);
     SnowflakeSink::new(config)
         .unwrap()
         .with_endpoint(format!("{}/api/v2/statements", server.uri()))
+}
+
+fn parquet_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "parquet"))
+        .count()
+}
+
+async fn copies(server: &MockServer) -> usize {
+    statements(server)
+        .await
+        .iter()
+        .filter(|s| s.contains("COPY INTO"))
+        .count()
 }
 
 async fn statements(server: &MockServer) -> Vec<String> {
@@ -235,4 +261,113 @@ fn a_stage_that_is_not_an_identifier_path_is_refused_at_construction() {
         let err = build(bad).err().expect("must be refused");
         assert!(err.to_string().contains("`stage`"), "{bad}: {err}");
     }
+}
+
+/// WAREHOUSE-L9: with `commit_rows` set, small batches accumulate into one
+/// Parquet file and one `COPY`, committed at `flush` (the pipeline's
+/// checkpoint), with the loaded-row check over the whole group.
+#[tokio::test]
+async fn batches_accumulate_into_one_file_and_one_copy_until_flush() {
+    let server = warehouse(&["ID", "NAME"], loaded(60)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(1_000));
+    for _ in 0..20 {
+        assert_eq!(sink.write_batch_columnar(&batch()).await.unwrap(), 3);
+    }
+    assert_eq!(copies(&server).await, 0, "nothing is committed before the threshold");
+    assert_eq!(parquet_files(dir.path()), 0);
+    sink.flush().await.unwrap();
+    assert_eq!(copies(&server).await, 1, "one COPY for 20 batches");
+    assert_eq!(parquet_files(dir.path()), 1, "one staged file");
+    // Nothing left to commit.
+    sink.flush().await.unwrap();
+    assert_eq!(copies(&server).await, 1);
+}
+
+/// A full group commits at the threshold, without waiting for `flush`.
+#[tokio::test]
+async fn a_full_group_commits_at_the_row_threshold() {
+    let server = warehouse(&["ID", "NAME"], loaded(6)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(6));
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    assert_eq!(copies(&server).await, 0);
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    assert_eq!(copies(&server).await, 1);
+    sink.flush().await.unwrap();
+    assert_eq!(copies(&server).await, 1, "the committed group is not committed twice");
+}
+
+/// One file has one schema: a batch with another schema closes the open group.
+#[tokio::test]
+async fn a_batch_with_another_schema_closes_the_open_group() {
+    let server = warehouse(&["ID", "NAME"], loaded(3)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(1_000));
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    let other = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![9, 8, 7]))],
+    )
+    .unwrap();
+    sink.write_batch_columnar(&other).await.unwrap();
+    assert_eq!(copies(&server).await, 1, "the first group was committed first");
+    sink.flush().await.unwrap();
+    assert_eq!(copies(&server).await, 2);
+    assert_eq!(parquet_files(dir.path()), 2);
+}
+
+/// A COPY the service refused changed nothing: earlier batches of the group
+/// stay buffered, so `flush` commits them (SQL-04's rule for the row path),
+/// while the failing call's own batch is reported failed.
+#[tokio::test]
+async fn a_refused_copy_keeps_the_earlier_batches_for_flush() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("information_schema"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "090001",
+            "data": [["ID", "TEXT"], ["NAME", "TEXT"]]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("COPY INTO"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "000123", "message": "stage unreachable"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("COPY INTO"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(loaded(3)))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(6));
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    let err = sink.write_batch_columnar(&batch()).await.unwrap_err();
+    assert!(err.to_string().contains("stage unreachable"), "{err}");
+    // The first batch was accepted earlier: flush commits it (3 rows).
+    sink.flush().await.unwrap();
+    assert_eq!(copies(&server).await, 2);
+}
+
+/// A COPY that loaded fewer rows than the group may have landed some: the
+/// sink refuses further writes instead of re-sending earlier batches.
+#[tokio::test]
+async fn a_short_copy_poisons_the_sink() {
+    let server = warehouse(&["ID", "NAME"], loaded(5)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(6));
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    let err = sink.write_batch_columnar(&batch()).await.unwrap_err();
+    assert!(err.to_string().contains("loaded 5 of 6"), "{err}");
+    let again = sink.write_batch_columnar(&batch()).await.unwrap_err();
+    assert!(again.to_string().contains("outcome is unknown"), "{again}");
+    assert_eq!(copies(&server).await, 1, "nothing was re-sent");
 }

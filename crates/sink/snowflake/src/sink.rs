@@ -38,6 +38,11 @@ pub(crate) struct SnowflakeDriver {
     /// Records accumulated across `write_batch` calls (#617). Without this,
     /// each small page was its own warehouse query.
     pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
+    /// Arrow batches held for one Parquet file and one `COPY INTO` when
+    /// `commit_rows` / `commit_bytes` is set (WAREHOUSE-L9); unused (and empty)
+    /// otherwise, so the default keeps one batch in memory.
+    #[cfg(feature = "arrow")]
+    columnar_pending: tokio::sync::Mutex<ColumnarGroup>,
     /// Set once a statement's outcome is unknown (see `commit_or_restore`).
     poisoned: std::sync::OnceLock<String>,
     config: SnowflakeSinkConfig,
@@ -537,6 +542,8 @@ impl SnowflakeDriver {
             table_ready: std::sync::atomic::AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
             poisoned: std::sync::OnceLock::new(),
+            #[cfg(feature = "arrow")]
+            columnar_pending: tokio::sync::Mutex::new(ColumnarGroup::default()),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -1303,6 +1310,8 @@ impl SnowflakeDriver {
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
         self.check_poison()?;
+        #[cfg(feature = "arrow")]
+        self.flush_columnar(calls).await?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -1722,11 +1731,12 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
         if batch.num_rows() == 0 {
             return Ok(0);
         }
-        let stage = self.config.bulk_load.as_ref().ok_or_else(|| {
-            FaucetError::Sink(
+        if self.config.bulk_load.is_none() {
+            return Err(FaucetError::Sink(
                 "Snowflake columnar write requested with no `bulk_load` stage configured".into(),
-            )
-        })?;
+            ));
+        }
+        self.check_poison()?;
 
         // The row path's table checks apply here too: `MATCH_BY_COLUMN_NAME`
         // silently skips a Parquet column the table lacks, so a missing
@@ -1752,23 +1762,177 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
             .unwrap_or_default();
         let batch = faucet_core::columns::canonical_batch(batch, &table_names)
             .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?;
-        let batch = &batch;
+        let rows = batch.num_rows();
+
+        // Without `commit_rows` / `commit_bytes` every batch is its own file
+        // and `COPY`, as before (one batch in memory). With either, batches
+        // accumulate into groups (WAREHOUSE-L9), committed at the threshold
+        // and at `flush`, which the pipeline calls before any bookmark.
+        if self.config.commit_rows.is_none() && self.config.commit_bytes.is_none() {
+            self.commit_batches(calls, std::slice::from_ref(&batch))
+                .await
+                .map_err(|(_, e)| e)?;
+            return Ok(rows);
+        }
+        self.accumulate_batch(calls, batch).await?;
+        Ok(rows)
+    }
+}
+
+/// Arrow batches held for one file (WAREHOUSE-L9).
+#[cfg(feature = "arrow")]
+#[derive(Default)]
+struct ColumnarGroup {
+    batches: Vec<arrow::array::RecordBatch>,
+    rows: usize,
+    bytes: usize,
+}
+
+#[cfg(feature = "arrow")]
+impl ColumnarGroup {
+    fn push(&mut self, batch: arrow::array::RecordBatch) {
+        self.rows += batch.num_rows();
+        self.bytes += batch.get_array_memory_size();
+        self.batches.push(batch);
+    }
+
+    /// Put batches whose commit failed back at the front.
+    fn restore(&mut self, mut earlier: Vec<arrow::array::RecordBatch>) {
+        for b in &earlier {
+            self.rows += b.num_rows();
+            self.bytes += b.get_array_memory_size();
+        }
+        earlier.append(&mut self.batches);
+        self.batches = earlier;
+    }
+
+    /// Whether a configured threshold is reached (`0` = no limit on an axis).
+    fn full(&self, rows: Option<usize>, bytes: Option<usize>) -> bool {
+        rows.is_some_and(|r| r > 0 && self.rows >= r)
+            || bytes.is_some_and(|b| b > 0 && self.bytes >= b)
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl SnowflakeDriver {
+    /// Add `batch` to the open group and commit the group when it is full. A
+    /// batch whose schema differs closes the open group first (one Parquet
+    /// file has one schema).
+    async fn accumulate_batch(
+        &self,
+        calls: &CallSlot,
+        batch: arrow::array::RecordBatch,
+    ) -> Result<(), FaucetError> {
+        let stale = {
+            let mut g = self.columnar_pending.lock().await;
+            (!g.batches.is_empty() && g.batches[0].schema() != batch.schema())
+                .then(|| std::mem::take(&mut *g))
+        };
+        if let Some(old) = stale {
+            self.commit_group_or_restore(calls, old.batches, 0).await?;
+        }
+        let full = {
+            let mut g = self.columnar_pending.lock().await;
+            g.push(batch);
+            g.full(self.config.commit_rows, self.config.commit_bytes)
+                .then(|| std::mem::take(&mut *g))
+        };
+        if let Some(group) = full {
+            // The batch just added is this call's; earlier ones were accepted
+            // by earlier calls and must survive a definitive failure.
+            let keep = group.batches.len() - 1;
+            self.commit_group_or_restore(calls, group.batches, keep)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Commit whatever is open (the `flush` path).
+    async fn flush_columnar(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        let group = {
+            let mut g = self.columnar_pending.lock().await;
+            std::mem::take(&mut *g)
+        };
+        if group.batches.is_empty() {
+            return Ok(());
+        }
+        let keep = group.batches.len();
+        self.commit_group_or_restore(calls, group.batches, keep)
+            .await
+    }
+
+    /// Commit `batches` as one file. On a failure that provably changed nothing
+    /// the first `keep` batches go back into the open group (so a retried write
+    /// or `flush` commits them); on one that may have been applied the sink is
+    /// poisoned and nothing is put back, exactly as the row path does.
+    async fn commit_group_or_restore(
+        &self,
+        calls: &CallSlot,
+        batches: Vec<arrow::array::RecordBatch>,
+        keep: usize,
+    ) -> Result<(), FaucetError> {
+        match self.commit_batches(calls, &batches).await {
+            Ok(_) => Ok(()),
+            Err((unknown, e)) => {
+                if unknown {
+                    self.poison(&e);
+                } else if keep > 0 {
+                    let mut earlier = batches;
+                    earlier.truncate(keep);
+                    self.columnar_pending.lock().await.restore(earlier);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Encode `batches` as one Parquet file, stage it and `COPY` it into the
+    /// table, checking the loaded row count. The error carries whether the
+    /// table may have changed.
+    async fn commit_batches(
+        &self,
+        calls: &CallSlot,
+        batches: &[arrow::array::RecordBatch],
+    ) -> Result<usize, (bool, FaucetError)> {
+        let stage = self.config.bulk_load.as_ref().ok_or_else(|| {
+            (
+                false,
+                FaucetError::Sink(
+                    "Snowflake columnar write requested with no `bulk_load` stage configured"
+                        .into(),
+                ),
+            )
+        })?;
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let one = if batches.len() == 1 {
+            batches[0].clone()
+        } else {
+            arrow::compute::concat_batches(&batches[0].schema(), batches.iter())
+                .map_err(|e| (false, FaucetError::Sink(format!("snowflake bulk load: {e}"))))?
+        };
 
         // Parquet encode is CPU-bound — keep it off the async runtime.
-        let batch_owned = batch.clone();
-        let bytes = tokio::task::spawn_blocking(move || crate::bulk::encode_parquet(&batch_owned))
+        let bytes = tokio::task::spawn_blocking(move || crate::bulk::encode_parquet(&one))
             .await
-            .map_err(|e| FaucetError::Sink(format!("parquet encode task panicked: {e}")))??;
+            .map_err(|e| {
+                (
+                    false,
+                    FaucetError::Sink(format!("parquet encode task panicked: {e}")),
+                )
+            })?
+            .map_err(|e| (false, e))?;
 
         // Resolve (once) the stage's object store, then upload the file.
         let store = self
             .bulk_store
             .get_or_try_init(|| async { crate::bulk::resolve_store(stage) })
-            .await?;
+            .await
+            .map_err(|e| (false, e))?;
         let file = format!("faucet-{}.parquet", uuid::Uuid::new_v4());
         calls
             .call_once("stage", crate::bulk::upload(store, &file, bytes))
-            .await?;
+            .await
+            .map_err(|e| (false, e))?;
 
         // Load the staged Parquet file into the target table.
         let sql = crate::bulk::build_copy_into(
@@ -1778,18 +1942,29 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
             stage,
             &file,
         );
-        let resp = self.execute_statement(calls, &sql, None, None).await?;
+        let resp = self
+            .execute_statement(calls, &sql, None, None)
+            .await
+            .map_err(|e| {
+                (
+                    snowflake_fate(&e) == faucet_core::io::OutcomeFate::Unknown,
+                    e,
+                )
+            })?;
         // A COPY that found no file (a stage whose location differs from
         // `bulk_load.url`) or skipped rows still succeeds: count what loaded.
+        // Some rows may have landed, so the outcome is unknown.
         let loaded = copy_rows_loaded(&resp);
-        if loaded != batch.num_rows() as u64 {
-            return Err(FaucetError::Sink(format!(
-                "Snowflake COPY INTO loaded {loaded} of {} row(s) from staged file {file} \
-                 ({}); check that stage {} reads `bulk_load.url`",
-                batch.num_rows(),
-                copy_outcome_text(&resp),
-                stage.stage
-            )));
+        if loaded != total as u64 {
+            return Err((
+                true,
+                FaucetError::Sink(format!(
+                    "Snowflake COPY INTO loaded {loaded} of {total} row(s) from staged file \
+                     {file} ({}); check that stage {} reads `bulk_load.url`",
+                    copy_outcome_text(&resp),
+                    stage.stage
+                )),
+            ));
         }
 
         tracing::info!(
@@ -1797,11 +1972,12 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
                 "{}.{}.{}",
                 self.config.database, self.config.schema, self.config.table
             ),
-            rows = batch.num_rows(),
+            rows = total,
+            batches = batches.len(),
             file = %file,
             "Snowflake columnar bulk-load COPY complete"
         );
-        Ok(batch.num_rows())
+        Ok(total)
     }
 }
 

@@ -404,6 +404,16 @@ success with nothing written.
 `batch_size` still bounds an individual request inside a commit group, so a
 very large group is split into reasonably-sized requests.
 
+**Columnar `bulk_load` accumulates only when you ask.** Each Arrow batch is its
+own Parquet file and `COPY INTO` (one batch in memory) unless `commit_rows` or
+`commit_bytes` is set; then batches are concatenated into one file per group,
+committed at the threshold and at `flush`, and the loaded-row check covers the
+whole group. Snowflake prefers files of 100-250 MB, so set `commit_bytes`
+(about 256 MiB of Arrow memory per group) for volume loads. A batch whose
+schema differs closes the open group first. A `COPY` the service refused keeps
+the earlier batches for the retried `flush`; one that loaded fewer rows than the
+group (some may have landed) poisons the sink, as on the row path.
+
 **Only the append path accumulates.** `delivery: exactly_once` and the DLQ
 path commit per page, because a commit token must land atomically with its own
 page, and a DLQ must report which rows of *this* page failed — neither is
