@@ -51,7 +51,7 @@ async fn a_query_sql_server_cannot_describe_is_probed_with_top_0() {
     let (rows, _) = src.fetch_all_incremental().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert!(
-        server.saw("SELECT TOP 0 * FROM (SELECT id, c FROM dbo.t) AS q"),
+        server.saw("SELECT TOP 0 * FROM (SELECT id, c FROM dbo.t\n) AS q"),
         "{:?}",
         server.requests()
     );

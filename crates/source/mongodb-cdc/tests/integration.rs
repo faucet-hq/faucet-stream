@@ -228,10 +228,11 @@ async fn instance_metadata_methods() {
     let source = MongoCdcSource::new(config(&uri)).await.expect("source");
 
     // state_key is derived from the (collection) scope.
-    assert_eq!(
-        source.state_key().as_deref(),
-        Some("mongodb-cdc:coll:app.users"),
-        "collection-scope state key"
+    // and the cluster it reads (the host list: no replicaSet in this URI).
+    let key = source.state_key().expect("a state key");
+    assert!(
+        key.starts_with("mongodb-cdc:127.0.0.1_") && key.ends_with(":coll:app.users"),
+        "collection-scope state key: {key}"
     );
 
     // CDC supports exactly-once delivery (durable resume token).
@@ -275,9 +276,10 @@ async fn dataset_uri_database_and_cluster_scopes() {
     .expect("db config");
     let db_source = MongoCdcSource::new(db_cfg).await.expect("db source");
     assert_eq!(db_source.dataset_uri(), format!("{base}/{DB}"));
-    assert_eq!(
-        db_source.state_key().as_deref(),
-        Some(format!("mongodb-cdc:db:{DB}").as_str())
+    let key = db_source.state_key().expect("a state key");
+    assert!(
+        key.starts_with("mongodb-cdc:127.0.0.1_") && key.ends_with(&format!(":db:{DB}")),
+        "{key}"
     );
 
     // Cluster scope → just the redacted base; state key is mongodb-cdc:cluster.
@@ -293,9 +295,10 @@ async fn dataset_uri_database_and_cluster_scopes() {
         .await
         .expect("cluster source");
     assert_eq!(cluster_source.dataset_uri(), base);
-    assert_eq!(
-        cluster_source.state_key().as_deref(),
-        Some("mongodb-cdc:cluster")
+    let key = cluster_source.state_key().expect("a state key");
+    assert!(
+        key.starts_with("mongodb-cdc:127.0.0.1_") && key.ends_with(":cluster"),
+        "{key}"
     );
 }
 

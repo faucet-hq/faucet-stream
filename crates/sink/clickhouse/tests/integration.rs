@@ -568,8 +568,9 @@ async fn computed_columns_are_not_written_and_not_added() {
     .expect("computed values are dropped, not refused");
     sink.flush().await.expect("flush");
     let rows = read_rows(&base, "SELECT id, doubled, label FROM computed ORDER BY id").await;
-    assert_eq!(rows[0]["doubled"], json!(10), "{rows:?}");
-    assert_eq!(rows[1]["doubled"], json!(12));
+    // (`Int64` comes back as a JSON string from JSONEachRow)
+    assert_eq!(rows[0]["doubled"], json!("10"), "{rows:?}");
+    assert_eq!(rows[1]["doubled"], json!("12"));
     assert_eq!(rows[0]["label"], json!("5"));
     let columns = read_rows(
         &base,

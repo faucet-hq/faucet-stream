@@ -327,6 +327,9 @@ async fn temporal_values_have_the_column_scale_and_bind_back_as_cursors() {
         // The text it rendered is a valid `>=` bound for each of the three.
         for column in ["d2", "t", "dto"] {
             let mut inc = scfg.clone();
+            // The incremental wrap orders by the cursor itself: a top-level
+            // ORDER BY cannot sit inside the derived table.
+            inc.query = format!("SELECT id, d2, t, dto FROM dbo.ts{scale}");
             inc.replication = MssqlReplication::Incremental {
                 column: column.into(),
                 initial_value: rows[0][column].clone(),

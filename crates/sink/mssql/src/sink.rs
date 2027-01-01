@@ -2618,7 +2618,11 @@ mod tests {
             staging_object(&format!("db.dbo.{}u", "t".repeat(119)), Some(token))
         );
         // The sweep query matches the bounded base, not the table name.
-        assert!(staging_sweep_query(Some("dbo"), &base).contains(&base));
+        // (the pattern is LIKE-escaped, so `_` in the base reads `\_`).
+        assert!(
+            staging_sweep_query(Some("dbo"), &base)
+                .contains(&faucet_core::idempotency::like_literal(&base, '\\'))
+        );
     }
 
     #[test]
