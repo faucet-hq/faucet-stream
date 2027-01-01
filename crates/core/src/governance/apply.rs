@@ -93,6 +93,7 @@ pub(crate) struct GovernanceOutcome {
     /// Top-level fields `on_drift: ignore` removed from the page. The columnar
     /// path re-encodes against the incoming schema, so it projects these out
     /// rather than handing the sink an all-null column for each.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
     pub ignored_fields: Vec<String>,
 }
 

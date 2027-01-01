@@ -15,11 +15,13 @@ pub struct SqlTransformConfig {
     /// Reference relations loaded once at compile time and joinable by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<RelationSpec>,
-    /// Optional DuckDB `memory_limit` pragma (e.g. "1GB"). Default: "1GB".
+    /// Optional DuckDB `memory_limit` pragma (e.g. "1GB", "512 MiB" or "80%").
+    /// Default: "1GB". A size above 16 GiB, zero or unparseable text is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit: Option<String>,
-    /// Optional DuckDB `threads` pragma. Default: DuckDB's own. Set to 1–2 for
-    /// high-fan-out matrices to avoid CPU over-subscription across rows.
+    /// Optional DuckDB `threads` pragma, 1 to 256. Default: DuckDB's own. Set
+    /// to 1–2 for high-fan-out matrices to avoid CPU over-subscription across
+    /// rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
 }

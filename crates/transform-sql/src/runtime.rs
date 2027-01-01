@@ -60,7 +60,8 @@ impl SqlTransform {
                 query: cfg.query.clone(),
                 reloadables,
                 cached_schema: None,
-                preserve_absence: preserves_absence(&cfg.query),
+                preserve_absence: preserves_absence(&cfg.query)
+                    && crate::absence::marker_unobservable(&cfg.query),
                 pages_seen: 0,
                 aggregates: None,
                 warned: false,
@@ -290,6 +291,7 @@ fn execute_batch(st: &mut State, batch: RecordBatch) -> Result<RecordBatch, Fauc
         // Empty page: pass through unchanged (the sink skips 0-row batches).
         return Ok(batch);
     }
+    refuse_case_collisions(batch.schema_ref())?;
     let batches = run_query_batches(st, batch)?;
     if batches.is_empty() {
         return Ok(RecordBatch::new_empty(std::sync::Arc::new(
@@ -412,6 +414,73 @@ fn plan_has_aggregate(conn: &Connection, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn run_rows(query: &str, rows: Vec<Value>) -> Vec<Value> {
+        let cfg = crate::SqlTransformConfig {
+            query: query.into(),
+            relations: vec![],
+            memory_limit: None,
+            threads: None,
+        };
+        let t = SqlTransform::compile(&cfg).unwrap();
+        let mut st = t.state.lock().unwrap();
+        execute_page(&mut st, rows).unwrap()
+    }
+
+    #[test]
+    fn whole_row_expressions_never_see_the_absence_marker() {
+        let page = || vec![json!({"id": 1, "n": "a"}), json!({"id": 2})];
+        let out = run_rows("SELECT CAST(b AS VARCHAR) AS payload FROM batch b", page());
+        for row in &out {
+            let text = row.to_string();
+            assert!(!text.contains("__faucet_absent"), "{text}");
+        }
+        // The hash equals the hash of the same query over a page with explicit
+        // nulls: no marker-tainted value.
+        let hashed = run_rows("SELECT md5(CAST(b AS VARCHAR)) AS h FROM batch b", page());
+        let explicit = run_rows(
+            "SELECT md5(CAST(b AS VARCHAR)) AS h FROM batch b",
+            vec![json!({"id": 1, "n": "a"}), json!({"id": 2, "n": null})],
+        );
+        assert_eq!(hashed, explicit);
+    }
+
+    #[test]
+    fn a_plain_select_still_drops_absent_keys() {
+        let out = run_rows(
+            "SELECT * FROM batch",
+            vec![json!({"id": 1, "n": "a"}), json!({"id": 2})],
+        );
+        assert_eq!(out, vec![json!({"id": 1, "n": "a"}), json!({"id": 2})]);
+    }
+
+    #[test]
+    fn a_columnar_batch_with_case_colliding_columns_is_refused() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Id", DataType::Int64, true),
+            Field::new("id", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let cfg = crate::SqlTransformConfig {
+            query: "SELECT * FROM batch".into(),
+            relations: vec![],
+            memory_limit: None,
+            threads: None,
+        };
+        let t = SqlTransform::compile(&cfg).unwrap();
+        let mut st = t.state.lock().unwrap();
+        let err = execute_batch(&mut st, batch).unwrap_err();
+        assert!(matches!(err, FaucetError::Transform(_)), "{err:?}");
+    }
+
     use super::*;
     use crate::config::SqlTransformConfig;
     use faucet_core::stage::{apply_stages_to_page, compile_stage};
