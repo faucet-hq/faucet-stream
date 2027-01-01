@@ -419,6 +419,10 @@ pub struct FeedsRuntime {
     refreshing: tokio::sync::Mutex<()>,
     readiness: Mutex<Readiness>,
     bytes: Mutex<HashMap<String, (FeedBytes, Instant)>>,
+    /// The last 24 hours' stored bytes per feed (an unbounded `SUM` over the
+    /// feed's events), computed at most once per [`BYTES_24H_TTL`] however
+    /// many views ask (#1190, SERVE-AUTO-L7).
+    bytes_24h: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Bytes24h>>>>>,
     guarantees: Mutex<HashMap<String, (String, Instant)>>,
     /// Feeds whose store binding matched, by uid: the store identity seen.
     bound: Mutex<HashMap<String, i64>>,
@@ -438,7 +442,59 @@ impl std::fmt::Debug for FeedsRuntime {
     }
 }
 
+/// How long a feed's 24-hour byte figure is reused.
+pub const BYTES_24H_TTL: Duration = Duration::from_secs(30);
+
+/// One feed's 24-hour byte figure, when it was computed and whether the last
+/// try to refresh it failed.
+#[derive(Debug, Clone, Copy)]
+struct Bytes24h {
+    value: Option<u64>,
+    as_of: chrono::DateTime<chrono::Utc>,
+    at: Instant,
+}
+
 impl FeedsRuntime {
+    /// The feed's stored bytes of the last 24 hours and when they were
+    /// counted: the cached figure while it is younger than
+    /// [`BYTES_24H_TTL`], else `compute`, with concurrent callers sharing one
+    /// computation. A failed computation returns the last figure (its `as_of`
+    /// shows how old it is), or `None` when there is none.
+    pub async fn bytes_24h<F, Fut>(
+        &self,
+        uid: &str,
+        compute: F,
+    ) -> (Option<u64>, Option<chrono::DateTime<chrono::Utc>>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<u64>>,
+    {
+        let slot = self
+            .bytes_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(uid.to_string())
+            .or_default()
+            .clone();
+        let mut held = slot.lock().await;
+        if let Some(have) = *held
+            && have.at.elapsed() < BYTES_24H_TTL
+        {
+            return (have.value, Some(have.as_of));
+        }
+        match compute().await {
+            Some(value) => {
+                *held = Some(Bytes24h {
+                    value: Some(value),
+                    as_of: chrono::Utc::now(),
+                    at: Instant::now(),
+                });
+                (Some(value), (*held).map(|h| h.as_of))
+            }
+            None => (*held).map_or((None, None), |h| (h.value, Some(h.as_of))),
+        }
+    }
+
     pub fn new(settings: FeedSettings, file: spec::LoadedFile, stores: stores::Stores) -> Self {
         let owner = ClaimOwner::new(format!("serve:{}", uuid::Uuid::new_v4().simple()))
             .expect("`serve:` and 32 hex characters form a valid claim owner");
@@ -459,6 +515,7 @@ impl FeedsRuntime {
             refreshing: tokio::sync::Mutex::new(()),
             readiness: Mutex::new(Readiness::default()),
             bytes: Mutex::new(HashMap::new()),
+            bytes_24h: Mutex::new(HashMap::new()),
             guarantees: Mutex::new(HashMap::new()),
             bound: Mutex::new(HashMap::new()),
             moved: Mutex::new(HashMap::new()),
@@ -922,10 +979,14 @@ impl FeedsRuntime {
         let mut tenants: HashSet<String> = HashSet::new();
         tenants.extend(stored.iter().filter_map(|r| r.tenant().map(String::from)));
         tenants.extend(self.file.feeds.iter().filter_map(|f| f.tenant.clone()));
+        // One statement for every tenant, not one per tenant with a feed
+        // (#1190, SERVE-AUTO-L6); a read error fails the refresh as before.
         let mut tenant_limits = HashMap::new();
-        for t in tenants {
-            if let Some(rec) = history.tenant_get(&t).await.map_err(|e| e.to_string())? {
-                tenant_limits.insert(t, rec.limits);
+        if !tenants.is_empty() {
+            for rec in history.tenant_list().await.map_err(|e| e.to_string())? {
+                if tenants.contains(&rec.id) {
+                    tenant_limits.insert(rec.id.clone(), rec.limits);
+                }
             }
         }
         let mut feeds: Vec<Arc<Feed>> = Vec::new();

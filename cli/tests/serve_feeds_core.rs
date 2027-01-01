@@ -337,6 +337,10 @@ async fn deliveries_run_move_their_cursors_and_never_share_state() {
     .await
     .unwrap();
     assert!(rt.started(), "the first feed starts the scheduler");
+    // The server's own scheduler, started by the first feed, would race the
+    // manual ticks below for each range (one of the two then reports
+    // `claim_lost`); this test drives the ticks itself.
+    srv.state.feeds().stop_scheduling();
     assert!(feeds_db.exists() && root.join("feeds.db.lock").exists());
     assert_eq!(created.deliveries.len(), 2);
     assert_eq!(created.deliveries[0].position, Some(1));

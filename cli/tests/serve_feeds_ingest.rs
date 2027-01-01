@@ -2872,3 +2872,71 @@ async fn a_feed_change_belongs_to_the_tenant_that_owns_the_feed() {
         404
     );
 }
+
+/// #1190 SERVE-AUTO-M1: a large signed NDJSON body (verified, split and built
+/// off the async worker) stores exactly the events sent, deduplicated by
+/// `body_path`, and a bad signature on it is still refused. While large posts
+/// are in flight `/healthz` keeps answering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_signed_body_is_handled_off_the_async_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    srv.feed(json!({
+        "name": "bulk",
+        "ingest": {
+            "auth": {"signature": {
+                "header": "X-Signature", "secret": "hmac-secret-bulk", "prefix": "sha256=",
+                "timestamp_header": "X-Timestamp", "tolerance_secs": 300
+            }},
+            "dedupe": {"body_path": "$.id"}
+        }
+    }))
+    .await;
+    // 3,000 events of ~90 bytes (~270 KiB), two of them repeating an id.
+    let mut body = String::new();
+    for i in 0..3_000 {
+        let id = if i == 2_999 { 0 } else { i };
+        body.push_str(&format!(
+            "{{\"id\": {id}, \"pad\": \"{}\"}}\n",
+            "x".repeat(60)
+        ));
+    }
+    let now = chrono::Utc::now().timestamp();
+    let signed = |body: &str, secret: &str| {
+        format!(
+            "sha256={}",
+            sign(secret, format!("{now}.{body}").as_bytes())
+        )
+    };
+    let send = |body: String, signature: String| {
+        srv.send(
+            srv.client
+                .post(srv.url("/v1/feeds/bulk/events"))
+                .header("content-type", "application/x-ndjson")
+                .header("x-timestamp", now.to_string())
+                .header("x-signature", signature)
+                .body(body),
+        )
+    };
+    let healthy = async {
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let r = srv.client.get(srv.url("/healthz")).send().await.unwrap();
+            assert!(r.status().is_success());
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let good = signed(&body, "hmac-secret-bulk");
+    let (ok, _) = tokio::join!(send(body.clone(), good), healthy);
+    assert_eq!(ok.status, 202, "{}", ok.body);
+    assert_eq!(
+        ok.body["ids"].as_array().unwrap().len(),
+        3_000,
+        "{}",
+        ok.body
+    );
+    assert_eq!(ok.body["duplicates"], 1, "{}", ok.body);
+    let bad = send(body.clone(), signed(&body, "another-secret")).await;
+    assert_eq!(bad.status, 401, "{}", bad.body);
+}

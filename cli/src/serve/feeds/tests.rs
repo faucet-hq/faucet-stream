@@ -853,3 +853,42 @@ fn a_skip_retry_is_recognised_across_principal_spellings() {
     assert!(!same_principal("other:alice", "alice", Some("acme")));
     assert!(!same_principal("acme:alice", "acme:bob", Some("acme")));
 }
+
+/// #1190 SERVE-AUTO-L7: a feed's 24-hour byte figure is computed once per
+/// TTL however many views ask, concurrent callers share one computation, and
+/// a failed refresh keeps the last figure with its own `as_of`.
+#[tokio::test]
+async fn the_24_hour_bytes_are_counted_once_per_ttl() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rt = Arc::new(FeedsRuntime::new(
+        Default::default(),
+        spec::LoadedFile::default(),
+        stores::Stores::from_config(&crate::serve::test_support::test_config()),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = |n: Option<u64>| {
+        let calls = calls.clone();
+        move || async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            calls.fetch_add(1, Ordering::SeqCst);
+            n
+        }
+    };
+    let (a, b) = tokio::join!(
+        rt.bytes_24h("f1", counted(Some(7))),
+        rt.bytes_24h("f1", counted(Some(99)))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent callers share one read"
+    );
+    assert_eq!(a.0, Some(7));
+    assert_eq!(b.0, Some(7));
+    assert!(a.1.is_some());
+    let again = rt.bytes_24h("f1", counted(Some(1))).await;
+    assert_eq!(again.0, Some(7), "reused inside the TTL");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Another feed has its own figure; an unreadable store gives none.
+    assert_eq!(rt.bytes_24h("f2", counted(None)).await, (None, None));
+}

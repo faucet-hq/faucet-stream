@@ -51,6 +51,67 @@ pub const UNAUTHENTICATED_CONCURRENCY: usize = 32;
 /// How long a feed's append task waits for work before it ends.
 /// A sealed request at least this large is sealed off the async workers.
 pub const SEAL_OFF_THREAD_BYTES: usize = 64 * 1024;
+
+/// Whether a body of `len` bytes is verified, split and built off the async
+/// worker: a large body costs more CPU (HMAC, a parse per event, sealing) than
+/// a thread hop, a small one does not (#1190, SERVE-AUTO-M1).
+pub fn runs_off_thread(len: usize) -> bool {
+    len >= SEAL_OFF_THREAD_BYTES
+}
+
+/// CPU-bound ingest work runs on the blocking pool, at most this many jobs at
+/// once, so a flood of large posts cannot take the whole pool the sealing,
+/// gunzip and SQLite history also use.
+fn blocking_permits() -> &'static Arc<Semaphore> {
+    static PERMITS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .max(2);
+        Arc::new(Semaphore::new(n))
+    })
+}
+
+/// Run `work` on the blocking pool under a permit. The wait for a permit is
+/// bounded by the request's own timeout and then answers 503 with a retry
+/// hint; a panic in `work` answers 503 too, with nothing stored.
+async fn off_thread<T: Send + 'static>(
+    ingest: &Ingest,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    let permit = match tokio::time::timeout(
+        ingest.request_timeout,
+        blocking_permits().clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            metrics::ingest_busy();
+            return Err(Refusal::unavailable(
+                "busy",
+                "the server is verifying and parsing as many requests as it can; retry shortly",
+                RETRY_SOON_SECS,
+            ));
+        }
+    };
+    metrics::blocking_in_flight(1.0);
+    let result = tokio::task::spawn_blocking(move || {
+        let out = work();
+        drop(permit);
+        out
+    })
+    .await;
+    metrics::blocking_in_flight(-1.0);
+    result.map_err(|_| {
+        Refusal::unavailable(
+            "seal",
+            "the request could not be processed; retry shortly",
+            RETRY_STORE_SECS,
+        )
+    })
+}
 const BATCHER_IDLE: Duration = Duration::from_secs(30);
 /// The shortest gap between two writes of one token's `last_used_at`.
 pub const TOKEN_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -1300,8 +1361,22 @@ async fn handle(
     let mut replay = None;
     if let Some(sig) = &spec.auth.signature {
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-        let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
-        if sig.secret.is_empty() || !sig.check().verify(lookup, &body, now) {
+        let verified = if runs_off_thread(body.len()) {
+            let (feed, headers, body) = (feed.clone(), headers.clone(), body.clone());
+            off_thread(ingest, move || {
+                let Some(sig) = &feed.spec.ingest.auth.signature else {
+                    return false;
+                };
+                let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
+                !sig.secret.is_empty() && sig.check().verify(lookup, &body, now)
+            })
+            .await
+            .map_err(refuse)?
+        } else {
+            let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
+            !sig.secret.is_empty() && sig.check().verify(lookup, &body, now)
+        };
+        if !verified {
             return Err(refuse(Refusal::unauthorized()));
         }
         replay = replay_key(sig, &headers, now);
@@ -1343,7 +1418,20 @@ async fn handle(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let pieces = split(content_type, &body, spec.max_event_bytes.bytes()).map_err(refuse)?;
+    let big = runs_off_thread(body.len());
+    let pieces = if big {
+        let (content_type, body, max) = (
+            content_type.to_string(),
+            body.clone(),
+            spec.max_event_bytes.bytes(),
+        );
+        off_thread(ingest, move || split(&content_type, &body, max))
+            .await
+            .map_err(refuse)?
+            .map_err(refuse)?
+    } else {
+        split(content_type, &body, spec.max_event_bytes.bytes()).map_err(refuse)?
+    };
     let count = pieces.len();
     let uid = feed.uid.as_str();
     if let Some(limit) = &spec.rate_limit {
@@ -1380,20 +1468,14 @@ async fn handle(
             .retry(wait),
         ));
     }
-    let built = if feed.spec.sealed() && body.len() >= SEAL_OFF_THREAD_BYTES {
+    let built = if big {
         let (state, feed, headers, replay) =
             (state.clone(), feed.clone(), headers.clone(), replay.clone());
-        tokio::task::spawn_blocking(move || {
+        off_thread(ingest, move || {
             build_events(&state, &feed, &headers, pieces, replay.as_deref())
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(Refusal::unavailable(
-                "seal",
-                "the request could not be sealed; retry shortly",
-                RETRY_STORE_SECS,
-            ))
-        })
+        .map_err(refuse)?
     } else {
         build_events(&state, &feed, &headers, pieces, replay.as_deref())
     };
@@ -1603,6 +1685,40 @@ pub fn listener_router(state: ServerState, settings: &FeedSettings, listen: Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1190 SERVE-AUTO-M1: only a body of the threshold size leaves the
+    /// async worker; a panic or a taken permit answers 503, nothing stored.
+    #[tokio::test]
+    async fn large_bodies_run_off_thread_and_failures_answer_503() {
+        assert!(!runs_off_thread(SEAL_OFF_THREAD_BYTES - 1));
+        assert!(runs_off_thread(SEAL_OFF_THREAD_BYTES));
+        let ingest = Ingest::new(&FeedSettings::default());
+        let here = std::thread::current().id();
+        let there = off_thread(&ingest, move || std::thread::current().id())
+            .await
+            .unwrap();
+        assert_ne!(here, there, "the work ran on the blocking pool");
+        let panicked = off_thread(&ingest, || -> u8 { panic!("boom") }).await;
+        assert_eq!(
+            panicked.unwrap_err().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Every permit taken: the wait ends at the request timeout with 503 busy.
+        let mut ingest = Ingest::new(&FeedSettings::default());
+        ingest.request_timeout = Duration::from_millis(50);
+        let n = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .max(2);
+        let held = blocking_permits()
+            .clone()
+            .acquire_many_owned(n as u32)
+            .await
+            .unwrap();
+        let busy = off_thread(&ingest, || 1u8).await.unwrap_err();
+        assert_eq!(busy.reason, "busy");
+        drop(held);
+        assert_eq!(off_thread(&ingest, || 1u8).await.unwrap(), 1);
+    }
 
     #[test]
     fn the_reserved_key_is_found_only_at_the_top_of_an_event() {

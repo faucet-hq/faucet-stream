@@ -498,6 +498,8 @@ The `feed` label is the feed's name, `<tenant>/<name>` for a tenant's feed.
 | `faucet_feed_events_total{feed}` | counter | Events stored. |
 | `faucet_feed_bytes_total{feed}` | counter | Payload bytes stored. |
 | `faucet_feed_dedupe_hits_total{feed}` | counter | Events not stored because their key was already seen. |
+| `faucet_feed_ingest_blocking_in_flight` | gauge | Ingest requests verifying a signature, splitting a body or building events on the blocking pool (bodies of 64 KiB or more; at most one job per CPU, and at least two). |
+| `faucet_feed_ingest_busy_total` | counter | Ingest requests answered `503 busy` because those permits stayed taken until the request's own timeout. |
 | `faucet_feed_ingest_replays_total{feed}` | counter | Signed requests received again inside their timestamp tolerance and not stored again. |
 | `faucet_feed_setup_total{feed,delivery}` | counter | Feeds (`delivery` empty) and deliveries found defined but missing from the store, which the scheduler then creates. |
 | `faucet_feed_orphan_deliveries_total{feed}` | counter | Delivery positions deleted from the store because no definition listed them. |

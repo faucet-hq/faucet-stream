@@ -133,6 +133,10 @@ pub struct FeedView {
     pub events_24h: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_24h: Option<u64>,
+    /// When `bytes_24h` was counted: it is reused for up to 30 seconds
+    /// (and is the last good figure when a store read failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_24h_as_of: Option<DateTime<Utc>>,
     /// When the newest retained event was received.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_at: Option<DateTime<Utc>>,
@@ -370,6 +374,7 @@ pub fn view(
         undelivered_bytes: undelivered,
         events_24h: None,
         bytes_24h: None,
+        bytes_24h_as_of: None,
         last_event_at: None,
         deliveries,
     }
@@ -667,11 +672,18 @@ async fn views(state: &ServerState, feeds: &[Arc<Feed>]) -> Result<Vec<FeedView>
                 (head.now.to_chrono() - chrono::Duration::hours(24)).into();
             if let Ok(from) = store.seq_at(&calls, &feed.uid, since).await {
                 out.events_24h = Some(from.distance_to(head.end()));
-                out.bytes_24h = store
-                    .bytes_from(&calls, &feed.uid, from)
-                    .await
-                    .ok()
-                    .flatten();
+                let (bytes, as_of) = state
+                    .feeds()
+                    .bytes_24h(feed.uid.as_str(), || async {
+                        store
+                            .bytes_from(&calls, &feed.uid, from)
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                    .await;
+                out.bytes_24h = bytes;
+                out.bytes_24h_as_of = as_of;
                 for d in &mut out.deliveries {
                     d.delivered_24h = d.position.map(|p| from.distance_to(Seq(p).max(from)));
                 }
@@ -2920,7 +2932,7 @@ impl Target {
         state: &ServerState,
         change: impl Fn(&mut DeliveryStatus) -> bool,
     ) -> Result<DeliveryStatus, ServeError> {
-        let s = status::update(
+        let s = status::update_repairing(
             &*state.history(),
             self.feed.uid.as_str(),
             self.dref.uid.id(),

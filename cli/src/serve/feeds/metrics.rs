@@ -17,6 +17,14 @@ pub const OUTCOMES: &[&str] = &[
 
 pub fn describe() {
     describe_gauge!(
+        "faucet_feed_ingest_blocking_in_flight",
+        "Ingest requests verifying, splitting or building events on the blocking pool"
+    );
+    describe_counter!(
+        "faucet_feed_ingest_busy_total",
+        "Ingest requests answered 503 because the blocking-work permits stayed taken"
+    );
+    describe_gauge!(
         "faucet_feed_depth",
         "Events in the feed that its slowest delivery has not delivered yet"
     );
@@ -224,6 +232,21 @@ pub fn store_error(feed: &str) {
 
 pub fn dedupe_hits(feed: &str, events: u64) {
     counter!("faucet_feed_dedupe_hits_total", "feed" => feed.to_string()).increment(events);
+}
+
+/// Ingest requests whose CPU work is on the blocking pool now.
+pub fn blocking_in_flight(delta: f64) {
+    if delta >= 0.0 {
+        gauge!("faucet_feed_ingest_blocking_in_flight").increment(delta);
+    } else {
+        gauge!("faucet_feed_ingest_blocking_in_flight").decrement(-delta);
+    }
+}
+
+/// An ingest request answered 503 because the blocking-work permits stayed
+/// taken for its whole wait.
+pub fn ingest_busy() {
+    counter!("faucet_feed_ingest_busy_total").increment(1);
 }
 
 pub fn replayed(feed: &str) {
