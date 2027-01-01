@@ -2872,3 +2872,45 @@ async fn blocking_screens_run_off_the_async_worker_on_a_multi_thread_runtime() {
 async fn blocking_screens_run_in_place_on_a_current_thread_runtime() {
     assert_eq!(offload(|| 7), 7);
 }
+
+/// #1194 review (S3): the hosts an operator wrote into a template body are
+/// listed; a value a caller supplied, and a host from a token, never are.
+#[test]
+fn operator_written_hosts_skip_caller_values_and_tokens() {
+    let doc = serde_json::json!({
+        "pipeline": {
+            "source": {"type": "rest", "config": {
+                "url": "http://Billing.Internal:8080/v1",
+                "auth": {"type": "oauth2", "config": {"token_url": "https://idp.corp.example/token"}},
+                "other": "https://${param.host}/x",
+            }},
+            "sink": {"type": "http", "config": {"url": "http://10.9.9.9/in"}},
+        }
+    });
+    let mut fields = crate::params::CallerFields::default();
+    fields.insert("/pipeline/sink/config/url", "sink_url");
+    let hosts = operator_written_hosts(&doc, &fields);
+    assert!(hosts.contains(&"billing.internal".to_string()), "{hosts:?}");
+    assert!(hosts.contains(&"idp.corp.example".to_string()), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("10.9.9.9")), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("${")), "{hosts:?}");
+    // With no caller values the sink's host is the operator's.
+    let all = operator_written_hosts(&doc, &crate::params::CallerFields::default());
+    assert!(all.contains(&"10.9.9.9".to_string()), "{all:?}");
+}
+
+/// A tenant's connector host that is private is refused at submit, by literal
+/// (and by resolution, which the core policy tests cover); a public or an
+/// unresolvable name passes, and a policy that does not refuse private hosts
+/// never resolves.
+#[test]
+fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef};
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let r = |v: &str| ResourceRef::new("/host", ResourceKind::Url, v);
+    assert!(check_resolving(&tenant, &r("postgres://10.1.2.3/db")).is_err());
+    assert!(check_resolving(&tenant, &r("postgres://localhost/db")).is_err());
+    assert!(check_resolving(&tenant, &r("http://faucet-no-such-host.invalid/x")).is_ok());
+    assert!(check_url_resolving(&tenant, "http://192.168.0.5/x").is_err());
+    assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
+}

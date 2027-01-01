@@ -1817,6 +1817,7 @@ pub(crate) async fn enqueue(
         .clone()
         .unwrap_or_else(crate::serve::pools::default_pool);
     rec.submitted_by = Some(actor.principal.clone());
+    rec.operator_hosts = principal.operator_hosts().to_vec();
     rec.dlq_location = dlq_location(&loaded);
     rec.policy_pin = loaded.policy_pin.clone();
     rec.feed = req.feed.clone();

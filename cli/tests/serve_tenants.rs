@@ -1363,6 +1363,53 @@ async fn an_unscoped_principals_gated_tenant_route_run_executes_once_approved() 
     assert_eq!(lines(&out), 1);
 }
 
+/// #1194 review (S3): a tenant's notification channel may not point into the
+/// server's private network, on create or on update; the refusal names the
+/// rule and host, never the URL's credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_notification_may_not_target_the_private_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = spawn(dir.path(), None, "http://127.0.0.1:9").await;
+    let rule = |url: &str| {
+        json!({"name": "ops", "on": ["connection_needs_reauth"],
+            "channel": {"type": "webhook", "config": {"url": url}}})
+    };
+    let (code, refused) = api
+        .post(
+            "admin-tok",
+            "/v1/tenants",
+            json!({"id": "acme", "notifications": [rule("http://user:pw@10.0.0.5/hook")]}),
+        )
+        .await;
+    assert_eq!(code, 400, "{refused}");
+    let text = refused.to_string();
+    assert!(text.contains("notifications `ops`"), "{text}");
+    assert!(text.contains("private"), "{text}");
+    assert!(!text.contains("pw@"), "{text}");
+    let (code, t) = api
+        .post("admin-tok", "/v1/tenants", json!({"id": "acme"}))
+        .await;
+    assert_eq!(code, 201, "{t}");
+    let (code, refused) = api
+        .send(
+            reqwest::Method::PATCH,
+            "admin-tok",
+            "/v1/tenants/acme",
+            Some(json!({"notifications": [rule("http://localhost:9/hook")]})),
+        )
+        .await;
+    assert_eq!(code, 400, "{refused}");
+    let (code, ok) = api
+        .send(
+            reqwest::Method::PATCH,
+            "admin-tok",
+            "/v1/tenants/acme",
+            Some(json!({"notifications": [rule("https://hooks.example/abc")]})),
+        )
+        .await;
+    assert_eq!(code, 200, "{ok}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tenant_notification_secrets_are_sealed_and_masked_and_run_credentials_are_hidden() {
     let dir = tempfile::tempdir().unwrap();

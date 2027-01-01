@@ -507,6 +507,13 @@ pub struct RunRecord {
     /// that loads the body.
     #[serde(default, skip_serializing_if = "crate::params::CallerFields::is_empty")]
     pub caller_params: crate::params::CallerFields,
+    /// For a tenant's run of an operator's template: the hosts the operator
+    /// wrote literally into the stored body, which the run may reach although
+    /// they are private ([`crate::serve::load::operator_written_hosts`]).
+    /// A claim, a shard or a re-load on a peer applies the same list. Records
+    /// without it (older releases, non-tenant runs) allow none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_hosts: Vec<String>,
     /// The execution pool the run belongs to (#957): only a replica serving
     /// it claims the run, its shards and its re-claims. Records written before
     /// pools existed read as `default`.
@@ -706,6 +713,7 @@ impl RunRecord {
             depends_on: None,
             host_access: false,
             caller_config: false,
+            operator_hosts: Vec::new(),
             caller_params: Default::default(),
             pool: crate::serve::pools::default_pool(),
             submitted_by: None,

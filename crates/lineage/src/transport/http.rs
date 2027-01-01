@@ -18,13 +18,18 @@ impl HttpTransport {
         timeout: Duration,
         auth: Option<HttpAuth>,
     ) -> Result<Self, FaucetError> {
-        let client = faucet_core::http::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| match e {
-                FaucetError::Http(e) => FaucetError::Custom(Box::new(e)),
-                other => other,
-            })?;
+        // The emitter sends from tasks that outlive the run's scope (the
+        // RUNNING heartbeat), so the policy scoped over the run when the
+        // transport is built (a tenant's private-network refusal, a caller's
+        // allow-list) rides the client itself.
+        let mut builder = faucet_core::http::Client::builder().timeout(timeout);
+        if let Some(policy) = faucet_core::http::current_reference_policy() {
+            builder = builder.reference_policy(policy);
+        }
+        let client = builder.build().map_err(|e| match e {
+            FaucetError::Http(e) => FaucetError::Custom(Box::new(e)),
+            other => other,
+        })?;
         Ok(Self { client, url, auth })
     }
 }

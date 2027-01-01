@@ -864,6 +864,27 @@ pub(crate) fn check_replay_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The hosts an operator wrote into the body of `req` when it is a tenant's
+/// run of an operator's template; `None` for any other run.
+fn operator_hosts_of(principal: &Principal, req: &SubmitRequest) -> Option<Vec<String>> {
+    if principal.tenant().is_none()
+        || principal.caller_body()
+        || !req.trusted_config
+        || req.server_file
+        || !matches!(principal.origin(), Origin::Trusted)
+    {
+        return None;
+    }
+    let doc: serde_json::Value = match ConfigFormat::from(req.config_format) {
+        ConfigFormat::Json => serde_json::from_str(&req.config).ok()?,
+        ConfigFormat::Yaml => crate::yaml::from_str(&req.config).ok()?,
+    };
+    Some(crate::serve::load::operator_written_hosts(
+        &doc,
+        &req.caller_fields,
+    ))
+}
+
 /// Submit a run: approval first (a change request instead, when one is
 /// required), then every stage, then the run is queued — or stored pending
 /// for a cluster peer — and executed through [`super::run`].
@@ -972,6 +993,18 @@ pub async fn submit(
             crate::serve::history::labels::clamp_value(&deps.canonical()),
         );
     }
+    // A tenant's run of the operator's template may reach the hosts the
+    // operator wrote into it although they are private; a host a param or a
+    // tenant connection supplied stays refused.
+    let hosts = operator_hosts_of(principal, &req);
+    let hosted;
+    let principal = match hosts {
+        Some(h) => {
+            hosted = principal.clone().with_operator_hosts(h);
+            &hosted
+        }
+        None => principal,
+    };
     let admitted = admit(
         state,
         principal,

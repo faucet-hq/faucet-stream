@@ -301,7 +301,7 @@ impl LogExport {
                 return None;
             }
         };
-        let n = notifier_from_body(&body)?;
+        let n = notifier_from_body(&body, rec.and_then(crate::runtime::record_reference_policy))?;
         self.notifiers
             .insert(run_id.to_string(), NotifierEntry::new(n.clone()));
         crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
@@ -1005,12 +1005,17 @@ pub fn run_attrs(run_id: &str, rec: Option<&RunRecord>) -> BTreeMap<String, Stri
 /// A notifier from a stored cluster run's config body (`notifications:`),
 /// for a run shipped by an instance that did not execute it.
 #[cfg(feature = "notify")]
-pub fn notifier_from_body(body: &str) -> Option<Arc<crate::notify::Notifier>> {
+pub fn notifier_from_body(
+    body: &str,
+    policy: Option<Arc<faucet_core::resolve::ReferencePolicy>>,
+) -> Option<Arc<crate::notify::Notifier>> {
     let mut v: serde_json::Value = crate::yaml::from_str(body).ok()?;
     let mut n = v.get_mut("notifications")?.take();
     crate::interpolate::interpolate_value(&mut n).ok()?;
     let specs: Vec<crate::notify::NotificationSpec> = serde_json::from_value(n).ok()?;
-    crate::notify::Notifier::from_specs(&specs).ok().flatten()
+    crate::notify::Notifier::from_specs_under(&specs, policy)
+        .ok()
+        .flatten()
 }
 
 /// The shipper task: a pass every couple of seconds (backing off while the

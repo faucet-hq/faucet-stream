@@ -170,7 +170,21 @@ impl ServeReferencePolicy {
     /// loopback hosts, by literal, by DNS answer and by redirect hop, are
     /// refused unless `--tenant-allow-internal-host` lists them.
     pub fn tenant_runtime(&self) -> ReferencePolicy {
-        ReferencePolicy::open().with_local_hosts_refused(self.tenant_allow_hosts.clone())
+        self.tenant_runtime_with(&[])
+    }
+
+    /// [`tenant_runtime`](Self::tenant_runtime) that also lets the run reach
+    /// `operator_hosts`: the hosts the operator wrote into the stored template
+    /// body ([`crate::serve::load::operator_written_hosts`]). A host that
+    /// arrives through a param or a tenant connection is never in the list.
+    pub fn tenant_runtime_with(&self, operator_hosts: &[String]) -> ReferencePolicy {
+        let mut allow = self.tenant_allow_hosts.clone();
+        allow.extend(
+            operator_hosts
+                .iter()
+                .filter_map(|h| faucet_core::resolve::LocalAllow::parse(h).ok()),
+        );
+        ReferencePolicy::open().with_local_hosts_refused(allow)
     }
 
     /// The policy a body of `origin` loads under, for `tenant` when the run is
