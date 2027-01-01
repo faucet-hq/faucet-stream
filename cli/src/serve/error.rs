@@ -75,7 +75,10 @@ impl ServeError {
     /// A 422 refusing a submission under the data-flow policy: the one way
     /// one is built, so [`ServeError::is_policy_refusal`] recognises it
     /// without reading free text.
-    pub fn policy_refusal(text: impl std::fmt::Display, details: Option<serde_json::Value>) -> Self {
+    pub fn policy_refusal(
+        text: impl std::fmt::Display,
+        details: Option<serde_json::Value>,
+    ) -> Self {
         ServeError::Unprocessable {
             message: format!("{POLICY_REFUSAL_PREFIX}{text}"),
             details,

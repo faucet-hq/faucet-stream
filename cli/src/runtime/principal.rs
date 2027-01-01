@@ -292,7 +292,10 @@ mod tests {
         assert!(policy.check_url("https://api.example.com/x").is_ok());
         rec.tenant = None;
         let p = Principal::stored(&state, runtime(), &rec);
-        assert!(p.reference_policy().is_none(), "no tenant, no operator scope");
+        assert!(
+            p.reference_policy().is_none(),
+            "no tenant, no operator scope"
+        );
         rec.tenant = Some("acme".into());
         rec.host_access = true;
         let p = Principal::stored(&state, runtime(), &rec);

@@ -3005,9 +3005,14 @@ async fn an_unreadable_token_row_blinds_only_its_own_feed() {
         "another feed's bad token is still unauthorized"
     );
     assert_eq!(
-        srv.push("no-such-feed", &wrong, r#"{"id": 1}"#).await.status,
+        srv.push("no-such-feed", &wrong, r#"{"id": 1}"#)
+            .await
+            .status,
         401,
         "an unknown name is not told apart"
     );
-    assert_eq!(srv.push("good", &good_token, r#"{"id": 1}"#).await.status, 202);
+    assert_eq!(
+        srv.push("good", &good_token, r#"{"id": 1}"#).await.status,
+        202
+    );
 }

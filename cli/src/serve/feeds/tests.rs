@@ -935,7 +935,9 @@ fn unreadable_rows_are_counted_per_source() {
             .into_iter()
             .find(|(k, ..)| {
                 k.key().name() == "faucet_serve_history_unreadable"
-                    && k.key().labels().any(|l| l.key() == "kind" && l.value() == kind)
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "kind" && l.value() == kind)
             })
             .map(|(_, _, _, v)| match v {
                 DebugValue::Gauge(g) => g.into_inner(),

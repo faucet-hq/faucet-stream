@@ -1195,7 +1195,10 @@ pub async fn check_template(
     })?;
     let (layer, _) = effective(state, tenant, None).await?;
     let spec = match (cfg.policy.clone(), layer) {
-        (Some(own), Some(l)) => Some(own.merge(l).map_err(|e| ServeError::policy_refusal(e, None))?),
+        (Some(own), Some(l)) => Some(
+            own.merge(l)
+                .map_err(|e| ServeError::policy_refusal(e, None))?,
+        ),
         (own, l) => own.or(l),
     };
     let Some(spec) = spec else {
