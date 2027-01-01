@@ -202,14 +202,17 @@ impl MysqlDriver {
                 .clone()
         };
         if let Some(cached) = lock(&self.journal_columns_cache) {
-            let known: std::collections::HashSet<String> =
-                cached.iter().map(|c| c.name.to_ascii_lowercase()).collect();
+            // Each distinct field name is checked once, without allocating.
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let covered = plan
                 .upserts
                 .iter()
                 .filter_map(serde_json::Value::as_object)
                 .flat_map(|o| o.keys())
-                .all(|k| known.contains(&k.to_ascii_lowercase()));
+                .all(|k| {
+                    !seen.insert(k.as_str())
+                        || cached.iter().any(|c| c.name.eq_ignore_ascii_case(k))
+                });
             if covered {
                 return Ok(cached);
             }
@@ -220,6 +223,23 @@ impl MysqlDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
         Ok(fresh)
+    }
+
+    /// Forget the described columns: the table was rebuilt (an overwrite swap)
+    /// or altered (schema evolution), so types and generated flags may differ.
+    pub(crate) fn invalidate_journal_columns(&self) {
+        *self
+            .journal_columns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Forget the described columns now and again when the returned guard
+    /// drops (on success or failure), so a write that described the table
+    /// while a swap or an ALTER was running cannot keep the stale set.
+    pub(crate) fn invalidating_journal_columns(&self) -> JournalColumnsGuard<'_> {
+        self.invalidate_journal_columns();
+        JournalColumnsGuard(&self.journal_columns_cache)
     }
 
     /// The target's columns with their types, for the before-image.
@@ -1054,6 +1074,22 @@ fn positional_key_select(table_ref: &str, key: &[String], row_expr: &str, rows: 
 mod tests {
     use super::*;
 
+    /// C7: the guard empties the described-columns cache when it drops, so an
+    /// overwrite swap or an ALTER never leaves stale types behind.
+    #[test]
+    fn the_journal_columns_guard_clears_the_cache_on_drop() {
+        let cache = std::sync::Mutex::new(Some(vec![JournalColumn {
+            name: "a".into(),
+            data_type: "int".into(),
+            extra: String::new(),
+        }]));
+        {
+            let _guard = JournalColumnsGuard(&cache);
+            assert!(cache.lock().unwrap().is_some());
+        }
+        assert!(cache.lock().unwrap().is_none());
+    }
+
     #[test]
     fn row_json_expr_quotes_names_and_identifiers() {
         let col = |name: &str, data_type: &str, extra: &str| JournalColumn {
@@ -1119,5 +1155,18 @@ mod tests {
             sql.insert(1)
         );
         assert!(sql.insert(2).ends_with("(?, ?, ?, ?), (?, ?, ?, ?)"));
+    }
+}
+
+/// Clears the journal-columns cache when dropped (see
+/// `invalidating_journal_columns`).
+pub(crate) struct JournalColumnsGuard<'a>(&'a std::sync::Mutex<Option<Vec<JournalColumn>>>);
+
+impl Drop for JournalColumnsGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }

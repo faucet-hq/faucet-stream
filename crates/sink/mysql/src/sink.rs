@@ -1961,6 +1961,7 @@ impl SqlDriver for MysqlDriver {
 
     /// First run: staging holds everything; rename it into place.
     async fn publish_staging(&self) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         sqlx::query(&format!(
             "RENAME TABLE {} TO {}",
             quote_ident_mysql(&self.staging_table_name()),
@@ -1978,6 +1979,7 @@ impl SqlDriver for MysqlDriver {
     /// staging → target` publishes the freshly-loaded staging table as the new
     /// target in one step; the old table is then dropped.
     async fn swap_staging(&self) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         let staging = quote_ident_mysql(&self.staging_table_name());
         let old = quote_ident_mysql(&self.old_table_name());
         let target = quote_ident_mysql(&self.config.table_name);
@@ -2185,6 +2187,7 @@ impl SqlEvolution for MysqlDriver {
     /// nullability relaxations re-emit the column as its current definition
     /// with an explicit `NULL`.
     async fn apply_evolution(&self, steps: Vec<EvolutionStep>) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         let table_ref = quote_ident_mysql(&self.config.table_name);
         let mut conn = self
             .pool
