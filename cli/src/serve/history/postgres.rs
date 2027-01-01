@@ -73,6 +73,14 @@ const MIGRATION_LOCK_POLL: Duration = Duration::from_millis(200);
 /// ([`run_ddl`](super::sql::run_ddl)) and startup fails, rather than stalling
 /// peers, when the lock is never free (#1168, R441).
 async fn migrate_serialized(pool: &sqlx::PgPool) -> Result<(), HistoryError> {
+    migrate_serialized_within(pool, MIGRATION_LOCK_WAIT).await
+}
+
+/// [`migrate_serialized`] with the longest wait for another migrator's lock.
+async fn migrate_serialized_within(
+    pool: &sqlx::PgPool,
+    lock_wait: Duration,
+) -> Result<(), HistoryError> {
     let lock_error =
         |e| classify_backend_error_with_context("taking the run-history migration lock", e);
     let timeout_ms = super::sql::migration_lock_timeout_ms();
@@ -96,7 +104,7 @@ async fn migrate_serialized(pool: &sqlx::PgPool) -> Result<(), HistoryError> {
     // waits for every older transaction in the database, and a waiter blocked
     // inside one statement is such a transaction, so the two would wait for
     // each other until the timeout.
-    let deadline = std::time::Instant::now() + MIGRATION_LOCK_WAIT;
+    let deadline = std::time::Instant::now() + lock_wait;
     loop {
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(MIGRATION_LOCK)
@@ -127,6 +135,39 @@ async fn migrate_serialized(pool: &sqlx::PgPool) -> Result<(), HistoryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #1194 round 2 (R2F6): a migration lock another instance never gives
+    /// up ends the wait with the documented error instead of waiting forever.
+    #[tokio::test]
+    async fn a_migration_lock_that_is_never_released_ends_the_wait() {
+        use testcontainers::ImageExt;
+        let Some(pg) = faucet_conformance::containers::start_or_skip(
+            || testcontainers_modules::postgres::Postgres::default().with_tag("16-alpine"),
+            &Default::default(),
+        )
+        .await
+        else {
+            return;
+        };
+        let port = pg.get_host_port_ipv4(5432).await.expect("postgres port");
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let pool = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = migrate_serialized_within(&pool, Duration::from_millis(600))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("held it for longer than the wait allows"),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
 
     #[tokio::test]
     async fn an_unreachable_database_fails_the_migration_lock() {

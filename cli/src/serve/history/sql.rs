@@ -731,9 +731,8 @@ macro_rules! migrate {
                     .acquire()
                     .await
                     .map_err(|e| ctx("creating run-history schema", e))?;
-                sqlx::query(&format!(
-                    "SET lock_timeout = '{}ms'",
-                    $crate::serve::history::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS
+                sqlx::query(&$crate::serve::history::sql::set_lock_timeout_sql(
+                    $crate::serve::history::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS,
                 ))
                 .execute(&mut *conn)
                 .await
@@ -776,6 +775,10 @@ macro_rules! migrate {
                         },
                     }
                 }
+                sqlx::query(&$crate::serve::history::sql::restore_lock_timeout_sql())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| ctx("creating run-history schema", e))?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -987,6 +990,18 @@ pub fn migration_lock_timeout_ms() -> u64 {
 /// in milliseconds: far above the migration pool's, because the build waits
 /// for every older transaction and a timeout leaves an invalid index.
 pub const CONCURRENT_INDEX_LOCK_TIMEOUT_MS: u64 = 600_000;
+
+/// `SET lock_timeout` for a `lock_timeout` in milliseconds.
+pub fn set_lock_timeout_sql(ms: u64) -> String {
+    format!("SET lock_timeout = '{ms}ms'")
+}
+
+/// Puts a migration connection back on the migration's own short
+/// `lock_timeout`, so the long one a concurrent index build used does not
+/// follow the connection into the version stamps that reuse the pool.
+pub fn restore_lock_timeout_sql() -> String {
+    set_lock_timeout_sql(migration_lock_timeout_ms())
+}
 
 /// Whether a driver error is Postgres's `lock_not_available` (55P03).
 pub fn is_lock_timeout(e: &sqlx::Error) -> bool {
@@ -10912,7 +10927,10 @@ macro_rules! impl_sql_history {
                 }
                 // The row's `updated_at` moves with every replace (a replace that
                 // keeps the record's own time still advances it by a tick), so
-                // the change stamp `schedule_stamps` reads never repeats.
+                // the change stamp `schedule_stamps` reads (that time plus the
+                // body length) never repeats. The stored time can therefore
+                // differ from the record's own by one tick; the replace
+                // compares body text (`stored_matches`), never the two.
                 let stamped_at = if new.updated_at > expected.updated_at {
                     new.updated_at
                 } else {
@@ -13576,6 +13594,19 @@ mod tests {
     #[test]
     fn concurrent_index_builds_wait_longer_than_the_migration_lock_timeout() {
         assert!(super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS > super::migration_lock_timeout_ms() * 10);
+    }
+
+    /// PR #1194 round 2 (R2C4): the connection a concurrent index build used
+    /// goes back on the migration's short `lock_timeout`, not the long one.
+    #[test]
+    fn a_migration_connection_is_restored_to_the_short_lock_timeout() {
+        let short = super::restore_lock_timeout_sql();
+        let long = super::set_lock_timeout_sql(super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS);
+        assert_ne!(short, long);
+        assert_eq!(
+            short,
+            format!("SET lock_timeout = '{}ms'", super::migration_lock_timeout_ms())
+        );
     }
 
     #[test]
