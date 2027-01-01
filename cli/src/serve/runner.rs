@@ -6365,6 +6365,58 @@ mod tests {
             assert!(output.exists(), "shard wrote its output");
         }
 
+        /// PR #1194 review (D-3): every claimed shard reopens its run's log
+        /// buffer, so a shard claimed after an earlier shard of the same run
+        /// finished on this instance (which closed the run's logs) logs
+        /// normally again.
+        #[tokio::test]
+        async fn every_claimed_shard_reopens_its_runs_log_buffer() {
+            use crate::serve::history::ShardInsert;
+            let dir = tempfile::tempdir().unwrap();
+            let state = sqlite_state(dir.path()).await;
+            let input = dir.path().join("in.csv");
+            std::fs::write(&input, "id,name\n1,alice\n").unwrap();
+            let yaml = format!(
+                "version: 1\npipeline:\n  \
+                 source: {{ type: csv, config: {{ path: \"{}\" }} }}\n  \
+                 sink: {{ type: jsonl, config: {{ path: \"{}\", append: true }} }}\n",
+                input.display(),
+                dir.path().join("out.jsonl").display()
+            );
+            let mut rec = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+            rec.status = RunStatus::Sharded;
+            rec.config_body = Some(yaml);
+            state.history().upsert(&rec).await.unwrap();
+            let shard = |id: &str| ShardInsert {
+                shard_id: id.into(),
+                descriptor: serde_json::Value::Null,
+                size_estimate: None,
+            };
+            state
+                .history()
+                .insert_shards("r", &[shard("0"), shard("1")])
+                .await
+                .unwrap();
+            for expected_opens in [1, 2] {
+                let claimed = state
+                    .history()
+                    .claim_shards(1, &crate::serve::pools::default_only())
+                    .await
+                    .unwrap();
+                assert_eq!(claimed.len(), 1);
+                resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if state.log_hub().opens() >= expected_opens
+                        && !state.registry().has_run_shards("r")
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(state.log_hub().opens(), expected_opens);
+            }
+        }
+
         #[cfg(feature = "source-webhook")]
         fn waiting_yaml(dir: &std::path::Path) -> String {
             format!(

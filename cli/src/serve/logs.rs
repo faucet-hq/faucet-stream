@@ -212,9 +212,18 @@ pub struct LogHub {
     history: Arc<OnceLock<Arc<dyn RunHistory>>>,
     /// Runs that ended on this instance, and when (#1190, SERVE-AUTO-L3).
     closed: Arc<DashMap<String, std::time::Instant>>,
+    /// How many times a run was opened (test probe: every start path must).
+    #[cfg(test)]
+    opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LogHub {
+    /// Runs opened so far (test probe).
+    #[cfg(test)]
+    pub fn opens(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -298,6 +307,9 @@ impl LogHub {
         // A run id that starts again on this instance (a second shard, a
         // failover re-run) logs normally.
         self.closed.remove(run_id);
+        #[cfg(test)]
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (Some(tx), Some(history)) = (self.persist.get(), self.history.get()) else {
             return;
         };
