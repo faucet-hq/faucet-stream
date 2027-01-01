@@ -70,6 +70,7 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// The largest body [`Client::bytes`] buffers by default: 1 GiB.
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1 << 30;
@@ -554,6 +555,7 @@ impl ClientBuilder {
             policy: self.policy,
             lookup: self.lookup,
             direct_only: self.direct_only,
+            precheck: Arc::new(PrecheckCache::default()),
         })
     }
 }
@@ -672,6 +674,67 @@ pub struct Client {
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
     direct_only: bool,
+    precheck: Arc<PrecheckCache>,
+}
+
+/// How long a host's allowed pre-check answer is reused.
+const PRECHECK_TTL: Duration = Duration::from_secs(5);
+/// Hosts remembered at once; past it the oldest entry goes.
+const PRECHECK_CAP: usize = 256;
+/// The longest the pre-check waits for a name to resolve under a policy that
+/// refuses private hosts; past it the request is refused.
+const PRECHECK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Allowed answers of [`screen_through_proxy`], per (policy, host), for
+/// [`PRECHECK_TTL`]. Only a pre-check that found every address acceptable is
+/// kept, and only the pre-check: a new connection still resolves and screens
+/// through [`GuardedResolver`] on every connect. The policy is held weakly and
+/// compared by identity, so an entry never applies to a policy that merely
+/// reuses a freed one's address.
+#[derive(Default)]
+struct PrecheckCache {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<String, Vec<(std::sync::Weak<ReferencePolicy>, Instant)>>,
+    >,
+}
+
+impl PrecheckCache {
+    fn allowed(&self, policy: &Arc<ReferencePolicy>, host: &str, now: Instant) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.get(host).is_some_and(|list| {
+            list.iter().any(|(weak, at)| {
+                now.saturating_duration_since(*at) < PRECHECK_TTL
+                    && weak.upgrade().is_some_and(|p| Arc::ptr_eq(&p, policy))
+            })
+        })
+    }
+
+    fn remember(&self, policy: &Arc<ReferencePolicy>, host: &str, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= PRECHECK_CAP && !entries.contains_key(host) {
+            // Drop what has expired; if that frees nothing, the oldest host.
+            entries.retain(|_, list| {
+                list.retain(|(w, at)| {
+                    now.saturating_duration_since(*at) < PRECHECK_TTL && w.strong_count() > 0
+                });
+                !list.is_empty()
+            });
+            if entries.len() >= PRECHECK_CAP
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, l)| l.iter().map(|(_, at)| *at).max())
+                    .map(|(h, _)| h.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        let list = entries.entry(host.to_string()).or_default();
+        list.retain(|(w, at)| {
+            now.saturating_duration_since(*at) < PRECHECK_TTL
+                && w.upgrade().is_some_and(|p| !Arc::ptr_eq(&p, policy))
+        });
+        list.push((Arc::downgrade(policy), now));
+    }
 }
 
 tokio::task_local! {
@@ -756,7 +819,8 @@ fn guard_target(
 /// from the one checked here (a DNS answer that changes in between).
 async fn screen_through_proxy(
     lookup: &Lookup,
-    policy: &ReferencePolicy,
+    precheck: &PrecheckCache,
+    policy: &Arc<ReferencePolicy>,
     url: &Url,
     hop: usize,
 ) -> Result<(), FaucetError> {
@@ -766,10 +830,30 @@ async fn screen_through_proxy(
     if policy.lists_host_exactly(host) {
         return Ok(());
     }
-    let Ok(addrs) = lookup(host.to_string()).await else {
+    let what = if hop == 0 { "request" } else { "redirect" };
+    let now = Instant::now();
+    if precheck.allowed(policy, host, now) {
+        return Ok(());
+    }
+    let looked_up = if policy.refuses_local_hosts() {
+        // Fail closed: a resolver that does not answer must not leave a pooled
+        // connection unchecked (and must not hold a blocking thread forever).
+        match tokio::time::timeout(PRECHECK_LOOKUP_TIMEOUT, lookup(host.to_string())).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return Err(FaucetError::Config(format!(
+                    "{what} to {} refused: resolving host `{}` took too long",
+                    crate::util::redact_uri_credentials(url.as_str()),
+                    crate::resolve::canonical_host(host)
+                )));
+            }
+        }
+    } else {
+        lookup(host.to_string()).await
+    };
+    let Ok(addrs) = looked_up else {
         return Ok(());
     };
-    let what = if hop == 0 { "request" } else { "redirect" };
     if addrs.iter().any(|a| crate::resolve::is_metadata_ip(a.ip())) {
         return Err(FaucetError::Config(format!(
             "{what} to {} refused: host `{}` resolves to a link-local / metadata endpoint",
@@ -781,7 +865,9 @@ async fn screen_through_proxy(
     // the request: a pooled connection cannot be steered away from it.
     if policy.refuses_local_hosts() {
         for addr in &addrs {
-            if let Err(reason) = crate::resolve::screen_resolved(host, [*addr], Some(policy)) {
+            if let Err(reason) =
+                crate::resolve::screen_resolved(host, [*addr], Some(policy.as_ref()))
+            {
                 return Err(FaucetError::Config(format!(
                     "{what} to {} refused: {reason}",
                     crate::util::redact_uri_credentials(url.as_str())
@@ -789,6 +875,7 @@ async fn screen_through_proxy(
             }
         }
     }
+    precheck.remember(policy, host, now);
     Ok(())
 }
 
@@ -891,10 +978,11 @@ impl Client {
             // keep-alive connection made under a weaker scope never consults it:
             // under a policy that refuses private hosts every request and hop is
             // therefore resolved and screened here too.
-            if let Some(p) = policy.as_deref()
+            if let Some(p) = policy.as_ref()
                 && (!self.direct_only || p.refuses_local_hosts())
             {
-                screen_through_proxy(&self.lookup, p, current.url(), hops).await?;
+                screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops)
+                    .await?;
             }
             let template = current.try_clone();
             let method = current.method().clone();
@@ -2149,6 +2237,66 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err}").contains("private-network"), "{err}");
+    }
+
+    /// PR #1194 round 2 (R2P2): the pre-check of a host is reused for a few
+    /// seconds, per policy, only when it allowed the host; a refusal is looked
+    /// up again every time, a different policy never reuses another's answer,
+    /// the cache is bounded, and a resolver that never answers is refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_precheck_is_cached_per_policy_and_only_when_allowed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        let lookup: Lookup = Arc::new(move |host: String| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let public: std::net::SocketAddr = "93.184.216.34:0".parse().unwrap();
+                let meta: std::net::SocketAddr = "169.254.169.254:0".parse().unwrap();
+                match host.as_str() {
+                    "meta.test" => Ok(vec![meta]),
+                    "hang.test" => std::future::pending().await,
+                    _ => Ok(vec![public]),
+                }
+            })
+        });
+        let cache = PrecheckCache::default();
+        let policy = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let url = |h: &str| Url::parse(&format!("http://{h}/x")).unwrap();
+        for _ in 0..3 {
+            screen_through_proxy(&lookup, &cache, &policy, &url("ok.test"), 0)
+                .await
+                .unwrap();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1, "one lookup serves three checks");
+        for _ in 0..2 {
+            assert!(
+                screen_through_proxy(&lookup, &cache, &policy, &url("meta.test"), 0)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 3, "a refusal is never cached");
+        let other = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        screen_through_proxy(&lookup, &cache, &other, &url("ok.test"), 0)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 4, "another policy looks up again");
+        tokio::time::advance(PRECHECK_TTL + Duration::from_millis(1)).await;
+        screen_through_proxy(&lookup, &cache, &policy, &url("ok.test"), 0)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 5, "an answer expires");
+        for i in 0..PRECHECK_CAP + 50 {
+            screen_through_proxy(&lookup, &cache, &policy, &url(&format!("h{i}.test")), 0)
+                .await
+                .unwrap();
+        }
+        assert!(cache.entries.lock().unwrap().len() <= PRECHECK_CAP);
+        let err = screen_through_proxy(&lookup, &cache, &policy, &url("hang.test"), 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("took too long"), "{err}");
     }
 
     #[tokio::test]
