@@ -140,6 +140,22 @@ pub struct InvocationRecord {
     pub dataset: Option<DatasetWrite>,
 }
 
+impl InvocationRecord {
+    /// Drop what no reader of a stored run list uses (#1190, SERVE-CORE-L14):
+    /// the batch outcomes, the source lag and the priced cost breakdown
+    /// (the priced estimate lives in the usage table). Dataset events, the
+    /// overview, feed checks and rollback read none of them, so a huge
+    /// fan-out's record stays whole and only its per-invocation detail goes.
+    pub fn compact(&mut self) {
+        self.batches = None;
+        self.source_lag = None;
+        if let Some(usage) = self.usage.as_mut() {
+            usage.cost.lines = Vec::new();
+            usage.cost.not_reported = Vec::new();
+        }
+    }
+}
+
 /// A `feed` source failure the feed scheduler acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -5219,6 +5235,54 @@ mod connect_retry_tests {
             invocations_without_dataset(&[inv]),
             0,
             "no usage record: a discovery row, not a lost write"
+        );
+    }
+
+    /// PR #1194 review (CORE-L14): compacting an invocation drops only the
+    /// detail no reader of a stored run list uses.
+    #[test]
+    fn compacting_an_invocation_keeps_what_its_readers_use() {
+        use crate::usage::{PricingSpec, RecordIdentity, build_record};
+        let mut inv = invocation("a");
+        let mut usage = build_record(
+            RecordIdentity {
+                run_id: "r",
+                pipeline: "p",
+                row: "a",
+                source_kind: "csv",
+                sink_kind: "jsonl",
+                dataset_id: Some("abc".into()),
+                dataset_uri: Some("file://x".into()),
+            },
+            faucet_core::usage::UsageSnapshot {
+                dlq_records_written: 2,
+                ..Default::default()
+            },
+            1,
+            false,
+            &PricingSpec::default(),
+            Utc::now(),
+        );
+        usage.cost.lines.push(crate::usage::CostLine {
+            item: "egress".into(),
+            quantity: 1.0,
+            unit: "GB".into(),
+            rate: 0.0,
+            amount: 0.0,
+        });
+        usage.cost.not_reported.push("csv".into());
+        inv.usage = Some(usage);
+        inv.batches = Some(faucet_core::BatchOutcomes::default());
+        let write = inv.dataset_write();
+        assert!(write.is_some());
+        inv.compact();
+        assert!(inv.batches.is_none() && inv.source_lag.is_none());
+        let cost = &inv.usage.as_ref().unwrap().cost;
+        assert!(cost.lines.is_empty() && cost.not_reported.is_empty());
+        assert_eq!(inv.dataset_write(), write);
+        assert_eq!(
+            inv.usage.as_ref().and_then(|u| u.dataset_id.as_deref()),
+            Some("abc")
         );
     }
 

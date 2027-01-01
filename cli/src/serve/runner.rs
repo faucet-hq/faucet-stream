@@ -2546,8 +2546,16 @@ async fn audit_runtime_policy_denials(
 /// counted: the whole list is stored in the run record, and everything that
 /// reads a run (dataset events, the overview, feed checks, rollback) derives
 /// from it, so it cannot be truncated without those readers (#1190,
-/// SERVE-CORE-L14 — the bound itself is parked in #1104).
+/// SERVE-CORE-L14). Past it each invocation is compacted (`InvocationRecord::compact`).
 pub(crate) const LARGE_INVOCATION_LIST: usize = 50_000;
+
+/// Warn about, and compact, an oversized invocation list.
+fn compact_if_large(invs: &mut [InvocationRecord]) {
+    note_large_invocation_list(invs.len());
+    if invs.len() > LARGE_INVOCATION_LIST {
+        invs.iter_mut().for_each(InvocationRecord::compact);
+    }
+}
 
 fn note_large_invocation_list(n: usize) {
     if n > LARGE_INVOCATION_LIST {
@@ -2573,12 +2581,12 @@ fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
                 .iter()
                 .map(|i| i.records_written as u64)
                 .sum();
-            let invs: Vec<InvocationRecord> = summary
+            let mut invs: Vec<InvocationRecord> = summary
                 .invocations
                 .iter()
                 .map(InvocationRecord::from)
                 .collect();
-            note_large_invocation_list(invs.len());
+            compact_if_large(&mut invs);
             if summary.had_failures() {
                 Terminal::Failed {
                     reason: format!("{} invocation(s) failed", summary.failure_count()),
@@ -3745,6 +3753,34 @@ mod tests {
         note_large_invocation_list(LARGE_INVOCATION_LIST);
         note_large_invocation_list(LARGE_INVOCATION_LIST + 1);
         note_large_invocation_list(LARGE_INVOCATION_LIST + 2);
+    }
+
+    /// PR #1194 review (CORE-L14): an oversized list is compacted, a normal
+    /// one is left whole.
+    #[test]
+    fn only_an_oversized_invocation_list_is_compacted() {
+        let with_batches = || InvocationRecord {
+            row_id: "a".into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: 1,
+            duration_ms: 0,
+            error: None,
+            usage: None,
+            batches: Some(faucet_core::BatchOutcomes::default()),
+            source_lag: None,
+            rows: None,
+            skipped: false,
+            status: None,
+            feed_error: None,
+            dataset: None,
+        };
+        let mut small = vec![with_batches(); 3];
+        compact_if_large(&mut small);
+        assert!(small.iter().all(|i| i.batches.is_some()));
+        let mut large = vec![with_batches(); LARGE_INVOCATION_LIST + 1];
+        compact_if_large(&mut large);
+        assert!(large.iter().all(|i| i.batches.is_none()));
     }
 
     /// #1190 SERVE-AUTO-L5: a zero timeout is refused at the one place every
