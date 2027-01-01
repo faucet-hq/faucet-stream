@@ -2105,3 +2105,74 @@ async fn a_tenant_added_after_the_first_poll_fires_for_its_first_update() {
     let runs = fired_runs(&state).await;
     assert_eq!(runs[0].labels["trigger_upstream_run"], "globex-first");
 }
+
+/// PR #1194 review (A-2, DSTRIG-M1): a loop the catalog suggests starts the
+/// server with a warning by default and is refused with
+/// `--refuse-trigger-loops`.
+#[tokio::test]
+async fn a_suspected_trigger_loop_is_refused_only_with_the_flag() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("loop.db").display());
+    let history = SqliteHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        "loop".into(),
+    )
+    .await
+    .unwrap();
+    let observe = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    // p_a reads x and writes y; p_b reads y and writes x.
+    for (pipeline, from, to) in [("p_a", "csv://x", "csv://y"), ("p_b", "csv://y", "csv://x")] {
+        history
+            .catalog_record(&CatalogUpdate {
+                run_id: format!("run-{pipeline}"),
+                pipeline: pipeline.into(),
+                row: "default".into(),
+                recorded_at: chrono::Utc::now(),
+                sources: vec![observe(from, DatasetRole::Source)],
+                sink: observe(to, DatasetRole::Sink),
+                column_lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    drop(history);
+
+    let down = Downstream::new();
+    let trigger = |name: &str, watches: &str, pipeline: &str| {
+        format!(
+            "  - name: {name}\n    type: dataset_updated\n    datasets: [{watches}]\n    config: {}\n",
+            down.inline(pipeline)
+        )
+    };
+    let triggers = format!(
+        "version: 1\ntriggers:\n{}{}",
+        trigger("a", &dataset_id("csv://x"), "p_a"),
+        trigger("b", &dataset_id("csv://y"), "p_b"),
+    );
+    let triggers_path = dir.path().join("triggers.yaml");
+    std::fs::write(&triggers_path, triggers).unwrap();
+
+    let mut config = test_config();
+    config.history = HistoryBackendSpec::Sqlite(url);
+    config.triggers_path = Some(triggers_path);
+    config.refuse_trigger_loops = true;
+    let err = faucet_cli::serve::run_server(config, Default::default())
+        .await
+        .expect_err("the suspected loop refuses the start");
+    assert!(
+        err.to_string()
+            .contains("dataset_updated triggers form a loop"),
+        "{err}"
+    );
+}

@@ -474,4 +474,103 @@ mod tests {
         let msg = load_triggers(&json).await.unwrap_err().to_string();
         assert!(msg.contains("parsing triggers JSON"), "{msg}");
     }
+
+    fn dataset_triggers(extra: &str) -> CompiledTriggers {
+        let file: spec::TriggersFile = crate::yaml::from_str(&format!(
+            "version: 1\ntriggers:\n  - name: keep\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    config: {{ version: 1, pipeline: {{ source: {{ type: csv, config: {{ path: a.csv }} }}, sink: {{ type: jsonl, config: {{ path: a.jsonl }} }} }} }}\n{extra}"
+        ))
+        .unwrap();
+        CompiledTriggers::compile(file).unwrap()
+    }
+
+    /// PR #1194 review (A-2, DSTRIG-L9): state of a trigger the file no longer
+    /// names is pruned only when it is settled and has sat untouched for the
+    /// keep window; state of a known trigger, a fresh one and one with a
+    /// pending fire stay; a tenant-suffixed key counts under its trigger name.
+    #[tokio::test]
+    async fn removed_trigger_state_is_pruned_only_when_old_and_settled() {
+        use crate::serve::history::RunHistory as _;
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::serve::history::sqlite::SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("h.db").display()),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(30),
+            "prune".into(),
+        )
+        .await
+        .unwrap();
+        let settled = serde_json::json!({
+            "spec": "s", "epoch": "e", "generation": 1, "cursor": 0, "used": {}, "pending": null
+        })
+        .to_string();
+        let pending = serde_json::json!({
+            "spec": "s", "epoch": "e", "generation": 1, "cursor": 0, "used": {},
+            "pending": {"key": "trig:gone:e:1", "events": [], "depth": 1}
+        })
+        .to_string();
+        let prefix = dataset_state::STATE_PREFIX;
+        for (name, value) in [
+            ("keep", &settled),
+            ("gone-old", &settled),
+            ("gone-old:acme", &settled),
+            ("gone-fresh", &settled),
+            ("gone-pending", &pending),
+        ] {
+            history
+                .meta_put(&format!("{prefix}{name}"), value)
+                .await
+                .unwrap();
+        }
+        // Age three of them past the keep window.
+        let old =
+            crate::serve::history::sql::fmt_ts(chrono::Utc::now() - chrono::TimeDelta::days(30));
+        for name in ["keep", "gone-old", "gone-old:acme", "gone-pending"] {
+            sqlx::query("UPDATE faucet_serve_meta SET updated_at = ? WHERE key = ?")
+                .bind(&old)
+                .bind(format!("{prefix}{name}"))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let compiled = dataset_triggers("");
+        let pruned =
+            prune_dataset_state(&history, &compiled, std::time::Duration::from_secs(86_400)).await;
+        assert_eq!(pruned, 2, "the settled, old, unnamed states");
+        let left: std::collections::BTreeSet<String> = history
+            .meta_list(prefix)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            left,
+            [
+                format!("{prefix}keep"),
+                format!("{prefix}gone-fresh"),
+                format!("{prefix}gone-pending"),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    /// PR #1194 review (A-2, DSTRIG-L7): a join window or wait longer than the
+    /// run retention is reported by trigger name; a shorter one, and a
+    /// disabled trigger, are not.
+    #[test]
+    fn a_window_longer_than_the_retention_is_reported() {
+        let compiled = dataset_triggers("    within_secs: 7200\n");
+        let retain = std::time::Duration::from_secs(3600);
+        let problems = window_retention_problems(&compiled, retain);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].0, "keep");
+        assert!(problems[0].1.contains("7200"), "{}", problems[0].1);
+        assert!(
+            window_retention_problems(&compiled, std::time::Duration::from_secs(86_400)).is_empty()
+        );
+        let mut disabled = dataset_triggers("    within_secs: 7200\n");
+        disabled.triggers[0].spec.enabled = false;
+        assert!(window_retention_problems(&disabled, retain).is_empty());
+    }
 }

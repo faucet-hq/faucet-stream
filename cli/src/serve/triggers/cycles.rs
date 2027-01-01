@@ -331,4 +331,88 @@ mod tests {
         ];
         assert_eq!(find_cycle(&nodes, &writes(&[("other", &["x"])])), None);
     }
+
+    fn observation(
+        uri: &str,
+        role: crate::serve::history::catalog::DatasetRole,
+    ) -> crate::serve::history::catalog::DatasetObservation {
+        crate::serve::history::catalog::DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema: None,
+            records: 1,
+        }
+    }
+
+    async fn record_write(history: &dyn RunHistory, pipeline: &str, from: &str, to: &str) {
+        use crate::serve::history::catalog::{CatalogUpdate, DatasetRole};
+        history
+            .catalog_record(&CatalogUpdate {
+                run_id: format!("run-{pipeline}"),
+                pipeline: pipeline.into(),
+                row: "default".into(),
+                recorded_at: chrono::Utc::now(),
+                sources: vec![observation(from, DatasetRole::Source)],
+                sink: observation(to, DatasetRole::Sink),
+                column_lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn loop_gauge(snapshot: &metrics_util::debugging::Snapshotter, trigger: &str) -> Option<f64> {
+        use metrics_util::debugging::DebugValue;
+        snapshot
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| {
+                k.key().name() == "faucet_serve_dataset_trigger_loop_suspected"
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "trigger" && l.value() == trigger)
+            })
+            .and_then(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => Some(g.into_inner()),
+                _ => None,
+            })
+    }
+
+    /// PR #1194 review (A-2, DSTRIG-M1): the loop check runs again while the
+    /// server is up, flags a loop the catalog learns late, and ends with the
+    /// shutdown token.
+    #[tokio::test(start_paused = true)]
+    async fn the_recheck_flags_a_loop_that_appears_and_clears_it() {
+        use crate::serve::history::catalog::dataset_id;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let history: std::sync::Arc<dyn RunHistory> = std::sync::Arc::new(
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60)),
+        );
+        let nodes = vec![
+            node("a", &[&dataset_id("csv://x")], Some("p_a")),
+            node("b", &[&dataset_id("csv://y")], Some("p_b")),
+        ];
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(recheck_loop(history.clone(), nodes, shutdown.clone()));
+
+        // Nothing is known yet: no loop.
+        tokio::time::advance(RECHECK_EVERY + std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(loop_gauge(&snapshotter, "a"), None);
+
+        // The pipelines run and the catalog learns the edges.
+        record_write(&*history, "p_a", "csv://x", "csv://y").await;
+        record_write(&*history, "p_b", "csv://y", "csv://x").await;
+        tokio::time::advance(RECHECK_EVERY + std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(loop_gauge(&snapshotter, "a"), Some(1.0));
+        assert_eq!(loop_gauge(&snapshotter, "b"), Some(1.0));
+
+        shutdown.cancel();
+        task.await.unwrap();
+    }
 }
