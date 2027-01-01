@@ -25,7 +25,6 @@ streams the result rows as JSON objects with `O(batch_size)` memory. It supports
 | `params` | no | Positional bind values (`$1, $2, …`) applied before context/bookmark values. |
 | `max_connections` | no | Pool size (default `10`). |
 | `batch_size` | no | Rows per emitted page (default `1000`; `0` = one page). |
-| `columnar` | no | Experimental. Opt-in scalar Arrow batches for a full, batched read over the wire protocol into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise ignored with one warning). Default `false`. |
 | `replication` | no | `{ type: full }` (default) or `{ type: incremental, column, initial_value }`. |
 | `state_key` | no | Explicit bookmark key; otherwise derived from host/database/query. The query fingerprint changed in #839 (a fixed FNV-1a hash replaced Rust's `DefaultHasher`, which is not stable across releases), so a library pipeline relying on the derived key starts once from its initial position after upgrading; set `state_key` to pin it. Runs through the `faucet` CLI are unaffected — the CLI keys state by pipeline and row. |
 
@@ -98,43 +97,6 @@ replication:
 
 A query that returns two columns with one name (a join's `id`) is refused with `Redshift query returns two columns named "id"`: a record keeps one value per name, so one column would be lost. Alias them (`SELECT a.id AS a_id, b.id AS b_id …`).
 
-## Columnar reads
-
-Experimental. `columnar: true` (default `false`, #1191) reads a full, batched
-query over the PostgreSQL wire protocol (`password`, `iam`) into scalar Arrow
-batches instead of JSON records. It only has an effect when the destination is
-a Parquet file sink with an inferred schema and no rollover caps, and nothing
-in the pipeline needs the records (no transform, masking, quality, contract,
-drift, DLQ, resilience, exactly-once, keyed write or overwrite pass). It applies
-to a plain `faucet run` only: lineage, a catalog, `--limit` and `faucet serve`
-read rows. The Data API backend, incremental reads and `batch_size: 0` read
-rows. Needs the crate's `arrow` feature (the CLI and umbrella `arrow` feature
-forwards it).
-
-The batches read back, value for value and key for key, are the records the row
-read emits, in the same pages and with the same non-finite count. A statement
-the batches cannot hold exactly is read on rows as a whole, and a cell that
-surprises the batch demotes the rest of the statement to rows. Nothing is
-coerced. Both cases are counted in `faucet_source_scalar_fallback_total{reason}`
-and logged once.
-
-| Redshift type | Arrow column |
-|---|---|
-| `SMALLINT`, `INTEGER`, `BIGINT` | Int64 |
-| `REAL`, `DOUBLE PRECISION` | Float64 (through the same `fidelity` renderings as the row read) |
-| `BOOLEAN` | Boolean |
-| `CHAR`, `VARCHAR`, `NUMERIC`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARBYTE` | Utf8 (exactly the text the row read renders; binary as base64) |
-| `SUPER`, `JSON`, `TIMETZ`, `INTERVAL`, and any column without one exact scalar shape | the whole statement is read on rows |
-
-Only the types above are exercised through the PostgreSQL stand-in container;
-Redshift-only types (`SUPER`, `TIMETZ`, `VARBYTE` from a real cluster) stay on
-rows until a test covers them, and no speed claim is made. The Arrow column
-order follows `serde_json::Map`, i.e. the query's column order only when
-`serde_json` has `preserve_order` (the `faucet` binary), otherwise sorted by
-name, exactly like the file the row path writes. Byte metering differs by path
-(Arrow memory size on a batch, a JSON estimate on rows). See
-[the runnable example](../../../cli/examples/redshift_to_parquet.yaml).
-
 ## Redshift Data API
 
 With `credentials: { type: redshift_data_api }` the query is submitted with
@@ -172,7 +134,7 @@ License: MIT OR Apache-2.0
 
 ## Capabilities
 
-A plain query source: no exactly-once, discovery or sharding; `scalar_columnar` when `columnar: true` on a full, batched read over the wire protocol. `faucet list --json` prints the declaration.
+A plain query source: no exactly-once, discovery or sharding. `faucet list --json` prints the declaration.
 
 ## Timeouts, cancellation and retries
 

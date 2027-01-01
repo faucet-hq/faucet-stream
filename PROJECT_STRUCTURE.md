@@ -23,7 +23,6 @@ crates/
     mysql/src/columnar.rs     — scalar Arrow batches from the MySQL query cursor
     duckdb/src/columnar.rs    — scalar Arrow batches conformed from DuckDB's own Arrow chunks
     mssql/src/columnar.rs     — scalar Arrow batches from the SQL Server row stream
-    redshift/src/columnar.rs  — scalar Arrow batches from the Redshift wire-protocol cursor (experimental)
     clickhouse/src/columnar.rs — scalar Arrow batches from the ClickHouse typed compact response
     spanner/src/columnar.rs   — scalar Arrow batches from the Cloud Spanner row stream
   sink/                       — sink connectors (bigquery, iceberg, delta, databricks, dynamodb, oracle, postgres, parquet, kafka, redshift, clickhouse, pubsub, azure-blob, duckdb, sqs, nats, rabbitmq, sftp, singer, …)
@@ -56,7 +55,6 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
     mysql_columnar.rs        — MySQL row and Parquet parity through the CLI
     duckdb_columnar.rs       — DuckDB row and Parquet parity through the CLI
     mssql_columnar.rs        — SQL Server row and Parquet parity through the CLI
-    redshift_columnar.rs     — Redshift row and Parquet parity through the CLI
     clickhouse_columnar.rs   — ClickHouse row and Parquet parity through the CLI
     serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
 hub/                          — Template Hub: sink templates + example source templates

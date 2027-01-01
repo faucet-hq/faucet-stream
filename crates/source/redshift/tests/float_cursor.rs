@@ -24,7 +24,6 @@ fn config(port: u16, query: &str) -> RedshiftSourceConfig {
         params: Vec::new(),
         max_connections: 2,
         batch_size: 0,
-        columnar: false,
         replication: RedshiftReplication::Incremental {
             column: "c".into(),
             initial_value: json!(0.0),

@@ -82,11 +82,6 @@
       "minimum": 0,
       "default": 1000
     },
-    "columnar": {
-      "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning). Experimental.\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. Only\nthe PostgreSQL wire path (`password`, `iam`) reads batches; the Data API\nis read on rows. A statement with a `json`, `timetz` or `interval`\ncolumn, or any column without one exact scalar shape, is read on rows as\na whole; a cell the batch cannot hold exactly demotes the rest of the\nstatement to rows. Incremental reads, `batch_size: 0`, and every other\ndestination or pipeline pass read rows. Usage byte estimates differ\nbetween the two reads (Arrow memory size on a batch, a JSON estimate on\nrows).",
-      "type": "boolean",
-      "default": false
-    },
     "replication": {
       "description": "Replication mode. Defaults to [`RedshiftReplication::Full`].",
       "$ref": "#/$defs/RedshiftReplication",

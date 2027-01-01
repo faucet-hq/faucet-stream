@@ -151,7 +151,6 @@ async fn conformance_first_page_before_exhaustion() {
             params: Vec::new(),
             max_connections: 2,
             batch_size: batch,
-            columnar: false,
             replication: faucet_source_redshift::RedshiftReplication::Full,
             state_key: None,
         })
@@ -203,48 +202,9 @@ async fn conformance_declared_columns_truthful() {
             params: Vec::new(),
             max_connections: 2,
             batch_size: 100,
-            columnar: false,
             replication: faucet_source_redshift::RedshiftReplication::Full,
             state_key: None,
         })
         .expect("source");
     faucet_conformance::assert_declared_columns_truthful(&source).await;
-}
-
-/// Check 29: the opt-in scalar columnar read equals the row read (#1191),
-/// against a PostgreSQL container serving the same wire protocol.
-#[cfg(feature = "arrow")]
-#[tokio::test(flavor = "multi_thread")]
-async fn conformance_scalar_matches_rows() {
-    use testcontainers::ImageExt;
-    let container = faucet_conformance::containers::start(|| {
-        testcontainers_modules::postgres::Postgres::default().with_tag("16-alpine")
-    })
-    .await;
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("postgres port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let probe = sqlx::PgPool::connect(&url).await.expect("probe pool");
-    sqlx::raw_sql("CREATE TABLE events AS SELECT g AS id FROM generate_series(1, 2500) g")
-        .execute(&probe)
-        .await
-        .expect("seed");
-    let config: faucet_source_redshift::RedshiftSourceConfig =
-        serde_json::from_value(serde_json::json!({
-            "host": "127.0.0.1",
-            "port": port,
-            "database": "postgres",
-            "user": "postgres",
-            "credentials": {"type": "password", "config": {"password": "postgres"}},
-            "tls": false,
-            "query": "SELECT id FROM events ORDER BY id",
-            "batch_size": 1000,
-            "columnar": true,
-        }))
-        .expect("config");
-    let source = faucet_source_redshift::RedshiftSource::new(config).expect("source");
-    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
-    faucet_conformance::assert_column_order_lane();
 }

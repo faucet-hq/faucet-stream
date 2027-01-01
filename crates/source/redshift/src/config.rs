@@ -74,23 +74,6 @@ pub struct RedshiftSourceConfig {
     /// drained and the entire result set is emitted in a single page.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
-    /// Read a full, batched query into scalar Arrow batches when the
-    /// destination is a Parquet file sink with an inferred schema and nothing
-    /// needs the records (opt-in, default `false`; needs the crate's `arrow`
-    /// feature, otherwise it is ignored with one warning). Experimental.
-    ///
-    /// The batches equal, value for value and key for key, the records the row
-    /// read emits, in the same pages and with the same non-finite count. Only
-    /// the PostgreSQL wire path (`password`, `iam`) reads batches; the Data API
-    /// is read on rows. A statement with a `json`, `timetz` or `interval`
-    /// column, or any column without one exact scalar shape, is read on rows as
-    /// a whole; a cell the batch cannot hold exactly demotes the rest of the
-    /// statement to rows. Incremental reads, `batch_size: 0`, and every other
-    /// destination or pipeline pass read rows. Usage byte estimates differ
-    /// between the two reads (Arrow memory size on a batch, a JSON estimate on
-    /// rows).
-    #[serde(default)]
-    pub columnar: bool,
     /// Replication mode. Defaults to [`RedshiftReplication::Full`].
     #[serde(default)]
     pub replication: RedshiftReplication,
