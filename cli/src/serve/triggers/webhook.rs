@@ -287,11 +287,17 @@ async fn claim_shared_window(
             // Marked in flight until the fire settles. A failure to mark is a
             // 503: without the marker another replica could coalesce into a
             // fire that fails.
-            state
+            if let Err(e) = state
                 .history()
                 .meta_put(&pending_key(name), &now_ms.to_string())
                 .await
-                .map_err(unavailable)?;
+            {
+                // The stamp is claimed but no fire will follow: give it back
+                // (only while it is still ours), or a retry inside the window
+                // would be coalesced into a fire that never happened.
+                settle_shared_window(state, name, now_ms, stored, false).await;
+                return Err(unavailable(e));
+            }
             return Ok(SharedWindow::Mine {
                 stamp: now_ms,
                 previous: stored,
@@ -438,6 +444,25 @@ mod tests {
             SharedWindow::Held { in_flight, .. } => assert!(!in_flight),
             _ => panic!("the window is still held"),
         }
+    }
+
+    /// PR #1194 round 2 (R2C1): a failed in-flight marker write releases the
+    /// stamp it just claimed, so the sender's retry fires instead of being
+    /// coalesced into nothing.
+    #[tokio::test]
+    async fn a_failed_marker_write_releases_the_claimed_stamp() {
+        let (state, writes_down) = crate::serve::test_support::flaky_state_with_writes();
+        let now = chrono::Utc::now().timestamp_millis();
+        writes_down.store(true, std::sync::atomic::Ordering::Release);
+        assert!(claim_shared_window(&state, "hook", 60, now).await.is_err());
+        writes_down.store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            matches!(
+                claim_shared_window(&state, "hook", 60, now).await.unwrap(),
+                SharedWindow::Mine { .. }
+            ),
+            "the retry must take the window, not be held by a dead stamp"
+        );
     }
 
     #[tokio::test]

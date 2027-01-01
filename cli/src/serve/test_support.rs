@@ -244,18 +244,40 @@ impl RunHistory for Flaky {
 /// A server over a [`Flaky`] history behind the degraded fallback; set the
 /// returned flag to take the "database" down.
 pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
-    let config = test_config();
+    let (state, down, _) = flaky_state_with_flags(false);
+    (state, down)
+}
+
+/// [`flaky_state`] with the settings-write flag returned too: while it is set
+/// only `meta_put` fails.
+pub fn flaky_state_with_writes() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
+    let (state, _, writes_down) = flaky_state_with_flags(true);
+    (state, writes_down)
+}
+
+type Flag = Arc<std::sync::atomic::AtomicBool>;
+
+fn flaky_state_with_flags(clustered: bool) -> (ServerState, Flag, Flag) {
+    let mut config = test_config();
+    config.cluster.enabled = clustered;
     let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flaky = Flaky {
         inner: Arc::new(MemoryHistory::new(config.idempotency_retention)),
         down: down.clone(),
-        writes_down: Default::default(),
+        writes_down: writes_down.clone(),
     };
-    let history = Arc::new(crate::serve::history::fallback::FallbackHistory::healthy(
-        Box::new(flaky),
-        config.idempotency_retention,
-        "postgres",
-    )) as Arc<dyn RunHistory>;
+    // The settings-write variant goes straight to the double: behind the
+    // fallback one refused write would trip the whole store to degraded.
+    let history = if clustered {
+        Arc::new(flaky) as Arc<dyn RunHistory>
+    } else {
+        Arc::new(crate::serve::history::fallback::FallbackHistory::healthy(
+            Box::new(flaky),
+            config.idempotency_retention,
+            "postgres",
+        )) as Arc<dyn RunHistory>
+    };
     let state = ServerState::new(
         &config,
         None,
@@ -266,7 +288,7 @@ pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
         #[cfg(feature = "triggers")]
         crate::serve::triggers::health::TriggersHandle::empty(),
     );
-    (state, down)
+    (state, down, writes_down)
 }
 
 /// The flaky double passes settings writes through while up and refuses
