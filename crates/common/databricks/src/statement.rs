@@ -866,8 +866,20 @@ impl StatementClient {
                 && let Some(p) = &self.provider
             {
                 refreshed = true;
-                let stale: Credential = p.credential().await?;
-                let fresh = p.invalidate(&stale).await?;
+                // Name the credential that was actually sent: the provider's
+                // compare-and-set refreshes only when its cached token is the
+                // rejected one, so naming the current one would force a second
+                // rotation when another row already refreshed. Inside the
+                // run's call scope, so its deadline and cancel token end a
+                // hung token endpoint.
+                let stale = sent_credential(&header);
+                let fresh = self
+                    .calls
+                    .clone()
+                    .with_roundtrip_metering(false)
+                    .without_timeout()
+                    .call_once("auth", p.invalidate(&stale))
+                    .await?;
                 if let Some(v) = fresh.authorization_value() {
                     *auth = v;
                 }
