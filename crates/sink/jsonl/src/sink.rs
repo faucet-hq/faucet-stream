@@ -580,24 +580,25 @@ impl JsonlDriver {
             .map_err(FaucetError::Sink)?;
         let writer = state.writer.as_mut().expect("writer opened in ensure_open");
 
+        // One buffer reused for every record of the page.
+        let mut line: Vec<u8> = Vec::new();
         for record in records {
-            let line = if self.config.pretty {
-                serde_json::to_string_pretty(record)
+            line.clear();
+            if self.config.pretty {
+                serde_json::to_writer_pretty(&mut line, record)
             } else {
-                serde_json::to_string(record)
+                serde_json::to_writer(&mut line, record)
             }
             .map_err(|e| FaucetError::Sink(format!("JSON serialization failed: {e}")))?;
 
             #[cfg(feature = "encryption")]
-            let line = match encryption {
-                Some(enc) => {
-                    use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD.encode(enc.encrypt(line.as_bytes()))
-                }
-                None => line,
-            };
+            if let Some(enc) = encryption {
+                use base64::Engine as _;
+                let sealed = base64::engine::general_purpose::STANDARD.encode(enc.encrypt(&line));
+                line.clear();
+                line.extend_from_slice(sealed.as_bytes());
+            }
 
-            let mut line = line.into_bytes();
             line.push(b'\n');
             if let Err(e) = writer.write_all(&line).await {
                 // Close the file: the next write reopens it and cuts any torn
