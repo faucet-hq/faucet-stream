@@ -149,9 +149,7 @@ impl Shared {
             let digits = matches!(family, TypeFamily::Timestamp | TypeFamily::TimestampTz)
                 .then(|| scale.and_then(|s| u8::try_from(s).ok()))
                 .flatten();
-            meta.entry((o, t))
-                .or_default()
-                .insert(c, crate::miner::ColumnType { family, digits });
+            meta.insert_column(o, t, c, crate::miner::ColumnType { family, digits });
         }
         Ok(meta)
     }
@@ -559,7 +557,7 @@ impl OracleCdcSource {
             let missing: Vec<String> = probe
                 .tables
                 .iter()
-                .filter(|t| !meta.contains_key(*t))
+                .filter(|(o, t)| !meta.contains(o, t))
                 .map(|(o, t)| format!("{o}.{t}"))
                 .collect();
             if !missing.is_empty() {

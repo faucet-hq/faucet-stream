@@ -104,8 +104,55 @@ impl Assembler {
     }
 }
 
-/// Column types per `(owner, table)`, for typing redo literals.
-pub type TableMeta = HashMap<(String, String), HashMap<String, ColumnType>>;
+/// Column types of one table, by column name.
+pub type TableColumns = HashMap<String, ColumnType>;
+
+/// Column types per `(owner, table)`, for typing redo literals. Nested by
+/// owner then table so an event's table is found with borrowed names, not a
+/// cloned `(String, String)` key per event (CDC-L11).
+#[derive(Debug, Default, Clone)]
+pub struct TableMeta {
+    owners: HashMap<String, HashMap<String, TableColumns>>,
+}
+
+impl TableMeta {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one column of `owner.table`.
+    pub fn insert_column(&mut self, owner: String, table: String, column: String, ty: ColumnType) {
+        self.owners
+            .entry(owner)
+            .or_default()
+            .entry(table)
+            .or_default()
+            .insert(column, ty);
+    }
+
+    /// Whether `owner.table` has any column metadata.
+    pub fn contains(&self, owner: &str, table: &str) -> bool {
+        self.get(owner, table).is_some()
+    }
+
+    /// The columns of `owner.table`.
+    pub fn get(&self, owner: &str, table: &str) -> Option<&TableColumns> {
+        self.owners.get(owner)?.get(table)
+    }
+
+    #[cfg(test)]
+    pub fn with_table(
+        mut self,
+        owner: &str,
+        table: &str,
+        columns: impl IntoIterator<Item = (String, ColumnType)>,
+    ) -> Self {
+        for (c, ty) in columns {
+            self.insert_column(owner.into(), table.into(), c, ty);
+        }
+        self
+    }
+}
 
 /// A column's type family and, for a timestamp, its fractional digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,7 +874,7 @@ pub fn image_to_json(image: &Image, families: Option<&HashMap<String, ColumnType
 
 /// The change envelope for one event (`cdc_unwrap`-compatible).
 pub fn to_envelope(event: &Event, txn: &Committed, meta: &TableMeta) -> Value {
-    let families = meta.get(&(event.owner.clone(), event.table.clone()));
+    let families = meta.get(&event.owner, &event.table);
     let img = |i: &Option<Image>| {
         i.as_ref()
             .map_or(Value::Null, |i| image_to_json(i, families))
@@ -853,6 +900,22 @@ pub fn to_envelope(event: &Event, txn: &Committed, meta: &TableMeta) -> Value {
 mod tests {
     use super::*;
     use faucet_common_oracle::typed_text_to_json;
+
+    /// CDC-L11: the nested metadata answers for exactly the tables it holds.
+    #[test]
+    fn table_meta_is_found_by_borrowed_owner_and_table() {
+        let meta = TableMeta::new()
+            .with_table("APP", "T", [("ID".to_string(), TypeFamily::Integer.into())])
+            .with_table("APP", "U", [("X".to_string(), TypeFamily::Clob.into())])
+            .with_table("OTHER", "T", [("Y".to_string(), TypeFamily::Blob.into())]);
+        assert!(meta.get("APP", "T").unwrap().contains_key("ID"));
+        assert!(meta.get("APP", "U").unwrap().contains_key("X"));
+        assert!(meta.get("OTHER", "T").unwrap().contains_key("Y"));
+        assert!(meta.contains("APP", "T"));
+        assert!(!meta.contains("APP", "V"));
+        assert!(!meta.contains("NOPE", "T"));
+        assert!(meta.get("OTHER", "U").is_none());
+    }
 
     #[test]
     fn the_fold_index_finds_what_the_linear_scan_finds() {
@@ -1036,10 +1099,11 @@ mod tests {
         );
         assert_eq!(upd.after.as_ref().unwrap()[1].1, Resolved::Text("b".into()));
 
-        let meta: TableMeta = HashMap::from([(
-            ("APP".into(), "T".into()),
-            HashMap::from([("ID".to_string(), TypeFamily::Integer.into())]),
-        )]);
+        let meta = TableMeta::new().with_table(
+            "APP",
+            "T",
+            [("ID".to_string(), TypeFamily::Integer.into())],
+        );
         let env = to_envelope(&c.events[0], &c, &meta);
         assert_eq!(env["op"], "i");
         assert_eq!(env["after"], json!({"ID": 1, "V": "a"}));
@@ -1288,14 +1352,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c.events.len(), 2);
-        let meta: TableMeta = HashMap::from([(
-            ("APP".into(), "T".into()),
-            HashMap::from([
+        let meta = TableMeta::new().with_table(
+            "APP",
+            "T",
+            [
                 ("ID".to_string(), TypeFamily::Integer.into()),
                 ("NOTE".to_string(), TypeFamily::Clob.into()),
                 ("B".to_string(), TypeFamily::Blob.into()),
-            ]),
-        )]);
+            ],
+        );
         let env = to_envelope(&c.events[0], &c, &meta);
         assert_eq!(
             env["after"],
@@ -1318,13 +1383,14 @@ mod tests {
                 buf.chars().count()
             )
         };
-        let meta: TableMeta = HashMap::from([(
-            ("APP".into(), "T".into()),
-            HashMap::from([
+        let meta = TableMeta::new().with_table(
+            "APP",
+            "T",
+            [
                 ("ID".to_string(), TypeFamily::Integer.into()),
                 ("NOTE".to_string(), TypeFamily::Clob.into()),
-            ]),
-        )]);
+            ],
+        );
         let mut m = miner();
         let mut ins = row(
             1,
