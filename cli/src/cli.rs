@@ -2538,10 +2538,30 @@ pub struct LimitArgs {
         env = "FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS"
     )]
     pub request_body_idle_timeout_secs: Option<u64>,
+    /// A request body must be complete this long after the request reached its
+    /// handler, however steadily it trickles in (the idle timeout above only
+    /// bounds the gaps). A large upload over a slow link needs more. Must be
+    /// > 0. Default: 300.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS"
+    )]
+    pub request_body_total_timeout_secs: Option<u64>,
+    /// A response write may make no progress this long (the client stopped
+    /// reading) before the connection is dropped. Must be > 0. Default: 30.
+    #[arg(long, value_name = "SECS", env = "FAUCET_SERVE_WRITE_TIMEOUT_SECS")]
+    pub write_timeout_secs: Option<u64>,
     /// Connections served at once; further ones are answered 503 and closed.
     /// Must be >= 1. Default: 4096.
     #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS")]
     pub max_connections: Option<usize>,
+    /// Connections one client address may hold at once; further ones are
+    /// answered 503 and closed. 0 disables the cap. Behind a proxy every
+    /// client shares the proxy's address, so leave this high or 0 there.
+    /// Default: half of --max-connections.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER")]
+    pub max_connections_per_peer: Option<usize>,
     /// After a shutdown signal, connections still open this long after the
     /// runs drained are dropped. Default: 10.
     #[arg(
@@ -2554,9 +2574,10 @@ pub struct LimitArgs {
     /// Default: 8.
     #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_CONCURRENCY")]
     pub callback_concurrency: Option<usize>,
-    /// Completion callbacks delivered at once to one receiver host. 1 keeps
-    /// the order a receiver is notified in; a higher value trades that order
-    /// for throughput. Must be >= 1. Default: 1.
+    /// Completion callbacks delivered at once to one receiver host, counted
+    /// per replica. 1 serializes deliveries to a receiver from one replica
+    /// (the order is best effort: a retry or a deferral can reorder, and
+    /// replicas do not coordinate). Must be >= 1. Default: 1.
     #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY")]
     pub callback_host_concurrency: Option<usize>,
 }

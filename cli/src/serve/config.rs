@@ -267,8 +267,9 @@ pub struct ServeConfig {
     /// (`--refuse-trigger-loops`).
     pub refuse_trigger_loops: bool,
     /// HTTP listener bounds (`--header-read-timeout-secs`,
-    /// `--request-body-idle-timeout-secs`, `--max-connections`,
-    /// `--shutdown-connection-grace-secs`).
+    /// `--request-body-idle-timeout-secs`, `--request-body-total-timeout-secs`,
+    /// `--write-timeout-secs`, `--max-connections`,
+    /// `--max-connections-per-peer`, `--shutdown-connection-grace-secs`).
     pub http: crate::serve::listen_loop::HttpLimits,
     /// Completion-callback delivery concurrency (`--callback-concurrency`,
     /// `--callback-host-concurrency`).
@@ -945,6 +946,16 @@ impl ServeConfig {
                 &mut http.body_idle,
             ),
             (
+                "--request-body-total-timeout-secs",
+                args.limits.request_body_total_timeout_secs,
+                &mut http.body_total,
+            ),
+            (
+                "--write-timeout-secs",
+                args.limits.write_timeout_secs,
+                &mut http.write_idle,
+            ),
+            (
                 "--shutdown-connection-grace-secs",
                 args.limits.shutdown_connection_grace_secs,
                 &mut http.shutdown_connection_grace,
@@ -963,6 +974,11 @@ impl ServeConfig {
                 return Err(CliError::Serve("--max-connections must be >= 1".into()));
             }
             http.max_connections = n;
+            // The per-peer cap follows the total unless it is set.
+            http.max_per_peer = (n / 2).max(1);
+        }
+        if let Some(n) = args.limits.max_connections_per_peer {
+            http.max_per_peer = n;
         }
         let mut callback_limits = crate::serve::callback::CallbackLimits::default();
         for (flag, value, slot) in [

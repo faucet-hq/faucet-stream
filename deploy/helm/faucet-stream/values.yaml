@@ -257,10 +257,18 @@ serve:
   limits:
     headerReadTimeoutSecs: null
     requestBodyIdleTimeoutSecs: null
+    # A request body must be complete this long after it started (default 300),
+    # a response write may stall this long (30), and one client address may hold
+    # this many connections (default half of maxConnections; 0 = no cap; behind
+    # a proxy every client shares its address, so leave it high or 0).
+    requestBodyTotalTimeoutSecs: null
+    writeTimeoutSecs: null
+    maxConnectionsPerPeer: null
     maxConnections: null
     shutdownConnectionGraceSecs: null
     # Completion callbacks delivered at once (default 8) and per receiver host
-    # (default 1: keeps the order a receiver is notified in).
+    # (default 1: one delivery at a time to a receiver from one replica; the
+    # order is best effort, a retry or a deferral can reorder).
     callbackConcurrency: null
     callbackHostConcurrency: null
   # The level per-run logs (live tail, durable store, OTLP shipping) are

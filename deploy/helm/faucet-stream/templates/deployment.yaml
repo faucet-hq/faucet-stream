@@ -231,9 +231,21 @@ spec:
             - name: FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS
               value: {{ . | quote }}
             {{- end }}
+            {{- with .requestBodyTotalTimeoutSecs }}
+            - name: FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .writeTimeoutSecs }}
+            - name: FAUCET_SERVE_WRITE_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .maxConnections }}
             - name: FAUCET_SERVE_MAX_CONNECTIONS
               value: {{ . | quote }}
+            {{- end }}
+            {{- if kindIs "float64" .maxConnectionsPerPeer }}
+            - name: FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER
+              value: {{ .maxConnectionsPerPeer | int | quote }}
             {{- end }}
             {{- with .shutdownConnectionGraceSecs }}
             - name: FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS
