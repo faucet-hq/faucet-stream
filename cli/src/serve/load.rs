@@ -2447,7 +2447,73 @@ pub fn refuse_server_secrets(doc: &Value) -> Result<(), ServeError> {
 /// secret-manager references read the server's own credentials, or reach
 /// anything `policy` does not allow (#881).
 pub fn screen_references(doc: &Value, policy: &ReferencePolicy) -> Result<(), ServeError> {
+    screen_plaintext_credentials(doc, policy)?;
     screen_references_except(doc, policy, &std::collections::BTreeSet::new())
+}
+
+/// The hosts of ClickHouse connectors in `doc` that would send a password over
+/// plain HTTP to a host outside loopback and private networks. Reads only the
+/// connection fields (`url` / `host` + `tls`, `password`); never the password.
+pub fn plaintext_clickhouse_hosts(doc: &Value) -> Vec<String> {
+    fn visit(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("clickhouse")
+                    && let Some(cfg) = o.get("config").and_then(Value::as_object)
+                    && cfg.get("password").is_some_and(|p| !p.is_null())
+                    && let Some(host) = clickhouse_plain_http_host(cfg)
+                {
+                    out.push(host);
+                }
+                o.values().for_each(|c| visit(c, out));
+            }
+            Value::Array(a) => a.iter().for_each(|c| visit(c, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(doc, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn clickhouse_plain_http_host(cfg: &serde_json::Map<String, Value>) -> Option<String> {
+    let host = match (cfg.get("url").and_then(Value::as_str), cfg.get("host").and_then(Value::as_str)) {
+        (Some(url), _) => {
+            let parsed = url::Url::parse(url).ok()?;
+            if parsed.scheme() != "http" {
+                return None;
+            }
+            parsed.host_str()?.to_owned()
+        }
+        (None, Some(host)) => {
+            if cfg.get("tls").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            host.to_owned()
+        }
+        _ => return None,
+    };
+    (!faucet_core::resolve::is_local_host(host.trim_matches(['[', ']']))).then_some(host)
+}
+
+/// A config a caller submitted may not send a ClickHouse password over plain
+/// HTTP to a non-private host: the password would cross the network readable.
+/// Operator-authored configs (an open policy) only get the connector's WARN.
+fn screen_plaintext_credentials(doc: &Value, policy: &ReferencePolicy) -> Result<(), ServeError> {
+    if policy.path_roots().is_none() {
+        return Ok(());
+    }
+    let hosts = plaintext_clickhouse_hosts(doc);
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    Err(ServeError::Forbidden(format!(
+        "a submitted config may not send a ClickHouse password over plain HTTP to {}; use an \
+         `https://` url or `tls: true`",
+        hosts.join(", ")
+    )))
 }
 
 /// The `${…}` load-time references in `doc`, as written.
