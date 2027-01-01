@@ -2,7 +2,7 @@
 
 use crate::config::{MongoCdcSourceConfig, StartFrom};
 use crate::envelope::to_envelope;
-use crate::state::{Bookmark, state_key};
+use crate::state::{Bookmark, scoped_state_key, state_key};
 use crate::txn::{Cut, cut_decision};
 use async_trait::async_trait;
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
@@ -152,7 +152,7 @@ impl MongoCdcSource {
                  at stream open if unavailable"
             );
         }
-        let state_key_value = state_key(&config.scope);
+        let state_key_value = scoped_state_key(&config.connection_uri, &config.scope);
         Ok(Self {
             config,
             client,
@@ -293,6 +293,16 @@ impl Source for MongoCdcSource {
 
     fn state_key(&self) -> Option<String> {
         Some(self.state_key_value.clone())
+    }
+
+    /// The earlier key named only the scope, so two clusters shared it: it is
+    /// never adopted on sight.
+    fn legacy_state_keys(&self) -> Vec<String> {
+        vec![state_key(&self.config.scope)]
+    }
+
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        true
     }
 
     async fn apply_start_bookmark(&self, bookmark: Value) -> Result<(), FaucetError> {

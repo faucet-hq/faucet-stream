@@ -26,7 +26,7 @@ use crate::batch::PageBuilder;
 use crate::config::{CdcTls, MysqlCdcSourceConfig, StartPosition};
 use crate::convert::{binlog_row_to_json_hinted, column_hints, primary_key_columns};
 use crate::query::{QueryKind, classify_query, parse_xa_prepare};
-use crate::state::{Bookmark, state_key};
+use crate::state::{Bookmark, scoped_state_key, state_key};
 use async_trait::async_trait;
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use mysql_async::binlog::events::{EventData, RowsEventData};
@@ -76,7 +76,7 @@ impl MysqlCdcSource {
         if let Some(warning) = tls_warning(&opts) {
             tracing::warn!(server_id = config.server_id, "mysql-cdc: {warning}");
         }
-        let key = state_key(config.server_id);
+        let key = scoped_state_key(&opts.ip_or_hostname(), opts.tcp_port(), config.server_id);
 
         // Preflight: open + query + drop a throwaway connection.
         let mut conn = Conn::new(opts.clone())
@@ -149,6 +149,17 @@ impl Source for MysqlCdcSource {
 
     fn state_key(&self) -> Option<String> {
         Some(self.state_key_value.clone())
+    }
+
+    /// The earlier key named only the replica `server_id`, so two servers
+    /// shared it: it is never adopted on sight (see
+    /// [`legacy_state_keys_need_validation`](Source::legacy_state_keys_need_validation)).
+    fn legacy_state_keys(&self) -> Vec<String> {
+        vec![state_key(self.config.server_id)]
+    }
+
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        true
     }
 
     async fn apply_start_bookmark(&self, bookmark: Value) -> Result<(), FaucetError> {

@@ -54,3 +54,4 @@ catch it, because both sides change together.
 - `mssql-temporal-cursor-v1.json` — an MSSQL incremental cursor bookmark written before the
   temporal rendering changed: a `datetime2` value with chrono's nine-digit fraction (#1190). The
   MSSQL source accepts it (`accept_old_bookmark_spelling`) and re-reads the boundary rows once.
+- `cdc-legacy-key-bookmark-v1.json` — a mysql-cdc bookmark stored under the earlier `mysql-cdc:<server_id>` key (no server identity). The current source refuses to adopt it silently (`refuse_unvalidated_legacy`).

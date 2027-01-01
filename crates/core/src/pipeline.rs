@@ -925,7 +925,12 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             if let (Some(store), Some(key)) = (wrapped_state_store.as_ref(), state_key.as_ref()) {
                 let legacy = self.source.legacy_state_keys();
                 if !legacy.is_empty() {
-                    crate::state_key::migrate_state_key(store.as_ref(), key, &legacy).await?;
+                    if self.source.legacy_state_keys_need_validation() {
+                        crate::state_key::refuse_unvalidated_legacy(store.as_ref(), key, &legacy)
+                            .await?;
+                    } else {
+                        crate::state_key::migrate_state_key(store.as_ref(), key, &legacy).await?;
+                    }
                 }
             }
             let codec = crate::state_version::StateCodec::for_source(

@@ -609,6 +609,31 @@ pub async fn migrate_state_key(
     Ok(KeyMigration::Fresh)
 }
 
+/// The refusal for a source whose legacy keys cannot be adopted on sight
+/// ([`Source::legacy_state_keys_need_validation`](crate::Source)): when `key`
+/// holds nothing and a legacy key holds a bookmark, fail naming both keys.
+/// Nothing is moved or deleted.
+pub async fn refuse_unvalidated_legacy(
+    store: &dyn StateStore,
+    key: &str,
+    candidates: &[String],
+) -> Result<(), FaucetError> {
+    if store.get(key).await?.is_some() {
+        return Ok(());
+    }
+    for old in candidates.iter().filter(|c| c.as_str() != key) {
+        if store.get(old).await?.is_some() {
+            return Err(FaucetError::State(format!(
+                "state key '{key}' is empty but the earlier key '{old}' holds a bookmark. The \
+                 earlier key named no server identity, so it may belong to another source and is \
+                 not adopted automatically. If it is this source's, copy it with \
+                 `faucet state set {key} <bookmark>`; to start fresh, delete '{old}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -944,5 +969,36 @@ mod tests {
             KeyMigration::Current
         );
         assert_eq!(store.get("p::old").await.unwrap(), Some(json!(1)));
+    }
+}
+
+#[cfg(test)]
+mod refuse_tests {
+    use super::*;
+    use crate::state::MemoryStateStore;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unvalidated_legacy_bookmark_is_refused_not_adopted() {
+        let store = MemoryStateStore::new();
+        let old = vec!["old".to_string()];
+        refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap();
+        store
+            .put("old", &json!({"file": "binlog.000001", "pos": 4}))
+            .await
+            .unwrap();
+        let err = refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("'new'") && text.contains("'old'"), "{text}");
+        assert!(store.get("new").await.unwrap().is_none());
+        assert!(store.get("old").await.unwrap().is_some());
+        store.put("new", &json!(1)).await.unwrap();
+        refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap();
     }
 }
