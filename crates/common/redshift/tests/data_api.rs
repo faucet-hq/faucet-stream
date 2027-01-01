@@ -328,3 +328,71 @@ async fn a_poll_that_fails_briefly_is_retried() {
     assert_eq!(done.id, "stmt-1");
     assert!(fake.cancelled().is_empty());
 }
+
+/// f-SRC-L5: a page decoded straight from the SDK's records reads exactly as
+/// the copied page passed through `row_to_json` does, with the same token and
+/// total, for every type the fake renders.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_pages_equal_decoded_copied_pages() {
+    let (_pg, port) = support::start_postgres().await;
+    let server = MockServer::start().await;
+    let fake = DataApiFake::new(admin_url(port), 2);
+    fake.mount(&server).await;
+    let api = DataApiClient::from_connection(
+        &connection(
+            &server,
+            json!({"cluster_identifier": "c1", "db_user": "loader"}),
+        ),
+        FaucetError::Source,
+    )
+    .unwrap()
+    .unwrap();
+    let ctx = CallContext::new();
+    api.execute(
+        &ctx,
+        Effect::Write,
+        &Statement::new(
+            "CREATE TABLE mixed (i BIGINT, f DOUBLE PRECISION, r REAL, b BOOLEAN, t TEXT, \
+             n NUMERIC(10,2), ts TIMESTAMPTZ, d BYTEA); \
+             INSERT INTO mixed VALUES (1, 1.5, 0.1, true, 'x', 12.50, '2026-01-02 03:04:05+00', '\\x0102'), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (3, -0.0, 2.5, false, '', 0.00, \
+             '2026-01-02 03:04:05.123456+00', '\\xff');",
+        ),
+    )
+    .await
+    .unwrap();
+    let done = api
+        .execute(&ctx, Effect::Read, &Statement::new("SELECT * FROM mixed ORDER BY i"))
+        .await
+        .unwrap();
+    let (mut raw_token, mut json_token) = (None::<String>, None::<String>);
+    loop {
+        let raw = api
+            .result_page(&ctx, &done.id, raw_token.as_deref())
+            .await
+            .unwrap();
+        let json = api
+            .result_json_page(&ctx, &done.id, json_token.as_deref())
+            .await
+            .unwrap();
+        let decoded: Vec<Value> = raw
+            .rows
+            .iter()
+            .map(|f| {
+                Value::Object(
+                    faucet_common_redshift::data_api::row_to_json(&raw.columns, f).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(json.rows, decoded);
+        assert_eq!(json.columns, raw.columns);
+        assert_eq!(json.next_token, raw.next_token);
+        assert_eq!(json.total_rows, raw.total_rows);
+        assert!(!json.rows.is_empty());
+        raw_token = raw.next_token;
+        json_token = json.next_token;
+        if raw_token.is_none() {
+            break;
+        }
+    }
+}

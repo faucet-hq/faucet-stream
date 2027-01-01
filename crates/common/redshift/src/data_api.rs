@@ -107,6 +107,55 @@ pub struct ResultPage {
     pub total_rows: Option<i64>,
 }
 
+/// One page of `GetStatementResult` with its rows decoded to JSON objects
+/// (see [`DataApiClient::result_json_page`]).
+#[derive(Debug, Clone)]
+pub struct JsonPage {
+    /// The result's columns.
+    pub columns: Vec<DataColumn>,
+    /// The rows as JSON objects.
+    pub rows: Vec<Value>,
+    /// The token of the next page, `None` on the last one.
+    pub next_token: Option<String>,
+    /// Rows in the whole result, when the service reports a positive count.
+    pub total_rows: Option<i64>,
+}
+
+/// The columns a result page reports.
+fn result_columns(
+    out: &aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput,
+) -> Vec<DataColumn> {
+    out.column_metadata()
+        .iter()
+        .map(|c| DataColumn {
+            name: c.name().or(c.label()).unwrap_or_default().to_string(),
+            type_name: c.type_name().unwrap_or_default().to_string(),
+            nullable: match c.nullable() {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+fn page_token(
+    out: &aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput,
+) -> Option<String> {
+    out.next_token()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// The SDK reports `TotalNumRows` as a plain i64 that reads 0 when the service
+/// omitted it, so only a positive value is evidence; a real empty result needs
+/// no reconciliation.
+fn page_total(
+    out: &aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput,
+) -> Option<i64> {
+    Some(out.total_num_rows()).filter(|n| *n > 0)
+}
+
 #[derive(Debug, Clone)]
 enum Target {
     Cluster {
@@ -392,8 +441,50 @@ impl DataApiClient {
         id: &str,
         next_token: Option<&str>,
     ) -> Result<ResultPage, FaucetError> {
+        let out = self.statement_result(calls, id, next_token).await?;
+        Ok(ResultPage {
+            columns: result_columns(&out),
+            rows: out.records().to_vec(),
+            next_token: page_token(&out),
+            total_rows: page_total(&out),
+        })
+    }
+
+    /// One page of a finished statement's result with its rows already decoded
+    /// to JSON objects, read straight from the SDK's borrowed records: the page
+    /// is never copied field by field first (f-SRC-L5). The decode is
+    /// [`row_to_json`]'s, so a row reads exactly as `result_page` followed by
+    /// `row_to_json` would read it.
+    pub async fn result_json_page(
+        &self,
+        calls: &CallContext,
+        id: &str,
+        next_token: Option<&str>,
+    ) -> Result<JsonPage, FaucetError> {
+        let out = self.statement_result(calls, id, next_token).await?;
+        let columns = result_columns(&out);
+        let rows = out
+            .records()
+            .iter()
+            .map(|fields| row_to_json(&columns, fields).map(Value::Object))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(JsonPage {
+            columns,
+            rows,
+            next_token: page_token(&out),
+            total_rows: page_total(&out),
+        })
+    }
+
+    async fn statement_result(
+        &self,
+        calls: &CallContext,
+        id: &str,
+        next_token: Option<&str>,
+    ) -> Result<aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput, FaucetError>
+    {
         let client = self.client().await?;
-        let out = calls
+        calls
             .call("fetch", || async {
                 client
                     .get_statement_result()
@@ -403,31 +494,7 @@ impl DataApiClient {
                     .await
                     .map_err(|e| self.fail("GetStatementResult", e))
             })
-            .await?;
-        Ok(ResultPage {
-            columns: out
-                .column_metadata()
-                .iter()
-                .map(|c| DataColumn {
-                    name: c.name().or(c.label()).unwrap_or_default().to_string(),
-                    type_name: c.type_name().unwrap_or_default().to_string(),
-                    nullable: match c.nullable() {
-                        0 => Some(false),
-                        1 => Some(true),
-                        _ => None,
-                    },
-                })
-                .collect(),
-            rows: out.records().to_vec(),
-            next_token: out
-                .next_token()
-                .filter(|t| !t.is_empty())
-                .map(str::to_string),
-            // The SDK reports `TotalNumRows` as a plain i64 that reads 0 when the
-            // service omitted it, so only a positive value is evidence; a real
-            // empty result needs no reconciliation.
-            total_rows: Some(out.total_num_rows()).filter(|n| *n > 0),
-        })
+            .await
     }
 
     /// Run a query and read every row as a JSON object (small catalog
