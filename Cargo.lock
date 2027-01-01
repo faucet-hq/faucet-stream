@@ -4966,6 +4966,7 @@ name = "faucet-common-elasticsearch"
 version = "1.2.3"
 dependencies = [
  "faucet-core",
+ "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
  "serde_json",

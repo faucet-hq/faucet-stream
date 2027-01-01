@@ -218,3 +218,47 @@ mod tests {
         assert!(e.contains("elasticsearch sink: tls:"), "{e}");
     }
 }
+
+/// Apply `auth` to a request. Basic and Bearer use reqwest's helpers, which
+/// mark the value sensitive; an API key is marked the same way, so it is
+/// redacted from `Debug` output, never indexed by HPACK and dropped on a
+/// redirect to another origin (API-CONN-L10). A key that cannot be a header
+/// value is left to reqwest, which fails the request with a builder error.
+pub fn apply_auth(
+    req: reqwest::RequestBuilder,
+    auth: &ElasticsearchAuth,
+) -> reqwest::RequestBuilder {
+    match auth {
+        ElasticsearchAuth::None => req,
+        ElasticsearchAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
+        ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
+        ElasticsearchAuth::ApiKey { key } => {
+            let value = format!("ApiKey {key}");
+            match reqwest::header::HeaderValue::from_str(&value) {
+                Ok(mut v) => {
+                    v.set_sensitive(true);
+                    req.header(reqwest::header::AUTHORIZATION, v)
+                }
+                Err(_) => req.header(reqwest::header::AUTHORIZATION, value),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod apply_auth_tests {
+    use super::*;
+
+    #[test]
+    fn an_api_key_header_is_sensitive() {
+        let req = apply_auth(
+            reqwest::Client::new().get("http://h/"),
+            &ElasticsearchAuth::ApiKey { key: "abc".into() },
+        )
+        .build()
+        .unwrap();
+        let v = req.headers().get(reqwest::header::AUTHORIZATION).unwrap();
+        assert!(v.is_sensitive());
+        assert_eq!(v.to_str().unwrap(), "ApiKey abc");
+    }
+}

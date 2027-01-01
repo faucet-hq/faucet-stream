@@ -668,16 +668,7 @@ impl EsDriver {
         req: reqwest::RequestBuilder,
         auth: &ElasticsearchAuth,
     ) -> reqwest::RequestBuilder {
-        match auth {
-            ElasticsearchAuth::None => req,
-            ElasticsearchAuth::Basic { username, password } => {
-                req.basic_auth(username, Some(password))
-            }
-            ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
-            ElasticsearchAuth::ApiKey { key } => {
-                req.header("Authorization", format!("ApiKey {key}"))
-            }
-        }
+        faucet_common_elasticsearch::apply_auth(req, auth)
     }
 
     /// Send one request through the call context (#880): bounded by the

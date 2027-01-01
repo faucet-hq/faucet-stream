@@ -84,16 +84,7 @@ impl ElasticsearchSource {
         req: reqwest::RequestBuilder,
         auth: &ElasticsearchAuth,
     ) -> reqwest::RequestBuilder {
-        match auth {
-            ElasticsearchAuth::None => req,
-            ElasticsearchAuth::Basic { username, password } => {
-                req.basic_auth(username, Some(password))
-            }
-            ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
-            ElasticsearchAuth::ApiKey { key } => {
-                req.header("Authorization", format!("ApiKey {key}"))
-            }
-        }
+        faucet_common_elasticsearch::apply_auth(req, auth)
     }
 
     /// Extract `hits.hits[*]._source` from an Elasticsearch search response.
@@ -808,12 +799,7 @@ fn apply_auth_to(
     req: reqwest::RequestBuilder,
     auth: &ElasticsearchAuth,
 ) -> reqwest::RequestBuilder {
-    match auth {
-        ElasticsearchAuth::None => req,
-        ElasticsearchAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
-        ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
-        ElasticsearchAuth::ApiKey { key } => req.header("Authorization", format!("ApiKey {key}")),
-    }
+    faucet_common_elasticsearch::apply_auth(req, auth)
 }
 
 #[cfg(test)]

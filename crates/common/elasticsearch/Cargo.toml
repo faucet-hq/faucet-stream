@@ -14,6 +14,7 @@ categories.workspace = true
 faucet-core.workspace = true
 serde = { workspace = true, features = ["derive"] }
 schemars.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
