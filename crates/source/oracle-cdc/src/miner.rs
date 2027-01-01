@@ -673,8 +673,7 @@ impl Miner {
             }
             let prev_id = prev.id;
             if !had_row_id {
-                let e = txn.events[pos].clone();
-                txn.index.adopted_row_id(pos, &e);
+                txn.index.adopted_row_id(pos, &txn.events[pos]);
             }
             txn.pieces.push(Piece {
                 event_id: prev_id,

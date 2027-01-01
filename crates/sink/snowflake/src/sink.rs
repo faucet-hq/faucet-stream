@@ -1011,6 +1011,9 @@ struct PayloadChunker<'a> {
     rows: &'a [Value],
     next: usize,
     max_bytes: usize,
+    /// The row that overflowed the last chunk, already serialized (its text and
+    /// measured length), so it is not serialized a second time.
+    carried: Option<(String, usize)>,
 }
 
 impl<'a> PayloadChunker<'a> {
@@ -1019,6 +1022,7 @@ impl<'a> PayloadChunker<'a> {
             rows,
             next: 0,
             max_bytes,
+            carried: None,
         }
     }
 
@@ -1032,11 +1036,19 @@ impl<'a> PayloadChunker<'a> {
         let mut text = String::from("[");
         let mut i = start;
         while i < self.rows.len() {
-            let row = serde_json::to_string(&self.rows[i]).map_err(|e| {
-                FaucetError::Sink(format!("snowflake: cannot serialize the page: {e}"))
-            })?;
-            let len = row.len() + row.bytes().filter(|b| matches!(b, b'\'' | b'\\')).count() + 1;
+            let (row, len) = match self.carried.take() {
+                Some(carried) => carried,
+                None => {
+                    let row = serde_json::to_string(&self.rows[i]).map_err(|e| {
+                        FaucetError::Sink(format!("snowflake: cannot serialize the page: {e}"))
+                    })?;
+                    let len =
+                        row.len() + row.bytes().filter(|b| matches!(b, b'\'' | b'\\')).count() + 1;
+                    (row, len)
+                }
+            };
             if i > start && bytes + len > self.max_bytes {
+                self.carried = Some((row, len));
                 break;
             }
             if i > start {
