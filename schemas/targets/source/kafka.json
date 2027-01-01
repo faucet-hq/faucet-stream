@@ -554,7 +554,7 @@
       "description": "What the source does when a single message fails to decode.",
       "oneOf": [
         {
-          "description": "Drop the message and continue (logs a warning).",
+          "description": "Drop a message whose own bytes cannot be decoded and continue (logs a\nwarning). A schema-registry or other infrastructure failure still fails\nthe run: skipping it would move the bookmark past healthy messages.",
           "type": "string",
           "const": "skip"
         },

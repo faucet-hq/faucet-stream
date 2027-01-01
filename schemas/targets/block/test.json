@@ -844,6 +844,10 @@
           "minimum": 0,
           "description": "Maximum string length in characters (inclusive). `string` fields only."
         },
+        "exact_strings": {
+          "type": "boolean",
+          "description": "Accept a JSON string holding an exact decimal or big integer (how\nexact `DECIMAL` / `NUMERIC` / 64-bit-overflow columns are rendered) for\na `number` or `integer` field, and apply `min` / `max` to it exactly.\n`integer`/`number` fields only. Default `false`: a string breaches the\ndeclared type."
+        },
         "description": {
           "type": [
             "string",

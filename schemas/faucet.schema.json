@@ -3337,6 +3337,17 @@
             }
           ]
         },
+        "exact_strings": {
+          "description": "Accept a JSON string holding an exact decimal or big integer (how\nexact `DECIMAL` / `NUMERIC` / 64-bit-overflow columns are rendered) for\na `number` or `integer` field, and apply `min` / `max` to it exactly.\n`integer`/`number` fields only. Default `false`: a string breaches the\ndeclared type.",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
+        },
         "description": {
           "description": "Column description (documentation metadata; carried into exports).",
           "anyOf": [
@@ -13623,22 +13634,27 @@
         "has_next_page_path": {
           "description": "JSONPath to the `hasNextPage` boolean in the response.",
           "type": "string",
+          "default": "$.data.*.pageInfo.hasNextPage",
           "x-faucet-format": "jsonpath"
         },
         "cursor_path": {
           "description": "JSONPath to the `endCursor` string in the response.",
           "type": "string",
+          "default": "$.data.*.pageInfo.endCursor",
           "x-faucet-format": "jsonpath"
         },
         "cursor_variable": {
           "description": "Name of the cursor variable in the GraphQL query (default: `\"after\"`).",
-          "type": "string"
+          "type": "string",
+          "default": "after"
         },
         "page_size_variable": {
           "description": "Name of the page size variable (default: `\"first\"`).\n\nThe per-page record count itself comes from\n[`GraphqlStreamConfig::batch_size`] — the variable named here is the\nGraphQL variable that the `batch_size` value is injected into on each\nrequest. The plain `batch_size = 0` sentinel omits the variable so the\nupstream uses its own default page size.",
-          "type": "string"
+          "type": "string",
+          "default": "first"
         }
-      }
+      },
+      "additionalProperties": true
     },
     "source_graphql__GraphqlOffsetPagination": {
       "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by the rows each page returned. A page\nidentical to the previous one fails the run unless `allow_repeated_pages`\nis set.",
@@ -18643,7 +18659,7 @@
       "description": "What the source does when a single message fails to decode.",
       "oneOf": [
         {
-          "description": "Drop the message and continue (logs a warning).",
+          "description": "Drop a message whose own bytes cannot be decoded and continue (logs a\nwarning). A schema-registry or other infrastructure failure still fails\nthe run: skipping it would move the bookmark past healthy messages.",
           "type": "string",
           "const": "skip"
         },
@@ -30307,6 +30323,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_graphql__AuthSpec"
@@ -30699,7 +30718,6 @@
                     {
                       "additionalProperties": true,
                       "title": "XmlStreamConfig",
-                      "description": "Configuration for the XML source.",
                       "type": "object",
                       "properties": {
                         "base_url": {
@@ -30728,6 +30746,7 @@
                         },
                         "method": {
                           "description": "HTTP method (GET or POST for SOAP).",
+                          "default": "GET",
                           "anyOf": [
                             {
                               "type": "string"
@@ -30739,6 +30758,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_xml__AuthSpec"
@@ -38610,7 +38632,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -38628,7 +38650,7 @@
                           ]
                         },
                         "connect_timeout_secs": {
-                          "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                          "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -41052,6 +41074,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_elasticsearch__AuthSpec"
@@ -47456,6 +47481,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_graphql__AuthSpec"
@@ -47848,7 +47876,6 @@
                         {
                           "additionalProperties": true,
                           "title": "XmlStreamConfig",
-                          "description": "Configuration for the XML source.",
                           "type": "object",
                           "properties": {
                             "base_url": {
@@ -47877,6 +47904,7 @@
                             },
                             "method": {
                               "description": "HTTP method (GET or POST for SOAP).",
+                              "default": "GET",
                               "anyOf": [
                                 {
                                   "type": "string"
@@ -47888,6 +47916,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_xml__AuthSpec"
@@ -55759,7 +55790,7 @@
                               ]
                             },
                             "timeout_secs": {
-                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -55777,7 +55808,7 @@
                               ]
                             },
                             "connect_timeout_secs": {
-                              "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                              "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                               "default": 10,
                               "anyOf": [
                                 {
@@ -58201,6 +58232,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_elasticsearch__AuthSpec"
@@ -69403,6 +69437,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/sink_elasticsearch__AuthSpec"
@@ -73788,7 +73825,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -73806,7 +73843,7 @@
                           ]
                         },
                         "connect_timeout_secs": {
-                          "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                          "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -81322,6 +81359,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/sink_elasticsearch__AuthSpec"
@@ -85707,7 +85747,7 @@
                               ]
                             },
                             "timeout_secs": {
-                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -85725,7 +85765,7 @@
                               ]
                             },
                             "connect_timeout_secs": {
-                              "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                              "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                               "default": 10,
                               "anyOf": [
                                 {

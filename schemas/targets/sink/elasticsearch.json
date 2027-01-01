@@ -17,7 +17,10 @@
     },
     "auth": {
       "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
-      "$ref": "#/$defs/AuthSpec"
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
     },
     "batch_size": {
       "description": "Maximum documents per `_bulk` HTTP request. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\nWhen the upstream `StreamPage` carries more records than `batch_size`,\nthe sink slices the page into `batch_size`-row chunks and issues one\n`POST /_bulk` per chunk. When `batch_size = 0`, the page is sent as a\nsingle bulk request — useful when the source already sizes pages for\nElasticsearch's per-request sweet spot.\n\n`batch_size = 0` is the \"no batching\" sentinel: the entire upstream\npage is forwarded in one `_bulk` call. Elasticsearch's documented\nsweet spot for `_bulk` payloads is **5–15 MB** of NDJSON per request;\nthe right document count depends on average document size. A\nreasonable starting range is **1000–5000 docs** for typical\nlog/event payloads (~1–5 KB per document); lower it for fat\ndocuments (analytics aggregates, large nested objects), raise it\nfor tiny ones.",
@@ -96,8 +99,7 @@
   },
   "required": [
     "base_url",
-    "index",
-    "auth"
+    "index"
   ],
   "$defs": {
     "AuthSpec": {
