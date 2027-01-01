@@ -10846,9 +10846,17 @@ macro_rules! impl_sql_history {
                 if !sql::stored_matches(&stored, expected, "schedule")? {
                     return Ok(false);
                 }
+                // The row's `updated_at` moves with every replace (a replace that
+                // keeps the record's own time still advances it by a tick), so
+                // the change stamp `schedule_stamps` reads never repeats.
+                let stamped_at = if new.updated_at > expected.updated_at {
+                    new.updated_at
+                } else {
+                    expected.updated_at + chrono::Duration::microseconds(1)
+                };
                 let n = sqlx::query(&self.stmts.schedule_replace)
                     .bind(new.tenant.as_deref())
-                    .bind(sql::fmt_ts(new.updated_at))
+                    .bind(sql::fmt_ts(stamped_at))
                     .bind(sql::encode_json(new, "schedule")?)
                     .bind(expected.name())
                     .bind(&stored)

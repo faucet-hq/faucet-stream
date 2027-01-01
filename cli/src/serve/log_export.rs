@@ -70,6 +70,11 @@ pub struct LogExport {
     /// submit and never changed, so one run-record read serves every pass
     /// (#1190, SERVE-AUTO-L8). Bounded by [`ATTRS_CACHE_CAP`].
     attrs: std::sync::Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// Runs whose stored lines the retention pass has looked at once since
+    /// they went idle: an idle row is skipped only after that, because the
+    /// delivery row's sequences cannot show a line whose own sequence is
+    /// unreadable (#1190, AUTO-L9).
+    damage_checked: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "notify")]
     notifiers: dashmap::DashMap<String, NotifierEntry>,
     #[cfg(all(feature = "encryption", feature = "notify"))]
@@ -174,6 +179,7 @@ impl LogExport {
             lease_ttl: cfg.lease_ttl,
             held: std::sync::Mutex::new(HashMap::new()),
             attrs: std::sync::Mutex::new(HashMap::new()),
+            damage_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "notify")]
             notifiers: dashmap::DashMap::new(),
             #[cfg(all(feature = "encryption", feature = "notify"))]
@@ -455,6 +461,24 @@ impl LogExport {
             tracing::warn!(run_id = %run_id, error = %e, "releasing the log-delivery lease failed");
         }
         res.map(|()| summary)
+    }
+
+    fn was_damage_checked(&self, run_id: &str) -> bool {
+        self.damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(run_id)
+    }
+
+    fn note_damage_checked(&self, run_id: &str) {
+        let mut set = self
+            .damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() >= ATTRS_CACHE_CAP * 8 {
+            set.clear();
+        }
+        set.insert(run_id.to_string());
     }
 
     fn hold(&self, run_id: &str) {
@@ -824,7 +848,8 @@ impl LogExport {
             // A fully delivered row inside its retention window has nothing to
             // purge, bound, repair or count: skip it without a lease write
             // (#1190, SERVE-AUTO-L9).
-            if is_idle(&listed, now, self.retention) {
+            let idle = is_idle(&listed, now, self.retention);
+            if idle && self.was_damage_checked(&listed.run_id) {
                 continue;
             }
             if !history
@@ -834,6 +859,9 @@ impl LogExport {
                 continue;
             }
             held.push(listed.run_id.clone());
+            if idle {
+                self.note_damage_checked(&listed.run_id);
+            }
             let row = history
                 .log_ship_row(&listed.run_id)
                 .await?
