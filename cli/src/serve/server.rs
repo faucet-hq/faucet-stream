@@ -1636,6 +1636,22 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         }
         None => None,
     };
+    // State of dataset triggers the file no longer names, and windows longer
+    // than the run retention (#1190, DSTRIG-L9 / L7).
+    #[cfg(feature = "triggers")]
+    if let Some(c) = &triggers {
+        let pruned =
+            crate::serve::triggers::prune_dataset_state(&*history, c, config.retain_terminal_runs)
+                .await;
+        if pruned > 0 {
+            tracing::info!(pruned, "pruned dataset trigger state of removed triggers");
+        }
+        for (trigger, problem) in
+            crate::serve::triggers::window_retention_problems(c, config.retain_terminal_runs)
+        {
+            tracing::warn!(trigger = %trigger, "{problem}");
+        }
+    }
     // A loop between `dataset_updated` triggers, seen through what each
     // target pipeline last wrote (#1184).
     #[cfg(all(feature = "triggers", feature = "catalog"))]
@@ -1792,6 +1808,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         triggers_handle,
     );
     state.set_default_base_digest(default_base_digest);
+    state.set_instance_id(&instance_id);
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]

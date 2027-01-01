@@ -356,6 +356,11 @@ pub struct NewestEvents {
     /// Only events recorded at or after this instant (the database's clock):
     /// a trigger started with `start_at: now` ignores what predates it.
     pub not_before: Option<DateTime<Utc>>,
+    /// Applied to the oldest-unused-update answer only: an update older than
+    /// this is not the one a join's `max_wait_secs` counts from, so a leftover
+    /// outside the window cannot satisfy it (#1190, DSTRIG-L8). The newest
+    /// update and the backlog count ignore it.
+    pub oldest_floor: Option<DateTime<Utc>>,
 }
 
 /// One dataset's unused qualifying updates, as a trigger needs them (#1184).
@@ -375,6 +380,20 @@ pub fn trigger_depth(labels: &BTreeMap<String, String>) -> u32 {
         .get("trigger_depth")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// The chain depth a run's dataset events carry: its `trigger_depth` label,
+/// and at least 1 for a run a `dataset_updated` trigger started (it names
+/// `upstream_runs`) even when the label is missing or unreadable, so a chain
+/// through such a run still grows and `max_chain_depth` still stops it
+/// (#1190, DSTRIG-M1).
+pub fn chain_depth(labels: &BTreeMap<String, String>, upstream_runs: &[String]) -> u32 {
+    let labelled = trigger_depth(labels);
+    if labelled == 0 && !upstream_runs.is_empty() {
+        1
+    } else {
+        labelled
+    }
 }
 
 /// How long sealed secret params may outlive a missing run record before the
@@ -707,11 +726,20 @@ impl RunRecord {
     }
 
     /// Whether any invocation of this run read or wrote the catalog dataset
-    /// `dataset_id` (#998): the id its usage record names.
+    /// `dataset_id` (#998): the id its usage record names, the one it names as
+    /// written (a topology node), or the one its write derives from a URI
+    /// (#1190, DSTRIG-L3).
     pub fn touches_dataset(&self, dataset_id: &str) -> bool {
-        self.invocations
-            .iter()
-            .any(|inv| inv.usage.as_ref().and_then(|u| u.dataset_id.as_deref()) == Some(dataset_id))
+        self.invocations.iter().any(|inv| {
+            inv.usage.as_ref().and_then(|u| u.dataset_id.as_deref()) == Some(dataset_id)
+                || inv
+                    .dataset
+                    .as_ref()
+                    .is_some_and(|d| d.dataset_id == dataset_id)
+                || inv
+                    .dataset_write()
+                    .is_some_and(|w| w.dataset_id == dataset_id)
+        })
     }
 }
 
@@ -797,6 +825,12 @@ pub struct InstanceHeartbeat {
 /// (#1184); a member without it finalizes runs without one, and the upgrade
 /// sweep recovers them.
 pub const CAP_DATASET_EVENTS: &str = "dataset_events";
+/// A member keeps a dataset trigger's `Pending.last_attempt_at` and
+/// `Pending.kept` when it rewrites the state: used (attempts counted once per
+/// interval, a kept fire counted once cluster-wide) only while every live
+/// member has it, because an older member drops both fields (#1190, DSTRIG-M2
+/// / L13).
+pub const CAP_TRIGGER_STATE_V2: &str = "trigger_state_v2";
 /// A member enforces the policy versions a run was admitted under (#1051).
 pub const CAP_POLICY_PIN: &str = "policy_pin";
 /// A member keeps a tenant connection's generation when it rewrites the
@@ -881,6 +915,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_SHARD_START,
     CAP_TRIGGER_KEYS_V2,
     CAP_DATASET_EVENTS,
+    CAP_TRIGGER_STATE_V2,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];
@@ -2040,6 +2075,19 @@ pub trait RunHistory: Send + Sync {
     ) -> Result<Vec<UnusedEvents>, HistoryError> {
         let _ = query;
         Ok(Vec::new())
+    }
+
+    /// The newest event `seq` and the database's clock, read so that an event
+    /// recorded after this call has a higher `seq` **and** a `finished_at`
+    /// after the returned instant, and one recorded before it is in the
+    /// returned `seq`: a state created from it neither swallows a new event
+    /// nor re-reads an old one (#1190, DSTRIG-L4). SQL backends take the event
+    /// counter's lock for it. Default: the two unfenced reads.
+    async fn dataset_events_fence(&self) -> Result<(i64, DateTime<Utc>), HistoryError> {
+        Ok((
+            self.dataset_events_newest_seq().await?,
+            self.db_now().await?,
+        ))
     }
 
     /// The highest event `seq` assigned so far (`0`: none). Default: `0`.
@@ -3345,6 +3393,13 @@ pub trait RunHistory: Send + Sync {
         ))
     }
 
+    /// The settings whose key starts with `prefix`, with when each was last
+    /// written. Default: none (a backend without settings has none).
+    async fn meta_list(&self, prefix: &str) -> Result<Vec<(String, DateTime<Utc>)>, HistoryError> {
+        let _ = prefix;
+        Ok(Vec::new())
+    }
+
     /// Remove a server-wide setting; a missing one is not an error.
     /// Default: unsupported.
     async fn meta_delete(&self, key: &str) -> Result<(), HistoryError> {
@@ -3417,6 +3472,20 @@ pub trait RunHistory: Send + Sync {
         Ok(Lenient::all(self.feed_list().await?))
     }
 
+    /// [`feed_token_list`](Self::feed_token_list) with the same leniency. The
+    /// per-feed form is always strict (its caller needs that feed's tokens).
+    async fn feed_token_list_lenient(
+        &self,
+        feed: Option<&str>,
+    ) -> Result<Lenient<feeds::FeedTokenRecord>, HistoryError> {
+        Ok(Lenient::all(self.feed_token_list(feed).await?))
+    }
+
+    /// [`tenant_list`](Self::tenant_list) with the same leniency.
+    async fn tenant_list_lenient(&self) -> Result<Lenient<tenants::TenantRecord>, HistoryError> {
+        Ok(Lenient::all(self.tenant_list().await?))
+    }
+
     /// Delete a schedule; returns whether it existed. Default: `false`.
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         let _ = name;
@@ -3444,6 +3513,25 @@ pub trait RunHistory: Send + Sync {
     /// name) already exists. Default: unsupported.
     async fn feed_insert(&self, feed: &feeds::FeedRecord) -> Result<bool, HistoryError> {
         let _ = feed;
+        Err(HistoryError::Backend(
+            "this run-history backend does not store feeds".into(),
+        ))
+    }
+
+    /// [`feed_insert`](Self::feed_insert) for a tenant's feed under its
+    /// `max_feeds`: one conditional insert, serialized per tenant, that stores
+    /// the record only while the tenant's live feeds (plus `other_feeds`, the
+    /// ones of its `--feeds` file) number fewer than `tenant_max`. Concurrent
+    /// creators therefore never leave more than the limit, and no over-limit
+    /// feed is ever visible (#1190, SERVE-AUTO-L18). A feed without a tenant is
+    /// a plain insert. Default: unsupported.
+    async fn feed_insert_limited(
+        &self,
+        feed: &feeds::FeedRecord,
+        tenant_max: u64,
+        other_feeds: u64,
+    ) -> Result<feeds::FeedInsert, HistoryError> {
+        let _ = (feed, tenant_max, other_feeds);
         Err(HistoryError::Backend(
             "this run-history backend does not store feeds".into(),
         ))
@@ -4407,6 +4495,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_limited_feed_insert_stops_at_the_tenants_limit() {
+        use super::feeds::FeedInsert;
+        let h = super::memory::MemoryHistory::new(std::time::Duration::from_secs(60));
+        let rec = |name: &str| {
+            let spec: feeds::FeedSpec = serde_json::from_value(serde_json::json!({
+                "name": name, "tenant": "acme", "ingest": {"auth": {"tokens": "managed"}}
+            }))
+            .unwrap();
+            feeds::FeedRecord::new(spec, "x", Utc::now())
+        };
+        assert_eq!(
+            h.feed_insert_limited(&rec("a"), 2, 0).await.unwrap(),
+            FeedInsert::Inserted
+        );
+        assert_eq!(
+            h.feed_insert_limited(&rec("a"), 2, 0).await.unwrap(),
+            FeedInsert::Exists
+        );
+        // One feed of the --feeds file counts against the same limit.
+        assert_eq!(
+            h.feed_insert_limited(&rec("b"), 2, 1).await.unwrap(),
+            FeedInsert::Limit(2)
+        );
+        assert_eq!(
+            h.feed_insert_limited(&rec("b"), 2, 0).await.unwrap(),
+            FeedInsert::Inserted
+        );
+        assert_eq!(
+            h.feed_insert_limited(&rec("c"), 2, 0).await.unwrap(),
+            FeedInsert::Limit(2)
+        );
+        assert_eq!(h.feed_count().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn feed_defaults_refuse_writes_and_read_empty() {
         let h = Bare;
         let spec: feeds::FeedSpec = serde_json::from_value(serde_json::json!({
@@ -4415,6 +4538,7 @@ mod tests {
         .unwrap();
         let f = feeds::FeedRecord::new(spec, "x", Utc::now());
         assert!(h.feed_insert(&f).await.is_err());
+        assert!(h.feed_insert_limited(&f, 1, 0).await.is_err());
         assert!(h.feed_replace(&f, &f).await.is_err());
         assert!(h.feed_get(&f.key()).await.unwrap().is_none());
         assert!(h.feed_list().await.unwrap().is_empty());

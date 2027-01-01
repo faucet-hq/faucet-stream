@@ -11,7 +11,7 @@ use super::{
 };
 use crate::serve::error::ServeError;
 use crate::serve::history::feeds::{
-    DeliverySpec, FeedChange, FeedRecord, FeedSpec, FeedTokenRecord, RemovedDelivery,
+    DeliverySpec, FeedChange, FeedInsert, FeedRecord, FeedSpec, FeedTokenRecord, RemovedDelivery,
     RunFeedBinding, feed_key, spec_diff,
 };
 use crate::serve::rbac::{AuthContext, Role};
@@ -1773,11 +1773,41 @@ async fn commit_create(
             record.name()
         )));
     }
-    if !history
-        .feed_insert(&record)
-        .await
-        .map_err(ServeError::from)?
-    {
+    // Under a tenant's `max_feeds` the insert is one conditional statement
+    // serialized per tenant, so concurrent creators settle to at most the
+    // limit and no over-limit feed is ever visible (#1190, SERVE-AUTO-L18).
+    let inserted = match (
+        record.tenant().map(str::to_string),
+        limits.as_ref().and_then(|l| l.max_feeds),
+    ) {
+        (Some(t), Some(max)) => {
+            let files = state
+                .feeds()
+                .file()
+                .feeds
+                .iter()
+                .filter(|f| f.tenant.as_deref() == Some(t.as_str()))
+                .count() as u64;
+            match history
+                .feed_insert_limited(&record, u64::from(max), files)
+                .await
+                .map_err(ServeError::from)?
+            {
+                FeedInsert::Inserted => true,
+                FeedInsert::Exists => false,
+                FeedInsert::Limit(owned) => {
+                    return Err(unprocessable(format!(
+                        "tenant '{t}' already has {owned} feed(s), its limit (max_feeds: {max})"
+                    )));
+                }
+            }
+        }
+        _ => history
+            .feed_insert(&record)
+            .await
+            .map_err(ServeError::from)?,
+    };
+    if !inserted {
         return Err(ServeError::Conflict(format!(
             "a feed named '{}' already exists",
             record.name()

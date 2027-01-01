@@ -4571,3 +4571,69 @@ async fn a_lenient_list_reports_an_undecodable_row_and_keeps_the_rest() {
     let feeds = s.feed_list_lenient().await.unwrap();
     assert!(feeds.rows.is_empty() && feeds.unreadable.is_empty());
 }
+
+#[tokio::test]
+async fn lenient_token_and_tenant_lists_report_the_bad_row_and_keep_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lenient-more.db").await;
+    let path = dir.path().join("lenient-more.db");
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
+         VALUES ('tok-bad', 'f', '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO faucet_tenants (id, updated_at, body) \
+         VALUES ('t-bad', '2026-01-01T00:00:00.000000Z', '[1]')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(s.feed_token_list(None).await.is_err());
+    assert!(s.tenant_list().await.is_err());
+    let tokens = s.feed_token_list_lenient(None).await.unwrap();
+    assert!(tokens.rows.is_empty());
+    assert_eq!(tokens.unreadable[0].key, "tok-bad");
+    let tenants = s.tenant_list_lenient().await.unwrap();
+    assert!(tenants.rows.is_empty());
+    assert_eq!(tenants.unreadable[0].key, "t-bad");
+}
+
+// ── #1190 SERVE-AUTO-L18: the tenant's feed limit holds under concurrency ────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_limited_feed_inserts_settle_to_the_limit() {
+    use faucet_cli::serve::history::feeds::{FeedInsert, FeedRecord, FeedSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store(&dir, "feeds-limit.db").await);
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            let spec: FeedSpec = serde_json::from_value(serde_json::json!({
+                "name": format!("f{i}"), "tenant": "acme",
+                "ingest": {"auth": {"tokens": "managed"}}
+            }))
+            .unwrap();
+            let rec = FeedRecord::new(spec, "x", chrono::Utc::now());
+            s.feed_insert_limited(&rec, 3, 0).await.unwrap()
+        }));
+    }
+    let mut inserted = 0;
+    let mut refused = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            FeedInsert::Inserted => inserted += 1,
+            FeedInsert::Limit(_) => refused += 1,
+            FeedInsert::Exists => panic!("names are distinct"),
+        }
+    }
+    assert_eq!((inserted, refused), (3, 7));
+    assert_eq!(s.feed_count().await.unwrap(), 3);
+}

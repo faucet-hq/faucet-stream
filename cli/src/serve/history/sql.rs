@@ -1678,6 +1678,8 @@ pub struct DatasetStmts {
     pub delete_tenant: String,
     /// Bound the counter's lock wait (Postgres; SQLite serializes writers).
     pub lock_timeout: Option<String>,
+    /// Take the counter row's lock without moving it; returns `n`.
+    pub counter_lock: String,
 }
 
 /// How long a terminal write waits for the dataset-event counter's lock.
@@ -1696,6 +1698,9 @@ impl DatasetStmts {
             dialect,
             counter_bump: query(
                 "UPDATE faucet_serve_dataset_seq SET n = n + $1 WHERE id = 'seq' RETURNING n",
+            ),
+            counter_lock: query(
+                "UPDATE faucet_serve_dataset_seq SET n = n WHERE id = 'seq' RETURNING n",
             ),
             insert_event: query(&format!(
                 "INSERT INTO faucet_serve_dataset_events ({DATASET_EVENT_COLUMNS}) \
@@ -1813,11 +1818,13 @@ impl DatasetStmts {
         scope: &crate::serve::history::EventScope,
         completed_only: bool,
         not_before: bool,
+        floor: bool,
     ) -> String {
-        let (clause, _) = self.scope_clause(if not_before { 6 } else { 5 }, scope);
+        let at = 5 + usize::from(not_before) + usize::from(floor);
+        let (clause, _) = self.scope_clause(at, scope);
         format!(
             "dataset_id = {} AND seq > {} AND rolled_back = 0 \
-             AND records >= {} AND quarantined <= {}{}{} AND {clause}",
+             AND records >= {} AND quarantined <= {}{}{}{} AND {clause}",
             self.mark(1),
             self.mark(2),
             self.mark(3),
@@ -1829,6 +1836,16 @@ impl DatasetStmts {
             },
             if not_before {
                 format!(" AND finished_at >= {}", self.mark(5))
+            } else {
+                String::new()
+            },
+            // The oldest-update query only: nothing older than the window
+            // counts as "waiting" (#1190, DSTRIG-L8).
+            if floor {
+                format!(
+                    " AND finished_at >= {}",
+                    self.mark(5 + usize::from(not_before))
+                )
             } else {
                 String::new()
             },
@@ -1846,7 +1863,7 @@ impl DatasetStmts {
         format!(
             "SELECT {DATASET_EVENT_COLUMNS} FROM faucet_serve_dataset_events \
              WHERE {} ORDER BY seq DESC LIMIT 1",
-            self.event_filter(scope, completed_only, not_before)
+            self.event_filter(scope, completed_only, not_before, false)
         )
     }
 
@@ -1858,11 +1875,12 @@ impl DatasetStmts {
         scope: &crate::serve::history::EventScope,
         completed_only: bool,
         not_before: bool,
+        floor: bool,
     ) -> String {
         format!(
             "SELECT {DATASET_EVENT_COLUMNS} FROM faucet_serve_dataset_events \
              WHERE {} ORDER BY seq ASC LIMIT 1",
-            self.event_filter(scope, completed_only, not_before)
+            self.event_filter(scope, completed_only, not_before, floor)
         )
     }
 
@@ -1877,7 +1895,7 @@ impl DatasetStmts {
         format!(
             "SELECT COUNT(*) AS n FROM (SELECT 1 FROM faucet_serve_dataset_events \
              WHERE {} LIMIT {UNUSED_COUNT_CAP}) capped",
-            self.event_filter(scope, completed_only, not_before)
+            self.event_filter(scope, completed_only, not_before, false)
         )
     }
 }
@@ -1889,7 +1907,10 @@ pub const UNUSED_COUNT_CAP: usize = 1000;
 /// dataset, used, min records, max quarantined, the optional lower bound,
 /// then each tenant.
 macro_rules! bind_event_filter {
-    ($q:expr, $dataset:expr, $used:expr, $query:expr) => {{
+    ($q:expr, $dataset:expr, $used:expr, $query:expr) => {
+        $crate::serve::history::sql::bind_event_filter!($q, $dataset, $used, $query, false)
+    };
+    ($q:expr, $dataset:expr, $used:expr, $query:expr, $floor:expr) => {{
         let mut q = $q
             .bind($dataset)
             .bind($used)
@@ -1899,6 +1920,11 @@ macro_rules! bind_event_filter {
             ));
         if let Some(nb) = $query.not_before {
             q = q.bind($crate::serve::history::sql::fmt_ts(nb));
+        }
+        if $floor {
+            if let Some(f) = $query.oldest_floor {
+                q = q.bind($crate::serve::history::sql::fmt_ts(f));
+            }
         }
         for t in &$query.scope.tenants {
             q = q.bind(t);
@@ -2252,6 +2278,9 @@ pub struct Stmts {
     /// Insert a feed unless its key is taken. Params: key, uid, tenant,
     /// updated_at, body.
     pub feed_insert: String,
+    /// Lock the tenant's row (its feed count is decided under it); #1190, SERVE-AUTO-L18.
+    pub feed_tenant_lock: String,
+    pub feed_tenant_bodies: String,
     /// Replace a feed's body only while it still equals the expected one.
     /// Params: updated_at, body, key, expected body.
     pub feed_replace: String,
@@ -2480,6 +2509,7 @@ pub struct Stmts {
     pub meta_replace: String,
     /// Remove one server setting. Param: key.
     pub meta_delete: String,
+    pub meta_list: String,
     /// The database's own clock, in epoch microseconds (`now_us`). Leases and
     /// expiry decisions read it so every replica compares against one clock.
     pub db_now: String,
@@ -2737,19 +2767,42 @@ impl Stmts {
         };
         // LIKE prefilters cheaply; the JSON test matches as `RunRecord::touches_dataset` does.
         if let Some(id) = filter.dataset_id.as_deref() {
-            let like = next(&mut binds, dataset_like(id));
-            let exact = next(&mut binds, id.to_string());
-            let json = match self.dialect {
+            // A run touches a dataset when an invocation's usage record names
+            // it, an invocation names it as the dataset it wrote (a topology
+            // node), or the event store recorded a write of it (the id there
+            // is the one the run's own record derives from a URI), so the run
+            // list and the dataset events agree (#1190, DSTRIG-L3). Each use
+            // has its own binds: SQLite's placeholders are positional.
+            let like_usage = next(&mut binds, dataset_like(id));
+            let exact_usage = next(&mut binds, id.to_string());
+            let json_usage = match self.dialect {
                 Dialect::Postgres => format!(
                     "body::jsonb @> jsonb_build_object('invocations', jsonb_build_array(\
-                     jsonb_build_object('usage', jsonb_build_object('dataset_id', {exact}::text))))"
+                     jsonb_build_object('usage', jsonb_build_object('dataset_id', {exact_usage}::text))))"
                 ),
                 Dialect::Sqlite => format!(
                     "EXISTS (SELECT 1 FROM json_each(body, '$.invocations') \
-                     WHERE json_extract(value, '$.usage.dataset_id') = {exact})"
+                     WHERE json_extract(value, '$.usage.dataset_id') = {exact_usage})"
                 ),
             };
-            sql.push_str(&format!(" AND body LIKE {like} AND {json}"));
+            let like_named = next(&mut binds, dataset_like(id));
+            let exact_named = next(&mut binds, id.to_string());
+            let json_named = match self.dialect {
+                Dialect::Postgres => format!(
+                    "body::jsonb @> jsonb_build_object('invocations', jsonb_build_array(\
+                     jsonb_build_object('dataset', jsonb_build_object('dataset_id', {exact_named}::text))))"
+                ),
+                Dialect::Sqlite => format!(
+                    "EXISTS (SELECT 1 FROM json_each(body, '$.invocations') \
+                     WHERE json_extract(value, '$.dataset.dataset_id') = {exact_named})"
+                ),
+            };
+            let recorded = next(&mut binds, id.to_string());
+            sql.push_str(&format!(
+                " AND ((body LIKE {like_usage} AND {json_usage}) \
+                 OR (body LIKE {like_named} AND {json_named}) \
+                 OR run_id IN (SELECT run_id FROM faucet_serve_dataset_events WHERE dataset_id = {recorded}))"
+            ));
         }
         // A run a `dataset_updated` trigger started from this upstream run:
         // an exact element of the body's `upstream_runs` (#1184).
@@ -2766,7 +2819,15 @@ impl Stmts {
                      WHERE value = {exact})"
                 ),
             };
-            sql.push_str(&format!(" AND {json}"));
+            // Every run a dataset trigger starts carries the reserved
+            // `trigger_depth` label, so the label index answers which runs to
+            // look at; runs whose label rows are not complete yet (repaired at
+            // startup) are still scanned, so none is missed. The scan of every
+            // body is gone (#1190, DSTRIG-L20).
+            sql.push_str(&format!(
+                " AND (run_id IN (SELECT run_id FROM faucet_serve_run_labels WHERE key = 'trigger_depth') \
+                 OR labels_v IS NULL) AND {json}"
+            ));
         }
         // Case-sensitive substring on the run's title, without LIKE wildcards.
         if let Some(n) = filter.name_contains.as_deref() {
@@ -3449,6 +3510,8 @@ impl Stmts {
                 .into(),
             feed_insert: "INSERT INTO faucet_feeds (feed_key, uid, tenant, updated_at, body) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (feed_key) DO NOTHING"
                 .into(),
+            feed_tenant_lock: "SELECT id FROM faucet_tenants WHERE id=$1 FOR UPDATE".into(),
+            feed_tenant_bodies: "SELECT body FROM faucet_feeds WHERE tenant=$1".into(),
             feed_replace: "UPDATE faucet_feeds SET updated_at=$1, body=$2 WHERE feed_key=$3 AND body=$4"
                 .into(),
             feed_select: "SELECT body FROM faucet_feeds WHERE feed_key=$1"
@@ -3784,6 +3847,7 @@ impl Stmts {
                 WHERE key=$3 AND value=$4"
                 .into(),
             meta_delete: "DELETE FROM faucet_serve_meta WHERE key=$1".into(),
+            meta_list: "SELECT key, updated_at FROM faucet_serve_meta WHERE key LIKE $1 ESCAPE '\\'".into(),
             db_now: "SELECT CAST(extract(epoch FROM clock_timestamp()) * 1000000 AS BIGINT) AS now_us"
                 .into(),
             instance_capabilities: "SELECT instance_id, capabilities FROM faucet_serve_instance_caps"
@@ -4293,6 +4357,9 @@ impl Stmts {
                 .into(),
             feed_insert: "INSERT INTO faucet_feeds (feed_key, uid, tenant, updated_at, body) VALUES (?,?,?,?,?) ON CONFLICT (feed_key) DO NOTHING"
                 .into(),
+            // SQLite: the transaction is already exclusive (BEGIN IMMEDIATE).
+            feed_tenant_lock: "SELECT id FROM faucet_tenants WHERE id=?".into(),
+            feed_tenant_bodies: "SELECT body FROM faucet_feeds WHERE tenant=?".into(),
             feed_replace: "UPDATE faucet_feeds SET updated_at=?, body=? WHERE feed_key=? AND body=?"
                 .into(),
             feed_select: "SELECT body FROM faucet_feeds WHERE feed_key=?"
@@ -4625,6 +4692,7 @@ impl Stmts {
                 WHERE key=? AND value=?"
                 .into(),
             meta_delete: "DELETE FROM faucet_serve_meta WHERE key=?".into(),
+            meta_list: "SELECT key, updated_at FROM faucet_serve_meta WHERE key LIKE ? ESCAPE '\\'".into(),
             db_now: "SELECT CAST(unixepoch('subsec') * 1000000 AS INTEGER) AS now_us".into(),
             instance_capabilities: "SELECT instance_id, capabilities FROM faucet_serve_instance_caps"
                 .into(),
@@ -4874,6 +4942,13 @@ pub fn is_stored_ts(raw: &str) -> bool {
 
 fn try_parse_ts(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw).ok().map(|d| d.to_utc())
+}
+
+/// Whether a statement failed because of the data it carried (SQLSTATE class
+/// 22: invalid text, for example a NUL byte) rather than the store: retrying
+/// the rows one by one isolates the offender (#1190, SERVE-AUTO-L20).
+pub(crate) fn is_data_exception(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().is_some_and(|c| c.starts_with("22")))
 }
 
 /// The tables whose stored values are read leniently; the `table` label of
@@ -5661,13 +5736,13 @@ macro_rules! impl_sql_history {
                 tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
                 rec: &$crate::serve::history::RunRecord,
                 writes: &[$crate::serve::history::DatasetWrite],
-                at: &str,
-            ) -> Result<usize, $crate::serve::history::HistoryError> {
+                at: Option<&str>,
+            ) -> Result<(usize, Option<String>), $crate::serve::history::HistoryError> {
                 use sqlx::Row as _;
                 use $crate::serve::history::sql;
                 let backend = sql::classify_backend_error;
                 if writes.is_empty() {
-                    return Ok(0);
+                    return Ok((0, None));
                 }
                 if let Some(stmt) = &self.stmts.datasets.lock_timeout {
                     sqlx::query(stmt).execute(&mut **tx).await.map_err(backend)?;
@@ -5680,7 +5755,21 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?
                     .try_get("n")
                     .map_err(backend)?;
-                let depth = i64::from($crate::serve::history::trigger_depth(&rec.labels));
+                // The stamp is taken after the bump, which holds the counter
+                // row until commit: a state that waited on the same lock (see
+                // `dataset_events_fence`) was created before it, so an event
+                // with a higher seq is stamped after that state's creation
+                // (#1190, DSTRIG-L4).
+                let given = at.is_some();
+                let taken;
+                let at: &str = match at {
+                    Some(given) => given,
+                    None => {
+                        taken = self.tx_now(tx).await?;
+                        &taken
+                    }
+                };
+                let depth = i64::from($crate::serve::history::chain_depth(&rec.labels, &rec.upstream_runs));
                 // Multi-row inserts of at most DATASET_EVENT_CHUNK rows (10 binds
                 // each, far under SQLite's and Postgres' limits), so the counter
                 // row stays locked for ceil(n/500) round trips, not n (#1190,
@@ -5718,7 +5807,7 @@ macro_rules! impl_sql_history {
                     }
                     q.execute(&mut **tx).await.map_err(backend)?;
                 }
-                Ok(writes.len())
+                Ok((writes.len(), (!given).then(|| at.to_string())))
             }
 
             /// The database's clock inside an open transaction, as stored text.
@@ -5759,8 +5848,11 @@ macro_rules! impl_sql_history {
                         self.shard_union(&rec.run_id, &rows)?
                     }
                 };
-                let at = self.tx_now(tx).await?;
-                let written = self.write_dataset_events(tx, rec, &writes, &at).await?;
+                let (written, taken) = self.write_dataset_events(tx, rec, &writes, None).await?;
+                let at = match taken {
+                    Some(at) => at,
+                    None => self.tx_now(tx).await?,
+                };
                 sqlx::query(&self.stmts.datasets.mark_run)
                     .bind(&at)
                     .bind(&rec.run_id)
@@ -7741,7 +7833,8 @@ macro_rules! impl_sql_history {
                 let nb = query.not_before.is_some();
                 let d = &self.stmts.datasets;
                 let newest = d.event_newest(&query.scope, query.completed_only, nb);
-                let oldest = d.event_oldest(&query.scope, query.completed_only, nb);
+                let floored = query.oldest_floor.is_some();
+                let oldest = d.event_oldest(&query.scope, query.completed_only, nb, floored);
                 let count = d.event_count(&query.scope, query.completed_only, nb);
                 let mut out = Vec::new();
                 for (dataset, used) in &query.datasets {
@@ -7753,7 +7846,7 @@ macro_rules! impl_sql_history {
                         continue;
                     };
                     let newest = self.decode_event(&newest_row)?;
-                    let oldest = match $crate::serve::history::sql::bind_event_filter!(sqlx::query(&oldest), dataset, *used, query)
+                    let oldest = match $crate::serve::history::sql::bind_event_filter!(sqlx::query(&oldest), dataset, *used, query, floored)
                         .fetch_optional(&self.pool)
                         .await
                         .map_err(backend)?
@@ -7774,6 +7867,32 @@ macro_rules! impl_sql_history {
                     });
                 }
                 Ok(out)
+            }
+
+            async fn dataset_events_fence(
+                &self,
+            ) -> Result<(i64, chrono::DateTime<chrono::Utc>), $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                // The counter row's lock waits for every terminal write that
+                // already bumped it (its events are in the count) and holds the
+                // ones that come after until this returns; the clock is read
+                // inside, so an event with a higher seq is stamped after it
+                // (#1190, DSTRIG-L4).
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                if let Some(stmt) = &self.stmts.datasets.lock_timeout {
+                    sqlx::query(stmt).execute(&mut *tx).await.map_err(backend)?;
+                }
+                let n: i64 = sqlx::query(&self.stmts.datasets.counter_lock)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(backend)?
+                    .try_get("n")
+                    .map_err(backend)?;
+                let at = self.tx_now(&mut tx).await?;
+                tx.commit().await.map_err(backend)?;
+                Ok((n, sql::parse_ts(&at)))
             }
 
             async fn dataset_events_newest_seq(&self) -> Result<i64, $crate::serve::history::HistoryError> {
@@ -7930,7 +8049,9 @@ macro_rules! impl_sql_history {
                     // the sweep's: a trigger must not read an update that
                     // predates it as new.
                     let event_at = rec.finished_at.map(sql::fmt_ts).unwrap_or_else(|| at.clone());
-                    let written = self.write_dataset_events(&mut tx, &rec, &writes, &event_at).await?;
+                    let (written, _) = self
+                        .write_dataset_events(&mut tx, &rec, &writes, Some(&event_at))
+                        .await?;
                     tx.commit().await.map_err(backend)?;
                     if written > 0 {
                         $crate::serve::metrics::record_dataset_events(written as u64);
@@ -9061,10 +9182,20 @@ macro_rules! impl_sql_history {
                                 .bind(attrs[at + i].as_deref());
                         }
                         at += chunk.len();
-                        let written = q.execute(&mut *attempt).await.map_err(backend)?;
-                        if written.rows_affected() != chunk.len() as u64 {
-                            landed = false;
-                            break;
+                        match q.execute(&mut *attempt).await {
+                            Ok(written) if written.rows_affected() == chunk.len() as u64 => {}
+                            Ok(_) => {
+                                landed = false;
+                                break;
+                            }
+                            // One line the store rejects as text: retry line by
+                            // line below and drop only that line (#1190,
+                            // SERVE-AUTO-L20).
+                            Err(e) if sql::is_data_exception(&e) => {
+                                landed = false;
+                                break;
+                            }
+                            Err(e) => return Err(backend(e)),
                         }
                     }
                     if landed {
@@ -9092,17 +9223,44 @@ macro_rules! impl_sql_history {
                     };
                     for bump in 0..attempts {
                         let seq = l.seq.saturating_add(bump);
-                        let written = sqlx::query(&self.stmts.insert_run_log)
+                        // A savepoint per line when several came together, so
+                        // a line the store rejects ends only itself.
+                        use sqlx::Acquire as _;
+                        let isolate = lines.len() > 1;
+                        let query = sqlx::query(&self.stmts.insert_run_log)
                             .bind(run_id)
                             .bind(sql::pad_seq(seq))
                             .bind(&l.ts)
                             .bind(&l.level)
                             .bind(&l.line)
-                            .bind(attrs.as_deref())
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(backend)?
-                            .rows_affected();
+                            .bind(attrs.as_deref());
+                        let outcome = if isolate {
+                            let mut one = tx.begin().await.map_err(backend)?;
+                            match query.execute(&mut *one).await {
+                                Ok(r) => {
+                                    one.commit().await.map_err(backend)?;
+                                    Ok(r)
+                                }
+                                Err(e) => {
+                                    one.rollback().await.map_err(backend)?;
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            query.execute(&mut *tx).await
+                        };
+                        let written = match outcome {
+                            Ok(r) => r.rows_affected(),
+                            Err(e) if sql::is_data_exception(&e) => {
+                                $crate::serve::metrics::run_log_line_rejected("invalid_text");
+                                if isolate {
+                                    break;
+                                }
+                                // A lone line: the transaction is spent with it.
+                                return Ok(());
+                            }
+                            Err(e) => return Err(backend(e)),
+                        };
                         if written == 1 {
                             if !sentinel {
                                 max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
@@ -10640,6 +10798,24 @@ macro_rules! impl_sql_history {
                 self.select_bodies_lenient(&self.stmts.feed_list, "feed_key", "feed").await
             }
 
+            async fn feed_token_list_lenient(
+                &self,
+                feed: Option<&str>,
+            ) -> Result<$crate::serve::history::Lenient<$crate::serve::history::feeds::FeedTokenRecord>, $crate::serve::history::HistoryError> {
+                match feed {
+                    Some(f) => Ok($crate::serve::history::Lenient::all(self.feed_token_list(Some(f)).await?)),
+                    None => self
+                        .select_bodies_lenient(&self.stmts.feed_token_list_all, "id", "feed token")
+                        .await,
+                }
+            }
+
+            async fn tenant_list_lenient(
+                &self,
+            ) -> Result<$crate::serve::history::Lenient<$crate::serve::history::tenants::TenantRecord>, $crate::serve::history::HistoryError> {
+                self.select_bodies_lenient(&self.stmts.tenant_list, "id", "tenant").await
+            }
+
             async fn schedule_delete(&self, name: &str) -> Result<bool, $crate::serve::history::HistoryError> {
                 let backend = $crate::serve::history::sql::classify_backend_error;
                 let n = sqlx::query(&self.stmts.schedule_delete)
@@ -10707,6 +10883,68 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?
                     .rows_affected();
                 Ok(n > 0)
+            }
+
+            async fn feed_insert_limited(
+                &self,
+                feed: &$crate::serve::history::feeds::FeedRecord,
+                tenant_max: u64,
+                other_feeds: u64,
+            ) -> Result<$crate::serve::history::feeds::FeedInsert, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::feeds::{FeedInsert, FeedRecord};
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let Some(tenant) = feed.tenant() else {
+                    return Ok(if self.feed_insert(feed).await? {
+                        FeedInsert::Inserted
+                    } else {
+                        FeedInsert::Exists
+                    });
+                };
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                // The tenant's row serializes its creators: the count below is
+                // read, and the row inserted, under it.
+                sqlx::query(&self.stmts.feed_tenant_lock)
+                    .bind(tenant)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                let rows = sqlx::query(&self.stmts.feed_tenant_bodies)
+                    .bind(tenant)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                let mut owned = other_feeds;
+                for row in rows {
+                    let body: String = row.try_get("body").map_err(backend)?;
+                    // A body this release cannot read counts as a live feed:
+                    // the limit fails closed.
+                    let live = sql::decode_json::<FeedRecord>(&body, "feed")
+                        .map_or(true, |r| r.live());
+                    if live {
+                        owned += 1;
+                    }
+                }
+                if owned >= tenant_max {
+                    return Ok(FeedInsert::Limit(owned));
+                }
+                let n = sqlx::query(&self.stmts.feed_insert)
+                    .bind(feed.key())
+                    .bind(&feed.uid)
+                    .bind(feed.tenant())
+                    .bind(sql::fmt_ts(feed.updated_at))
+                    .bind(sql::encode_json(feed, "feed")?)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?
+                    .rows_affected();
+                tx.commit().await.map_err(backend)?;
+                Ok(if n > 0 {
+                    FeedInsert::Inserted
+                } else {
+                    FeedInsert::Exists
+                })
             }
 
             async fn feed_replace(
@@ -12072,6 +12310,35 @@ macro_rules! impl_sql_history {
                 }
                 .map_err(backend)?;
                 Ok(done.rows_affected() == 1)
+            }
+
+            async fn meta_list(
+                &self,
+                prefix: &str,
+            ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let mut pattern = String::with_capacity(prefix.len() + 1);
+                for c in prefix.chars() {
+                    if matches!(c, '%' | '_' | '\\') {
+                        pattern.push('\\');
+                    }
+                    pattern.push(c);
+                }
+                pattern.push('%');
+                let rows = sqlx::query(&self.stmts.meta_list)
+                    .bind(pattern)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let key: String = row.try_get("key").map_err(backend)?;
+                    let at: String = row.try_get("updated_at").map_err(backend)?;
+                    out.push((key, sql::parse_ts(&at)));
+                }
+                Ok(out)
             }
 
             async fn meta_delete(
@@ -13696,18 +13963,27 @@ mod tests {
             ..Default::default()
         };
         let (q, binds) = Stmts::new(Dialect::Postgres).list_query(&f);
-        assert_eq!(binds, [r#"%"dataset_id":"471f19a6"%"#, "471f19a6"]);
-        assert!(q.contains("AND body LIKE $17 AND body::jsonb @> "), "{q}");
+        let like = r#"%"dataset_id":"471f19a6"%"#;
+        assert_eq!(binds, [like, "471f19a6", like, "471f19a6", "471f19a6"]);
+        assert!(q.contains("((body LIKE $17 AND body::jsonb @> "), "{q}");
         assert!(q.contains("'dataset_id', $18::text"), "{q}");
-        assert!(q.ends_with("LIMIT $19"), "{q}");
+        assert!(
+            q.contains("'dataset', jsonb_build_object('dataset_id', $20::text)"),
+            "{q}"
+        );
+        assert!(
+            q.contains("faucet_serve_dataset_events WHERE dataset_id = $21"),
+            "{q}"
+        );
+        assert!(q.ends_with("LIMIT $22"), "{q}");
         let f = crate::serve::history::ListFilter {
             dataset_id: Some("ab-1".into()),
             ..Default::default()
         };
         let (q, binds) = Stmts::new(Dialect::Sqlite).count_query(&f);
-        assert_eq!(binds.len(), 2);
+        assert_eq!(binds.len(), 5);
         assert!(q.contains("json_each(body, '$.invocations')"), "{q}");
-        assert!(q.ends_with("= ?) GROUP BY status"), "{q}");
+        assert!(q.ends_with("dataset_id = ?)) GROUP BY status"), "{q}");
     }
 
     #[test]

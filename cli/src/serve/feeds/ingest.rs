@@ -705,19 +705,40 @@ fn group_failed(e: &FeedError) -> FeedError {
 /// fails the requests still waiting without trying them.
 async fn commit(store: &dyn FeedStore, uid: &FeedUid, label: &str, jobs: Vec<Job>) {
     let calls = store_calls();
-    commit_with(label, jobs, |events| store.append(&calls, uid, events)).await;
+    commit_with(label, jobs, &StoreAppender { store, calls, uid }).await;
 }
 
-async fn commit_with<F, Fut>(label: &str, jobs: Vec<Job>, append: F)
-where
-    F: Fn(Vec<NewEvent>) -> Fut,
-    Fut: Future<Output = Result<AppendAck, FeedError>>,
-{
+/// Where a group's events go.
+trait Appender {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a>;
+}
+
+struct StoreAppender<'s> {
+    store: &'s dyn FeedStore,
+    calls: faucet_core::io::CallContext,
+    uid: &'s FeedUid,
+}
+
+impl Appender for StoreAppender<'_> {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+        Box::pin(self.store.append_refs(&self.calls, self.uid, events))
+    }
+}
+
+/// One append of events the group keeps (by reference: no payload is copied
+/// for the group, and the requests' events are still there to try again
+/// alone; #1190, SERVE-AUTO-L24).
+type AppendFuture<'a> = futures::future::BoxFuture<'a, Result<AppendAck, FeedError>>;
+
+async fn commit_with<A: Appender>(label: &str, jobs: Vec<Job>, append: &A) {
     metrics::append_group(label, jobs.len());
     if jobs.len() > 1 {
-        let all: Vec<NewEvent> = jobs.iter().flat_map(|j| j.events.iter().cloned()).collect();
         let started = Instant::now();
-        match append(all).await {
+        let outcome = {
+            let all: Vec<&NewEvent> = jobs.iter().flat_map(|j| j.events.iter()).collect();
+            append.append(&all).await
+        };
+        match outcome {
             Ok(ack) => {
                 metrics::append_duration(label, started.elapsed());
                 let mut events = ack.events.into_iter();
@@ -744,7 +765,10 @@ where
             continue;
         }
         let started = Instant::now();
-        let result = append(job.events).await;
+        let result = {
+            let own: Vec<&NewEvent> = job.events.iter().collect();
+            append.append(&own).await
+        };
         metrics::append_duration(label, started.elapsed());
         match &result {
             Ok(_) | Err(FeedError::Full { .. }) => refused_before = false,
@@ -1273,7 +1297,7 @@ async fn handle(
         // a 401 would make the sender drop events it should retry (#1190,
         // SERVE-AUTO-M2). Any other name is told the same whether the feed
         // exists or not.
-        if snapshot.is_unprepared(tenant.as_deref(), &name) {
+        if snapshot.blind || snapshot.is_unprepared(tenant.as_deref(), &name) {
             return Err(before(stale()));
         }
         return Err((
@@ -2197,14 +2221,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async {
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
                 Err(FeedError::Unavailable(
                     "connection reset during commit".into(),
                 ))
-            }
-        })
+            }),
+        )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing is appended again");
         for answer in answers {
@@ -2220,28 +2246,32 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(4);
-        commit_with("f", group, |events| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                match n {
-                    0 | 2 => Err(full()),
-                    1 => Ok(AppendAck {
-                        first_seq: None,
-                        last_seq: None,
-                        duplicates: 0,
-                        events: events
-                            .iter()
-                            .map(|_| Appended {
-                                id: "a".into(),
-                                seq: faucet_common_feed::Seq(1),
-                                duplicate: false,
-                            })
-                            .collect(),
-                    }),
-                    _ => Err(FeedError::Unavailable("timeout".into())),
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let count = events.len();
+                {
+                    match n {
+                        0 | 2 => Err(full()),
+                        1 => Ok(AppendAck {
+                            first_seq: None,
+                            last_seq: None,
+                            duplicates: 0,
+                            events: (0..count)
+                                .map(|_| Appended {
+                                    id: "a".into(),
+                                    seq: faucet_common_feed::Seq(1),
+                                    duplicate: false,
+                                })
+                                .collect(),
+                        }),
+                        _ => Err(FeedError::Unavailable("timeout".into())),
+                    }
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2258,7 +2288,20 @@ mod tests {
         );
     }
 
-    fn stored(events: &[NewEvent]) -> AppendAck {
+    /// An appender that answers from a closure, at once.
+    struct Scripted<F>(F);
+
+    impl<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>> Appender for Scripted<F> {
+        fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+            Box::pin(std::future::ready((self.0)(events)))
+        }
+    }
+
+    fn scripted<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>>(f: F) -> Scripted<F> {
+        Scripted(f)
+    }
+
+    fn stored(events: &[&NewEvent]) -> AppendAck {
         AppendAck {
             first_seq: None,
             last_seq: None,
@@ -2279,17 +2322,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |events| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let bad = events.iter().any(|e| e.payload == b"e1");
-            async move {
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let bad = events.iter().any(|e| e.payload == b"e1");
                 if bad {
                     Err(FeedError::Backend("invalid byte sequence".into()))
                 } else {
-                    Ok(stored(&events))
+                    Ok(stored(events))
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2314,10 +2359,14 @@ mod tests {
         ] {
             let calls = AtomicUsize::new(0);
             let (group, answers) = jobs(3);
-            commit_with("f", group, |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async move { Err(failure()) }
-            })
+            commit_with(
+                "f",
+                group,
+                &scripted(|_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(failure())
+                }),
+            )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             for answer in answers {
@@ -2334,10 +2383,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(5);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err(FeedError::Backend("permission denied".into())) }
-        })
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(FeedError::Backend("permission denied".into()))
+            }),
+        )
         .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),

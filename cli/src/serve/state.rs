@@ -63,6 +63,9 @@ struct Inner {
     idempotency_retention: Duration,
     /// `--max-run-concurrency`: the ceiling on a run's `concurrency`.
     max_run_concurrency: usize,
+    /// `--retain-terminal-runs`: how long finished runs (and their dataset
+    /// events) are kept.
+    retain_terminal_runs: Duration,
     probe_timeout: Duration,
     /// Default retention window (days) for local sink outputs (#587), so the
     /// cleanup handlers and the console can honour and display it.
@@ -78,6 +81,9 @@ struct Inner {
     /// The run-history backend: `memory`, `sqlite` or `postgres` (#1049).
     history_kind: &'static str,
     cluster: crate::serve::cluster::ClusterHandle,
+    /// This process's instance id (the one its heartbeat and leases carry),
+    /// set once at startup; empty before that and in tests that do not set it.
+    instance_id: std::sync::OnceLock<String>,
     #[cfg(feature = "triggers")]
     triggers: crate::serve::triggers::health::TriggersHandle,
     /// The loaded `--templates-sync` file (RFC 0006), when the server was
@@ -176,6 +182,7 @@ impl ServerState {
                 default_config_path: config.default_config_path.clone(),
                 idempotency_retention: config.idempotency_retention,
                 max_run_concurrency: config.max_run_concurrency,
+                retain_terminal_runs: config.retain_terminal_runs,
                 probe_timeout: config.probe_timeout,
                 local_output_retention_days: config.local_output_retention_days,
                 local_output_in_flight_grace: config.local_output_in_flight_grace,
@@ -184,6 +191,7 @@ impl ServerState {
                 persistent_history: !config.history.is_volatile(),
                 history_kind: config.history.kind(),
                 cluster: crate::serve::cluster::ClusterHandle::from_config(config),
+                instance_id: std::sync::OnceLock::new(),
                 #[cfg(feature = "triggers")]
                 triggers,
                 #[cfg(feature = "templates-sync")]
@@ -436,6 +444,16 @@ impl ServerState {
             .clone()
     }
 
+    /// Record this process's instance id (server startup; the first call wins).
+    pub fn set_instance_id(&self, id: &str) {
+        let _ = self.inner.instance_id.set(id.to_string());
+    }
+
+    /// This process's instance id; empty when none was set.
+    pub fn instance_id(&self) -> &str {
+        self.inner.instance_id.get().map_or("", String::as_str)
+    }
+
     /// Attach the loaded template-sync file (server startup).
     #[cfg(feature = "templates-sync")]
     pub fn set_templates_sync(&self, file: Arc<crate::templates::sync::SyncFile>) {
@@ -602,6 +620,10 @@ impl ServerState {
     }
 
     /// The most concurrent connections or fetches one run may use.
+    pub fn retain_terminal_runs(&self) -> Duration {
+        self.inner.retain_terminal_runs
+    }
+
     pub fn max_run_concurrency(&self) -> usize {
         self.inner.max_run_concurrency
     }

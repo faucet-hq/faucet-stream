@@ -2940,3 +2940,34 @@ async fn a_large_signed_body_is_handled_off_the_async_worker() {
     let bad = send(body.clone(), signed(&body, "another-secret")).await;
     assert_eq!(bad.status, 401, "{}", bad.body);
 }
+
+/// A stored token row this server cannot decode (a newer release's shape)
+/// cannot be tied to a feed, so a sender whose credential finds no match is
+/// told to retry (503), never that it is unauthorized (401); the readable
+/// tokens keep working (#1190, SERVE-HIST-M2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_token_row_answers_503_not_401_and_the_rest_keep_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    let (_uid, token) = srv
+        .feed(json!({"name": "orders", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
+         VALUES ('tok-bad', 'x', '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+    assert_eq!(srv.push("orders", &token, r#"{"n": 1}"#).await.status, 202);
+    let wrong = srv.push("orders", "fdt_wrong", "{}").await;
+    assert_eq!(wrong.status, 503, "{}", wrong.body);
+    assert!(wrong.retry_after.is_some());
+}

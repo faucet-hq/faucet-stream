@@ -240,6 +240,9 @@ pub struct Snapshot {
     /// be built): a sender addressing one is told to retry (503), never that
     /// it is unauthorized (#1190, SERVE-AUTO-M2).
     pub unprepared: HashSet<String>,
+    /// Whether a stored token row could not be read: a request that finds no
+    /// token then answers 503, since the unreadable row may be its own.
+    pub blind: bool,
     pub loaded_at: Instant,
     loaded: bool,
 }
@@ -269,6 +272,7 @@ impl Snapshot {
             tenant_limits,
             unfinished: Vec::new(),
             unprepared: HashSet::new(),
+            blind: false,
             loaded_at: Instant::now(),
             loaded: true,
         }
@@ -1015,18 +1019,37 @@ impl FeedsRuntime {
             tracing::warn!(feed = %bad.key, error = %bad.error, "a stored feed cannot be read on this server");
         }
         let stored = listed.rows;
-        let tokens = history
-            .feed_token_list(None)
+        // An unreadable token row cannot be tied to a feed, so while one
+        // exists a request that finds no feed or token answers 503, not 401
+        // (#1190, SERVE-HIST-M2).
+        let token_list = history
+            .feed_token_list_lenient(None)
             .await
             .map_err(|e| e.to_string())?;
+        metrics::unreadable_rows(token_list.unreadable.len());
+        for bad in &token_list.unreadable {
+            tracing::warn!(token = %bad.key, error = %bad.error, "a stored feed token cannot be read on this server");
+        }
+        let blind = !token_list.unreadable.is_empty();
+        let tokens = token_list.rows;
         let mut tenants: HashSet<String> = HashSet::new();
         tenants.extend(stored.iter().filter_map(|r| r.tenant().map(String::from)));
         tenants.extend(self.file.feeds.iter().filter_map(|f| f.tenant.clone()));
         // One statement for every tenant, not one per tenant with a feed
         // (#1190, SERVE-AUTO-L6); a read error fails the refresh as before.
         let mut tenant_limits = HashMap::new();
+        let mut unreadable_tenants: HashSet<String> = HashSet::new();
         if !tenants.is_empty() {
-            for rec in history.tenant_list().await.map_err(|e| e.to_string())? {
+            let listed = history
+                .tenant_list_lenient()
+                .await
+                .map_err(|e| e.to_string())?;
+            metrics::unreadable_rows(listed.unreadable.len());
+            for bad in &listed.unreadable {
+                tracing::warn!(tenant = %bad.key, error = %bad.error, "a stored tenant cannot be read on this server");
+                unreadable_tenants.insert(bad.key.clone());
+            }
+            for rec in listed.rows {
                 if tenants.contains(&rec.id) {
                     tenant_limits.insert(rec.id.clone(), rec.limits);
                 }
@@ -1037,6 +1060,15 @@ impl FeedsRuntime {
         let mut taken: HashSet<String> = HashSet::new();
         for spec in &self.file.feeds {
             let key = feed_key(spec.tenant.as_deref(), &spec.name);
+            if spec
+                .tenant
+                .as_ref()
+                .is_some_and(|t| unreadable_tenants.contains(t))
+            {
+                // Its tenant's limits cannot be read here: fail closed.
+                unprepared.insert(key);
+                continue;
+            }
             let limits = spec.tenant.as_ref().and_then(|t| tenant_limits.get(t));
             match self.file_feed_resolved(state, spec, &key, limits).await {
                 Ok(feed) => {
@@ -1061,6 +1093,13 @@ impl FeedsRuntime {
                 unfinished.push(record.clone());
             }
             if taken.contains(&record.key()) {
+                continue;
+            }
+            if record
+                .tenant()
+                .is_some_and(|t| unreadable_tenants.contains(t))
+            {
+                unprepared.insert(record.key());
                 continue;
             }
             match feed_of_record(state, &record) {
@@ -1102,6 +1141,7 @@ impl FeedsRuntime {
         let mut snapshot = Snapshot::new(feeds, tokens, tenant_limits);
         snapshot.unfinished = unfinished;
         snapshot.unprepared = unprepared;
+        snapshot.blind = blind;
         let snapshot = Arc::new(snapshot);
         *self
             .snapshot

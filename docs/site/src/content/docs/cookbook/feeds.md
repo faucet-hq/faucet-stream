@@ -225,7 +225,7 @@ A feed must have at least one credential.
   this only where the server sees the real peer.
 
 An unknown feed, a bad credential and a sender address the feed does not allow
-get the same `401`, so feed names cannot be found by guessing. The one exception: a feed that exists but cannot be prepared right now (its set-up failed, or its stored definition cannot be built) answers `503` with `Retry-After`, so a sender retries its events instead of dropping them. A serve bearer
+get the same `401`, so feed names cannot be found by guessing. The one exception: a feed that exists but cannot be prepared right now (its set-up failed, or its stored definition cannot be built) answers `503` with `Retry-After`, so a sender retries its events instead of dropping them. The same `503` answers a request that finds no matching feed or token while a stored token row cannot be read on this server (for example a newer release's shape during a rolling upgrade): the unreadable row may be the sender's own. A stored tenant row that cannot be read fails closed the same way for that tenant's feeds. A serve bearer
 token is never accepted on the ingest routes.
 
 **URL tokens are off by default.** Some senders can only be given a URL. With
@@ -490,7 +490,7 @@ limits, its budget and its state namespace.
 
 | Tenant limit | Effect |
 |---|---|
-| `max_feeds` | Most feeds the tenant may have. |
+| `max_feeds` | Most feeds the tenant may have. The check and the insert are one statement serialized per tenant, so concurrent creators settle to at most the limit and no over-limit feed is ever visible. |
 | `max_feed_events_per_sec` | Most events a second its feeds accept together, per server (`429` past it). |
 | `max_feed_bytes` | Most bytes its feeds may hold together in one feed store, including delivered events kept for replay (`retention.max_age`); past it they refuse new events (`503 full`, feed status `over_quota`) until retention removes old events. Lower `retention.max_age` to free room sooner. |
 

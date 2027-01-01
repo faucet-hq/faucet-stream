@@ -363,6 +363,26 @@ pub fn history_ambiguous(op: &'static str) {
     metrics::counter!("faucet_serve_history_ambiguous_total", "op" => op).increment(1);
 }
 
+/// One glob screened against the server's protected paths took this long
+/// (#1190, SERVE-CORE-L28).
+pub fn path_screen_seconds(took: std::time::Duration) {
+    metrics::histogram!("faucet_serve_path_screen_seconds").record(took.as_secs_f64());
+}
+
+/// A glob too wide to screen within its entry or time budget; `origin` is
+/// `caller` (refused) or `trusted` (left to the per-file guard).
+pub fn path_screen_exhausted(origin: &'static str) {
+    metrics::counter!("faucet_serve_path_screen_budget_exceeded_total", "origin" => origin)
+        .increment(1);
+}
+
+/// A run-log line the store rejected as invalid text (for example a NUL byte
+/// past the capture-time replacement) and dropped on its own, so the rest of
+/// its batch persisted (#1190, SERVE-AUTO-L20).
+pub fn run_log_line_rejected(reason: &'static str) {
+    metrics::counter!("faucet_serve_run_log_lines_rejected_total", "reason" => reason).increment(1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

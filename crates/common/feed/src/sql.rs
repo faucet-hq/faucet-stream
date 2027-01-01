@@ -744,7 +744,7 @@ macro_rules! impl_feed_store {
             async fn do_append(
                 &self,
                 feed: &$crate::FeedUid,
-                events: Vec<$crate::NewEvent>,
+                events: &[&$crate::NewEvent],
             ) -> $crate::Result<$crate::AppendAck> {
                 use sqlx::Row;
                 use std::collections::HashMap;
@@ -804,10 +804,10 @@ macro_rules! impl_feed_store {
                 }
 
                 let mut slots: Vec<Slot> = Vec::with_capacity(events.len());
-                let mut fresh: Vec<($crate::NewEvent, i64, String)> = Vec::new();
+                let mut fresh: Vec<(&$crate::NewEvent, i64, String)> = Vec::new();
                 let mut in_batch: HashMap<String, usize> = HashMap::new();
                 let mut new_bytes: i64 = 0;
-                for event in events {
+                for &event in events {
                     let key = event.dedupe_key.clone().filter(|_| dedupe);
                     if let Some(key) = &key {
                         if let Some((seq, id)) = known.get(key) {
@@ -868,12 +868,12 @@ macro_rules! impl_feed_store {
                             .bind(seq)
                             .bind(id.clone())
                             .bind(event.received_at.unix_millis())
-                            .bind(event.content_type)
+                            .bind(event.content_type.as_str())
                             .bind(headers)
-                            .bind(event.payload)
+                            .bind(event.payload.as_slice())
                             .bind(size)
                             .bind(event.sealed)
-                            .bind(event.dedupe_key);
+                            .bind(event.dedupe_key.as_deref());
                         acked.push((seq, id));
                     }
                     query.execute(&mut *tx).await.map_err(Self::be)?;
@@ -1903,6 +1903,16 @@ macro_rules! impl_feed_store {
                 calls: &faucet_core::io::CallContext,
                 feed: &$crate::FeedUid,
                 events: Vec<$crate::NewEvent>,
+            ) -> $crate::Result<$crate::AppendAck> {
+                let refs: Vec<&$crate::NewEvent> = events.iter().collect();
+                $crate::sql::once(calls, "append", self.do_append(feed, &refs)).await
+            }
+
+            async fn append_refs(
+                &self,
+                calls: &faucet_core::io::CallContext,
+                feed: &$crate::FeedUid,
+                events: &[&$crate::NewEvent],
             ) -> $crate::Result<$crate::AppendAck> {
                 $crate::sql::once(calls, "append", self.do_append(feed, events)).await
             }

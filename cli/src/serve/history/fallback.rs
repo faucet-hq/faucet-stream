@@ -819,6 +819,11 @@ impl RunHistory for FallbackHistory {
     ) -> Result<Vec<super::UnusedEvents>, HistoryError> {
         strict!(self, p => p.dataset_events_unused(query), f => f.dataset_events_unused(query))
     }
+    async fn dataset_events_fence(
+        &self,
+    ) -> Result<(i64, chrono::DateTime<chrono::Utc>), HistoryError> {
+        strict!(self, p => p.dataset_events_fence(), f => f.dataset_events_fence())
+    }
     async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
         strict!(self, p => p.dataset_events_newest_seq(), f => f.dataset_events_newest_seq())
     }
@@ -963,7 +968,9 @@ impl RunHistory for FallbackHistory {
         via!(self, p => p.delete_damaged_run_logs(run_id), f => f.delete_damaged_run_logs(run_id))
     }
     async fn log_ship_add_dropped(&self, run_id: &str, n: u64) -> Result<(), HistoryError> {
-        via!(self, p => p.log_ship_add_dropped(run_id, n), f => f.log_ship_add_dropped(run_id, n))
+        // An arithmetic `+ n`: never replayed after an unknown outcome (a lost
+        // count only under-reports, #1190 SERVE-HIST-L8).
+        strict_once!(self, "log_ship_add_dropped", p => p.log_ship_add_dropped(run_id, n), f => f.log_ship_add_dropped(run_id, n))
     }
     async fn log_ship_mark_notified(
         &self,
@@ -1416,6 +1423,12 @@ impl RunHistory for FallbackHistory {
     async fn meta_put(&self, key: &str, value: &str) -> Result<(), HistoryError> {
         strict!(self, p => p.meta_put(key, value), f => f.meta_put(key, value))
     }
+    async fn meta_list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, HistoryError> {
+        strict!(self, p => p.meta_list(prefix), f => f.meta_list(prefix))
+    }
     async fn meta_delete(&self, key: &str) -> Result<(), HistoryError> {
         strict!(self, p => p.meta_delete(key), f => f.meta_delete(key))
     }
@@ -1456,6 +1469,14 @@ impl RunHistory for FallbackHistory {
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
         strict!(self, p => p.feed_insert(feed), f => f.feed_insert(feed))
     }
+    async fn feed_insert_limited(
+        &self,
+        feed: &super::feeds::FeedRecord,
+        tenant_max: u64,
+        other_feeds: u64,
+    ) -> Result<super::feeds::FeedInsert, HistoryError> {
+        strict!(self, p => p.feed_insert_limited(feed, tenant_max, other_feeds), f => f.feed_insert_limited(feed, tenant_max, other_feeds))
+    }
     async fn feed_replace(
         &self,
         expected: &super::feeds::FeedRecord,
@@ -1475,6 +1496,17 @@ impl RunHistory for FallbackHistory {
         &self,
     ) -> Result<super::Lenient<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_list_lenient(), f => f.feed_list_lenient())
+    }
+    async fn feed_token_list_lenient(
+        &self,
+        feed: Option<&str>,
+    ) -> Result<super::Lenient<super::feeds::FeedTokenRecord>, HistoryError> {
+        strict!(self, p => p.feed_token_list_lenient(feed), f => f.feed_token_list_lenient(feed))
+    }
+    async fn tenant_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::tenants::TenantRecord>, HistoryError> {
+        strict!(self, p => p.tenant_list_lenient(), f => f.tenant_list_lenient())
     }
     async fn feed_list(&self) -> Result<Vec<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_list(), f => f.feed_list())
