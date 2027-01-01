@@ -363,10 +363,12 @@ mod tests {
             "id", "ID", "Id", "userId", "userid", "USERID", "Straße", "STRASSE", "straße", "ΣΑΣ",
             "σας", "ς", "İx", "i̇x", "other", "Other", "a b", "A B",
         ];
-        let cols: Vec<String> = ["id", "userid", "straße", "σας", "ix", "other", "a b", "none"]
-            .iter()
-            .map(|c| c.to_string())
-            .collect();
+        let cols: Vec<String> = [
+            "id", "userid", "straße", "σας", "ix", "other", "a b", "none",
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
         let folded = FoldedColumns::new(&cols);
         let mut seed = 0xDEAD_BEEF_CAFE_F00Du64;
         let mut next = move |n: usize| {

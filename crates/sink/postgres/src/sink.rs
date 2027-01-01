@@ -1906,11 +1906,23 @@ mod tests {
         use super::pg_bind_text;
         use std::borrow::Cow;
         let text = json!("hello");
-        assert!(matches!(pg_bind_text(Some(&text), "text"), Some(Cow::Borrowed("hello"))));
+        assert!(matches!(
+            pg_bind_text(Some(&text), "text"),
+            Some(Cow::Borrowed("hello"))
+        ));
         let hex = json!(r"\x0a");
-        assert!(matches!(pg_bind_text(Some(&hex), "bytea"), Some(Cow::Borrowed(_))));
-        assert!(matches!(pg_bind_text(Some(&json!(5)), "int4"), Some(Cow::Owned(_))));
-        assert!(matches!(pg_bind_text(Some(&json!({"a": 1})), "jsonb"), Some(Cow::Owned(_))));
+        assert!(matches!(
+            pg_bind_text(Some(&hex), "bytea"),
+            Some(Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            pg_bind_text(Some(&json!(5)), "int4"),
+            Some(Cow::Owned(_))
+        ));
+        assert!(matches!(
+            pg_bind_text(Some(&json!({"a": 1})), "jsonb"),
+            Some(Cow::Owned(_))
+        ));
         assert_eq!(pg_bind_text(Some(&json!(null)), "text"), None);
         assert_eq!(pg_bind_text(None, "text"), None);
     }

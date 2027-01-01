@@ -1285,11 +1285,14 @@ mod tests {
         assert_eq!(three.matches("UNION ALL").count(), 2);
         for (k, ord) in [(1, 0), (2, 1), (3, 2)] {
             assert!(three.contains(&format!("SELECT {ord} AS ord")));
-            assert_eq!(three.matches(&format!("@P{k})")).count(), 2, "min_lsn and start_lsn bind @P{k}");
+            assert_eq!(
+                three.matches(&format!("@P{k})")).count(),
+                2,
+                "min_lsn and start_lsn bind @P{k}"
+            );
         }
         assert!(!three.contains("@P4"));
     }
-
 
     #[test]
     fn routes_by_schema_table() {

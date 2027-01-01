@@ -276,10 +276,7 @@ impl SnowflakeDriver {
                 let mut next = Some((first_range, first_payload));
                 while let Some((range, payload)) = next {
                     let sql = self
-                        .insert_from(
-                            &slice[range],
-                            &idempotent::sql_string_literal(&payload),
-                        )
+                        .insert_from(&slice[range], &idempotent::sql_string_literal(&payload))
                         .map_err(|e| (done, e))?;
                     inserts.push(sql);
                     next = chunker.next_chunk().map_err(|e| (done, e))?;
@@ -1659,10 +1656,9 @@ impl CommitTokenDriver for SnowflakeDriver {
             let mut chunker = PayloadChunker::new(records, MAX_PAYLOAD_BYTES);
             let mut inserts = Vec::new();
             while let Some((range, payload)) = chunker.next_chunk()? {
-                inserts.push(self.insert_from(
-                    &records[range],
-                    &idempotent::sql_string_literal(&payload),
-                )?);
+                inserts.push(
+                    self.insert_from(&records[range], &idempotent::sql_string_literal(&payload))?,
+                );
             }
             let sql = idempotent::build_guarded_transaction_statement_inline_multi(
                 &inserts,
@@ -1907,8 +1903,12 @@ impl SnowflakeDriver {
         let one = if batches.len() == 1 {
             batches[0].clone()
         } else {
-            arrow::compute::concat_batches(&batches[0].schema(), batches.iter())
-                .map_err(|e| (false, FaucetError::Sink(format!("snowflake bulk load: {e}"))))?
+            arrow::compute::concat_batches(&batches[0].schema(), batches.iter()).map_err(|e| {
+                (
+                    false,
+                    FaucetError::Sink(format!("snowflake bulk load: {e}")),
+                )
+            })?
         };
 
         // Parquet encode is CPU-bound — keep it off the async runtime.
@@ -2336,7 +2336,10 @@ mod tests {
                     }
                     let mut m = serde_json::Map::new();
                     for _ in 0..next(6) {
-                        m.insert(keys[next(keys.len())].into(), values[next(values.len())].clone());
+                        m.insert(
+                            keys[next(keys.len())].into(),
+                            values[next(values.len())].clone(),
+                        );
                     }
                     Value::Object(m)
                 })
@@ -2368,7 +2371,11 @@ mod tests {
             let mut chunker = PayloadChunker::new(&rows, max);
             let mut got = Vec::new();
             while let Some((range, text)) = chunker.next_chunk().unwrap() {
-                assert_eq!(text, payload_json(&rows[range.clone()]).unwrap(), "max {max}");
+                assert_eq!(
+                    text,
+                    payload_json(&rows[range.clone()]).unwrap(),
+                    "max {max}"
+                );
                 got.push(range);
             }
             assert_eq!(got, ranges, "max {max}");

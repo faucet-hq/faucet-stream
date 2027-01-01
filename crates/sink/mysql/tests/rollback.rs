@@ -693,7 +693,11 @@ async fn an_in_place_overwrite_undo_restores_the_rows() {
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
         .unwrap();
-    assert_eq!((out.restored, out.applied, out.conflicts), (2, true, 0), "{out:?}");
+    assert_eq!(
+        (out.restored, out.applied, out.conflicts),
+        (2, true, 0),
+        "{out:?}"
+    );
     assert_eq!(rows(&url).await.len(), 2);
     assert!(!table_exists(&url, "users__faucet_prev").await);
     let again = sink
@@ -701,7 +705,10 @@ async fn an_in_place_overwrite_undo_restores_the_rows() {
         .await
         .unwrap();
     assert!(
-        again.note.as_deref().is_some_and(|n| n.contains("already undone")),
+        again
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("already undone")),
         "{again:?}"
     );
 }
@@ -766,13 +773,20 @@ async fn a_retry_after_the_in_place_restore_finishes_without_a_false_conflict() 
         out.note.as_deref(),
         Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE)
     );
-    assert!(table_exists(&url, "users__faucet_prev").await, "a dry run changes nothing");
+    assert!(
+        table_exists(&url, "users__faucet_prev").await,
+        "a dry run changes nothing"
+    );
 
     let out = sink
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
         .unwrap();
-    assert_eq!((out.restored, out.applied, out.conflicts), (2, true, 0), "{out:?}");
+    assert_eq!(
+        (out.restored, out.applied, out.conflicts),
+        (2, true, 0),
+        "{out:?}"
+    );
     assert!(!table_exists(&url, "users__faucet_prev").await);
     assert_eq!(rows(&url).await.len(), 2);
     let again = sink
@@ -780,7 +794,10 @@ async fn a_retry_after_the_in_place_restore_finishes_without_a_false_conflict() 
         .await
         .unwrap();
     assert!(
-        again.note.as_deref().is_some_and(|n| n.contains("already undone")),
+        again
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("already undone")),
         "{again:?}"
     );
 }

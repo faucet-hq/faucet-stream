@@ -351,7 +351,11 @@ async fn the_next_page_is_fetched_one_ahead_of_the_reader() {
     .execute(&env.admin)
     .await
     .unwrap();
-    let s = source(&env, "SELECT id, v FROM ahead ORDER BY id", json!({"batch_size": 1}));
+    let s = source(
+        &env,
+        "SELECT id, v FROM ahead ORDER BY id",
+        json!({"batch_size": 1}),
+    );
     let ctx = HashMap::new();
     let mut pages = s.stream_pages(&ctx, 1);
     let first = pages.next().await.unwrap().unwrap();
@@ -362,10 +366,19 @@ async fn the_next_page_is_fetched_one_ahead_of_the_reader() {
     assert_eq!(result_fetches(&env), 2, "one page ahead, not more");
     let mut ids = vec![1];
     while let Some(page) = pages.next().await {
-        ids.extend(page.unwrap().records.iter().map(|r| r["id"].as_i64().unwrap()));
+        ids.extend(
+            page.unwrap()
+                .records
+                .iter()
+                .map(|r| r["id"].as_i64().unwrap()),
+        );
     }
     assert_eq!(ids, [1, 2, 3, 4]);
-    assert_eq!(result_fetches(&env), 4, "each page is fetched once, none past the end");
+    assert_eq!(
+        result_fetches(&env),
+        4,
+        "each page is fetched once, none past the end"
+    );
 }
 
 /// Dropping the stream stops the read-ahead: no page is requested afterwards.
@@ -379,7 +392,11 @@ async fn dropping_the_stream_stops_the_read_ahead() {
     .execute(&env.admin)
     .await
     .unwrap();
-    let s = source(&env, "SELECT id FROM dropped ORDER BY id", json!({"batch_size": 1}));
+    let s = source(
+        &env,
+        "SELECT id FROM dropped ORDER BY id",
+        json!({"batch_size": 1}),
+    );
     let ctx = HashMap::new();
     let mut pages = s.stream_pages(&ctx, 1);
     pages.next().await.unwrap().unwrap();
@@ -387,5 +404,9 @@ async fn dropping_the_stream_stops_the_read_ahead() {
     let before = result_fetches(&env);
     drop(pages);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(result_fetches(&env), before, "nothing is requested after the drop");
+    assert_eq!(
+        result_fetches(&env),
+        before,
+        "nothing is requested after the drop"
+    );
 }

@@ -643,7 +643,11 @@ async fn three_capture_instances_are_planned_from_one_bounds_statement() {
         .iter()
         .map(|r| r["table"].as_str().unwrap())
         .collect();
-    assert_eq!(tables, vec!["items", "orders", "users"], "commit order is kept");
+    assert_eq!(
+        tables,
+        vec!["items", "orders", "users"],
+        "commit order is kept"
+    );
     let bm = data_pages[0].bookmark.clone().expect("bookmark");
     assert_eq!(bm[CI], bm["dbo_orders"]);
     assert_eq!(bm[CI], bm["dbo_items"]);

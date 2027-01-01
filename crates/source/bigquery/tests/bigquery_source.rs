@@ -1785,7 +1785,8 @@ async fn dropping_a_stream_mid_poll_cancels_the_job() {
         if cancels(&server, "job-drop").await == 1 {
             return;
         }
-        #[allow(clippy::disallowed_methods)] // a test polling a mock server for the drop-time cancel
+        #[allow(clippy::disallowed_methods)]
+        // a test polling a mock server for the drop-time cancel
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     panic!("dropping the stream did not cancel the job");

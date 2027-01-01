@@ -502,5 +502,9 @@ async fn overwrite_of_a_long_table_name_uses_a_bounded_staging_name() {
         .into_first_result()
         .await
         .expect("result");
-    assert_eq!(left[0].get::<i32, _>("n"), Some(0), "no staging is left behind");
+    assert_eq!(
+        left[0].get::<i32, _>("n"),
+        Some(0),
+        "no staging is left behind"
+    );
 }

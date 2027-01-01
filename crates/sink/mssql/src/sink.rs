@@ -473,7 +473,9 @@ impl MssqlDriver {
         Ok(rows
             .iter()
             .filter_map(|row| row.try_get::<&str, _>(0).ok().flatten().map(str::to_string))
-            .filter(|name| faucet_core::idempotency::overwrite_staging_token(&table, name).is_some())
+            .filter(|name| {
+                faucet_core::idempotency::overwrite_staging_token(&table, name).is_some()
+            })
             .collect())
     }
 
@@ -1166,10 +1168,7 @@ fn control_op(stmt: &str) -> &'static str {
 
 /// `sql`, with the owed `BEGIN TRAN` in front when the connection has one (see
 /// [`MssqlDriver::begin_deferred`]): one batch, one round trip.
-fn with_begin<'a>(
-    conn: &mut MssqlPooledConnection<'_>,
-    sql: &'a str,
-) -> std::borrow::Cow<'a, str> {
+fn with_begin<'a>(conn: &mut MssqlPooledConnection<'_>, sql: &'a str) -> std::borrow::Cow<'a, str> {
     if conn.take_pending_begin() {
         std::borrow::Cow::Owned(format!("BEGIN TRAN;\n{sql}"))
     } else {

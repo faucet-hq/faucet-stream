@@ -1111,7 +1111,13 @@ async fn generated_always_columns_are_not_offered_to_an_insert() {
         DESCRIBE,
         rows(&[
             &[Some("id"), Some("bigint"), Some("NO"), None, Some("YES")],
-            &[Some("amount"), Some("double"), Some("YES"), None, Some("NO")],
+            &[
+                Some("amount"),
+                Some("double"),
+                Some("YES"),
+                None,
+                Some("NO"),
+            ],
         ]),
     );
     let s = sink(&wh, |_| {});
@@ -1126,7 +1132,10 @@ async fn generated_always_columns_are_not_offered_to_an_insert() {
         .iter()
         .find(|w| w.starts_with("INSERT INTO"))
         .unwrap_or_else(|| panic!("{writes:?}"));
-    assert!(insert.contains("(`amount`)") && !insert.contains("`id`"), "{insert}");
+    assert!(
+        insert.contains("(`amount`)") && !insert.contains("`id`"),
+        "{insert}"
+    );
     assert!(
         !writes.iter().any(|w| w.contains("ADD COLUMN")),
         "a generated column is known, not missing: {writes:?}"

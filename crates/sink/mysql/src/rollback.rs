@@ -502,9 +502,7 @@ impl MysqlDriver {
                     // transaction) and only the kept table is left to drop. The
                     // target now holds the restored rows, which the conflict
                     // check would read as a later run's.
-                    return self
-                        .finish_restored(&mut conn, run_id, rows, opts)
-                        .await;
+                    return self.finish_restored(&mut conn, run_id, rows, opts).await;
                 }
                 if opts.dry_run {
                     // The `undoing` marker is written before the undo's first

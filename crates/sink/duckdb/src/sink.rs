@@ -582,10 +582,7 @@ fn append_gate<'a>(info: &'a TableInfo, statements: &'a [Statement<'_>]) -> Opti
     if width == 0 {
         return None;
     }
-    let columns: Vec<&str> = first.params[..width]
-        .iter()
-        .map(|p| p.column)
-        .collect();
+    let columns: Vec<&str> = first.params[..width].iter().map(|p| p.column).collect();
     for stmt in statements {
         let n = stmt.expected_rows? as usize;
         if stmt.kind != StatementKind::Insert || n == 0 || stmt.params.len() != n * width {
@@ -1968,10 +1965,19 @@ mod tests {
             assert!(!gate(vec![json!({"s": 5})]), "a number for VARCHAR");
             assert!(!gate(vec![json!({"s": {"a": 1}})]), "nested for VARCHAR");
             assert!(!gate(vec![json!({"b": 1})]), "a number for BOOLEAN");
-            assert!(!gate(vec![json!({"i": 1})]), "INTEGER keeps the INSERT cast");
-            assert!(!gate(vec![json!({"ts": "2024-01-01T00:00:00Z"})]), "timestamps parse");
+            assert!(
+                !gate(vec![json!({"i": 1})]),
+                "INTEGER keeps the INSERT cast"
+            );
+            assert!(
+                !gate(vec![json!({"ts": "2024-01-01T00:00:00Z"})]),
+                "timestamps parse"
+            );
             assert!(!gate(vec![json!({"dec": "1.25"})]), "decimals parse");
-            assert!(!gate(vec![json!({"id": 1}), json!({"id": 2, "s": 3})]), "one bad cell keeps the page off");
+            assert!(
+                !gate(vec![json!({"id": 1}), json!({"id": 2, "s": 3})]),
+                "one bad cell keeps the page off"
+            );
         }
 
         fn table_rows(conn: &Connection, name: &str) -> Vec<String> {
@@ -2005,7 +2011,14 @@ mod tests {
             };
             for id in 0..300i64 {
                 let mut m = serde_json::Map::new();
-                m.insert("id".into(), json!(if next(9) == 0 { i64::MIN + id } else { id * 1_000_003 }));
+                m.insert(
+                    "id".into(),
+                    json!(if next(9) == 0 {
+                        i64::MIN + id
+                    } else {
+                        id * 1_000_003
+                    }),
+                );
                 match next(5) {
                     0 => {}
                     1 => {
@@ -2038,10 +2051,19 @@ mod tests {
                 }
                 records.push(Value::Object(m));
             }
-            assert!(gated(&a, &records), "the page is type-exact, so it is appended");
+            assert!(
+                gated(&a, &records),
+                "the page is type-exact, so it is appended"
+            );
             conn.execute_batch("BEGIN TRANSACTION").unwrap();
-            assert_eq!(insert_rows(&conn, "appended", &records, &a, true).unwrap(), 300);
-            assert_eq!(insert_rows(&conn, "inserted", &records, &b, false).unwrap(), 300);
+            assert_eq!(
+                insert_rows(&conn, "appended", &records, &a, true).unwrap(),
+                300
+            );
+            assert_eq!(
+                insert_rows(&conn, "inserted", &records, &b, false).unwrap(),
+                300
+            );
             conn.execute_batch("COMMIT").unwrap();
             assert_eq!(table_rows(&conn, "appended"), table_rows(&conn, "inserted"));
             assert_eq!(table_rows(&conn, "appended").len(), 300);
@@ -2068,7 +2090,12 @@ mod tests {
                 let cols: Vec<String> = a
                     .columns
                     .iter()
-                    .map(|c| format!("coalesce(CAST({} AS VARCHAR), 'NULL')", faucet_core::util::quote_ident(c)))
+                    .map(|c| {
+                        format!(
+                            "coalesce(CAST({} AS VARCHAR), 'NULL')",
+                            faucet_core::util::quote_ident(c)
+                        )
+                    })
                     .collect();
                 let mut stmt = conn
                     .prepare(&format!("SELECT {} FROM {t}", cols.join(" || '|' || ")))
@@ -2103,7 +2130,11 @@ mod tests {
                 ])
                 .await
                 .expect_err("duplicate key");
-            assert!(err.to_string().to_lowercase().contains("duplicate") || err.to_string().contains("onstraint"), "{err}");
+            assert!(
+                err.to_string().to_lowercase().contains("duplicate")
+                    || err.to_string().contains("onstraint"),
+                "{err}"
+            );
             assert_eq!(count(&sink, "pk"), 0, "nothing of the page landed");
             assert_eq!(
                 sink.write_batch(&[json!({"id": 1, "v": "a"}), json!({"id": 2, "v": "b"})])
@@ -2130,7 +2161,9 @@ mod tests {
                 .conn
                 .lock()
                 .unwrap()
-                .query_row("SELECT tag, n FROM d WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row("SELECT tag, n FROM d WHERE id = 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .unwrap();
             assert_eq!((tag.as_str(), n), ("dflt", 7));
         }
@@ -2150,7 +2183,11 @@ mod tests {
             .await;
             let info = table_info(&sink.conn.lock().unwrap(), "g").unwrap();
             assert_eq!(info.generated, HashSet::from(["total".to_string()]));
-            assert_eq!(info.columns.len(), 4, "a generated column stays a known column");
+            assert_eq!(
+                info.columns.len(),
+                4,
+                "a generated column stays a known column"
+            );
             // `d` carries a value, `total` a stale one; both pages land.
             assert_eq!(
                 sink.write_batch(&[
@@ -2163,7 +2200,9 @@ mod tests {
             );
             let rows: Vec<(i64, i64, String)> = {
                 let guard = sink.conn.lock().unwrap();
-                let mut stmt = guard.prepare("SELECT id, total, d FROM g ORDER BY id").unwrap();
+                let mut stmt = guard
+                    .prepare("SELECT id, total, d FROM g ORDER BY id")
+                    .unwrap();
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .unwrap()
                     .map(Result::unwrap)
@@ -2174,16 +2213,17 @@ mod tests {
             let outcomes = sink.write_batch_partial(&page).await.unwrap();
             assert!(outcomes[0].is_ok());
             assert!(
-                outcomes[1].as_ref().unwrap_err().to_string().contains("record 1"),
+                outcomes[1]
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("record 1"),
                 "{:?}",
                 outcomes[1]
             );
             assert_eq!(count(&sink, "g"), 3);
         }
-
-
     }
-
 }
 
 #[cfg(test)]

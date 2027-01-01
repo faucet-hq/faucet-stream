@@ -956,7 +956,11 @@ async fn oracle_overwrite_of_a_long_table_name_uses_a_bounded_staging_name() {
         return;
     };
     let table = format!("LONG_{}", "X".repeat(110));
-    common::exec(&conn, &[format!("CREATE TABLE {table} (ID NUMBER)").as_str()]).await;
+    common::exec(
+        &conn,
+        &[format!("CREATE TABLE {table} (ID NUMBER)").as_str()],
+    )
+    .await;
     common::exec(&conn, &[format!("INSERT INTO {table} VALUES (7)").as_str()]).await;
     let cfg = OracleSinkConfig {
         write: WriteSpec {

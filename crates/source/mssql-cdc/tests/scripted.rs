@@ -682,7 +682,10 @@ async fn one_statement_reads_the_bounds_of_every_capture_instance() {
     let row = || vec![LSN1.into(), LSN2.into(), LSN1.into()];
     server.on(
         BOUNDS,
-        nv(&["min_lsn", "max_lsn", "start_lsn"], vec![row(), row(), row()]),
+        nv(
+            &["min_lsn", "max_lsn", "start_lsn"],
+            vec![row(), row(), row()],
+        ),
     );
     let cols = [
         ("__faucet_lsn", TdsType::NVarChar),
@@ -691,7 +694,10 @@ async fn one_statement_reads_the_bounds_of_every_capture_instance() {
         ("id", TdsType::BigInt),
     ];
     for ci in ["t", "u", "v"] {
-        server.on(&format!("fn_cdc_get_all_changes_dbo_{ci}"), Reply::rows(&cols, vec![]));
+        server.on(
+            &format!("fn_cdc_get_all_changes_dbo_{ci}"),
+            Reply::rows(&cols, vec![]),
+        );
     }
     let source = MssqlCdcSource::new(cfg(
         &server,
@@ -711,7 +717,10 @@ async fn one_statement_reads_the_bounds_of_every_capture_instance() {
         .iter()
         .filter(|r| r.contains("fn_cdc_get_min_lsn"))
         .all(|r| r.matches("SELECT 0 AS ord").count() == 1 && r.contains("@P3"));
-    assert!(per_poll, "each poll reads all three instances in one statement");
+    assert!(
+        per_poll,
+        "each poll reads all three instances in one statement"
+    );
 }
 
 /// A reply with the wrong number of rows is an error, never a shifted bound.
@@ -736,5 +745,8 @@ async fn a_bounds_reply_with_a_missing_row_fails_the_poll() {
     .await
     .unwrap();
     let err = pages(&source).await.unwrap_err();
-    assert!(err.contains("LSN bounds query returned 1 row(s) for 2"), "{err}");
+    assert!(
+        err.contains("LSN bounds query returned 1 row(s) for 2"),
+        "{err}"
+    );
 }

@@ -383,6 +383,7 @@ fn field_for<'a>(
 
 /// Project `records` onto `table` (matched case-insensitively). Keys the table
 /// does not have are reported, never dropped.
+#[cfg(test)]
 pub fn build_matrix(records: &[Value], table: &[TableColumn]) -> Result<Matrix, FaucetError> {
     build_matrix_inner(records, table, None).map(|(m, _)| m)
 }
@@ -1464,10 +1465,18 @@ mod tests {
                 .to_string()
                 .contains("only GENERATED ALWAYS")
         );
-        let (m, dropped) = build_matrix_writable(&[recs[0].clone(), recs[2].clone()], &table, &[]).unwrap();
-        assert_eq!(dropped, vec!["id".to_string()], "once, however many records carry it");
+        let (m, dropped) =
+            build_matrix_writable(&[recs[0].clone(), recs[2].clone()], &table, &[]).unwrap();
         assert_eq!(
-            m.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            dropped,
+            vec!["id".to_string()],
+            "once, however many records carry it"
+        );
+        assert_eq!(
+            m.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
             ["amount"]
         );
         // A key column is matched on, so it stays.
@@ -1476,7 +1485,13 @@ mod tests {
         assert!(dropped.is_empty());
         assert_eq!(m.columns.len(), 2);
         // The plain projection is unchanged.
-        assert_eq!(build_matrix(&[recs[0].clone()], &table).unwrap().columns.len(), 2);
+        assert_eq!(
+            build_matrix(&[recs[0].clone()], &table)
+                .unwrap()
+                .columns
+                .len(),
+            2
+        );
     }
 
     #[test]

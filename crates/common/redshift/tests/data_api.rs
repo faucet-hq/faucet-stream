@@ -362,7 +362,11 @@ async fn json_pages_equal_decoded_copied_pages() {
     .await
     .unwrap();
     let done = api
-        .execute(&ctx, Effect::Read, &Statement::new("SELECT * FROM mixed ORDER BY i"))
+        .execute(
+            &ctx,
+            Effect::Read,
+            &Statement::new("SELECT * FROM mixed ORDER BY i"),
+        )
         .await
         .unwrap();
     let (mut raw_token, mut json_token) = (None::<String>, None::<String>);

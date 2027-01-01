@@ -67,8 +67,9 @@ enum Cursor<'a> {
 }
 
 /// Decoded Data API pages in result order; `None` marks the end of the result.
-type PageStream =
-    std::pin::Pin<Box<dyn futures::Stream<Item = Result<Option<data_api::JsonPage>, FaucetError>> + Send>>;
+type PageStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<Option<data_api::JsonPage>, FaucetError>> + Send>,
+>;
 
 /// Where the next page of a Data API result starts.
 enum Link {
@@ -359,7 +360,8 @@ impl RedshiftSource {
                     .await?;
                 let has_rows = done.has_result_set;
                 Ok(Cursor::DataApi {
-                    pages: has_rows.then(|| read_pages(std::sync::Arc::clone(api), calls.clone(), done.id)),
+                    pages: has_rows
+                        .then(|| read_pages(std::sync::Arc::clone(api), calls.clone(), done.id)),
                     checked: false,
                     done: !has_rows,
                     walk: PageWalk::default(),

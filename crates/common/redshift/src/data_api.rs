@@ -481,8 +481,10 @@ impl DataApiClient {
         calls: &CallContext,
         id: &str,
         next_token: Option<&str>,
-    ) -> Result<aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput, FaucetError>
-    {
+    ) -> Result<
+        aws_sdk_redshiftdata::operation::get_statement_result::GetStatementResultOutput,
+        FaucetError,
+    > {
         let client = self.client().await?;
         calls
             .call("fetch", || async {

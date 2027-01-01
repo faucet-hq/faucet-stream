@@ -371,7 +371,9 @@ impl JournalKeys {
     /// Keys one statement carries: [`KEYS_PER_STATEMENT`], fewer when the bind
     /// limit allows fewer.
     fn keys_per_statement(&self) -> usize {
-        KEYS_PER_STATEMENT.min(MAX_SQLITE_PARAMS / (self.0.len() + 1).max(1)).max(1)
+        KEYS_PER_STATEMENT
+            .min(MAX_SQLITE_PARAMS / (self.0.len() + 1).max(1))
+            .max(1)
     }
 
     /// Delete the rows carrying `keys`, one statement per chunk (an `OR` of

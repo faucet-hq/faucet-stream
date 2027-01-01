@@ -274,7 +274,11 @@ async fn batches_accumulate_into_one_file_and_one_copy_until_flush() {
     for _ in 0..20 {
         assert_eq!(sink.write_batch_columnar(&batch()).await.unwrap(), 3);
     }
-    assert_eq!(copies(&server).await, 0, "nothing is committed before the threshold");
+    assert_eq!(
+        copies(&server).await,
+        0,
+        "nothing is committed before the threshold"
+    );
     assert_eq!(parquet_files(dir.path()), 0);
     sink.flush().await.unwrap();
     assert_eq!(copies(&server).await, 1, "one COPY for 20 batches");
@@ -295,7 +299,11 @@ async fn a_full_group_commits_at_the_row_threshold() {
     sink.write_batch_columnar(&batch()).await.unwrap();
     assert_eq!(copies(&server).await, 1);
     sink.flush().await.unwrap();
-    assert_eq!(copies(&server).await, 1, "the committed group is not committed twice");
+    assert_eq!(
+        copies(&server).await,
+        1,
+        "the committed group is not committed twice"
+    );
 }
 
 /// One file has one schema: a batch with another schema closes the open group.
@@ -311,7 +319,11 @@ async fn a_batch_with_another_schema_closes_the_open_group() {
     )
     .unwrap();
     sink.write_batch_columnar(&other).await.unwrap();
-    assert_eq!(copies(&server).await, 1, "the first group was committed first");
+    assert_eq!(
+        copies(&server).await,
+        1,
+        "the first group was committed first"
+    );
     sink.flush().await.unwrap();
     assert_eq!(copies(&server).await, 2);
     assert_eq!(parquet_files(dir.path()), 2);

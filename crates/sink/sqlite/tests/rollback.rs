@@ -1187,11 +1187,7 @@ async fn the_per_page_journal_statements_use_an_index() {
 struct StatementCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCount {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == "sqlx::query" {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1211,7 +1207,11 @@ async fn a_large_upsert_rollback_runs_statements_per_chunk_not_per_key() {
     // third and creates N/3 new keys.
     let old: Vec<String> = (1..=N).map(|i| format!("({i}, 'old-{i}', 'r0')")).collect();
     for chunk in old.chunks(500) {
-        exec(&url, &format!("INSERT INTO users VALUES {}", chunk.join(", "))).await;
+        exec(
+            &url,
+            &format!("INSERT INTO users VALUES {}", chunk.join(", ")),
+        )
+        .await;
     }
     let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
     let third = N / 3;
@@ -1250,7 +1250,9 @@ async fn a_large_upsert_rollback_runs_statements_per_chunk_not_per_key() {
     );
     let restored = rows(&url).await;
     assert_eq!(restored.len(), N as usize);
-    assert!(restored.iter().all(|(id, name, run)| {
-        name == &format!("old-{id}") && run.as_deref() == Some("r0")
-    }));
+    assert!(
+        restored.iter().all(|(id, name, run)| {
+            name == &format!("old-{id}") && run.as_deref() == Some("r0")
+        })
+    );
 }

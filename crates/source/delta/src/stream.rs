@@ -1151,7 +1151,13 @@ mod tests {
         )
         .unwrap();
         let s = schema();
-        let batch = append_partition_columns(batch, partitions, &s, requested, &mut PartitionConstants::default())?;
+        let batch = append_partition_columns(
+            batch,
+            partitions,
+            &s,
+            requested,
+            &mut PartitionConstants::default(),
+        )?;
         let batch = conform_to_table(batch, &s, requested, &"part-0.parquet")?;
         record_batch_to_json(&batch)
     }

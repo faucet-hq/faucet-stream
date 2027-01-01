@@ -1178,7 +1178,11 @@ mod tests {
             ["total".to_string(), "shown".to_string()].into(),
             "DEFAULT and EPHEMERAL columns can be inserted"
         );
-        assert_eq!(parse_columns(body).len(), 5, "a computed column is still a known column");
+        assert_eq!(
+            parse_columns(body).len(),
+            5,
+            "a computed column is still a known column"
+        );
         let records = vec![
             json!({"id": 1, "total": 9, "shown": "x"}),
             json!({"id": 2, "d": "y"}),
@@ -1196,7 +1200,9 @@ mod tests {
             std::borrow::Cow::Borrowed(_)
         ));
         let only = vec![json!({"id": 1}), json!({"total": 5})];
-        let err = without_computed(&only, &computed, |_| {}).unwrap_err().to_string();
+        let err = without_computed(&only, &computed, |_| {})
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("record 1"), "{err}");
     }
 

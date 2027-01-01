@@ -289,9 +289,15 @@ mod tests {
     #[test]
     fn parts_bookmark_is_byte_identical_to_the_struct() {
         let mut segments = BTreeMap::new();
-        segments.insert(0, SegmentCursor::After(serde_json::json!({"pk": {"S": "a"}})));
+        segments.insert(
+            0,
+            SegmentCursor::After(serde_json::json!({"pk": {"S": "a"}})),
+        );
         segments.insert(2, SegmentCursor::Done);
-        segments.insert(10, SegmentCursor::After(serde_json::json!({"pk": {"N": "7"}})));
+        segments.insert(
+            10,
+            SegmentCursor::After(serde_json::json!({"pk": {"N": "7"}})),
+        );
         for request in [Some("abc".to_string()), None] {
             let whole = ScanBookmark {
                 total_segments: 11,
