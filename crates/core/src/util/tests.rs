@@ -993,3 +993,37 @@ fn more_credential_parameter_names_are_masked_and_identity_names_are_not() {
         assert!(out.contains("ORCL"), "{name}: {out}");
     }
 }
+
+#[test]
+fn a_scan_of_false_openers_is_linear_and_still_covers_the_text() {
+    use crate::util::sql_scan::{Lex, scan};
+    let started = std::time::Instant::now();
+    let cases = [
+        ("/*".repeat(100_000), Lex::Postgres),
+        (
+            (0..20_000).map(|i| format!("$t{i}$ ")).collect::<String>(),
+            Lex::Postgres,
+        ),
+        ("'\\".repeat(50_000), Lex::Mysql),
+        ("[ ".repeat(100_000), Lex::Mssql),
+    ];
+    for (q, lex) in cases {
+        let spans = scan(&q, lex);
+        let mut end = 0;
+        for (r, _) in &spans {
+            assert_eq!(r.start, end, "spans must tile the text");
+            end = r.end;
+        }
+        assert_eq!(end, q.len());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn a_realistic_query_never_reaches_the_work_budget() {
+    use crate::util::sql_scan::{Kind, Lex, scan};
+    let q = "SELECT '$1', \"c\" FROM t WHERE a = $1 AND b = $2 /* x */ AND c = 'it''s'";
+    let spans = scan(q, Lex::Postgres);
+    assert!(spans.iter().any(|(_, k)| *k == Kind::Comment));
+    assert_eq!(spans.iter().filter(|(_, k)| *k == Kind::Literal).count(), 2);
+}
