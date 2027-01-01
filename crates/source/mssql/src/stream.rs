@@ -200,7 +200,20 @@ impl MssqlSource {
             return Ok(None);
         };
         let mut wrap = ctx.clone();
-        let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&ctx.start.value)? else {
+        // A bookmark an earlier release stored with a nine-digit fraction is
+        // made acceptable to SQL Server (at most seven digits) before it is
+        // compared or bound; the new spelling passes through unchanged.
+        let accepted =
+            faucet_common_mssql::temporal::accept_old_bookmark_spelling(&ctx.start.value);
+        if accepted != ctx.start.value {
+            if self.config.query.contains(BOOKMARK_TOKEN)
+                && let Some(token) = values.last_mut()
+            {
+                *token = accepted.clone();
+            }
+            wrap.start.value = accepted;
+        }
+        let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&wrap.start.value)? else {
             return Ok(Some(wrap));
         };
         if self
@@ -1338,6 +1351,32 @@ mod tests {
     use super::*;
     use faucet_core::shard::plan_pk_shards;
     use serde_json::json;
+
+    #[test]
+    fn a_bookmark_written_with_the_old_fraction_spelling_resumes_without_loss() {
+        use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/tests/fixtures/state/mssql-temporal-cursor-v1.json");
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let start = CursorBookmark::from_state(stored).unwrap();
+        assert_eq!(start.value, json!("2024-02-22T02:00:00.123456700"));
+        // what `bound_cursor` binds: the seven-digit spelling SQL Server takes
+        let accepted = faucet_common_mssql::temporal::accept_old_bookmark_spelling(&start.value);
+        assert_eq!(accepted, json!("2024-02-22T02:00:00.1234567"));
+        let resumed = CursorBookmark {
+            value: accepted,
+            boundary: start.boundary.clone(),
+        };
+        let mut tracker = CursorTracker::new("ts", resumed);
+        // the rows at the boundary come back in the new spelling: their fingerprints
+        // differ from the stored one, so they are emitted again (a duplicate, never a skip)
+        let at = json!({"id": 1, "ts": "2024-02-22T02:00:00.1234567"});
+        let after = json!({"id": 2, "ts": "2024-02-22T02:00:00.1234568"});
+        assert!(tracker.admit(&at), "a boundary row must be re-emitted, not lost");
+        assert!(tracker.admit(&after));
+        assert_eq!(tracker.bookmark().value, json!("2024-02-22T02:00:00.1234568"));
+    }
 
     #[test]
     fn a_lone_empty_result_set_reads_as_no_rows() {

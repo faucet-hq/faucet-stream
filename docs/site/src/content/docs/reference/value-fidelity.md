@@ -55,6 +55,17 @@ Temporal values are never truncated. A converter that knows the column's unit
 number of fractional digits; a driver value whose unit is not known renders as
 many digits as the value needs.
 
+**SQL Server.** `TIME`, `DATETIME2` and `DATETIMEOFFSET` (the `mssql` and
+`mssql-cdc` sources) render exactly the column's scale in fraction digits,
+`0` to `7`, read from the value's own metadata (`datetime2(3)` always shows
+three digits, trailing zeros included); a `DATETIMEOFFSET` writes `Z` for UTC
+and `±HH:MM` otherwise; `DATETIME` / `SMALLDATETIME` stay whole milliseconds.
+Releases before this change wrote `+00:00` and a variable fraction (up to nine
+digits). A cursor bookmark stored in that spelling still resumes: a nine-digit
+fraction whose extra digits are zero is trimmed to seven before it is compared,
+and the boundary rows are read once more (duplicates, never loss). A keyed
+text destination sees the new spelling once for rows it already holds.
+
 A document store whose own typed JSON round-trips its types keeps it:
 MongoDB reads as relaxed extended JSON, so a `Decimal128` is
 `{"$numberDecimal": "…"}` and a `Date` `{"$date": …}`, and the MongoDB sink

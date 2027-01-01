@@ -51,3 +51,6 @@ catch it, because both sides change together.
   that scheme rendered. The current scheme's keys must render byte-for-byte; every key an
   earlier scheme rendered must render again or be one of `legacy_renderings()`
   — the keys the run-start migration moves a bookmark from.
+- `mssql-temporal-cursor-v1.json` — an MSSQL incremental cursor bookmark written before the
+  temporal rendering changed: a `datetime2` value with chrono's nine-digit fraction (#1190). The
+  MSSQL source accepts it (`accept_old_bookmark_spelling`) and re-reads the boundary rows once.
