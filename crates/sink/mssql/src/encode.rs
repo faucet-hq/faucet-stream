@@ -400,6 +400,7 @@ pub(crate) fn group_by_present_columns<'a>(
     records: &'a [Value],
     columns: &[String],
 ) -> Vec<(Vec<String>, Vec<&'a Value>)> {
+    let mut index: std::collections::HashMap<Vec<bool>, usize> = std::collections::HashMap::new();
     let mut groups: Vec<(Vec<bool>, Vec<&'a Value>)> = Vec::new();
     for record in records {
         let present: Vec<bool> = columns
@@ -410,9 +411,12 @@ pub(crate) fn group_by_present_columns<'a>(
                     .is_some_and(|o| o.contains_key(c.as_str()))
             })
             .collect();
-        match groups.iter_mut().find(|(p, _)| *p == present) {
-            Some((_, rows)) => rows.push(record),
-            None => groups.push((present, vec![record])),
+        match index.get(&present) {
+            Some(&i) => groups[i].1.push(record),
+            None => {
+                index.insert(present.clone(), groups.len());
+                groups.push((present, vec![record]));
+            }
         }
     }
     groups

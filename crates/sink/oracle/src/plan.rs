@@ -699,18 +699,22 @@ pub(crate) fn fold_to_columns<'a>(
 /// columns, so a column a record omits keeps its stored value instead of being
 /// overwritten with NULL (#789 SQL-10).
 pub(crate) fn group_by_present_columns(records: &[Value], columns: &[String]) -> Vec<Vec<Value>> {
-    let mut groups: Vec<(Vec<bool>, Vec<Value>)> = Vec::new();
+    let mut index: std::collections::HashMap<Vec<bool>, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<Value>> = Vec::new();
     for record in records {
         let present: Vec<bool> = columns
             .iter()
             .map(|c| record.as_object().is_some_and(|o| o.contains_key(c)))
             .collect();
-        match groups.iter_mut().find(|(p, _)| *p == present) {
-            Some((_, rows)) => rows.push(record.clone()),
-            None => groups.push((present, vec![record.clone()])),
+        match index.get(&present) {
+            Some(&i) => groups[i].push(record.clone()),
+            None => {
+                index.insert(present, groups.len());
+                groups.push(vec![record.clone()]);
+            }
         }
     }
-    groups.into_iter().map(|(_, rows)| rows).collect()
+    groups
 }
 
 /// A prepared chunk: the columns written, their bind kinds, and each row's
