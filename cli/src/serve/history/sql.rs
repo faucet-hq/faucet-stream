@@ -1145,6 +1145,21 @@ pub fn in_list<P: BindMark + ?Sized>(pool: &P, start: usize, n: usize) -> String
         .join(", ")
 }
 
+/// The SQL that reads a catalog edge's `body` without its writers' facets
+/// (#1190, SERVE-HIST-L7): what an external view needs, at a fraction of the
+/// bytes. A body that is not valid JSON makes the statement fail; callers run
+/// the plain statement then, which handles each row on its own.
+pub fn slim_edge_body<P: BindMark + ?Sized>(pool: &P) -> &'static str {
+    match dialect_of(pool) {
+        Dialect::Postgres => {
+            "(body::jsonb || jsonb_build_object('writers', COALESCE((SELECT jsonb_agg(w - 'column_lineage' - 'facet_oversize') FROM jsonb_array_elements(COALESCE(body::jsonb->'writers', '[]'::jsonb)) AS w), '[]'::jsonb)))::text"
+        }
+        Dialect::Sqlite => {
+            "json_set(body, '$.writers', (SELECT COALESCE(json_group_array(json(json_remove(value, '$.column_lineage', '$.facet_oversize'))), json('[]')) FROM json_each(body, '$.writers')))"
+        }
+    }
+}
+
 /// Ids per statement of a neighbourhood edge read (#1168, R412).
 pub const EDGE_CHUNK: usize = 200;
 
@@ -10407,7 +10422,7 @@ macro_rules! impl_sql_history {
                 $crate::serve::history::catalog::LineageReport,
                 $crate::serve::history::HistoryError,
             > {
-                let mut report = self.catalog_lineage_full(root, depth).await?;
+                let mut report = self.catalog_lineage_walk(root, depth, true).await?;
                 report.edges = report
                     .edges
                     .into_iter()
@@ -10427,74 +10442,7 @@ macro_rules! impl_sql_history {
                 $crate::serve::history::catalog::LineageReport,
                 $crate::serve::history::HistoryError,
             > {
-                use $crate::serve::history::catalog;
-                let Some(root) = root else {
-                    // The whole graph: an unreadable edge is left out and
-                    // counted, as in a rooted read (#1168, R412).
-                    use sqlx::Row as _;
-                    let backend = $crate::serve::history::sql::classify_backend_error;
-                    let rows = sqlx::query(&self.stmts.catalog_select_edges)
-                        .fetch_all(&self.pool)
-                        .await
-                        .map_err(backend)?;
-                    let mut edges = Vec::with_capacity(rows.len());
-                    let mut skipped = 0usize;
-                    for r in &rows {
-                        let body: String = r.try_get("body").map_err(backend)?;
-                        match $crate::serve::history::sql::decode_json(&body, "catalog edge") {
-                            Ok(e) => edges.push(e),
-                            Err(e) => {
-                                skipped += 1;
-                                $crate::serve::metrics::record_unparseable_values(
-                                    "catalog_edges",
-                                    "body",
-                                    1,
-                                );
-                                tracing::warn!(error = %e, "run history: an unreadable lineage edge was left out");
-                            }
-                        }
-                    }
-                    return Ok(catalog::LineageReport { edges, skipped });
-                };
-                // Walk outward from the root over only the edges that touch
-                // the frontier, decoding only those rows (#1168, R412).
-                let mut frontier = vec![root.to_string()];
-                let mut reached: std::collections::HashSet<String> =
-                    std::collections::HashSet::from([root.to_string()]);
-                let mut kept: std::collections::BTreeMap<
-                    (String, String),
-                    catalog::CatalogLineageEdge,
-                > = std::collections::BTreeMap::new();
-                // Each unreadable edge counts once, however many hops reach it.
-                let mut skipped_keys = std::collections::BTreeSet::new();
-                for _ in 0..depth.max(1) {
-                    let mut next = Vec::new();
-                    let (found, bad) = self.catalog_edges_touching(&frontier).await?;
-                    skipped_keys.extend(bad);
-                    for e in found {
-                        for end in [&e.src_id, &e.dst_id] {
-                            if reached.insert(end.clone()) {
-                                next.push(end.clone());
-                            }
-                        }
-                        kept.entry((e.src_id.clone(), e.dst_id.clone())).or_insert(e);
-                    }
-                    if next.is_empty() {
-                        break;
-                    }
-                    frontier = next;
-                }
-                let mut edges: Vec<_> = kept.into_values().collect();
-                edges.sort_by(|a, b| {
-                    b.last_seen
-                        .cmp(&a.last_seen)
-                        .then_with(|| a.src_id.cmp(&b.src_id))
-                        .then_with(|| a.dst_id.cmp(&b.dst_id))
-                });
-                Ok(catalog::LineageReport {
-                    edges,
-                    skipped: skipped_keys.len(),
-                })
+                self.catalog_lineage_walk(root, depth, false).await
             }
 
             async fn catalog_purge(
@@ -13137,12 +13085,133 @@ macro_rules! impl_sql_history {
                 Ok(Some(deleted.rows_affected()))
             }
 
+            /// The lineage walk; `slim` reads the edges without their writers'
+            /// facets (the external view).
+            async fn catalog_lineage_walk(
+                &self,
+                root: Option<&str>,
+                depth: u32,
+                slim: bool,
+            ) -> Result<
+                $crate::serve::history::catalog::LineageReport,
+                $crate::serve::history::HistoryError,
+            > {
+                use $crate::serve::history::catalog;
+                let Some(root) = root else {
+                    // The whole graph: an unreadable edge is left out and
+                    // counted, as in a rooted read (#1168, R412).
+                    let rows = self.catalog_select_all_edges(slim).await?;
+                    let mut edges = Vec::with_capacity(rows.len());
+                    let mut skipped = 0usize;
+                    for body in &rows {
+                        match $crate::serve::history::sql::decode_json(body, "catalog edge") {
+                            Ok(e) => edges.push(e),
+                            Err(e) => {
+                                skipped += 1;
+                                $crate::serve::metrics::record_unparseable_values(
+                                    "catalog_edges",
+                                    "body",
+                                    1,
+                                );
+                                tracing::warn!(error = %e, "run history: an unreadable lineage edge was left out");
+                            }
+                        }
+                    }
+                    return Ok(catalog::LineageReport { edges, skipped });
+                };
+                // Walk outward from the root over only the edges that touch
+                // the frontier, decoding only those rows (#1168, R412).
+                let mut frontier = vec![root.to_string()];
+                let mut reached: std::collections::HashSet<String> =
+                    std::collections::HashSet::from([root.to_string()]);
+                let mut kept: std::collections::BTreeMap<
+                    (String, String),
+                    catalog::CatalogLineageEdge,
+                > = std::collections::BTreeMap::new();
+                // Each unreadable edge counts once, however many hops reach it.
+                let mut skipped_keys = std::collections::BTreeSet::new();
+                for _ in 0..depth.max(1) {
+                    let mut next = Vec::new();
+                    let (found, bad) = self.catalog_edges_touching_as(&frontier, slim).await?;
+                    skipped_keys.extend(bad);
+                    for e in found {
+                        for end in [&e.src_id, &e.dst_id] {
+                            if reached.insert(end.clone()) {
+                                next.push(end.clone());
+                            }
+                        }
+                        kept.entry((e.src_id.clone(), e.dst_id.clone())).or_insert(e);
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
+                }
+                let mut edges: Vec<_> = kept.into_values().collect();
+                edges.sort_by(|a, b| {
+                    b.last_seen
+                        .cmp(&a.last_seen)
+                        .then_with(|| a.src_id.cmp(&b.src_id))
+                        .then_with(|| a.dst_id.cmp(&b.dst_id))
+                });
+                Ok(catalog::LineageReport {
+                    edges,
+                    skipped: skipped_keys.len(),
+                })
+            }
+
+            /// Every row of the whole edge graph, newest first; `slim` reads
+            /// the bodies without writer facets and falls back to the plain
+            /// statement when a body is not valid JSON (each row is then
+            /// judged on its own by the caller).
+            async fn catalog_select_all_edges(
+                &self,
+                slim: bool,
+            ) -> Result<Vec<String>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                if slim {
+                    let query = format!(
+                        "SELECT {} AS body FROM faucet_catalog_edges \
+                         ORDER BY last_seen DESC, src_id, dst_id",
+                        $crate::serve::history::sql::slim_edge_body(&self.pool)
+                    );
+                    if let Ok(rows) = sqlx::query(&query).fetch_all(&self.pool).await {
+                        return rows
+                            .iter()
+                            .map(|r| r.try_get("body").map_err(backend))
+                            .collect();
+                    }
+                }
+                let rows = sqlx::query(&self.stmts.catalog_select_edges)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                rows.iter()
+                    .map(|r| r.try_get("body").map_err(backend))
+                    .collect()
+            }
+
             /// Every edge with one end in `ids`, newest activity first. Only the
             /// matching rows are read and decoded; one that does not decode is
             /// skipped, logged and counted, never failing the read (#1168, R412).
             async fn catalog_edges_touching(
                 &self,
                 ids: &[String],
+            ) -> Result<
+                (
+                    Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
+                    std::collections::BTreeSet<(String, String)>,
+                ),
+                $crate::serve::history::HistoryError,
+            > {
+                self.catalog_edges_touching_as(ids, false).await
+            }
+
+            async fn catalog_edges_touching_as(
+                &self,
+                ids: &[String],
+                slim: bool,
             ) -> Result<
                 (
                     Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
@@ -13159,18 +13228,33 @@ macro_rules! impl_sql_history {
                     Vec::new();
                 for chunk in ids.chunks(sql::EDGE_CHUNK) {
                     let n = chunk.len();
-                    let query = format!(
-                        "SELECT src_id, dst_id, body FROM faucet_catalog_edges \
-                         WHERE src_id IN ({}) OR dst_id IN ({}) \
-                         ORDER BY last_seen DESC, src_id, dst_id",
-                        sql::in_list(&self.pool, 1, n),
-                        sql::in_list(&self.pool, n + 1, n),
-                    );
-                    let mut q = sqlx::query(&query);
-                    for id in chunk.iter().chain(chunk.iter()) {
-                        q = q.bind(id);
-                    }
-                    for r in q.fetch_all(&self.pool).await.map_err(backend)? {
+                    let select = |body: &str| {
+                        format!(
+                            "SELECT src_id, dst_id, {body} AS body FROM faucet_catalog_edges \
+                             WHERE src_id IN ({}) OR dst_id IN ({}) \
+                             ORDER BY last_seen DESC, src_id, dst_id",
+                            sql::in_list(&self.pool, 1, n),
+                            sql::in_list(&self.pool, n + 1, n),
+                        )
+                    };
+                    let run = |query: String| async move {
+                        let mut q = sqlx::query(&query);
+                        for id in chunk.iter().chain(chunk.iter()) {
+                            q = q.bind(id);
+                        }
+                        q.fetch_all(&self.pool).await
+                    };
+                    let fetched = if slim {
+                        match run(select(sql::slim_edge_body(&self.pool))).await {
+                            Ok(rows) => rows,
+                            // A body that is not valid JSON fails the slim
+                            // statement: read the plain one, row by row.
+                            Err(_) => run(select("body")).await.map_err(backend)?,
+                        }
+                    } else {
+                        run(select("body")).await.map_err(backend)?
+                    };
+                    for r in fetched {
                         let src: String = r.try_get("src_id").map_err(backend)?;
                         let dst: String = r.try_get("dst_id").map_err(backend)?;
                         if !seen.insert((src.clone(), dst.clone())) {

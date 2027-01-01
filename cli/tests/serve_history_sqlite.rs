@@ -3908,6 +3908,52 @@ async fn the_whole_graph_read_skips_and_counts_unreadable_edges() {
     assert_eq!(rooted.skipped, 2);
 }
 
+/// PR #1194 review (HIST-L7): the slim external read falls back to the plain
+/// one when a body is not valid JSON, so a damaged edge costs only itself.
+#[tokio::test]
+async fn a_damaged_edge_does_not_fail_the_slim_external_lineage_read() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "slim.db").await;
+    let obs = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    s.catalog_record(&CatalogUpdate {
+        run_id: "r1".into(),
+        pipeline: "p".into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![obs("csv://src", DatasetRole::Source)],
+        sink: obs("csv://dst", DatasetRole::Sink),
+        column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+    })
+    .await
+    .unwrap();
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("slim.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES ('x', 'y', '2026-01-01T00:00:00.000000000Z', 'not json')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let report = s.catalog_lineage_report(None, 3).await.unwrap();
+    assert_eq!(report.edges.len(), 1, "the readable edge is returned");
+    assert_eq!(report.skipped, 1, "the damaged one is counted");
+    let public = serde_json::to_value(&report.edges[0]).unwrap();
+    assert!(
+        public["writers"][0].get("column_lineage").is_none(),
+        "{public}"
+    );
+}
+
 /// A migration step that hit a lock timeout (SQLSTATE 55P03) is retried, and
 /// one that failed any other way is not (#1168, R441).
 #[tokio::test]
