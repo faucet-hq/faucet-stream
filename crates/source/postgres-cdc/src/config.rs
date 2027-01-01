@@ -174,6 +174,7 @@ pub struct PostgresCdcSourceConfig {
     /// page write well under `wal_sender_timeout`, or raise it, if a page
     /// write can outlast that much change volume. Default 100 000.
     #[serde(default = "default_max_buffered_events")]
+    #[schemars(extend("x-faucet-caller-max" = 100_000))]
     pub max_buffered_events: usize,
 
     /// Upper bound, in bytes of decoded change data, on the read-ahead
@@ -181,6 +182,7 @@ pub struct PostgresCdcSourceConfig {
     /// whichever limit is reached first. This memory is held in addition to
     /// `max_staged_records`. Default 268 435 456 (256 MiB).
     #[serde(default = "default_max_buffered_bytes")]
+    #[schemars(extend("x-faucet-caller-max" = 268_435_456))]
     pub max_buffered_bytes: usize,
 
     /// Interval at which Standby Status Update keepalives are sent to the
@@ -389,10 +391,17 @@ impl PostgresCdcSourceConfig {
                 self.proto_version
             )));
         }
-        if self.max_buffered_bytes == 0 {
-            return Err(FaucetError::Config(
-                "postgres-cdc: max_buffered_bytes must be > 0".into(),
-            ));
+        if self.max_buffered_bytes == 0 || self.max_buffered_bytes > u32::MAX as usize {
+            return Err(FaucetError::Config(format!(
+                "postgres-cdc: max_buffered_bytes must be between 1 and {}",
+                u32::MAX
+            )));
+        }
+        if self.max_buffered_events == 0 || self.max_buffered_events > usize::MAX >> 4 {
+            return Err(FaucetError::Config(format!(
+                "postgres-cdc: max_buffered_events must be between 1 and {}",
+                usize::MAX >> 4
+            )));
         }
         if self.idle_timeout.is_zero() {
             return Err(FaucetError::Config(
@@ -732,6 +741,37 @@ mod tests {
     fn batch_size_above_max_is_rejected_by_validate_batch_size() {
         let c = minimal().with_batch_size(faucet_core::MAX_BATCH_SIZE + 1);
         assert!(faucet_core::validate_batch_size(c.batch_size).is_err());
+    }
+
+    #[test]
+    fn read_ahead_bounds_are_validated() {
+        let mut c = minimal();
+        c.max_buffered_events = 0;
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_buffered_events")
+        );
+        c.max_buffered_events = usize::MAX;
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_buffered_events")
+        );
+        let mut c = minimal();
+        c.max_buffered_bytes = u32::MAX as usize + 1;
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_buffered_bytes")
+        );
+        let mut c = minimal();
+        c.max_buffered_events = 1;
+        c.max_buffered_bytes = 1;
+        assert!(c.validate().is_ok());
     }
 
     #[test]
