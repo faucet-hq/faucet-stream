@@ -922,26 +922,40 @@ impl CompiledCdcUnwrap {
         Ok(Self { spec: spec.clone() })
     }
 
-    fn apply(&self, rec: Value) -> Result<Vec<Value>, FaucetError> {
+    fn apply(&self, mut rec: Value) -> Result<Vec<Value>, FaucetError> {
         let s = &self.spec;
-        let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
+        let op = rec
+            .get(&s.op_field)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let op = op.as_str();
         if s.drop_ops.iter().any(|d| d == op) {
             return Ok(vec![]);
         }
         let is_delete = s.delete_ops.iter().any(|d| d == op);
+        // The row image is moved out of the envelope instead of cloned. The
+        // `before` image and the `schema` / `table` names are read again later
+        // for non-deletes, so an image configured under one of those names is
+        // still cloned.
+        let shared = |field: &str| {
+            field == s.before_field
+                || field == s.key_field && !is_delete
+                || field == "schema"
+                || field == "table"
+        };
+        let mut take = |field: &str| -> Option<Value> {
+            let slot = rec.as_object_mut()?.get_mut(field).filter(|v| v.is_object())?;
+            if shared(field) && !(is_delete && field == s.before_field) {
+                Some(slot.clone())
+            } else {
+                Some(std::mem::take(slot))
+            }
+        };
         let row = if is_delete {
-            match rec.get(&s.before_field) {
-                Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                _ => match rec.get(&s.key_field) {
-                    Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                    _ => None,
-                },
-            }
+            take(&s.before_field).or_else(|| take(&s.key_field))
         } else {
-            match rec.get(&s.after_field) {
-                Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                _ => None,
-            }
+            take(&s.after_field)
         };
         let Some(Value::Object(mut map)) = row else {
             let what = if is_delete {
