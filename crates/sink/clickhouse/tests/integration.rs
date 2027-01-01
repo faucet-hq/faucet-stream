@@ -541,7 +541,9 @@ async fn a_no_columns_answer_is_not_cached() {
         .await
         .expect("a later field is added to the table");
     sink.flush().await.expect("flush");
-    let rows = read_rows(&base, "SELECT id, added FROM late").await;
+    // (the empty object of the first call is buffered and lands as a row of
+    // defaults, so pick the row by id rather than by position)
+    let rows = read_rows(&base, "SELECT id, added FROM late WHERE id = 1").await;
     assert_eq!(rows[0]["added"], json!("x"));
 }
 
