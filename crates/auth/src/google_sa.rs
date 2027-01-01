@@ -36,7 +36,7 @@ struct ServiceAccountKey {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient_seconds")]
     expires_in: Option<u64>,
 }
 
@@ -327,5 +327,15 @@ mod tests {
         let dbg = format!("{d:?}");
         assert!(!dbg.contains("PRIVATE KEY") && dbg.contains("***"), "{dbg}");
         assert_eq!(d.provider_name(), "google_service_account");
+    }
+
+    #[test]
+    fn expires_in_may_be_a_string() {
+        let r: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","expires_in":"3599"}"#).unwrap();
+        assert_eq!(r.expires_in, Some(3599));
+        let r: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","expires_in":{}}"#).unwrap();
+        assert_eq!(r.expires_in, None);
     }
 }

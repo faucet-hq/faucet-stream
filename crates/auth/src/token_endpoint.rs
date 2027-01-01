@@ -295,24 +295,7 @@ fn extract_string(body: &Value, path: &str) -> Option<String> {
 /// or a numeric string.
 fn extract_u64(body: &Value, path: &str) -> Option<u64> {
     let results = body.query(path).ok()?;
-    seconds_of(results.first()?)
-}
-
-fn seconds_of(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(n) => n.as_u64().or_else(|| float_seconds(n.as_f64()?)),
-        Value::String(s) => {
-            let s = s.trim();
-            s.parse::<u64>()
-                .ok()
-                .or_else(|| float_seconds(s.parse::<f64>().ok()?))
-        }
-        _ => None,
-    }
-}
-
-fn float_seconds(f: f64) -> Option<u64> {
-    (f.is_finite() && f >= 0.0).then(|| f.floor() as u64)
+    crate::seconds_of(results.first()?)
 }
 
 #[cfg(test)]

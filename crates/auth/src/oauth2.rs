@@ -21,7 +21,7 @@ use crate::expiry_instant;
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient_seconds")]
     expires_in: Option<u64>,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -99,7 +99,7 @@ impl OAuth2ClientCredentialsProvider {
                 ]))
             })
             .await?;
-        parse_token_response(reply)
+        parse_token_response(&reply)
     }
 }
 
@@ -144,6 +144,20 @@ struct RefreshState {
     /// refresh token. Read lazily on first use so a persisted token overrides
     /// the config seed (a rotating provider's seed is stale after run 1).
     loaded: bool,
+    /// Set when the last rotated refresh token could not be written to the
+    /// durable store: the in-memory token is then the only copy of the live
+    /// grant and the (older, revoked) stored entry must not overwrite it.
+    unpersisted: Option<Unpersisted>,
+}
+
+/// What the store held when a write of the rotated refresh token failed.
+enum Unpersisted {
+    /// The store could not be read before the refresh, so there is no base to
+    /// compare against; memory stays authoritative until a write succeeds.
+    Unknown,
+    /// The entry (or its absence) the failed write would have replaced. A
+    /// different entry later means another holder wrote a newer token.
+    Base(Option<Value>),
 }
 
 /// OAuth2 `refresh_token` grant provider with refresh-token rotation capture.
@@ -258,8 +272,23 @@ impl OAuth2RefreshProvider {
                 match persisted_token(&v, &self.seed) {
                     PersistedToken::Usable(tok) => {
                         if tok != state.refresh_token {
-                            state.refresh_token = tok;
-                            tracing::debug!("oauth2_refresh: loaded persisted refresh token");
+                            let keep_memory = match &state.unpersisted {
+                                None => false,
+                                Some(Unpersisted::Unknown) => true,
+                                Some(Unpersisted::Base(base)) => base.as_ref() == Some(&v),
+                            };
+                            if keep_memory {
+                                tracing::warn!(
+                                    key = %self.store_key,
+                                    "oauth2_refresh: the persisted refresh token is older than \
+                                     the one in memory (its write failed); keeping the one in \
+                                     memory"
+                                );
+                            } else {
+                                state.refresh_token = tok;
+                                state.unpersisted = None;
+                                tracing::debug!("oauth2_refresh: loaded persisted refresh token");
+                            }
                         }
                     }
                     PersistedToken::OtherGrant if first => tracing::warn!(
@@ -386,18 +415,64 @@ impl OAuth2RefreshProvider {
                     e
                 }
             })?;
-        let body = parse_token_response(reply)?;
-        state.access_token = Some(body.access_token.clone());
-        state.expires_at = expiry_instant(body.expires_in, self.expiry_ratio);
-        if let Some(rotated) = body.refresh_token {
-            state.refresh_token = rotated; // capture rotation centrally
-            if let Err(e) = self.persist(state, observed).await {
-                state.access_token = None;
+        let body = match parse_token_response(&reply) {
+            Ok(body) => body,
+            Err(e) => {
+                // A reply the IdP accepted may carry a rotated refresh token
+                // even when its access token is unreadable: the old token is
+                // already revoked, so adopt the new one before failing.
+                if reply.is_success()
+                    && let Some(rotated) = rotated_refresh_token(&reply.body)
+                    && let Err(persist_err) = self.adopt_rotation(state, observed, rotated).await
+                {
+                    tracing::warn!(error = %persist_err, "oauth2_refresh: rotation not persisted");
+                }
                 return Err(e);
             }
+        };
+        state.access_token = Some(body.access_token.clone());
+        state.expires_at = expiry_instant(body.expires_in, self.expiry_ratio);
+        if let Some(rotated) = body.refresh_token
+            && let Err(e) = self.adopt_rotation(state, observed, rotated).await
+        {
+            state.access_token = None;
+            return Err(e);
         }
         Ok(body.access_token)
     }
+
+    /// Capture a rotated refresh token centrally and persist it. A failed
+    /// write is remembered so the stale stored entry cannot replace it on the
+    /// next reload.
+    async fn adopt_rotation(
+        &self,
+        state: &mut RefreshState,
+        observed: &Observed,
+        rotated: String,
+    ) -> Result<(), FaucetError> {
+        state.refresh_token = rotated;
+        match self.persist(state, observed).await {
+            Ok(()) => {
+                state.unpersisted = None;
+                Ok(())
+            }
+            Err(e) => {
+                state.unpersisted = Some(match observed {
+                    Observed::Unknown => Unpersisted::Unknown,
+                    Observed::Stored(base) => Unpersisted::Base(base.clone()),
+                });
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The `refresh_token` of a token reply, read on its own so it survives a
+/// reply whose other fields do not parse.
+fn rotated_refresh_token(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let token = value.get("refresh_token")?.as_str()?;
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// What the durable store held when a refresh started.
@@ -565,7 +640,7 @@ fn string_array(config: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_token_response(reply: crate::retry::TokenReply) -> Result<TokenResponse, FaucetError> {
+fn parse_token_response(reply: &crate::retry::TokenReply) -> Result<TokenResponse, FaucetError> {
     if !reply.is_success() {
         return Err(FaucetError::Auth(format!(
             "OAuth2 token request failed (HTTP {}): {}",
@@ -1531,5 +1606,204 @@ mod tests {
                 Credential::Bearer("A".into())
             );
         }
+    }
+
+    /// A store over memory whose reads and writes can be failed on demand.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: faucet_core::MemoryStateStore,
+        fail_writes: std::sync::atomic::AtomicBool,
+        fail_reads: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Debug for FlakyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FlakyStore")
+        }
+    }
+    #[async_trait]
+    impl StateStore for FlakyStore {
+        async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(FaucetError::State("read down".into()));
+            }
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(FaucetError::State("write down".into()));
+            }
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            self.inner.delete(key).await
+        }
+        async fn compare_and_put(
+            &self,
+            key: &str,
+            expected: Option<&Value>,
+            value: &Value,
+        ) -> Result<bool, FaucetError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(FaucetError::State("write down".into()));
+            }
+            self.inner.compare_and_put(key, expected, value).await
+        }
+    }
+
+    fn stored(store: &FlakyStore, key: &str) -> Option<String> {
+        futures::executor::block_on(store.inner.get(key))
+            .unwrap()
+            .map(|v| v["refresh_token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_failed_persist_does_not_let_the_stale_stored_token_win_on_reload() {
+        // rt0 -> rt1 with the store write failing, then the store recovers.
+        // The next refresh must present rt1 (memory), not the revoked rt0
+        // the store still holds, and persist rt2 over it.
+        let server = rotating_idp(&[("rt0", "A1", "rt1"), ("rt1", "A2", "rt2")]).await;
+        let store = Arc::new(FlakyStore::default());
+        store
+            .inner
+            .put("k", &serde_json::json!({"refresh_token": "rt0"}))
+            .await
+            .unwrap();
+        let p = OAuth2RefreshProvider::from_config(&refresh_cfg(&server))
+            .unwrap()
+            .with_store(store.clone(), "k");
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let err = p.credential().await.unwrap_err().to_string();
+        assert!(err.contains("could not persist"), "{err}");
+        assert_eq!(stored(&store, "k").as_deref(), Some("rt0"));
+
+        store.fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(
+            p.credential().await.unwrap(),
+            Credential::Bearer("A2".into())
+        );
+        assert_eq!(stored(&store, "k").as_deref(), Some("rt2"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_keeps_the_unpersisted_token_in_memory() {
+        // The store could not be read at all on the failed refresh (no base to
+        // compare), and later reads return the old entry: memory still wins.
+        let server = rotating_idp(&[("rt0", "A1", "rt1"), ("rt1", "A2", "rt2")]).await;
+        let store = Arc::new(FlakyStore::default());
+        store
+            .inner
+            .put("k", &serde_json::json!({"refresh_token": "rt0"}))
+            .await
+            .unwrap();
+        let p = OAuth2RefreshProvider::from_config(&refresh_cfg(&server))
+            .unwrap()
+            .with_store(store.clone(), "k");
+        store.fail_reads.store(true, Ordering::SeqCst);
+        store.fail_writes.store(true, Ordering::SeqCst);
+        assert!(p.credential().await.is_err());
+        store.fail_reads.store(false, Ordering::SeqCst);
+        store.fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(
+            p.credential().await.unwrap(),
+            Credential::Bearer("A2".into())
+        );
+        assert_eq!(stored(&store, "k").as_deref(), Some("rt2"));
+    }
+
+    #[tokio::test]
+    async fn another_holders_newer_token_replaces_an_unpersisted_one() {
+        // After our failed write another holder stores rtX: it is newer than
+        // the entry we observed, so it is adopted.
+        let server = rotating_idp(&[("rt0", "A1", "rt1"), ("rtX", "A2", "rtY")]).await;
+        let store = Arc::new(FlakyStore::default());
+        store
+            .inner
+            .put("k", &serde_json::json!({"refresh_token": "rt0"}))
+            .await
+            .unwrap();
+        let p = OAuth2RefreshProvider::from_config(&refresh_cfg(&server))
+            .unwrap()
+            .with_store(store.clone(), "k");
+        store.fail_writes.store(true, Ordering::SeqCst);
+        assert!(p.credential().await.is_err());
+        store.fail_writes.store(false, Ordering::SeqCst);
+        store
+            .inner
+            .put("k", &serde_json::json!({"refresh_token": "rtX"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            p.credential().await.unwrap(),
+            Credential::Bearer("A2".into())
+        );
+        assert_eq!(stored(&store, "k").as_deref(), Some("rtY"));
+    }
+
+    #[tokio::test]
+    async fn expires_in_as_a_string_or_float_is_accepted_and_junk_is_ignored() {
+        for (expires_in, cached_until_401) in [
+            (serde_json::json!("3599"), false),
+            (serde_json::json!(3599.9), false),
+            (serde_json::json!(null), true),
+            (serde_json::json!({}), true),
+            (serde_json::json!(-5), true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "T",
+                    "expires_in": expires_in,
+                    "refresh_token": "rt1",
+                })))
+                .mount(&server)
+                .await;
+            let p = OAuth2RefreshProvider::from_config(&refresh_cfg(&server)).unwrap();
+            assert_eq!(
+                p.credential().await.unwrap(),
+                Credential::Bearer("T".into())
+            );
+            let state = p.state.lock().await;
+            assert_eq!(state.expires_at.is_none(), cached_until_401, "{expires_in}");
+            assert_eq!(state.refresh_token, "rt1");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_credentials_accept_a_string_expires_in() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "C", "expires_in": "3600"})),
+            )
+            .mount(&server)
+            .await;
+        let p = OAuth2ClientCredentialsProvider::from_config(&serde_json::json!({
+            "token_url": server.uri(), "client_id": "id", "client_secret": "s",
+        }))
+        .unwrap();
+        assert_eq!(
+            p.credential().await.unwrap(),
+            Credential::Bearer("C".into())
+        );
+        assert!(p.state.lock().await.expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_rotated_token_is_persisted_even_when_the_access_token_is_unreadable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": {"not": "a string"},
+                "refresh_token": "rt1",
+            })))
+            .mount(&server)
+            .await;
+        let store = Arc::new(FlakyStore::default());
+        let p = OAuth2RefreshProvider::from_config(&refresh_cfg(&server))
+            .unwrap()
+            .with_store(store.clone(), "k");
+        assert!(p.credential().await.is_err());
+        assert_eq!(stored(&store, "k").as_deref(), Some("rt1"));
     }
 }

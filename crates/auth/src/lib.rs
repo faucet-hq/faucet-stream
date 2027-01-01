@@ -329,6 +329,46 @@ pub(crate) fn is_rejected_grant(err: &FaucetError) -> bool {
     msg.contains("(HTTP 401)") || (msg.contains("(HTTP 400)") && msg.contains("invalid_grant"))
 }
 
+/// A non-negative number of seconds from an integer, a float (rounded down)
+/// or a numeric string; anything else is `None`.
+pub(crate) fn seconds_of(value: &Value) -> Option<u64> {
+    fn float_seconds(f: f64) -> Option<u64> {
+        (f.is_finite() && f >= 0.0).then(|| f.floor() as u64)
+    }
+    match value {
+        Value::Number(n) => n.as_u64().or_else(|| float_seconds(n.as_f64()?)),
+        Value::String(s) => {
+            let s = s.trim();
+            s.parse::<u64>()
+                .ok()
+                .or_else(|| float_seconds(s.parse::<f64>().ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Serde reader for a token reply's `expires_in` (RFC 6749 §5.1 gives a
+/// number, but some identity providers send a numeric string). A value that
+/// is no whole number of seconds reads as absent, so the token is cached
+/// until a 401 instead of the whole reply (and a rotated refresh token in
+/// it) being rejected. The fallback is logged at WARN; the value is not.
+pub(crate) fn lenient_seconds<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
+    use serde::Deserialize;
+    let value = Option::<Value>::deserialize(d)?;
+    Ok(value.and_then(|v| {
+        let secs = seconds_of(&v);
+        if secs.is_none() && !v.is_null() {
+            tracing::warn!(
+                "token reply `expires_in` is not a whole number of seconds; \
+                 caching the token until the server rejects it"
+            );
+        }
+        secs
+    }))
+}
+
 /// Compute the instant at which a token fetched now (with the given
 /// server-reported `expires_in`, in seconds) should be treated as expired,
 /// applying `expiry_ratio`. Returns `None` when the server gave no expiry.
