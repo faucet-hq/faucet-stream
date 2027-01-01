@@ -240,6 +240,9 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
         ON faucet_serve_audit (action, ts)",
     "CREATE INDEX IF NOT EXISTS faucet_serve_audit_tenants_tenant_idx \
         ON faucet_serve_audit_tenants (tenant)",
+    // The orphan dataset-event purge filters by `finished_at` (PR #1194).
+    "CREATE INDEX IF NOT EXISTS faucet_serve_dataset_events_finished_idx \
+        ON faucet_serve_dataset_events (finished_at)",
 ];
 
 /// The audit listing for `filter`: only the filters that are present, each as
@@ -13354,6 +13357,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"faucet_serve_audit_principal_idx"));
         assert!(names.contains(&"faucet_serve_runs_terminal_finished_idx"));
+        assert!(names.contains(&"faucet_serve_dataset_events_finished_idx"));
         assert_eq!(names.len(), pg.len());
     }
 
