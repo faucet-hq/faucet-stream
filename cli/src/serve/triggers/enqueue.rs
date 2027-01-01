@@ -144,8 +144,10 @@ pub fn build_submit_request(
     fired_at: &str,
 ) -> SubmitRequest {
     let name = compiled.name();
-    let mut labels = context::labels(name, event);
-    labels.extend(compiled.spec.run.labels.clone());
+    // The automatic labels (the chain depth among them) are applied last, so
+    // nothing a trigger file declares can hide a run's place in a chain.
+    let mut labels = compiled.spec.run.labels.clone();
+    labels.extend(context::labels(name, event));
     let run_name = compiled
         .spec
         .run
@@ -801,8 +803,8 @@ pub fn template_body_tracked(
         params.insert(k.clone(), v);
     }
     let name = compiled.name();
-    let mut labels = context::labels(name, event);
-    labels.extend(compiled.spec.run.labels.clone());
+    let mut labels = compiled.spec.run.labels.clone();
+    labels.extend(context::labels(name, event));
     let body = crate::serve::handlers::templates::TriggerBody {
         params,
         version: selector("version", &tpl.version)?,

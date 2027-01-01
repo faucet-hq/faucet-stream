@@ -119,6 +119,13 @@ pub fn loop_suspected(trigger: &str, suspected: bool) {
         .set(if suspected { 1.0 } else { 0.0 });
 }
 
+/// Another live server holds this trigger's state under a different
+/// definition; this server skips it (#1190, DSTRIG-L10).
+pub fn definition_mismatch(trigger: &str, held: bool) {
+    gauge!("faucet_serve_dataset_trigger_definition_mismatch", "trigger" => trigger.to_string())
+        .set(if held { 1.0 } else { 0.0 });
+}
+
 /// A poll panicked and was turned into a failed poll (#1190, SERVE-AUTO-L21).
 pub fn watcher_panic(trigger: &str) {
     counter!("faucet_serve_trigger_watcher_panics_total", "trigger" => trigger.to_string())

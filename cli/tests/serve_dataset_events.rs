@@ -234,6 +234,7 @@ async fn newest_qualifying(h: &dyn RunHistory) {
         max_quarantined: quar,
         completed_only,
         not_before: None,
+        oldest_floor: None,
     };
     let run = |events: Vec<faucet_cli::serve::history::DatasetEvent>| {
         events.into_iter().map(|e| e.run_id).collect::<Vec<_>>()
@@ -278,6 +279,109 @@ async fn newest_qualifying(h: &dyn RunHistory) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A join's wait counts from its oldest unused update inside the window: an
+/// older leftover is not that update (#1190, DSTRIG-L8).
+async fn oldest_unused_inside_the_window(h: &dyn RunHistory) {
+    let mut old = rec("old", RunStatus::Completed);
+    let mut new = rec("new", RunStatus::Completed);
+    let now = Utc::now();
+    old.finished_at = Some(now - ChronoDuration::hours(2));
+    new.finished_at = Some(now);
+    old.invocations = vec![inv("r", write("d", 10))];
+    new.invocations = vec![inv("r", write("d", 10))];
+    for r in [&old, &new] {
+        h.upsert(&rec(&r.run_id, RunStatus::Running)).await.unwrap();
+        h.finalize_owned(r).await.unwrap();
+    }
+    let q = |floor| NewestEvents {
+        datasets: vec![("d".into(), 0)],
+        scope: SERVER,
+        min_records: 0,
+        max_quarantined: u64::MAX,
+        completed_only: true,
+        not_before: None,
+        oldest_floor: floor,
+    };
+    let unfloored = h.dataset_events_unused(&q(None)).await.unwrap();
+    assert_eq!(unfloored[0].newest.run_id, "new");
+    assert!(unfloored[0].oldest_at < now - ChronoDuration::hours(1));
+    let floored = h
+        .dataset_events_unused(&q(Some(now - ChronoDuration::hours(1))))
+        .await
+        .unwrap();
+    assert!(
+        floored[0].oldest_at > now - ChronoDuration::minutes(1),
+        "the two-hour-old leftover is not the oldest update of the window"
+    );
+    assert_eq!(floored[0].waiting, 2, "the backlog still counts both");
+    // Nothing inside the window: the newest stands in, as without a floor
+    // when only one update waits.
+    let none = h
+        .dataset_events_unused(&q(Some(now + ChronoDuration::hours(1))))
+        .await
+        .unwrap();
+    assert_eq!(none[0].oldest_at, none[0].newest.finished_at);
+}
+
+/// The run list's dataset filter finds a topology run (its invocations name
+/// the dataset they wrote, with no usage record) and one whose dataset id is
+/// derived from a URI, as the event store does (#1190, DSTRIG-L3).
+async fn dataset_filter_finds_every_run_the_events_name(h: &dyn RunHistory) {
+    use faucet_cli::serve::history::ListFilter;
+    let mut topo = rec("topo", RunStatus::Completed);
+    topo.invocations = vec![inv("node", write("d-topo", 3))];
+    let mut matrix = rec("matrix", RunStatus::Completed);
+    matrix.invocations = vec![usage_inv("row", "d-matrix", 4, 0)];
+    let mut other = rec("other", RunStatus::Completed);
+    other.invocations = vec![inv("node", write("d-other", 1))];
+    for r in [&topo, &matrix, &other] {
+        h.upsert(&rec(&r.run_id, RunStatus::Running)).await.unwrap();
+        h.finalize_owned(r).await.unwrap();
+    }
+    let found = |id: &str| {
+        let id = id.to_string();
+        async move {
+            h.list(&ListFilter {
+                limit: 10,
+                dataset_id: Some(id),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(found("d-topo").await, vec!["topo"]);
+    assert_eq!(found("d-matrix").await, vec!["matrix"]);
+    assert!(found("d-nothing").await.is_empty());
+}
+
+#[tokio::test]
+async fn sql_dataset_filter_finds_topology_and_matrix_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    dataset_filter_finds_every_run_the_events_name(&store(&dir, "filter.db").await).await;
+}
+
+#[tokio::test]
+async fn memory_dataset_filter_finds_topology_and_matrix_runs() {
+    dataset_filter_finds_every_run_the_events_name(&MemoryHistory::new(Duration::from_secs(60)))
+        .await;
+}
+
+#[tokio::test]
+async fn sql_oldest_unused_update_is_found_inside_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    oldest_unused_inside_the_window(&store(&dir, "floor.db").await).await;
+}
+
+#[tokio::test]
+async fn memory_oldest_unused_update_is_found_inside_the_window() {
+    oldest_unused_inside_the_window(&MemoryHistory::new(Duration::from_secs(60))).await;
 }
 
 #[tokio::test]
@@ -816,6 +920,12 @@ async fn the_upstream_run_filter_matches_the_exact_element() {
     ] {
         let mut r = rec(id, RunStatus::Completed);
         r.upstream_runs = ups.into_iter().map(String::from).collect();
+        // A run a dataset trigger starts always carries its chain depth; the
+        // lookup reads the label index instead of every body (#1190,
+        // DSTRIG-L20), so the runs here are labelled as triggered ones are.
+        if !r.upstream_runs.is_empty() {
+            r.labels.insert("trigger_depth".into(), "1".into());
+        }
         h.upsert(&r).await.unwrap();
     }
     let find = |u: &str| {
@@ -839,6 +949,22 @@ async fn the_upstream_run_filter_matches_the_exact_element() {
     assert_eq!(find("up%x").await, ["a"], "`%` is not a wildcard");
     assert_eq!(find("upx1").await, ["b"]);
     assert!(find("up").await.is_empty());
+
+    // A run whose label rows are not complete yet is still looked at, so the
+    // index never hides one; and unlabelled runs do not cost a body scan.
+    let mut late = rec("late", RunStatus::Completed);
+    late.upstream_runs = vec!["late_up".into()];
+    h.upsert(&late).await.unwrap();
+    assert!(
+        find("late_up").await.is_empty(),
+        "complete label rows without the depth label: not a triggered run"
+    );
+    use sqlx::Executor as _;
+    let mut conn = raw(&dir, "upstream.db").await;
+    conn.execute("UPDATE faucet_serve_runs SET labels_v = NULL WHERE run_id = 'late'")
+        .await
+        .unwrap();
+    assert_eq!(find("late_up").await, ["late"]);
 }
 
 /// The in-memory history, like the SQL table, keeps the first write of a

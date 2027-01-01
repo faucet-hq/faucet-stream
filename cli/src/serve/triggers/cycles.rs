@@ -168,7 +168,14 @@ pub async fn check(
     history: &dyn RunHistory,
     compiled: &CompiledTriggers,
 ) -> Result<Option<Vec<String>>, String> {
-    let nodes = nodes_of(compiled);
+    check_nodes(history, &nodes_of(compiled)).await
+}
+
+/// [`check`] over triggers already turned into [`Node`]s.
+pub async fn check_nodes(
+    history: &dyn RunHistory,
+    nodes: &[Node],
+) -> Result<Option<Vec<String>>, String> {
     if nodes.iter().all(|n| n.target.is_none()) || nodes.is_empty() {
         return Ok(None);
     }
@@ -177,7 +184,51 @@ pub async fn check(
         .await
         .map_err(|e| format!("triggers: reading the catalog for the cycle check: {e}"))?;
     let writes = writes_from(&edges, chrono::Utc::now() - EDGE_EVIDENCE_AGE);
-    Ok(find_cycle(&nodes, &writes))
+    Ok(find_cycle(nodes, &writes))
+}
+
+/// How often the catalog evidence is read again while the server runs.
+pub const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Re-run the loop check every [`RECHECK_EVERY`] and keep the
+/// `faucet_serve_dataset_trigger_loop_suspected` gauge in step: a loop that
+/// only shows once the pipelines have run (the catalog learns edges as they
+/// do) is flagged then, and one whose evidence ages out is cleared (#1190,
+/// DSTRIG-M1). Logs on a change only. Ends with `shutdown`.
+#[allow(clippy::disallowed_methods)] // a runtime timer, not a backend call
+pub async fn recheck_loop(
+    history: std::sync::Arc<dyn RunHistory>,
+    nodes: Vec<Node>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut flagged: BTreeSet<String> = BTreeSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(RECHECK_EVERY) => {}
+        }
+        match check_nodes(&*history, &nodes).await {
+            Ok(found) => {
+                let now: BTreeSet<String> = found
+                    .as_deref()
+                    .map(|c| c.iter().take(c.len().saturating_sub(1)).cloned().collect())
+                    .unwrap_or_default();
+                if let Some(cycle) = found.as_deref()
+                    && now != flagged
+                {
+                    tracing::warn!("{}; the run-time guards enforce", loop_message(cycle));
+                }
+                for n in now.difference(&flagged) {
+                    super::metrics::loop_suspected(n, true);
+                }
+                for n in flagged.difference(&now) {
+                    super::metrics::loop_suspected(n, false);
+                }
+                flagged = now;
+            }
+            Err(e) => tracing::warn!("{e}; the trigger-loop check was skipped"),
+        }
+    }
 }
 
 /// The message naming a suspected loop.

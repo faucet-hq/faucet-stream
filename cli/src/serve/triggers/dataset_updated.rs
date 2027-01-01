@@ -16,8 +16,11 @@ use super::dataset_state::{self as ds, Candidate, Decision, Params, Pending, Set
 use super::enqueue::{self, FireOutcome};
 use super::health::DatasetTriggerStatus;
 use super::metrics;
+use super::spec::WaitFor;
 use super::watcher::{PollError, Watcher};
-use crate::serve::history::{CAP_DATASET_EVENTS, EventScope, NewestEvents, RunHistory};
+use crate::serve::history::{
+    CAP_DATASET_EVENTS, CAP_TRIGGER_STATE_V2, EventScope, NewestEvents, RunHistory,
+};
 use crate::serve::state::ServerState;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -69,6 +72,32 @@ pub struct DatasetUpdatedWatcher {
     kept_noted: BTreeMap<Option<String>, String>,
     cursors: BTreeMap<Option<String>, i64>,
     backlogs: BTreeMap<Option<String>, u64>,
+    /// Every live member keeps the v2 pending fields, so attempts and kept
+    /// drops are counted cluster-wide (re-read each poll).
+    state_v2: bool,
+    /// This process's instance id, stamped on every state write.
+    writer: String,
+    /// One fence per poll (newest `seq` + the database clock), taken the first
+    /// time a state must be created in it (#1190, DSTRIG-L4, decision 10).
+    fence: Option<(i64, DateTime<Utc>)>,
+    /// The database clock at the start of the last complete poll: a state
+    /// created for a scope that appeared since starts there (DSTRIG-L11).
+    last_sweep_at: Option<DateTime<Utc>>,
+    /// A problem with the definition itself (a window longer than retention).
+    config_problem: Option<String>,
+    /// Scopes whose state another live server's definition owns; this
+    /// server skips them (DSTRIG-L10).
+    held: BTreeSet<Option<String>>,
+}
+
+/// What reading a scope's state came to.
+#[allow(clippy::large_enum_variant)] // short-lived, one per scope per poll
+enum Loaded {
+    State(State, String),
+    /// Another replica moved it first; found again next poll.
+    Lost,
+    /// A live server with another definition owns it.
+    Held,
 }
 
 impl DatasetUpdatedWatcher {
@@ -92,7 +121,27 @@ impl DatasetUpdatedWatcher {
             kept_noted: BTreeMap::new(),
             cursors: BTreeMap::new(),
             backlogs: BTreeMap::new(),
+            state_v2: false,
+            writer: String::new(),
+            fence: None,
+            last_sweep_at: None,
+            held: BTreeSet::new(),
+            config_problem: None,
         })
+    }
+
+    /// Count a fire that was kept for a later poll: a drop, once; it has not
+    /// fired, so `fired` is not counted (#1190, DSTRIG-L13).
+    fn note_kept(&self, outcome: &FireOutcome) {
+        if let FireOutcome::Dropped(reason) = outcome {
+            metrics::dropped(&self.name, reason);
+        }
+    }
+
+    /// Report `problem` as a standing problem of the trigger's definition.
+    pub fn with_config_problem(mut self, problem: Option<String>) -> Self {
+        self.config_problem = problem;
+        self
     }
 
     /// The scopes this trigger runs for: the server, or each tenant of
@@ -172,13 +221,14 @@ impl DatasetUpdatedWatcher {
     }
 
     /// Read a scope's stored state, creating it (or resetting it when the
-    /// trigger's spec changed). `None` = another replica moved it first.
+    /// trigger's spec changed and no live server owns the other definition).
     async fn load(
-        &self,
+        &mut self,
+        state: &ServerState,
         history: &dyn RunHistory,
         key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<(State, String)>, PollError> {
+        scope: &Option<String>,
+    ) -> Result<Loaded, PollError> {
         let stored = history
             .meta_get(key)
             .await
@@ -186,11 +236,30 @@ impl DatasetUpdatedWatcher {
         let fingerprint = self.params.fingerprint();
         if let Some(text) = &stored {
             match serde_json::from_str::<State>(text) {
-                Ok(s) if s.spec == fingerprint => return Ok(Some((s, text.clone()))),
-                Ok(_) => tracing::info!(
-                    trigger = %self.name,
-                    "the trigger's datasets or filters changed; its dataset state starts over"
-                ),
+                Ok(s) if s.spec == fingerprint => {
+                    self.held.remove(scope);
+                    return Ok(Loaded::State(s, text.clone()));
+                }
+                Ok(other) => {
+                    // A live server that made the state under another
+                    // definition keeps it: resetting it back and forth on
+                    // every poll re-fires (`start_at: beginning`) or loses
+                    // updates (#1190, DSTRIG-L10).
+                    if self.held_by_live_peer(state, history, &other).await {
+                        if self.held.insert(scope.clone()) {
+                            tracing::warn!(
+                                trigger = %self.name,
+                                "another server runs a different definition of this trigger; \
+                                 this server skips it until that server is gone or restarted"
+                            );
+                        }
+                        return Ok(Loaded::Held);
+                    }
+                    tracing::info!(
+                        trigger = %self.name,
+                        "the trigger's datasets or filters changed; its dataset state starts over"
+                    );
+                }
                 Err(e) => tracing::warn!(
                     trigger = %self.name,
                     error = %e,
@@ -198,24 +267,80 @@ impl DatasetUpdatedWatcher {
                 ),
             }
         }
-        let newest = history
-            .dataset_events_newest_seq()
-            .await
-            .map_err(|e| format!("reading dataset events: {e}"))?;
-        let fresh = State::fresh(&self.params, uuid::Uuid::new_v4().to_string(), newest, now);
-        let (won, text) = Self::cas(history, key, stored.as_deref(), &fresh).await?;
-        Ok(won.then_some((fresh, text)))
+        self.held.remove(scope);
+        // A state made after a complete poll starts where that poll left off:
+        // an update recorded since by a tenant that only now appeared is new.
+        // Before the first complete poll it starts at the fence, one per
+        // poll, which waits for terminal writes that already took their seq.
+        let (seed_seq, created_at) = match (self.swept, self.last_sweep_at) {
+            (true, Some(at)) => (self.last_seq, at),
+            _ => match self.fence {
+                Some(f) => f,
+                None => {
+                    let f = history
+                        .dataset_events_fence()
+                        .await
+                        .map_err(|e| format!("reading dataset events: {e}"))?;
+                    self.fence = Some(f);
+                    f
+                }
+            },
+        };
+        let fresh = State::fresh(
+            &self.params,
+            uuid::Uuid::new_v4().to_string(),
+            seed_seq,
+            created_at,
+        );
+        let (won, text) = self.cas(history, key, stored.as_deref(), &fresh).await?;
+        Ok(if won {
+            Loaded::State(fresh, text)
+        } else {
+            Loaded::Lost
+        })
     }
 
-    /// Move the state from `expected` to `next`. Returns whether this call
-    /// moved it, and the text written.
+    /// Whether `other`'s writer is another server that is a live cluster
+    /// member and keeps this state format.
+    async fn held_by_live_peer(
+        &self,
+        state: &ServerState,
+        history: &dyn RunHistory,
+        other: &State,
+    ) -> bool {
+        let Some(writer) = other.writer.as_deref() else {
+            return false;
+        };
+        let cluster = state.cluster();
+        if writer.is_empty() || writer == self.writer || !cluster.enabled() {
+            return false;
+        }
+        let keeps = |m: &crate::serve::history::InstanceRecord| {
+            m.instance_id == writer && m.has(CAP_TRIGGER_STATE_V2)
+        };
+        if cluster.live_members().iter().any(keeps) {
+            return true;
+        }
+        match history.live_instances(cluster.member_ttl()).await {
+            Ok(members) => members.iter().any(keeps),
+            Err(_) => false,
+        }
+    }
+
+    /// Move the state from `expected` to `next`, stamped with this instance.
+    /// Returns whether this call moved it, and the text written.
     async fn cas(
+        &self,
         history: &dyn RunHistory,
         key: &str,
         expected: Option<&str>,
         next: &State,
     ) -> Result<(bool, String), PollError> {
-        let text = serde_json::to_string(next)
+        let mut stamped = next.clone();
+        if !self.writer.is_empty() {
+            stamped.writer = Some(self.writer.clone());
+        }
+        let text = serde_json::to_string(&stamped)
             .map_err(|e| PollError::from(format!("encoding the trigger state: {e}")))?;
         let won = history
             .meta_compare_and_set(key, expected, &text)
@@ -233,6 +358,7 @@ impl DatasetUpdatedWatcher {
         history: &dyn RunHistory,
         st: &State,
         scope: &EventScope,
+        now: DateTime<Utc>,
     ) -> Result<(Vec<Candidate>, u64), PollError> {
         let unused = history
             .dataset_events_unused(&NewestEvents {
@@ -247,6 +373,16 @@ impl DatasetUpdatedWatcher {
                 max_quarantined: self.params.max_quarantined,
                 completed_only: self.params.require_completed_run,
                 not_before: st.not_before(&self.params),
+                // An `all` join counts its wait from its oldest update inside
+                // the window, never from an older leftover (#1190, DSTRIG-L8).
+                oldest_floor: if self.params.wait_for == WaitFor::All {
+                    i64::try_from(self.params.within_secs)
+                        .ok()
+                        .and_then(chrono::Duration::try_seconds)
+                        .and_then(|d| now.checked_sub_signed(d))
+                } else {
+                    None
+                },
             })
             .await
             .map_err(|e| format!("reading dataset events: {e}"))?;
@@ -300,14 +436,17 @@ impl DatasetUpdatedWatcher {
     ) -> Result<bool, PollError> {
         let key = ds::state_key(&self.name, scope.as_deref());
         let events = Self::event_scope(scope);
-        let Some((mut st, mut raw)) = self.load(history, &key, now).await? else {
-            self.busy.insert(scope.clone());
-            return Ok(false);
+        let (mut st, mut raw) = match self.load(state, history, &key, scope).await? {
+            Loaded::State(st, raw) => (st, raw),
+            Loaded::Lost | Loaded::Held => {
+                self.busy.insert(scope.clone());
+                return Ok(false);
+            }
         };
         self.cursors.insert(scope.clone(), st.cursor);
 
         if st.pending.is_none() {
-            let (cands, backlog) = self.candidates(history, &st, &events).await?;
+            let (cands, backlog) = self.candidates(history, &st, &events, now).await?;
             self.backlogs.insert(scope.clone(), backlog);
             match ds::decide(&self.params, &cands, now) {
                 Decision::Idle => {
@@ -330,9 +469,11 @@ impl DatasetUpdatedWatcher {
                         events: consumed,
                         depth,
                         attempts: 0,
+                        last_attempt_at: None,
+                        kept: false,
                     };
                     let next = st.with_pending(pending);
-                    let (won, text) = Self::cas(history, &key, Some(&raw), &next).await?;
+                    let (won, text) = self.cas(history, &key, Some(&raw), &next).await?;
                     if !won {
                         // Another replica recorded it; it is found next poll.
                         self.busy.insert(scope.clone());
@@ -367,9 +508,11 @@ impl DatasetUpdatedWatcher {
             events: consumed.to_vec(),
             depth,
             attempts: 0,
+            last_attempt_at: None,
+            kept: false,
         };
         let next = st.skipped(&pending.consumed(), newest_seq);
-        let (won, _) = Self::cas(history, key, Some(raw), &next).await?;
+        let (won, _) = self.cas(history, key, Some(raw), &next).await?;
         if !won {
             // Another replica settled it and reports it.
             return Ok(false);
@@ -406,7 +549,9 @@ impl DatasetUpdatedWatcher {
         };
         // An upstream rolled back after it was recorded must not start a run.
         if self.any_rolled_back(history, events, &pending).await? {
-            let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+            let (won, _) = self
+                .cas(history, key, Some(&raw), &st.settled(newest_seq))
+                .await?;
             if won {
                 metrics::dropped(&self.name, "rolled_back");
                 tracing::warn!(
@@ -455,9 +600,16 @@ impl DatasetUpdatedWatcher {
         // Every count, ERROR log and tenant notification comes from the
         // replica whose state write settled the outcome: replicas submitting
         // the same pending key each get an answer, but only one decides it.
-        match ds::settle(&pending, &outcome) {
+        // Errors count once per poll interval cluster-wide when every member
+        // keeps the timestamp; otherwise (a mixed cluster) per replica poll,
+        // as before (#1190, DSTRIG-M2).
+        let gap = chrono::Duration::from_std(self.poll).unwrap_or(chrono::Duration::MAX);
+        let counts = !self.state_v2 || st.attempt_due(now, gap);
+        match ds::settle_counting(&pending, &outcome, counts) {
             Settle::Done => {
-                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+                let (won, _) = self
+                    .cas(history, key, Some(&raw), &st.settled(newest_seq))
+                    .await?;
                 self.last_failure = None;
                 self.busy.remove(scope);
                 if !won {
@@ -472,7 +624,9 @@ impl DatasetUpdatedWatcher {
                 Ok(true)
             }
             Settle::Failed(message) => {
-                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+                let (won, _) = self
+                    .cas(history, key, Some(&raw), &st.settled(newest_seq))
+                    .await?;
                 self.last_failure = Some(message.clone());
                 self.busy.remove(scope);
                 if won {
@@ -491,10 +645,19 @@ impl DatasetUpdatedWatcher {
             }
             Settle::Keep => {
                 // Counted once per pending fire, not on every poll of a
-                // queue that stays full (#1190, DSTRIG-L13).
-                if self.kept_noted.get(scope) != Some(&pending.key) {
+                // queue that stays full (#1190, DSTRIG-L13): cluster-wide
+                // through the stored mark when every member keeps it, else
+                // once per replica.
+                if self.state_v2 {
+                    if !pending.kept {
+                        let (won, _) = self.cas(history, key, Some(&raw), &st.kept()).await?;
+                        if won {
+                            self.note_kept(&outcome);
+                        }
+                    }
+                } else if self.kept_noted.get(scope) != Some(&pending.key) {
                     self.kept_noted.insert(scope.clone(), pending.key.clone());
-                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                    self.note_kept(&outcome);
                 }
                 self.busy.insert(scope.clone());
                 Ok(false)
@@ -503,7 +666,9 @@ impl DatasetUpdatedWatcher {
                 message,
                 drop: true,
             } => {
-                let (won, _) = Self::cas(history, key, Some(&raw), &st.settled(newest_seq)).await?;
+                let (won, _) = self
+                    .cas(history, key, Some(&raw), &st.settled(newest_seq))
+                    .await?;
                 self.busy.remove(scope);
                 if won {
                     enqueue::note_outcome(state, &self.compiled, &outcome);
@@ -525,9 +690,16 @@ impl DatasetUpdatedWatcher {
                 message,
                 drop: false,
             } => {
-                let (won, _) = Self::cas(history, key, Some(&raw), &st.attempted()).await?;
-                if won {
-                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                if counts {
+                    let next = if self.state_v2 {
+                        st.attempted_at(now)
+                    } else {
+                        st.attempted()
+                    };
+                    let (won, _) = self.cas(history, key, Some(&raw), &next).await?;
+                    if won {
+                        enqueue::note_outcome(state, &self.compiled, &outcome);
+                    }
                 }
                 self.busy.insert(scope.clone());
                 Err(PollError::fired(message))
@@ -626,6 +798,7 @@ impl DatasetUpdatedWatcher {
     fn publish_status(&self, state: &ServerState, held: bool, mixed_cluster: bool) {
         let backlog: u64 = self.backlogs.values().sum();
         metrics::event_backlog(&self.name, backlog);
+        metrics::definition_mismatch(&self.name, !self.held.is_empty());
         state.triggers().set_dataset_status(
             &self.name,
             DatasetTriggerStatus {
@@ -661,8 +834,18 @@ impl Watcher for DatasetUpdatedWatcher {
     }
 
     fn standing_problem(&self) -> Option<String> {
+        if !self.held.is_empty() {
+            return Some(
+                "another server runs a different definition of this trigger; this server \
+                 skips it until that server is gone or restarted"
+                    .into(),
+            );
+        }
         if let Some(e) = &self.last_failure {
             return Some(format!("the last fire was refused: {e}"));
+        }
+        if let Some(p) = &self.config_problem {
+            return Some(p.clone());
         }
         if !self.never_seen.is_empty() {
             return Some(format!(
@@ -675,9 +858,20 @@ impl Watcher for DatasetUpdatedWatcher {
 
     async fn poll(&mut self, state: &ServerState) -> Result<bool, PollError> {
         let history = state.history();
+        self.writer = state.instance_id().to_string();
+        self.fence = None;
         let mixed = !crate::runtime::server::members_have(state, CAP_DATASET_EVENTS)
             .await
             .unwrap_or(true);
+        // Counting once per interval (and a drop once per cluster) matters
+        // only with several replicas polling one state; a single server has
+        // one poller, so a poll is an interval. A member that cannot be read
+        // is treated as not having the capability: the per-poll counting is
+        // the safe side.
+        self.state_v2 = state.cluster().enabled()
+            && crate::runtime::server::members_have(state, CAP_TRIGGER_STATE_V2)
+                .await
+                .unwrap_or(false);
         if history.degraded() {
             // Nothing is read or fired while the history is out; the trigger
             // resumes from its stored state when it is back. Not an error.
@@ -718,6 +912,7 @@ impl Watcher for DatasetUpdatedWatcher {
         }
         if failure.is_none() {
             self.last_seq = newest_seq;
+            self.last_sweep_at = Some(now);
             self.swept = true;
         }
         // A reference check that cannot read is retried next poll; it never

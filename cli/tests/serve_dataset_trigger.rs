@@ -515,6 +515,8 @@ async fn a_pending_fire_is_resubmitted_with_its_stored_key() {
         depth: fire_depth(&events),
         events,
         attempts: 2,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -649,6 +651,8 @@ async fn a_pending_fire_whose_upstream_was_rolled_back_is_dropped() {
         depth: 1,
         events,
         attempts: 0,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -1211,6 +1215,8 @@ async fn store_pending(state: &ServerState, compiled: &CompiledTriggers, attempt
         depth: fire_depth(&events),
         events,
         attempts,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -1556,6 +1562,7 @@ async fn the_default_dataset_event_reads_report_nothing() {
         max_quarantined: 0,
         completed_only: true,
         not_before: None,
+        oldest_floor: None,
     };
     let h = Bare;
     assert!(
@@ -1927,4 +1934,172 @@ async fn deleting_a_tenant_deletes_its_dataset_trigger_state() {
         state.history().meta_get(lookalike).await.unwrap().is_some(),
         "a trigger named like the tenant keeps its own state"
     );
+}
+
+// ── #1190: attempts and kept drops across replicas, a definition held by a
+// live peer, and the first update of a tenant that appeared after a sweep ──
+
+fn clustered_config() -> ServeConfig {
+    let mut cfg = test_config();
+    cfg.cluster.enabled = true;
+    cfg
+}
+
+fn state_over_config(
+    cfg: &ServeConfig,
+    history: Arc<dyn RunHistory>,
+    compiled: &CompiledTriggers,
+) -> ServerState {
+    ServerState::new(
+        cfg,
+        None,
+        CancellationToken::new(),
+        history,
+        LogHub::new(),
+        None,
+        TriggersHandle::from_compiled(&compiled.triggers),
+    )
+}
+
+fn member(id: &str, caps: Option<&[&str]>) -> faucet_cli::serve::history::InstanceRecord {
+    faucet_cli::serve::history::InstanceRecord {
+        instance_id: id.into(),
+        started_at: Utc::now(),
+        last_heartbeat: Utc::now(),
+        listen: None,
+        max_concurrent: 1,
+        in_flight: 0,
+        state_format: faucet_core::state_version::STATE_FORMAT,
+        pools: None,
+        capabilities: caps.map(|c| c.iter().map(|s| (*s).to_string()).collect()),
+        clock_offset_ms: None,
+    }
+}
+
+/// DSTRIG-M2: with every member keeping the timestamp, errors count once per
+/// poll interval however many polls happen inside it; while a member that
+/// does not keep it is live, each poll counts, as before.
+#[tokio::test]
+async fn errors_count_once_per_interval_while_every_member_keeps_the_timestamp() {
+    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let state = state_over_config(&clustered_config(), memory(), &compiled);
+    state
+        .cluster()
+        .set_live_members(vec![member("me", Some(&[CAP_TRIGGER_STATE_V2]))]);
+    state.set_draining();
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    for _ in 0..4 {
+        let _ = w.poll(&state).await;
+    }
+    let st = stored(&state, None).await;
+    let pending = st.pending.expect("still pending");
+    assert_eq!(pending.attempts, 1, "four polls inside one interval");
+    assert!(pending.last_attempt_at.is_some());
+
+    // A member that predates the field is live: back to one attempt a poll.
+    state.cluster().set_live_members(vec![
+        member("me", Some(&[CAP_TRIGGER_STATE_V2])),
+        member("old", None),
+    ]);
+    let _ = w.poll(&state).await;
+    let st = stored(&state, None).await;
+    assert_eq!(st.pending.expect("pending").attempts, 2);
+}
+
+/// DSTRIG-L13: a fire that is kept (queue full) is counted once cluster-wide,
+/// through the stored mark.
+#[tokio::test]
+async fn a_kept_fire_is_marked_once_in_the_stored_state() {
+    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let mut cfg = clustered_config();
+    cfg.max_queued_runs = 1;
+    let state = state_over_config(&cfg, memory(), &compiled);
+    state
+        .cluster()
+        .set_live_members(vec![member("me", Some(&[CAP_TRIGGER_STATE_V2]))]);
+    assert!(state.registry().try_reserve());
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    for _ in 0..3 {
+        assert!(!poll(&mut w, &state).await);
+    }
+    let st = stored(&state, None).await;
+    assert!(st.pending.expect("kept").kept, "marked for the cluster");
+    let info = state.triggers().list().remove(0);
+    assert_eq!(info.fired_total, 0, "a kept fire has not fired");
+}
+
+/// DSTRIG-L10: a state made under another definition by a server that is a
+/// live member stays with it; this server skips the trigger and says so, and
+/// takes the state over (one reset) once that server is gone.
+#[tokio::test]
+async fn a_live_peer_with_another_definition_keeps_the_state() {
+    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    let _log = logs();
+    let down = Downstream::new();
+    let history = memory();
+    let theirs = compile(&down, &[A], "wait_for: any");
+    let peer = state_over(history.clone(), &theirs);
+    peer.set_instance_id("peer");
+    let mut w_peer = watcher(&theirs);
+    emit(&*history, update("u1", A)).await;
+    assert!(poll(&mut w_peer, &peer).await);
+    let before = stored(&peer, None).await;
+    assert_eq!(before.writer.as_deref(), Some("peer"));
+
+    // This server runs the trigger over other datasets.
+    let ours = compile(&down, &[A, B], "wait_for: any");
+    let me = state_over_config(&clustered_config(), history.clone(), &ours);
+    me.set_instance_id("me");
+    me.cluster()
+        .set_live_members(vec![member("peer", Some(&[CAP_TRIGGER_STATE_V2]))]);
+    let mut w_me = watcher(&ours);
+    w_me.poll(&me).await.unwrap();
+    let held = stored(&me, None).await;
+    assert_eq!(held.epoch, before.epoch, "not reset while the peer lives");
+    assert_eq!(held.spec, before.spec);
+    let problem = w_me.standing_problem().expect("a standing problem");
+    assert!(problem.contains("another server"), "{problem}");
+
+    // The peer's lease lapses: this server takes the state over, once.
+    me.cluster().set_live_members(Vec::new());
+    w_me.poll(&me).await.unwrap();
+    let taken = stored(&me, None).await;
+    assert_ne!(taken.epoch, before.epoch);
+    assert_ne!(taken.spec, before.spec);
+    assert_eq!(taken.writer.as_deref(), Some("me"));
+    assert!(w_me.standing_problem().is_none());
+    w_me.poll(&me).await.unwrap();
+    assert_eq!(stored(&me, None).await.epoch, taken.epoch, "one reset only");
+}
+
+/// DSTRIG-L11: a tenant that joins the selector after the first complete poll
+/// starts where that poll left off, so an update it recorded in between is new.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn a_tenant_added_after_the_first_poll_fires_for_its_first_update() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nstart_at: now\ntenants: all");
+    let state = state_over(memory(), &compiled);
+    register_tenants(&state, &["acme"]).await;
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await, "the first pass has nothing");
+
+    // globex appears and records its first update before the next poll.
+    register_tenants(&state, &["globex"]).await;
+    let mut first = update("globex-first", A);
+    first.tenant = Some("globex");
+    emit(&*state.history(), first).await;
+    assert!(poll(&mut w, &state).await, "its first update is new");
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs[0].labels["trigger_upstream_run"], "globex-first");
 }

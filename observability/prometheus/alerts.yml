@@ -497,6 +497,19 @@ groups:
             server started anyway: each chain is bounded by `max_chain_depth`
             and a trigger fires at most 60 times a minute. Break the chain, or
             start the server with `--refuse-trigger-loops` to refuse it.
+      - alert: FaucetServeDatasetTriggerDefinitionMismatch
+        expr: faucet_serve_dataset_trigger_definition_mismatch == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} is held by another server's definition"
+          description: >-
+            This server skips the trigger because another live server holds
+            its state under a different definition. During a rolling update it
+            clears when the older servers stop; if it stays, two servers run
+            different trigger files. Make the files agree, or stop the server
+            that should not run the trigger.
       - alert: FaucetServeTriggerWatcherPanicked
         expr: increase(faucet_serve_trigger_watcher_panics_total[15m]) > 0
         labels:

@@ -531,6 +531,26 @@ minute on one replica (a pending fire waits, counted
 `reason="rate_limited"`). `--refuse-trigger-loops` restores the refusal. A
 target whose name or last datasets are unknown passes.
 
+**Rolling updates and state.** The stored state records which server wrote
+it. A server that finds the state made under another definition by a server
+that is still a live cluster member skips the trigger instead of resetting it
+back and forth; when that server's lease lapses it resets once and carries on
+(`start_at: beginning` therefore never re-fires retained history on every
+flip). A tenant that joins a `tenants:` selector after the first complete poll
+starts where that poll left off, so an update it recorded meanwhile is new. An
+`all` join counts its `max_wait_secs` from its oldest unused update inside the
+`within_secs` window, never from an older leftover. With several replicas, an
+erroring fire counts one attempt per poll interval, not per replica, and a
+kept fire (queue full) is counted once cluster-wide: both use fields of the
+stored state that only servers of this release keep, so they apply while every
+live member has them (until then each replica's poll counts, as before). The
+state of a trigger removed from the file is deleted at startup once it has sat
+untouched for both 7 days and the run retention (so a trigger added back
+cannot re-read history that retention already purged). A trigger whose
+`within_secs` or `max_wait_secs` is longer than the run retention logs a
+warning and shows the reason in its `problem`: updates older than retention
+are purged before the join can complete.
+
 **Not-now answers are not attempts.** A fire that meets a draining server or a
 history that is not answering is kept (`reason="draining"` / `"unavailable"`),
 never counted toward the five attempts after which a fire is dropped; polls
@@ -694,6 +714,7 @@ faucet schema triggers     # print the JSON Schema for the triggers file
 | `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`), or the server was draining (`draining`) or could not answer (`unavailable`: these two keep the fire and are not attempts), or the trigger hit its fire-rate guard (`rate_limited`) |
 | `faucet_serve_trigger_watcher_panics_total` | Counter | `trigger` | Polls that panicked and were turned into failed polls |
 | `faucet_serve_dataset_trigger_loop_suspected` | Gauge | `trigger` | 1 while the catalog suggests the trigger sits on a loop |
+| `faucet_serve_dataset_trigger_definition_mismatch` | Gauge | `trigger` | 1 while this server skips the trigger because another live server holds its state under a different definition (the trigger's `problem` says so); it takes the state over once that server is gone, with one reset |
 | `faucet_serve_trigger_upstream_lag_seconds` | Histogram | `trigger` | `dataset_updated`: seconds from the newest consumed update being recorded to the run being submitted |
 | `faucet_serve_trigger_event_backlog` | Gauge | `trigger` | `dataset_updated`: qualifying updates not yet fired for (up to 1,000 per dataset) |
 | `faucet_serve_trigger_polls_held_total` | Counter | `trigger` | `dataset_updated` polls skipped while the run history was unreachable |
