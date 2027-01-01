@@ -471,6 +471,29 @@ groups:
             GET /v1/triggers for the trigger's `never_seen` references and
             `held` state; a `quiet_secs` / `max_wait_secs` longer than the
             window also reads this way.
+      - alert: FaucetServeDatasetTriggerLoopSuspected
+        expr: faucet_serve_dataset_trigger_loop_suspected == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} may be part of a loop"
+          description: >-
+            The catalog's lineage edges (seen in the last 30 days) show this
+            trigger's pipeline writing a dataset that leads back to it. The
+            server started anyway: each chain is bounded by `max_chain_depth`
+            and a trigger fires at most 60 times a minute. Break the chain, or
+            start the server with `--refuse-trigger-loops` to refuse it.
+      - alert: FaucetServeTriggerWatcherPanicked
+        expr: increase(faucet_serve_trigger_watcher_panics_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "a poll of trigger {{ $labels.trigger }} panicked"
+          description: >-
+            A watcher poll panicked and was turned into a failed poll; the
+            trigger backs off and retries. This is a bug: collect the log line
+            "the watcher panicked" and report it.
       - alert: FaucetServeDatasetEventsLost
         expr: increase(faucet_serve_dataset_events_skipped_total{reason="unknown"}[1h]) > 0
         labels:

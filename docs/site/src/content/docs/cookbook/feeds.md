@@ -225,7 +225,7 @@ A feed must have at least one credential.
   this only where the server sees the real peer.
 
 An unknown feed, a bad credential and a sender address the feed does not allow
-get the same `401`, so feed names cannot be found by guessing. A serve bearer
+get the same `401`, so feed names cannot be found by guessing. The one exception: a feed that exists but cannot be prepared right now (its set-up failed, or its stored definition cannot be built) answers `503` with `Retry-After`, so a sender retries its events instead of dropping them. A serve bearer
 token is never accepted on the ingest routes.
 
 **URL tokens are off by default.** Some senders can only be given a URL. With

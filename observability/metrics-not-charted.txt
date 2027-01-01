@@ -67,3 +67,8 @@ faucet_serve_callbacks_in_flight: non-durable completion callbacks being deliver
 faucet_serve_run_log_ring_evicted_bytes_total: bytes of the oldest lines a verbose run's live-tail ring evicted to stay within its 8 MiB bound (#1190); the durable run log keeps them, nothing to trend
 faucet_serve_log_export_notifiers: run notifiers the log exporter holds for failure alerts (#1190); swept after an hour unused, a leak diagnostic
 faucet_serve_run_invocations_large_total: finished runs that stored more than 50,000 invocations (#1190); a risk signal before a large history write, nothing to trend
+faucet_serve_history_ambiguous_total: non-idempotent history statements (budget grant, trigger edge) that failed with a connectivity error that may have landed and were returned, not replayed (#1190); a flapping-database signal next to the charted degraded gauge
+faucet_serve_trigger_watcher_panics_total: trigger polls that panicked and were turned into failed polls (#1190); a bug signal, alert-worthy on any increase through the charted faucet_serve_trigger_healthy
+faucet_serve_dataset_trigger_loop_suspected: dataset_updated triggers the catalog's edges suggest sit on a loop (#1190); alerted on by FaucetServeDatasetTriggerLoopSuspected
+faucet_serve_rollback_intents_unreadable_total: reads of the interrupted-rollback index that failed (#1190); the charted faucet_serve_rollbacks_pending keeps its last value meanwhile
+faucet_serve_rollback_intents_unparseable_total: interrupted-rollback records this server could not read and left alone (#1190); a newer release's format or damage, nothing to trend

@@ -316,7 +316,12 @@ enqueue no run. A request that arrives while the accepted fire is still
 being submitted gets `503` and should retry: that fire may not go through,
 and if it fails (or its request is abandoned) the window is undone so the
 retry fires. The window re-arms once `debounce_secs` have fully elapsed
-since the last accepted fire. Debounce is webhook-only; polling triggers
+since the last accepted fire. When the run history is shared (a SQL history or
+`--cluster`) the window is cluster-wide: the first replica to store its stamp in
+the history fires, and a request that meets another replica's stamp inside the
+window is coalesced and learns the stamp, so the rest of the window is answered
+without another history call. An empty or whitespace-only dedupe header counts
+as no value. Debounce is webhook-only; polling triggers
 (`object_arrival`, `queue_depth`) pace themselves via `poll_interval_secs`.
 :::
 
@@ -516,10 +521,26 @@ the deepest `trigger_depth` of the updates it consumed (an unlabelled run is
 depth 0). A fire past `max_chain_depth` is dropped with an ERROR naming the
 chain and counted `reason="chain_depth"`. The run-time guard counts only
 `dataset_updated` hops: a loop that passes through a webhook, schedule or feed
-resets the depth. With the `catalog` feature, the triggers file is also refused
-at load when a trigger's pipeline last wrote a dataset that, through other
-`dataset_updated` triggers, leads back to the datasets it watches (the cycle is
-named); a target whose name or last datasets are unknown passes.
+resets the depth. With the `catalog` feature, the catalog's lineage edges seen
+in the last 30 days are checked at start: when a trigger's pipeline last wrote a
+dataset that, through other `dataset_updated` triggers, leads back to the
+datasets it watches, the server warns (the cycle is named), sets
+`faucet_serve_dataset_trigger_loop_suspected{trigger}` to 1 and starts anyway,
+because the edges are history, not proof. A trigger fires at most 60 times a
+minute on one replica (a pending fire waits, counted
+`reason="rate_limited"`). `--refuse-trigger-loops` restores the refusal. A
+target whose name or last datasets are unknown passes.
+
+**Not-now answers are not attempts.** A fire that meets a draining server or a
+history that is not answering is kept (`reason="draining"` / `"unavailable"`),
+never counted toward the five attempts after which a fire is dropped; polls
+stop while the server drains. A fire dropped after real errors notifies the
+tenant. After a fire settles the scope is evaluated again (up to eight fires a
+poll), so the reported backlog is the remainder and a leftover of a
+`wait_for: any` trigger does not wait for an unrelated event. A reference that
+no event or catalog dataset has named is looked for on every poll and stops
+being reported the poll after its first event. `GET /v1/triggers` shows the
+trigger's standing problem in `problem`.
 
 **Rollback.** Rolling a run back (`POST /v1/runs/{id}/rollback`) marks its
 dataset events, so no trigger fires for them; a fire recorded but not yet
@@ -670,7 +691,9 @@ faucet schema triggers     # print the JSON Schema for the triggers file
 | `faucet_serve_triggers_fired_total` | Counter | `trigger`, `type` | Total trigger fires |
 | `faucet_serve_trigger_runs_enqueued_total` | Counter | `trigger` | Runs successfully enqueued |
 | `faucet_serve_trigger_runs_coalesced_total` | Counter | `trigger` | Fires coalesced — webhook debounce, or an idempotency-conflict no-op |
-| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`) |
+| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`), or the server was draining (`draining`) or could not answer (`unavailable`: these two keep the fire and are not attempts), or the trigger hit its fire-rate guard (`rate_limited`) |
+| `faucet_serve_trigger_watcher_panics_total` | Counter | `trigger` | Polls that panicked and were turned into failed polls |
+| `faucet_serve_dataset_trigger_loop_suspected` | Gauge | `trigger` | 1 while the catalog suggests the trigger sits on a loop |
 | `faucet_serve_trigger_upstream_lag_seconds` | Histogram | `trigger` | `dataset_updated`: seconds from the newest consumed update being recorded to the run being submitted |
 | `faucet_serve_trigger_event_backlog` | Gauge | `trigger` | `dataset_updated`: qualifying updates not yet fired for (up to 1,000 per dataset) |
 | `faucet_serve_trigger_polls_held_total` | Counter | `trigger` | `dataset_updated` polls skipped while the run history was unreachable |
@@ -688,7 +711,11 @@ keys are deterministic (derived from object key + last_modified, the
 dedupe header value, or a rising-edge ordinal stored in the shared history), so
 concurrent fires from multiple instances resolve to a single run via the shared
 idempotency claim.
-No additional coordination is required.
+A derived key longer than 1,800 bytes is replaced by `trig:<name>:~<sha-256>`
+(shorter keys are unchanged, so keys stored earlier still match). A webhook
+trigger's debounce window is cluster-wide too (see its note above; a replica
+from before it only knows its local window, so a mixed cluster can fire once per
+old replica during an upgrade).
 
 ## Feature flags
 
