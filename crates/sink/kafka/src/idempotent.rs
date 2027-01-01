@@ -18,12 +18,16 @@ use std::time::Duration;
 
 /// Build the shared connection `ClientConfig` (brokers + auth) reused by the
 /// producer, the transactional producer, the admin client, and the
-/// token-reader consumer. Only keys valid for every client type live here.
+/// token-reader consumer.
 ///
-/// Producer-only keys (compression, buffering, idempotence) and the
-/// `extra_client_config` overrides are layered on by the producer builders —
-/// applying them here would let a producer-only property reach a consumer or
-/// admin client and be rejected at create time.
+/// The `extra_client_config` entries that describe how to **connect**
+/// ([`faucet_common_kafka::is_connection_key`]: `security.*`, `sasl.*`, `ssl.*`
+/// …) are layered on top of the typed auth, so auth that only
+/// `extra_client_config` can express (Kerberos, OAUTHBEARER) reaches the
+/// side-topic clients exactly as it reaches the producer. Producer tuning
+/// (compression, buffering, idempotence) stays off them: applying it would
+/// make consumer and admin clients warn about properties they ignore. Such an
+/// entry is reported once per process at WARN so it is not silently dropped.
 pub(crate) fn client_config_base(config: &KafkaSinkConfig) -> Result<ClientConfig, FaucetError> {
     let mut cfg = ClientConfig::new();
     cfg.set("bootstrap.servers", &config.brokers);
@@ -31,9 +35,35 @@ pub(crate) fn client_config_base(config: &KafkaSinkConfig) -> Result<ClientConfi
     let mut judged = cfg.clone();
     for (k, v) in &config.extra_client_config {
         judged.set(k, v);
+        if faucet_common_kafka::is_connection_key(k) {
+            cfg.set(k, v);
+        } else {
+            warn_not_layered(&config.brokers, k);
+        }
     }
     faucet_common_kafka::check_client_config(&judged)?;
     Ok(cfg)
+}
+
+/// Say once per (brokers, key) that an `extra_client_config` entry is applied
+/// to the producer only and not to the commit-token side-topic clients.
+fn warn_not_layered(brokers: &str, key: &str) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(format!("{brokers}|{}", key.trim().to_ascii_lowercase()));
+    if first {
+        tracing::warn!(
+            key = key.trim(),
+            "kafka sink: extra_client_config.{} is applied to the producer only, not to the \
+             exactly-once side-topic admin/consumer clients (it is not a connection setting); \
+             if it is one, report the key so it can be classified",
+            key.trim()
+        );
+    }
 }
 
 /// Full producer `ClientConfig`: the connection base plus producer tuning
@@ -699,6 +729,61 @@ mod tests {
         assert_eq!(cfg.get("bootstrap.servers"), Some("host:9092"));
         // compression is producer-only — layered by new(), not by the base.
         assert_eq!(cfg.get("compression.type"), None);
+    }
+
+    fn config_with_extras(extras: serde_json::Value) -> KafkaSinkConfig {
+        serde_json::from_value(serde_json::json!({
+            "brokers": "h:9092",
+            "topic": {"type": "fixed", "name": "t"},
+            "extra_client_config": extras,
+        }))
+        .unwrap()
+    }
+
+    /// GAP9-M1: connection keys given only through `extra_client_config` reach
+    /// the side-topic clients; producer tuning does not.
+    #[test]
+    fn the_base_config_carries_connection_extras_and_not_producer_tuning() {
+        let config = config_with_extras(serde_json::json!({
+            "security.protocol": "SASL_PLAINTEXT",
+            "sasl.mechanism": "GSSAPI",
+            "sasl.kerberos.service.name": "kafka",
+            "enable.sasl.oauthbearer.unsecure.jwt": "true",
+            "client.id": "faucet-x",
+            "acks": "1",
+            "compression.type": "lz4",
+        }));
+        let cfg = client_config_base(&config).unwrap();
+        assert_eq!(cfg.get("security.protocol"), Some("SASL_PLAINTEXT"));
+        assert_eq!(cfg.get("sasl.mechanism"), Some("GSSAPI"));
+        assert_eq!(cfg.get("sasl.kerberos.service.name"), Some("kafka"));
+        assert_eq!(
+            cfg.get("enable.sasl.oauthbearer.unsecure.jwt"),
+            Some("true")
+        );
+        assert_eq!(cfg.get("client.id"), Some("faucet-x"));
+        assert_eq!(cfg.get("acks"), None);
+        assert_eq!(cfg.get("compression.type"), None);
+        // The producer still gets every extra, last.
+        let producer = producer_client_config(&config).unwrap();
+        assert_eq!(producer.get("acks"), Some("1"));
+        assert_eq!(producer.get("sasl.mechanism"), Some("GSSAPI"));
+    }
+
+    /// The side-topic clients now receive the extras: a connection key the
+    /// client library rejects fails client creation there, before any broker
+    /// is contacted (proves the admin/metadata consumer got it).
+    #[tokio::test]
+    async fn a_bad_connection_extra_fails_the_side_topic_client() {
+        let config = config_with_extras(serde_json::json!({
+            "security.protocol": "not-a-protocol",
+        }));
+        let base = client_config_base(&config).unwrap();
+        let err = ensure_commit_topic(&config, &base).await.unwrap_err();
+        assert!(
+            err.to_string().contains("kafka metadata client init"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

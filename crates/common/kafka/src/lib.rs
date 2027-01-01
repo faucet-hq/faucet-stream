@@ -14,6 +14,7 @@
 //! through YAML/JSON configs and CLI introspection.
 
 pub mod auth;
+pub mod connection;
 pub mod format;
 mod owned;
 
@@ -21,6 +22,7 @@ mod owned;
 pub mod schema_registry;
 
 pub use auth::{BasicAuth, KafkaAuth, ScramMechanism};
+pub use connection::is_connection_key;
 pub use format::{CompressionType, KafkaValueFormat, OnDecodeError, OnKeyError};
 pub use owned::{OwnedKey, check_owned_keys};
 
