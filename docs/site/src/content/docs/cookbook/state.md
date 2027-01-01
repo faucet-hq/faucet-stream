@@ -51,6 +51,11 @@ Values are compared by what they hold, not as raw text:
   offset compare as local date-times against each other.
 - Any other string compares lexicographically, so a date-only cursor
   (`2024-06-01`) orders correctly as long as it is fixed width.
+- A value of another kind than the bookmark (a timestamp cursor that meets
+  `""` or `"N/A"`, a text cursor that is sometimes decimal-looking) is never
+  compared: the row is kept and re-read every run, and it never becomes the
+  bookmark. A page's bookmark follows its most common kind. Keep a cursor to
+  one kind.
 
 ### Pushing the bookmark into a nested request body
 
