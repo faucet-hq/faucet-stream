@@ -398,7 +398,7 @@ impl faucet_core::Source for ElasticsearchSource {
                 FaucetError::Source(format!("elasticsearch: catalog discovery failed: {e}"))
             })?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let cat: Value = self.client.json(resp).await.map_err(|e| {
+        let cat: Value = self.client.json_typed(resp).await.map_err(|e| {
             FaucetError::Source(format!("elasticsearch: catalog discovery failed: {e}"))
         })?;
 
@@ -418,7 +418,7 @@ impl faucet_core::Source for ElasticsearchSource {
             .await;
         if let Ok(resp) = resp
             && resp.status().is_success()
-            && let Ok(body) = self.client.json::<Value>(resp).await
+            && let Ok(body) = self.client.json_typed::<Value>(resp).await
         {
             entries.extend(
                 parse_data_streams(&body)
@@ -471,7 +471,7 @@ impl ElasticsearchSource {
                 ))
             })?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        self.client.json(resp).await.map_err(|e| {
+        self.client.json_typed(resp).await.map_err(|e| {
             FaucetError::Source(format!(
                 "elasticsearch: catalog discovery failed (mapping for {index:?}): {e}"
             ))

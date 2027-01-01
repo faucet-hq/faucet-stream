@@ -302,7 +302,7 @@ impl EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        Ok(Some(self.client.json::<Value>(resp).await?))
+        Ok(Some(self.client.json_typed::<Value>(resp).await?))
     }
 
     /// The alias options of `alias`'s previous targets (`{}` when it has none).
@@ -342,7 +342,7 @@ impl EsDriver {
             return Ok(Vec::new());
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
+        let body: Value = self.client.json_typed::<Value>(resp).await?;
         Ok(body
             .as_object()
             .into_iter()
@@ -428,7 +428,7 @@ impl EsDriver {
             .await?;
         if resp.status().as_u16() != 404 {
             let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-            let body: Value = self.client.json::<Value>(resp).await?;
+            let body: Value = self.client.json_typed::<Value>(resp).await?;
             for (index, entry) in body.as_object().into_iter().flatten() {
                 let abandoned = entry
                     .get("aliases")
@@ -535,7 +535,7 @@ impl EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
+        let body: Value = self.client.json_typed::<Value>(resp).await?;
         Ok(body
             .as_object()
             .and_then(|m| m.values().next())
@@ -563,7 +563,7 @@ impl EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
+        let body: Value = self.client.json_typed::<Value>(resp).await?;
         Ok(body
             .as_object()
             .and_then(|m| m.values().next())
@@ -704,7 +704,7 @@ impl EsDriver {
             .send_once(calls, "bulk", Self::apply_auth_value(req, auth))
             .await?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        self.client.json::<Value>(resp).await
+        self.client.json_typed::<Value>(resp).await
     }
 
     /// Send `entries` (one `_bulk` action each) and return one result object
@@ -917,7 +917,7 @@ impl EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
+        let body: Value = self.client.json_typed::<Value>(resp).await?;
         Ok(Some(
             body.get(&self.config.index)
                 .or_else(|| body.as_object().and_then(|m| m.values().next()))
@@ -1027,7 +1027,7 @@ impl EsDriver {
             return Ok(0);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let resp_body: Value = self.client.json::<Value>(resp).await?;
+        let resp_body: Value = self.client.json_typed::<Value>(resp).await?;
         let deleted = deleted_from_delete_by_query(&resp_body)?;
 
         tracing::info!(
@@ -2020,7 +2020,7 @@ impl SchemaDriver for EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
+        let body: Value = self.client.json_typed::<Value>(resp).await?;
 
         // Shape: { "<index>": { "mappings": { "properties": { "<f>": {"type": …} } } } }.
         // The top-level key is the concrete index name (exactly one entry).
