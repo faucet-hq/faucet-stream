@@ -4899,6 +4899,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+ "url",
  "wiremock",
 ]
 
@@ -6444,6 +6446,7 @@ dependencies = [
  "faucet-common-clickhouse",
  "faucet-conformance",
  "faucet-core",
+ "flate2",
  "futures",
  "reqwest 0.13.5",
  "schemars 1.2.3",

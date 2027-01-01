@@ -159,3 +159,7 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 - Emulators such as LocalStack still need some `access_key` pair and a `region`.
 
 The same check runs when the client is built, so a refused config fails with a config error naming the field.
+
+## Bookmark token
+
+`${bookmark}` is replaced only where it is code: a token inside a string literal or a comment is left alone, and no bind is added when nothing was replaced. A query may end in `;` or a comment.

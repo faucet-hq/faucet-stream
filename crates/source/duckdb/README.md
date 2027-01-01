@@ -148,3 +148,7 @@ The source declares the query's columns and their types (`Source::declared_colum
 `LIST`, `MAP`, `UNION` and arrays are read as exact text, like the same types at
 the top level. A type text faucet cannot interpret fails the read naming the
 column.
+
+## Cancellation
+
+A stopped read checks its stop flag before every probe and before the real statement, so a cancel that lands between statements still ends the work; an interrupted probe is reported as a cancel, not as an undescribable query.

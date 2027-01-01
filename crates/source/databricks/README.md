@@ -182,3 +182,7 @@ cancel token stops an in-flight request or poll (an abandoned statement is
 cancelled on the warehouse), any caller deadline ends it, and each is metered as
 a round trip (`submit`, `poll`, `chunk`). The HTTP client's connect / idle-read
 timeouts, `statement_timeout_secs` and the `429` / `503` retry are unchanged.
+
+## Query text
+
+The `${bookmark}` token is replaced only where it is code, and a trailing `;` or comment is trimmed before the query is wrapped for incremental reads.
