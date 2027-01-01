@@ -29,27 +29,44 @@ pub fn extract_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Split a `Link` header into `(uri, rel)` pairs. Splits link-values on commas
-/// that are not inside an angle-bracketed URI, then extracts the `<...>` URI
-/// and the value of any `rel=` parameter (quoted or unquoted).
-fn parse_link_header(header: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut depth = 0i32; // inside <...>
-    let mut start = 0usize;
-    let bytes = header.as_bytes();
-    let mut segments: Vec<&str> = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
+/// Split `s` at `sep`, ignoring separators inside a `<...>` URI reference or a
+/// quoted string (a backslash escapes the next byte inside quotes), so a
+/// parameter such as `title="a, b"` stays in one piece.
+fn split_outside(s: &str, sep: u8) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut in_angle, mut in_quote, mut escaped) = (0usize, false, false, false);
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quote = false;
+            }
+            continue;
+        }
         match b {
-            b'<' => depth += 1,
-            b'>' => depth -= 1,
-            b',' if depth <= 0 => {
-                segments.push(&header[start..i]);
+            b'"' if !in_angle => in_quote = true,
+            b'<' if !in_angle => in_angle = true,
+            b'>' if in_angle => in_angle = false,
+            x if x == sep && !in_angle => {
+                parts.push(&s[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    segments.push(&header[start..]);
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Split a `Link` header into `(uri, rel)` pairs. Splits link-values on commas
+/// that are not inside an angle-bracketed URI, then extracts the `<...>` URI
+/// and the value of any `rel=` parameter (quoted or unquoted).
+fn parse_link_header(header: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let segments = split_outside(header, b',');
 
     for seg in segments {
         let seg = seg.trim();
@@ -61,7 +78,7 @@ fn parse_link_header(header: &str) -> Vec<(String, String)> {
         // Parameters follow the `>`; find `rel=...`.
         let params = &seg[lt + 1 + gt + 1..];
         let mut rel = String::new();
-        for param in params.split(';') {
+        for param in split_outside(params, b';') {
             // Parameter names are case-insensitive (RFC 8288 §3).
             let Some((name, v)) = param.split_once('=') else {
                 continue;
@@ -80,6 +97,20 @@ fn parse_link_header(header: &str) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn commas_and_brackets_inside_quoted_parameters_do_not_split() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "link",
+            HeaderValue::from_static(
+                r#"<http://x/a,b>; title="a, b > c"; rel="prev", <http://x/n?p=2>; title="q\"x, y"; rel="next""#,
+            ),
+        );
+        let parsed = parse_link_header(h.get("link").unwrap().to_str().unwrap());
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[1], ("http://x/n?p=2".into(), "next".into()));
+    }
 
     #[test]
     fn next_in_a_later_link_field_is_found() {
