@@ -156,3 +156,19 @@ async fn single_precision_values_render_their_shortest_form() {
     let read: Vec<serde_json::Value> = rows.iter().map(|r| r["v"].clone()).collect();
     faucet_conformance::fidelity::assert_single_precision_read(&read);
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let (_dir, path) = seed(2_500);
+    let source = DuckdbSource::new(
+        DuckdbSourceConfig::new(path, "SELECT id, name FROM t ORDER BY id")
+            .with_batch_size(1_000)
+            .with_columnar(true),
+    )
+    .await
+    .expect("source");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

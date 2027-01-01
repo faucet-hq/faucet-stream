@@ -1,0 +1,29 @@
+# Cloud Spanner -> Parquet with the opt-in scalar columnar read (#1191).
+#
+# `columnar: true` reads the full result into typed Arrow batches that equal the
+# records the row read emits, and the Parquet file sink writes them without
+# building one JSON object per row. It applies only to a full read with
+# `batch_size` above 0 and a plain Parquet destination; anything else reads rows.
+#
+# Works against the Spanner emulator out of the box:
+#
+#   docker run --rm -p 9010:9010 gcr.io/cloud-spanner-emulator/emulator
+#   faucet run cli/examples/spanner_to_parquet.yaml
+version: 1
+name: spanner_to_parquet
+
+pipeline:
+  source:
+    type: spanner
+    config:
+      project_id: local-project
+      instance: test-instance
+      database: local-database
+      emulator_host: localhost:9010   # remove for real Spanner
+      query: SELECT id, name, updated_at FROM users ORDER BY id
+      columnar: true
+
+  sink:
+    type: file
+    config:
+      path: ./data/spanner-users.parquet

@@ -360,6 +360,7 @@ fn kind_capabilities_cover_every_config() {
             ("range_digest", c.range_digest()),
             ("reports_lag", c.reports_lag()),
             ("columnar", c.columnar()),
+            ("scalar_columnar", c.scalar_columnar()),
             ("native", c.native()),
             ("table_routing", c.table_routing()),
             ("read_side_effects", c.read_side_effects()),

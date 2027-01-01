@@ -26,6 +26,8 @@
 //! account key can be supplied by path or inline via `auth`. Set
 //! `emulator_host` to target the Spanner emulator.
 
+#[cfg(feature = "arrow")]
+mod columnar;
 mod config;
 mod stream;
 

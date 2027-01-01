@@ -1245,6 +1245,9 @@ macro_rules! __faucet_forward_filter {
     (stream_scalar_pages [stream_pages $($rest:ident)*] $item:tt) => {};
     (accepts_scalar_batches [supports_columnar $($rest:ident)*] $item:tt) => {};
     (accepts_scalar_batches [write_batch_columnar $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [write_batch $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [write_batch_reported $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [write_governed $($rest:ident)*] $item:tt) => {};
     (stream_scalar_pages [stream_scalar_pages $($rest:ident)*] $item:tt) => {};
     (accepts_scalar_batches [accepts_scalar_batches $($rest:ident)*] $item:tt) => {};
     (supports_columnar [supports_columnar $($rest:ident)*] $item:tt) => {};

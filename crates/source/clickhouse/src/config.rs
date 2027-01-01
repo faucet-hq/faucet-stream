@@ -68,6 +68,21 @@ pub struct ClickHouseSourceConfig {
     /// from the connection host and a query fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_key: Option<String>,
+    /// Read the result as typed Arrow columns instead of one JSON object per
+    /// row, when the destination is the Parquet file sink (default `false`).
+    ///
+    /// The columns equal the records the row path emits, value for value, and
+    /// pages cut at the same `batch_size`, so the output does not change. It
+    /// applies only to a full read with `batch_size` above `0` and only for
+    /// columns of integer, boolean and text-rendered types (`String`, dates,
+    /// `UUID`, enums, ...). A statement with any other column (floats,
+    /// 128-bit integers, decimals, arrays, ...) is read on rows as a whole, and
+    /// a cell that does not have its column's shape moves the rest of the
+    /// statement to rows. Incremental reads always use rows. The source byte
+    /// counters measure Arrow memory rather than the JSON estimate while a
+    /// batch is read, so usage estimates differ between the two paths.
+    #[serde(default)]
+    pub columnar: bool,
 }
 
 impl std::fmt::Debug for ClickHouseSourceConfig {
@@ -78,6 +93,7 @@ impl std::fmt::Debug for ClickHouseSourceConfig {
             .field("batch_size", &self.batch_size)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
+            .field("columnar", &self.columnar)
             .finish()
     }
 }
@@ -91,6 +107,7 @@ impl ClickHouseSourceConfig {
             batch_size: default_batch_size(),
             replication: ClickHouseReplication::Full,
             state_key: None,
+            columnar: false,
         }
     }
 
@@ -161,6 +178,24 @@ mod tests {
         assert_eq!(cfg.connection.url.as_deref(), Some("http://localhost:8123"));
         assert_eq!(cfg.connection.database, "analytics");
         assert_eq!(cfg.batch_size, DEFAULT_BATCH_SIZE);
+    }
+
+    #[test]
+    fn columnar_is_off_by_default() {
+        let cfg: ClickHouseSourceConfig = serde_json::from_value(json!({
+            "url": "http://localhost:8123",
+            "query": "SELECT 1",
+        }))
+        .unwrap();
+        assert!(!cfg.columnar);
+        assert!(!ClickHouseSourceConfig::new("http://h:8123", "SELECT 1").columnar);
+        let on: ClickHouseSourceConfig = serde_json::from_value(json!({
+            "url": "http://localhost:8123",
+            "query": "SELECT 1",
+            "columnar": true,
+        }))
+        .unwrap();
+        assert!(on.columnar);
     }
 
     #[test]

@@ -143,7 +143,14 @@ where
 
 /// Decide how to read `query`: describe it, build the cast query when a
 /// `MONEY` column is present, and confirm SQL Server accepts the wrapped form.
-pub(crate) async fn plan<S>(client: &mut Client<S>, query: &str, values: &[Value]) -> MoneyPlan
+/// The described columns of the original query come back with the plan (`None`
+/// when the probe failed): the scalar columnar read (#1191) types its columns
+/// from them, so the one describe serves both and is never repeated.
+pub(crate) async fn plan<S>(
+    client: &mut Client<S>,
+    query: &str,
+    values: &[Value],
+) -> (MoneyPlan, Option<Vec<DescribedColumn>>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -152,18 +159,19 @@ where
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(error = %e, "MSSQL result-shape probe failed; reading the query as written");
-            return MoneyPlan::Unchanged;
+            return (MoneyPlan::Unchanged, None);
         }
     };
     let cast = match cast_query(query, &columns) {
-        Ok(None) => return MoneyPlan::Unchanged,
+        Ok(None) => return (MoneyPlan::Unchanged, Some(columns)),
         Ok(Some(q)) => q,
-        Err(reason) => return MoneyPlan::Fallback(reason),
+        Err(reason) => return (MoneyPlan::Fallback(reason), Some(columns)),
     };
-    match describe(client, &cast, &decl).await {
+    let plan = match describe(client, &cast, &decl).await {
         Ok(_) => MoneyPlan::Cast(cast),
         Err(e) => MoneyPlan::Fallback(format!("the query cannot be used as a derived table ({e})")),
-    }
+    };
+    (plan, Some(columns))
 }
 
 /// The query to run for a probe outcome; warns once (per `warned`) when

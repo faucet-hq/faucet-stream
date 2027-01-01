@@ -357,6 +357,24 @@ impl CallContext {
         }
     }
 
+    /// The `(pipeline, row)` of the installed recorder, empty strings when
+    /// none is installed.
+    pub fn scope(&self) -> (String, String) {
+        self.inner
+            .recorder
+            .as_ref()
+            .map(|r| r.scope())
+            .unwrap_or_default()
+    }
+
+    /// Count one scalar columnar read served on rows (see
+    /// [`RoundtripRecorder::scalar_fallback`]).
+    pub fn scalar_fallback(&self, reason: &'static str) {
+        if let Some(r) = &self.inner.recorder {
+            r.scalar_fallback(reason);
+        }
+    }
+
     /// Scrub `text` with this context's redactor, or the process-wide one.
     pub fn redact(&self, text: &str) -> String {
         match &self.inner.redactor {
@@ -670,6 +688,11 @@ impl CallSlot {
     /// Count one round trip made outside [`call`](Self::call).
     pub fn record(&self, op: &'static str) {
         self.get().record(op);
+    }
+
+    /// Count one scalar columnar read served on rows.
+    pub fn scalar_fallback(&self, reason: &'static str) {
+        self.get().scalar_fallback(reason);
     }
 
     /// Wait through the effective context ([`CallContext::wait`]).

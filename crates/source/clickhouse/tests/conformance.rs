@@ -158,3 +158,29 @@ async fn conformance_first_page_before_exhaustion() {
     .expect("the counter saw every line");
     assert_eq!(server.served(), total + 2);
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let Some((_c, base)) = start_clickhouse().await else {
+        return;
+    };
+    http_exec(
+        &base,
+        "CREATE TABLE nums (n UInt32) ENGINE = MergeTree ORDER BY n",
+    )
+    .await;
+    let vals: Vec<String> = (1..=2_500).map(|n| format!("{{\"n\":{n}}}")).collect();
+    http_exec(
+        &base,
+        &format!("INSERT INTO nums FORMAT JSONEachRow {}", vals.join(" ")),
+    )
+    .await;
+    let mut config =
+        ClickHouseSourceConfig::new(&base, "SELECT n FROM nums ORDER BY n").with_batch_size(1_000);
+    config.columnar = true;
+    let source = ClickHouseSource::new(config).expect("source");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["n"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

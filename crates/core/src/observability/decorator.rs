@@ -252,15 +252,17 @@ impl<'a, S: Source + ?Sized> Source for InstrumentedSource<'a, S> {
             || self.inner.stream_batches(context, batch_size),
             self.metric_labels(),
         );
-        let Some(meter) = self.meter.clone() else {
-            return inner;
-        };
+        let meter = self.meter.clone();
         let labels = self.metric_labels();
+        let handles = Arc::clone(&self.handles);
         Box::pin(inner.inspect(move |page| {
             if let Ok(page) = page {
-                let bytes = crate::columnar::batch_slice_bytes(&page.batch);
-                counter!("faucet_source_bytes_total", labels.clone()).increment(bytes);
-                meter.add_read(page.batch.num_rows() as u64, bytes);
+                handles.pages.with(|c| c.increment(1));
+                if let Some(meter) = &meter {
+                    let bytes = crate::columnar::batch_slice_bytes(&page.batch);
+                    counter!("faucet_source_bytes_total", labels.clone()).increment(bytes);
+                    meter.add_read(page.batch.num_rows() as u64, bytes);
+                }
             }
         }))
     }
@@ -393,8 +395,11 @@ impl<S: Source + ?Sized> InstrumentedSource<'_, S> {
                 match next {
                     Ok(Some(Ok(page))) => {
                         let (rows, is_row_page) = size(&page);
+                        // Pages are counted for every page kind. Records only for a
+                        // row page: a columnar batch's rows are counted by the
+                        // columnar loop that writes it (#1191).
+                        handles.pages.with(|c| c.increment(1));
                         if is_row_page {
-                            handles.pages.with(|c| c.increment(1));
                             handles.records.with(|c| c.increment(rows));
                         }
                         if let Some(m) = &meter {
@@ -2035,6 +2040,79 @@ mod sink_tests {
                 .count()
                 .await,
             1
+        );
+    }
+
+    /// Pages are counted for every page kind; records only for a rows page
+    /// (a batch's rows are counted by the columnar loop that writes it, #1191).
+    #[cfg(feature = "arrow")]
+    #[tokio::test]
+    async fn pages_equal_yielded_pages_for_every_page_kind() {
+        use crate::columnar::{
+            ColumnarPage, ScalarRead, ScalarReadPage, values_to_record_batch_inferred,
+        };
+        struct Mixed;
+        #[async_trait]
+        impl Source for Mixed {
+            async fn fetch_with_context(
+                &self,
+                _: &HashMap<String, Value>,
+            ) -> Result<Vec<Value>, FaucetError> {
+                Ok(vec![])
+            }
+            fn connector_name(&self) -> &'static str {
+                "pages-mixed"
+            }
+            fn supports_columnar(&self) -> bool {
+                true
+            }
+            fn stream_batches<'b>(
+                &'b self,
+                _: &'b HashMap<String, Value>,
+                _: usize,
+            ) -> Pin<Box<dyn Stream<Item = Result<ColumnarPage, FaucetError>> + Send + 'b>>
+            {
+                let batch = values_to_record_batch_inferred(&[json!({"id": 1})]).unwrap();
+                Box::pin(futures::stream::iter(vec![
+                    Ok(ColumnarPage::new(batch.clone(), None)),
+                    Ok(ColumnarPage::new(batch, None)),
+                ]))
+            }
+            fn stream_scalar_pages<'b>(
+                &'b self,
+                _: &'b HashMap<String, Value>,
+                _: usize,
+            ) -> Option<ScalarRead<'b>> {
+                let batch = values_to_record_batch_inferred(&[json!({"id": 1})]).unwrap();
+                Some(Box::pin(futures::stream::iter(vec![
+                    Ok(ScalarReadPage::Batch(ColumnarPage::new(batch, None))),
+                    Ok(ScalarReadPage::Rows(StreamPage {
+                        records: vec![json!({"id": 2}), json!({"id": 3})],
+                        bookmark: None,
+                    })),
+                ])))
+            }
+        }
+        use futures::StreamExt;
+        // A recorder of this test's own (the current-thread runtime polls every
+        // stream on this thread), so tests sharing the global one cannot move
+        // the counts.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let src = InstrumentedSource::new(&Mixed, labels());
+        let ctx = HashMap::new();
+        assert_eq!(src.stream_batches(&ctx, 10).count().await, 2);
+        assert_eq!(src.stream_scalar_pages(&ctx, 10).unwrap().count().await, 2);
+        let counts = connector_counters(&snap);
+        assert_eq!(
+            counter_in(&counts, "faucet_source_pages_total", "pages-mixed"),
+            4
+        );
+        // Only the rows page's two records: batch rows belong to the loop.
+        assert_eq!(
+            counter_in(&counts, "faucet_source_records_total", "pages-mixed"),
+            2
         );
     }
 

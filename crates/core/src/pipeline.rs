@@ -1173,7 +1173,14 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                         ) =>
                     {
                         (
-                            Some(wrapped_source.stream_batches(&ctx, DEFAULT_BATCH_SIZE)),
+                            Some(Box::pin(futures::StreamExt::map(
+                                wrapped_source.stream_batches(&ctx, DEFAULT_BATCH_SIZE),
+                                |page| page.map(crate::columnar::ScalarReadPage::Batch),
+                            ))
+                                as crate::forward::__forward::Pages<
+                                    '_,
+                                    crate::columnar::ScalarReadPage,
+                                >),
                             None,
                         )
                     }
@@ -1555,7 +1562,7 @@ fn settle_non_finite(
 #[allow(clippy::too_many_arguments)]
 async fn run_stream_columnar<Si>(
     source_name: &str,
-    mut batches: crate::forward::__forward::Pages<'_, crate::columnar::ColumnarPage>,
+    mut batches: crate::forward::__forward::Pages<'_, crate::columnar::ScalarReadPage>,
     sink: &Si,
     state: Option<(Arc<dyn StateStore>, String)>,
     cancel: Option<tokio_util::sync::CancellationToken>,
@@ -1629,7 +1636,45 @@ where
                 None => batches.next().await,
             };
             let Some(page) = page else { break };
-            let page = page?;
+            let page = match page? {
+                crate::columnar::ScalarReadPage::Batch(page) => page,
+                // A source that demoted a scalar read after its first batch:
+                // the rows page goes through the sink's own row entry, so the
+                // writer's checks, errors and metrics are the row path's
+                // (#1191). Source records, pages and sink counters of a rows
+                // page are counted by the instrumented decorators, so the loop
+                // counts none of them.
+                crate::columnar::ScalarReadPage::Rows(rows_page) => {
+                    let clearance = specs.clearance();
+                    if dlq.is_some() || clearance.is_none() {
+                        return Err(FaucetError::Config(
+                            "a scalar columnar read cannot run with a governance pass or a DLQ \
+                             configured"
+                                .into(),
+                        ));
+                    }
+                    let offered = rows_page.records.len();
+                    let governed = crate::governance::GovernedPage::passthrough(
+                        rows_page.records,
+                        clearance.as_ref(),
+                    )?;
+                    let mut account = crate::accounting::PageAccount::new(offered);
+                    if offered > 0 {
+                        let report = outcomes.observe(gate::reported(sink, &governed).await)?;
+                        records_written += report.accepted;
+                        account.add_report(report);
+                    }
+                    account.settle(
+                        row_accounts.as_deref(),
+                        (pipeline, row, sink.connector_name()),
+                    )?;
+                    if let Some(bm) = rows_page.bookmark {
+                        ck.page(&bm, crate::checkpoint::Stored::Bare).await?;
+                        last_bookmark = Some(bm);
+                    }
+                    continue;
+                }
+            };
             let rows = page.num_rows();
             counter!("faucet_source_records_total", src_labels.clone()).increment(rows as u64);
 
@@ -10538,5 +10583,58 @@ mod declared_columns_tests {
             .await
             .unwrap();
         assert!(!sink.got.lock().unwrap().clone().unwrap().is_complete());
+    }
+
+    /// A Rows page that reaches the columnar loop of a run with a DLQ is a typed
+    /// `Config` error, in debug builds as in release (never a panic).
+    #[cfg(feature = "arrow")]
+    #[tokio::test]
+    async fn a_rows_page_in_a_dlq_run_is_a_config_error() {
+        struct Quiet;
+        #[async_trait]
+        impl Sink for Quiet {
+            async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
+                Ok(r.len())
+            }
+        }
+        let pages: crate::forward::__forward::Pages<'_, crate::columnar::ScalarReadPage> = Box::pin(
+            futures::stream::iter([Ok(crate::columnar::ScalarReadPage::Rows(StreamPage {
+                records: vec![json!({"id": 1})],
+                bookmark: None,
+            }))]),
+        );
+        let specs = GovernanceSpecs {
+            #[cfg(feature = "masking")]
+            masking: None,
+            #[cfg(feature = "quality")]
+            quality: None,
+            #[cfg(feature = "contract")]
+            contract: None,
+            schema_drift: None,
+            pipeline: "p",
+            envelope_pipeline: "p",
+            row: "r",
+            run_id: "id",
+            sink_name: "quiet",
+            has_dlq: true,
+        };
+        let dlq = crate::dlq::DlqConfig::new(Arc::new(Quiet));
+        let err = run_stream_columnar(
+            "src",
+            pages,
+            &Quiet,
+            None,
+            None,
+            "p",
+            "r",
+            "id",
+            specs,
+            Some(dlq),
+            None,
+            crate::dlq::BatchOutcomeSink::new("p", "r", "quiet", None),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Config(_)), "{err}");
     }
 }

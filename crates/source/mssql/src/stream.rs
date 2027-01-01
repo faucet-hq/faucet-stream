@@ -14,7 +14,7 @@ use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
 use faucet_core::{FaucetError, Source, StreamPage};
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
 use tiberius::{QueryItem, ToSql};
 
@@ -25,6 +25,50 @@ use faucet_common_mssql::{
 use crate::config::{BOOKMARK_TOKEN, MssqlReplication, MssqlSourceConfig};
 use crate::convert::row_to_json;
 use crate::money;
+
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
+/// Count and log a scalar read served on rows.
+#[cfg(feature = "arrow")]
+fn note_fallback(
+    calls: &faucet_core::CallContext,
+    reason: faucet_core::columnar::scalar::Reason,
+    detail: &str,
+) {
+    calls.scalar_fallback(reason.as_str());
+    faucet_core::columnar::scalar::log_fallback_once(calls, "mssql", reason, detail);
+}
+
+/// Count and log the one demotion of a statement's read.
+#[cfg(feature = "arrow")]
+fn note_demotion(
+    calls: &faucet_core::CallContext,
+    demotion: Option<faucet_core::columnar::scalar::Demotion>,
+) {
+    if let Some(d) = demotion {
+        calls.scalar_fallback(d.reason.as_str());
+        tracing::info!(
+            row = d.row,
+            column = %d.column,
+            reason = d.reason.as_str(),
+            "MSSQL columnar read demoted to rows for the rest of the statement"
+        );
+    }
+}
 
 /// Microsoft SQL Server query source.
 pub struct MssqlSource {
@@ -48,6 +92,11 @@ impl MssqlSource {
     /// Connect, validate the config, and build the connection pool.
     pub async fn new(config: MssqlSourceConfig) -> Result<Self, FaucetError> {
         config.validate()?;
+        if config.columnar_unavailable() {
+            tracing::warn!(
+                "mssql source: `columnar: true` is ignored because this build lacks the `arrow` feature; reading rows"
+            );
+        }
         let pool = build_pool(&config.connection, config.max_connections).await?;
         let calls =
             faucet_core::CallSlot::new(statement_call_context(config.statement_timeout_secs));
@@ -607,138 +656,43 @@ impl Source for MssqlSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
-        let chunk = if batch_size == 0 {
-            usize::MAX
-        } else {
-            batch_size
-        };
-        let cap = if batch_size == 0 { 1024 } else { batch_size };
-        let start = self.current_start();
-        let (query, values, incr) = build_query_and_params(&self.config, context, start.as_ref());
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let mut conn = self.checkout().await?;
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-            let planned = {
-                let (out, cut) = self.bounded(&self.calls.get(), "describe", async { Ok(money::plan(&mut conn, &query, &values).await) }, || FaucetError::Source("MSSQL result-shape probe timed out".into())).await;
-                if cut {
-                    self.recover(&mut conn).await;
-                }
-                out?
-            };
-            let query = self.shard_wrap(money::resolve(query, planned, &self.money_warned));
-            let mut values = values;
-            let wrap = self.bound_cursor(&mut conn, &query, &mut values, incr.as_ref()).await?;
-            let (query, values) = cursor_wrap(query, values, wrap.as_ref(), true);
-            let mut tracker = incr.as_ref().map(IncrementalCtx::tracker);
-
-            // Scope the borrowed param slice to the query() call — the
-            // QueryStream borrows the connection, not the params.
-            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
-            let mut total = 0usize;
-
-            // The query and its row stream borrow the connection; a call cut
-            // short leaves the block with the error, and the connection is
-            // replaced once the borrow has ended.
-            let mut cut_short = false;
-            let failure: Option<FaucetError> = 'read: {
-                let (started, cut) = {
-                    let owned: Vec<OwnedParam> = values.iter().map(OwnedParam::from_value).collect();
-                    let refs: Vec<&dyn ToSql> = owned.iter().map(OwnedParam::as_tosql).collect();
-                    let query_fut = conn.query(&query, &refs);
-                    self.bounded(
-                        &self.calls.get(),
-                        "query",
-                        async {
-                            query_fut
-                                .await
-                                .map_err(|e| FaucetError::Source(format!("MSSQL query failed: {e}")))
-                        },
-                        || FaucetError::Source("MSSQL query timed out".into()),
-                    )
-                    .await
-                };
-                let mut stream = match started {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        cut_short = cut;
-                        break 'read Some(e);
-                    }
-                };
-
-                // `statement_timeout_secs` bounds every wait for a row, not
-                // only the first; a row read is not a round trip of its own.
-                let steps = self.calls.get().with_roundtrip_metering(false);
-                let idle = self.config.statement_timeout_secs;
-                // Result sets seen so far; a second one that yields a row is
-                // refused (the buffered path refuses it too, R158).
-                let mut sets_seen = 0usize;
-                loop {
-                    let (next, cut) = self
-                        .bounded(&steps, "query", next_row(&mut stream, None), || {
-                            FaucetError::Source(format!(
-                                "MSSQL row stream: no row within statement_timeout_secs ({idle}s)"
-                            ))
-                        })
-                        .await;
-                    let item = match next {
-                        Ok(Some(item)) => item,
-                        Ok(None) => break 'read None,
-                        Err(e) => {
-                            cut_short = cut;
-                            break 'read Some(e);
-                        }
-                    };
-                    let row = match item {
-                        QueryItem::Row(row) => row,
-                        QueryItem::Metadata(_) => {
-                            sets_seen += 1;
-                            continue;
-                        }
-                    };
-                    if sets_seen > 1 {
-                        Err(more_than_one_result_set())?;
-                    }
-                    let record = row_to_json(&row)?;
-                    if let Some(t) = tracker.as_mut() {
-                        t.resolve_column(&record)?;
-                    }
-                    if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
-                        buffer.push(record);
-                    }
-                    if buffer.len() >= chunk {
-                        let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
-                        total += page.len();
-                        let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                        yield StreamPage { records: page, bookmark };
-                    }
-                }
-            };
-            if let Some(e) = failure {
-                if cut_short {
-                    self.recover(&mut conn).await;
-                }
-                Err(e)?;
-            }
-
-            // In incremental mode every page carries the position after its
-            // last row (the final page carries one even when empty).
-            if !buffer.is_empty() || tracker.is_some() {
-                total += buffer.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "MSSQL incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, MssqlReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
-
-            tracing::info!(rows = total, query = %self.config.query, "MSSQL source stream complete");
-        })
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
     }
 
     fn config_schema(&self) -> Value {
@@ -811,6 +765,12 @@ impl Source for MssqlSource {
             .to_builder()
             .range_read(true)
             .declared_columns(true)
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, MssqlReplication::Full),
+            )
             .build()
     }
 
@@ -1104,6 +1064,195 @@ impl Source for MssqlSource {
 }
 
 impl MssqlSource {
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let batch_size = self.config.batch_size;
+        let chunk = if batch_size == 0 {
+            usize::MAX
+        } else {
+            batch_size
+        };
+        let cap = if batch_size == 0 { 1024 } else { batch_size };
+        let start = self.current_start();
+        let (query, values, incr) = build_query_and_params(&self.config, context, start.as_ref());
+
+        Box::pin(async_stream::try_stream! {
+            let mut conn = self.checkout().await?;
+
+            let (planned, described) = {
+                let (out, cut) = self.bounded(&self.calls.get(), "describe", async { Ok(money::plan(&mut conn, &query, &values).await) }, || FaucetError::Source("MSSQL result-shape probe timed out".into())).await;
+                if cut {
+                    self.recover(&mut conn).await;
+                }
+                out?
+            };
+            let query = self.shard_wrap(money::resolve(query, planned, &self.money_warned));
+            #[cfg(not(feature = "arrow"))]
+            let _ = (&described, scalar_batches);
+            let mut values = values;
+            let wrap = self.bound_cursor(&mut conn, &query, &mut values, incr.as_ref()).await?;
+            let (query, values) = cursor_wrap(query, values, wrap.as_ref(), true);
+            let mut tracker = incr.as_ref().map(IncrementalCtx::tracker);
+            #[cfg(feature = "arrow")]
+            let mut scalar: Option<faucet_core::columnar::scalar::ScalarPager> = None;
+            #[cfg(feature = "arrow")]
+            let mut decide_format = scalar_batches && tracker.is_none();
+            #[cfg(feature = "arrow")]
+            let calls = self.calls.get();
+
+            // Scope the borrowed param slice to the query() call — the
+            // QueryStream borrows the connection, not the params.
+            let mut buffer: Vec<Value> = Vec::with_capacity(cap);
+            let mut total = 0usize;
+
+            // The query and its row stream borrow the connection; a call cut
+            // short leaves the block with the error, and the connection is
+            // replaced once the borrow has ended.
+            let mut cut_short = false;
+            let failure: Option<FaucetError> = 'read: {
+                let (started, cut) = {
+                    let owned: Vec<OwnedParam> = values.iter().map(OwnedParam::from_value).collect();
+                    let refs: Vec<&dyn ToSql> = owned.iter().map(OwnedParam::as_tosql).collect();
+                    let query_fut = conn.query(&query, &refs);
+                    self.bounded(
+                        &self.calls.get(),
+                        "query",
+                        async {
+                            query_fut
+                                .await
+                                .map_err(|e| FaucetError::Source(format!("MSSQL query failed: {e}")))
+                        },
+                        || FaucetError::Source("MSSQL query timed out".into()),
+                    )
+                    .await
+                };
+                let mut stream = match started {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        cut_short = cut;
+                        break 'read Some(e);
+                    }
+                };
+
+                // `statement_timeout_secs` bounds every wait for a row, not
+                // only the first; a row read is not a round trip of its own.
+                let steps = self.calls.get().with_roundtrip_metering(false);
+                let idle = self.config.statement_timeout_secs;
+                // Result sets seen so far; a second one that yields a row is
+                // refused (the buffered path refuses it too, R158).
+                let mut sets_seen = 0usize;
+                loop {
+                    let (next, cut) = self
+                        .bounded(&steps, "query", next_row(&mut stream, None), || {
+                            FaucetError::Source(format!(
+                                "MSSQL row stream: no row within statement_timeout_secs ({idle}s)"
+                            ))
+                        })
+                        .await;
+                    let item = match next {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break 'read None,
+                        Err(e) => {
+                            cut_short = cut;
+                            break 'read Some(e);
+                        }
+                    };
+                    let row = match item {
+                        QueryItem::Row(row) => row,
+                        QueryItem::Metadata(_) => {
+                            sets_seen += 1;
+                            continue;
+                        }
+                    };
+                    if sets_seen > 1 {
+                        Err(more_than_one_result_set())?;
+                    }
+                    #[cfg(feature = "arrow")]
+                    {
+                        if decide_format {
+                            decide_format = false;
+                            match crate::columnar::start(described.as_deref(), &row, batch_size) {
+                                crate::columnar::Start::Scalar(pager) => scalar = Some(pager),
+                                crate::columnar::Start::Rows(reason) => {
+                                    note_fallback(&calls, reason, "the statement has no exact scalar column shape");
+                                }
+                            }
+                        }
+                        if let Some(pager) = scalar.as_mut() {
+                            let page = if pager.is_scalar() {
+                                let demotion = crate::columnar::feed_row(pager, &row)?;
+                                note_demotion(&calls, demotion);
+                                pager.end_row()?
+                            } else {
+                                pager.push_record(row_to_json(&row)?)?
+                            };
+                            if let Some(page) = page {
+                                total += match &page {
+                                    faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                    faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                                };
+                                yield ReadPage::from(page);
+                            }
+                            continue;
+                        }
+                    }
+                    let record = row_to_json(&row)?;
+                    if let Some(t) = tracker.as_mut() {
+                        t.resolve_column(&record)?;
+                    }
+                    if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
+                        buffer.push(record);
+                    }
+                    if buffer.len() >= chunk {
+                        let page = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
+                        total += page.len();
+                        let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                        yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                    }
+                }
+            };
+            if let Some(e) = failure {
+                if cut_short {
+                    self.recover(&mut conn).await;
+                }
+                Err(e)?;
+            }
+
+            // The scalar pager's last page (rows read on it are flushed here).
+            #[cfg(feature = "arrow")]
+            if let Some(pager) = scalar.as_mut() {
+                let last = pager.finish()?;
+                if let Some(page) = last {
+                    total += match &page {
+                        faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                        faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                    };
+                    yield ReadPage::from(page);
+                }
+            }
+
+            // In incremental mode every page carries the position after its
+            // last row (the final page carries one even when empty).
+            if !buffer.is_empty() || tracker.is_some() {
+                total += buffer.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "MSSQL incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(rows = total, query = %self.config.query, "MSSQL source stream complete");
+        })
+    }
+
     /// Every page of an incremental read, and its last bookmark.
     async fn collect_incremental(
         &self,
@@ -1129,7 +1278,7 @@ impl MssqlSource {
 
         let mut conn = self.checkout().await?;
 
-        let planned = {
+        let (planned, _) = {
             let (out, cut) = self
                 .bounded(
                     &self.calls.get(),

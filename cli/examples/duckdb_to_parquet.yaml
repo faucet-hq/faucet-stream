@@ -1,0 +1,15 @@
+version: 1
+name: duckdb_to_parquet
+pipeline:
+  source:
+    type: duckdb
+    config:
+      database: ":memory:"
+      query: >-
+        SELECT i::BIGINT AS id, 'record-' || i AS label
+        FROM range(1, 1001) AS r(i) ORDER BY id
+      columnar: true
+  sink:
+    type: file
+    config:
+      path: ./data/duckdb.parquet

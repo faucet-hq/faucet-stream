@@ -329,6 +329,26 @@ routes a *failed write* row-by-row — `write_batch_columnar` reports no
 per-row outcomes to route. The governance pass materializes `Value` for the
 page it inspects; the source→sink transfer stays columnar.
 
+**Scalar columnar reads of SQL sources (#1191).** A SQL source with
+`columnar: true` (default off) reads a plain statement into scalar Arrow
+batches when its destination is a Parquet file sink with an inferred schema
+and no pass needs the records. The contract: the batches read back are the
+records the row read emits (values, key order, pages, non-finite count). A
+statement the batches cannot hold exactly is read on rows, and a cell that
+surprises the batch demotes the rest of the statement to rows; both are
+counted in `faucet_source_scalar_fallback_total{reason}`. It applies to a
+plain `faucet run` only (not with lineage, a catalog, `--limit` or
+`faucet serve`). PostgreSQL, MySQL, SQL Server, DuckDB, ClickHouse and Cloud
+Spanner offer it. Each was measured against its own server software, end to end
+to Parquet with byte-identical output ([`benchmarks/sql-columnar`](https://github.com/faucet-hq/faucet-stream/blob/main/benchmarks/sql-columnar/README.md)):
+PostgreSQL 2.23x, MySQL 2.26x, SQL Server 1.81x (amd64 container under
+emulation), ClickHouse 1.83x (on a table without Float or Decimal columns),
+DuckDB 3.46x, and Cloud Spanner 1.38x on the official emulator (the emulator's
+server speed is not Spanner's). A statement with a column type a source reads
+on rows (ClickHouse `Float` and `Decimal` columns, PostgreSQL `json`, and the
+other types listed in each source's README) is read on rows as a whole and has
+no speed-up. Usage byte estimates differ between the two reads.
+
 Arrow-native connectors:
 
 - **Parquet** source/sink and **Delta Lake** source/sink — Arrow-native by

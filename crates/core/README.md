@@ -25,7 +25,15 @@ With `arrow`, sources can negotiate scalar batches or row pages within one
 read through `Source::stream_scalar_pages`. The pipeline offers that route
 for plain copies whose destination opts in through
 `Sink::accepts_scalar_batches`. The existing row and columnar runners handle
-the selected stream and its checkpoints.
+the selected stream and its checkpoints. `faucet_core::columnar::scalar` is
+the shared machinery behind a source's `columnar: true` read: `ScalarSchema`,
+`ScalarBatch` (typed pushes, never allocating per cell), `ScalarPager` (the
+one decide / accumulate / demote loop: pages are cut at `batch_size` exactly
+as the row read cuts them, and a cell a batch cannot hold exactly demotes the
+rest of the statement to rows), `ScalarGate` and the closed `Reason` set of
+`faucet_source_scalar_fallback_total`. A rows page that follows a batch is
+written through the sink's own row entry, so the writer's checks and errors
+are the row path's. The capability `scalar_columnar` declares it.
 
 ## Installation
 
@@ -1022,7 +1030,7 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `dlq` | `DlqConfig`, `OnBatchError`, `DlqReason`, `DlqStats`, `build_envelope` |
 | `governance` | `Governance`, `GovernedSinkBuilder`, `GovernedSink`, `DlqGovernance`, `PolicyGovernance`, `Pass`, `OptOut`, `SINK_LAYERS` — one builder for every guarantee (#875, #870); `GovernedPage`, `GovernedEnvelopes`, `GovernedOutput` — the governed-page typestate (RFC 0014) |
 | `driver` | `SinkDriver` (+ `StagingDriver`, `CommitTokenDriver`, `CleanupDriver`, `SchemaDriver`, `RollbackDriver`, `ColumnarDriver`), `DriverSink`, `SourceDriver`, `DriverSource`, `MessageDriver`, `MessageSinkDriver`, `MessageConsumer`, `MessageSourceDriver`, `RowOutcomes`, `HttpDriver`, `HttpSinkDriver` — family drivers (RFC 0014) |
-| `columnar` | `values_to_record_batch`, `record_batch_to_values`, `check_integral`, `binary_values_for_arrow_json` — JSON ⇄ Arrow (`arrow` feature). `Float32` / `Float16` render through `fidelity::float32` on both conversion paths; a null dictionary value renders `null` for every value type on both paths (the hop's dictionary guard is deleted once arrow-json carries apache/arrow-rs#12259, #1115). Binary columns read base64; a `FixedSizeBinary(16)` (UUID) column also reads a dashed UUID or 32 hex digits, which no base64 of 16 bytes can be |
+| `columnar` | `scalar` (`ScalarKind`, `ScalarSchema`, `ScalarBatch`, `ScalarPager`, `ScalarGate`, `Reason`), `values_to_record_batch`, `record_batch_to_values`, `check_integral`, `binary_values_for_arrow_json` — JSON ⇄ Arrow (`arrow` feature). `Float32` / `Float16` render through `fidelity::float32` on both conversion paths; a null dictionary value renders `null` for every value type on both paths (the hop's dictionary guard is deleted once arrow-json carries apache/arrow-rs#12259, #1115). Binary columns read base64; a `FixedSizeBinary(16)` (UUID) column also reads a dashed UUID or 32 hex digits, which no base64 of 16 bytes can be |
 | `accounting` | `WriteReport`, `RowAccounts`, `RowAccountsSnapshot` — per-page row accounting (#879) |
 | `fidelity` | Canonical value renderings (#885) — `decimal_text`, `decimal_from_i128`, `decimal_from_pg_numeric`, `integer_*`, `number_text`, `float64` / `float32` (an `f32` is the shortest decimal that reads back as it, ties away from zero; it always converts back to the same `f32`), `binary`, `timestamp*`, `date`, `time`, `from_str` / `from_slice` / `parse_json`, `from_str_allow_non_finite` (bare `NaN` / `Infinity` as counted `null`), `non_integer_text`, `is_exact_decimal_type`, `NonFiniteCounter` |
 | `json_numbers` | `parse_json_exact` / `JsonBigNumbers` — exactness of numbers in JSON text a database stored |

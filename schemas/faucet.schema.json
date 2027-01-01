@@ -32421,6 +32421,21 @@
                             }
                           ]
                         },
+                        "columnar": {
+                          "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a `JSON` column or any column without one exact scalar\nshape is read on rows as a whole; a cell the batch cannot hold exactly\ndemotes the rest of the statement to rows. Incremental reads,\n`batch_size: 0`, and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "shard": {
                           "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query), so\nit is fully backward compatible. See [`ShardConfig`].",
                           "anyOf": [
@@ -32776,6 +32791,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "columnar": {
+                          "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement whose result shape SQL Server cannot describe, or with a\ncolumn of no exact scalar shape (`sql_variant`, `hierarchyid`,\n`geography`, `geometry`, `json`, `vector`), is read on rows as a whole;\na cell the batch cannot hold exactly demotes the rest of the statement\nto rows. Incremental reads, `batch_size: 0`, and every other\ndestination or pipeline pass read rows. Usage byte estimates differ\nbetween the two reads (Arrow memory size on a batch, a JSON estimate on\nrows).",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -33286,6 +33316,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "columnar": {
+                          "description": "Read the query into scalar Arrow batches when the destination is a\nParquet file sink with an inferred schema and nothing needs the records\n(opt-in, default `false`; needs the crate's `arrow` feature, otherwise\nit is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a column that has no exact scalar kind (`HUGEINT`,\n`INTERVAL`, nested types, ...) is read on rows as a whole; a chunk the\nbatch cannot hold exactly demotes the rest of the statement to rows.\n`batch_size: 0` and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -38269,6 +38314,21 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "columnar": {
+                          "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only for\ncolumns of integer, boolean and text-rendered types (`String`, dates,\n`UUID`, enums, ...). A statement with any other column (floats,\n128-bit integers, decimals, arrays, ...) is read on rows as a whole, and\na cell that does not have its column's shape moves the rest of the\nstatement to rows. Incremental reads always use rows. The source byte\ncounters measure Arrow memory rather than the JSON estimate while a\nbatch is read, so usage estimates differ between the two paths.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       },
                       "title": "ClickHouseSourceConfig",
@@ -42079,6 +42139,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "columnar": {
+                          "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only when\nevery result column is `BOOL`, `INT64`, `ENUM`, `FLOAT32`, `FLOAT64` or a\ntext-rendered type (`STRING`, `TIMESTAMP`, `DATE`, `NUMERIC`, `UUID`,\n`INTERVAL`, `BYTES`, `PROTO`); a result with a `JSON`, `ARRAY` or\n`STRUCT` column is read on rows as a whole, and a cell that does not\nhave its column's shape moves the rest of the statement to rows.\nIncremental reads always use rows. Needs the crate's `arrow` feature\n(otherwise the read stays on rows). The source byte counters measure\nArrow memory rather than the JSON estimate while a batch is read, so\nusage estimates differ between the two paths.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -49385,6 +49460,21 @@
                                 }
                               ]
                             },
+                            "columnar": {
+                              "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a `JSON` column or any column without one exact scalar\nshape is read on rows as a whole; a cell the batch cannot hold exactly\ndemotes the rest of the statement to rows. Incremental reads,\n`batch_size: 0`, and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "shard": {
                               "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query), so\nit is fully backward compatible. See [`ShardConfig`].",
                               "anyOf": [
@@ -49740,6 +49830,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "columnar": {
+                              "description": "Read a full, batched query into scalar Arrow batches when the\ndestination is a Parquet file sink with an inferred schema and nothing\nneeds the records (opt-in, default `false`; needs the crate's `arrow`\nfeature, otherwise it is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement whose result shape SQL Server cannot describe, or with a\ncolumn of no exact scalar shape (`sql_variant`, `hierarchyid`,\n`geography`, `geometry`, `json`, `vector`), is read on rows as a whole;\na cell the batch cannot hold exactly demotes the rest of the statement\nto rows. Incremental reads, `batch_size: 0`, and every other\ndestination or pipeline pass read rows. Usage byte estimates differ\nbetween the two reads (Arrow memory size on a batch, a JSON estimate on\nrows).",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -50250,6 +50355,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "columnar": {
+                              "description": "Read the query into scalar Arrow batches when the destination is a\nParquet file sink with an inferred schema and nothing needs the records\n(opt-in, default `false`; needs the crate's `arrow` feature, otherwise\nit is ignored with one warning).\n\nThe batches equal, value for value and key for key, the records the row\nread emits, in the same pages and with the same non-finite count. A\nstatement with a column that has no exact scalar kind (`HUGEINT`,\n`INTERVAL`, nested types, ...) is read on rows as a whole; a chunk the\nbatch cannot hold exactly demotes the rest of the statement to rows.\n`batch_size: 0` and every other destination or pipeline pass read rows.\nUsage byte estimates differ between the two reads (Arrow memory size on\na batch, a JSON estimate on rows).",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -55233,6 +55353,21 @@
                                   "$ref": "#/$defs/WholeParameter"
                                 }
                               ]
+                            },
+                            "columnar": {
+                              "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only for\ncolumns of integer, boolean and text-rendered types (`String`, dates,\n`UUID`, enums, ...). A statement with any other column (floats,\n128-bit integers, decimals, arrays, ...) is read on rows as a whole, and\na cell that does not have its column's shape moves the rest of the\nstatement to rows. Incremental reads always use rows. The source byte\ncounters measure Arrow memory rather than the JSON estimate while a\nbatch is read, so usage estimates differ between the two paths.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
                             }
                           },
                           "title": "ClickHouseSourceConfig",
@@ -59043,6 +59178,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "columnar": {
+                              "description": "Read the result as typed Arrow columns instead of one JSON object per\nrow, when the destination is the Parquet file sink (default `false`).\n\nThe columns equal the records the row path emits, value for value, and\npages cut at the same `batch_size`, so the output does not change. It\napplies only to a full read with `batch_size` above `0` and only when\nevery result column is `BOOL`, `INT64`, `ENUM`, `FLOAT32`, `FLOAT64` or a\ntext-rendered type (`STRING`, `TIMESTAMP`, `DATE`, `NUMERIC`, `UUID`,\n`INTERVAL`, `BYTES`, `PROTO`); a result with a `JSON`, `ARRAY` or\n`STRUCT` column is read on rows as a whole, and a cell that does not\nhave its column's shape moves the rest of the statement to rows.\nIncremental reads always use rows. Needs the crate's `arrow` feature\n(otherwise the read stays on rows). The source byte counters measure\nArrow memory rather than the JSON estimate while a batch is read, so\nusage estimates differ between the two paths.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"

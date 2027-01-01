@@ -234,3 +234,35 @@ async fn conformance_call_deadline() {
     })
     .await;
 }
+
+// ── Check 29: scalar columnar read (Docker, #1191) ───────────────────────────
+
+/// The opt-in scalar columnar read equals the row read.
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let Some(emu) = support::start_emulator().await else {
+        return;
+    };
+    support::create_database(
+        &emu.host,
+        "scalar",
+        &["CREATE TABLE nums (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)"],
+    )
+    .await;
+    let client = support::raw_client(&emu.host, "scalar").await;
+    seed_nums(&client, 2_500).await;
+
+    let mut cfg = SpannerSourceConfig::new(
+        support::PROJECT,
+        support::INSTANCE,
+        "scalar",
+        "SELECT id, v FROM nums ORDER BY id",
+    );
+    cfg.connection = support::connection(&emu.host, "scalar");
+    cfg.batch_size = 1_000;
+    cfg.columnar = true;
+    let source = SpannerSource::new(cfg).await.expect("source");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

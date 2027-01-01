@@ -79,6 +79,28 @@ impl GovernedPage<'static> {
     }
 }
 
+impl GovernedPage<'static> {
+    /// A page no record pass applies to: one under a [`Clearance`], or an
+    /// empty one (nothing to govern). Anything else is refused, exactly as
+    /// `GovernedBatch::passthrough` refuses it. Used by the scalar columnar
+    /// loop for a rows page that follows a batch page (#1191).
+    pub(crate) fn passthrough(
+        records: Vec<Value>,
+        clearance: Option<&Clearance>,
+    ) -> Result<Self, crate::FaucetError> {
+        if clearance.is_none() && !records.is_empty() {
+            return Err(crate::FaucetError::Config(
+                "a page with a record governance pass configured must be governed before it \
+                 is written"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            records: Cow::Owned(records),
+        })
+    }
+}
+
 impl<'a> GovernedPage<'a> {
     /// The governed records.
     pub fn records(&self) -> &[Value] {
@@ -308,6 +330,22 @@ mod tests {
             GovernedBatch::passthrough(empty, None).unwrap().num_rows(),
             0
         );
+    }
+
+    #[test]
+    fn governed_page_passthrough_refuses_without_clearance() {
+        let refused = GovernedPage::passthrough(vec![json!({"id": 1})], None).unwrap_err();
+        assert!(
+            refused.to_string().contains("must be governed"),
+            "{refused}"
+        );
+        let ok = GovernedPage::passthrough(vec![json!({"id": 1})], Some(&Clearance(()))).unwrap();
+        assert_eq!(ok.records(), &[json!({"id": 1})]);
+    }
+
+    #[test]
+    fn governed_page_passthrough_allows_empty_without_clearance() {
+        assert!(GovernedPage::passthrough(vec![], None).unwrap().is_empty());
     }
 
     #[test]

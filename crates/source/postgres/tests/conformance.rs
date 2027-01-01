@@ -229,3 +229,17 @@ async fn conformance_declared_columns_truthful() {
     assert_eq!(t("span"), L::String);
     assert!(!declared.get("id").unwrap().nullable);
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let (_container, url) = start_postgres().await;
+    seed(&url, 2_500).await;
+    let mut config = PostgresSourceConfig::new(&url, "SELECT id, name FROM events ORDER BY id")
+        .with_batch_size(1_000);
+    config.columnar = true;
+    let source = PostgresSource::new(config).await.expect("source new");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

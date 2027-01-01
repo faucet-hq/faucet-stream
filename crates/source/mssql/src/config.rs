@@ -71,6 +71,23 @@ pub struct MssqlSourceConfig {
     /// whole result set as a single page. Defaults to [`DEFAULT_BATCH_SIZE`].
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Read a full, batched query into scalar Arrow batches when the
+    /// destination is a Parquet file sink with an inferred schema and nothing
+    /// needs the records (opt-in, default `false`; needs the crate's `arrow`
+    /// feature, otherwise it is ignored with one warning).
+    ///
+    /// The batches equal, value for value and key for key, the records the row
+    /// read emits, in the same pages and with the same non-finite count. A
+    /// statement whose result shape SQL Server cannot describe, or with a
+    /// column of no exact scalar shape (`sql_variant`, `hierarchyid`,
+    /// `geography`, `geometry`, `json`, `vector`), is read on rows as a whole;
+    /// a cell the batch cannot hold exactly demotes the rest of the statement
+    /// to rows. Incremental reads, `batch_size: 0`, and every other
+    /// destination or pipeline pass read rows. Usage byte estimates differ
+    /// between the two reads (Arrow memory size on a batch, a JSON estimate on
+    /// rows).
+    #[serde(default)]
+    pub columnar: bool,
     /// Per-query timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
@@ -124,6 +141,7 @@ impl std::fmt::Debug for MssqlSourceConfig {
             .field("params", &self.params)
             .field("max_connections", &self.max_connections)
             .field("batch_size", &self.batch_size)
+            .field("columnar", &self.columnar)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
@@ -143,11 +161,18 @@ impl MssqlSourceConfig {
             params: Vec::new(),
             max_connections: default_max_connections(),
             batch_size: default_batch_size(),
+            columnar: false,
             statement_timeout_secs: default_statement_timeout_secs(),
             replication: MssqlReplication::Full,
             state_key: None,
             shard: None,
         }
+    }
+
+    /// True when `columnar: true` was asked for but this build has no
+    /// `arrow` feature, so the option cannot take effect.
+    pub(crate) fn columnar_unavailable(&self) -> bool {
+        self.columnar && !cfg!(feature = "arrow")
     }
 
     /// Validate connection source, batch size, and replication settings.
@@ -312,6 +337,15 @@ pub const BOOKMARK_TOKEN: &str = "@bookmark";
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(not(feature = "arrow"))]
+    #[test]
+    fn columnar_without_the_arrow_feature_is_reported_unavailable() {
+        let mut cfg = MssqlSourceConfig::new("mssql://u:p@h/db", "SELECT 1");
+        assert!(!cfg.columnar_unavailable());
+        cfg.columnar = true;
+        assert!(cfg.columnar_unavailable());
+    }
 
     fn incremental(query: &str) -> MssqlSourceConfig {
         let mut cfg = MssqlSourceConfig::new("mssql://u:p@h/db", query);

@@ -18,22 +18,33 @@ use tiberius::{ColumnData, Row};
 pub fn row_to_json(row: &Row) -> Result<Value, FaucetError> {
     let mut map = Map::with_capacity(row.columns().len());
     for (i, (col, data)) in row.cells().enumerate() {
-        let money = matches!(
-            col.column_type(),
-            tiberius::ColumnType::Money | tiberius::ColumnType::Money4
-        );
-        let value = match (money, data) {
-            (true, ColumnData::F64(Some(f))) => Value::String(money_text(*f)),
-            _ => match scalar_to_json(data) {
-                Some(v) => v,
-                None => decode_temporal(row, i, data)?,
-            },
-        };
+        let value = cell_value(row, i, col, data)?;
         if map.insert(col.name().to_string(), value).is_some() {
             return Err(duplicate_column(col.name()));
         }
     }
     Ok(Value::Object(map))
+}
+
+/// One cell as the JSON value every read path renders it as: the single
+/// decoder behind the row read and the scalar columnar read (#1191).
+pub(crate) fn cell_value(
+    row: &Row,
+    idx: usize,
+    col: &tiberius::Column,
+    data: &ColumnData<'_>,
+) -> Result<Value, FaucetError> {
+    let money = matches!(
+        col.column_type(),
+        tiberius::ColumnType::Money | tiberius::ColumnType::Money4
+    );
+    Ok(match (money, data) {
+        (true, ColumnData::F64(Some(f))) => Value::String(money_text(*f)),
+        _ => match scalar_to_json(data) {
+            Some(v) => v,
+            None => decode_temporal(row, idx, data)?,
+        },
+    })
 }
 
 /// Two result columns share a name — a join's `id`, or two unaliased

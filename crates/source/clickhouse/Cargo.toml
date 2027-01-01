@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["clickhouse", "olap", "sql", "etl", "pipeline"]
 categories.workspace = true
 
+[features]
+# The opt-in scalar columnar read (`columnar: true`, #1191).
+arrow = ["faucet-core/arrow"]
+
 [dependencies]
 faucet-core.workspace = true
 faucet-common-clickhouse.workspace = true
@@ -25,7 +29,7 @@ tokio = { workspace = true, features = ["time"] }
 url.workspace = true
 
 [dev-dependencies]
-faucet-conformance = { workspace = true, features = ["containers"] }
+faucet-conformance = { workspace = true, features = ["containers", "arrow"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json.workspace = true
 schemars.workspace = true

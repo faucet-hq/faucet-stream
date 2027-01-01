@@ -286,6 +286,13 @@ pub const REQUIREMENTS: &[Requirement] = &[
         assertions: &["assert_first_page_before_exhaustion"],
         summary: "the first page arrives before the backend has served the whole result set",
     },
+    Requirement {
+        id: "scalar_columns",
+        role: Role::Source,
+        triggers: &[Trigger::Overrides("stream_scalar_pages")],
+        assertions: &["assert_scalar_matches_rows"],
+        summary: "the scalar columnar read equals the row read: values, key order, pages, bookmarks, types",
+    },
 ];
 
 /// The requirements that apply to `role`.
@@ -306,6 +313,7 @@ mod tests {
     const CHECKS: &str = include_str!("checks.rs");
     const CALLS: &str = include_str!("calls.rs");
     const DECLARED: &str = include_str!("declared.rs");
+    const SCALAR: &str = include_str!("scalar.rs");
 
     #[test]
     fn every_named_assertion_exists() {
@@ -314,7 +322,7 @@ mod tests {
                 let def = format!("pub async fn {a}");
                 let def_sync = format!("pub fn {a}");
                 assert!(
-                    [LIB, CHECKS, CALLS, DECLARED]
+                    [LIB, CHECKS, CALLS, DECLARED, SCALAR]
                         .iter()
                         .any(|src| src.contains(&def) || src.contains(&def_sync)),
                     "requirement `{}` names `{a}`, which faucet-conformance does not define",

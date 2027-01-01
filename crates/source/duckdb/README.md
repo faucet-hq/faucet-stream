@@ -16,6 +16,7 @@ small channel rather than buffering the whole result set.
 | `query` | string | — | SQL query to execute. In a parent/child matrix run, `${parent.field}` tokens are bound as parameters (safe against injection); library callers pass `{key}` placeholders through `fetch_with_context`. |
 | `read_only` | bool | `false` | Open read-only. DuckDB allows many read-only connections to one file but only a single read-write connection. |
 | `batch_size` | integer | `1000` | Rows per emitted page. `0` = emit the entire result set as one page. Validated at config load: an empty `database` / `query`, or a `batch_size` above `MAX_BATCH_SIZE` (1,000,000), is rejected with `FaucetError::Config`. |
+| `columnar` | bool | `false` | Opt-in scalar Arrow batches for a batched read into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise ignored with one warning). |
 | `sandbox` | bool | `false` | Confine the query to the opened database: `enable_external_access = false` (no `read_text` / `read_csv` / `ATTACH` / `COPY` / httpfs), no extension install or autoload, and the configuration locked so the query cannot `SET` it back. `faucet serve` forces it on for every config except those in its own `--triggers` file. |
 
 ## Example
@@ -83,7 +84,55 @@ streaming (seeded temp database), and errors-not-panics.
 
 ## Capabilities
 
-A plain query source: no exactly-once, discovery or sharding. `faucet list --json` prints the declaration.
+A plain query source: no exactly-once, discovery or sharding. Declares `scalar_columnar` when `columnar: true` on a batched read (`batch_size` not `0`). `faucet list --json` prints the declaration.
+
+The only optional Cargo feature is `arrow` (`faucet-core/arrow`), which compiles the opt-in [columnar read](#columnar-reads); the CLI and umbrella `arrow` feature forwards it.
+
+## Columnar reads
+
+`columnar: true` (default `false`, #1191) reads a batched query into scalar
+Arrow batches instead of JSON records. It only has an effect when the
+destination is a Parquet file sink with an inferred schema and no rollover
+caps, and nothing in the pipeline needs the records (no transform, masking,
+quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
+overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
+`--limit` and `faucet serve` read rows. `batch_size: 0` reads rows. DuckDB has
+no incremental mode, so no read is excluded for a bookmark.
+
+The batches are built from DuckDB's own Arrow chunks: each chunk is conformed to
+the kinds below, sliced into pages of exactly `batch_size` rows (across chunk
+boundaries, like the row read) and joined. They are held to one contract: read
+back, value for value and key for key, they are the records the row read emits,
+in the same pages and with the same non-finite count. A statement with a column
+that has no exact scalar kind is read on rows as a whole (decided from the
+statement's `DESCRIBE`d types before the first page); a chunk the batch cannot
+hold exactly demotes it and the rest of the statement to rows (the page in
+progress is completed as a rows page to the same `batch_size` boundary).
+Nothing is coerced. Both cases are counted in
+`faucet_source_scalar_fallback_total{reason}` and logged once.
+
+| DuckDB type | Arrow column |
+|---|---|
+| `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINTEGER` | Int64 |
+| `UBIGINT` | Int64, or UInt64 on a page that holds a value above `i64::MAX` |
+| `DOUBLE`, `FLOAT` | Float64 (`FLOAT` through its shortest decimal, as the row read; NaN / ±Inf a counted null) |
+| `BOOLEAN` | Boolean |
+| `VARCHAR`, `DECIMAL`, `BLOB` (base64), `DATE`, `TIME`, `TIMESTAMP*`, `TIMESTAMPTZ`, `UUID`, `ENUM` | Utf8 (exactly the text the row read renders) |
+| `HUGEINT`, `UHUGEINT`, `INTERVAL`, `LIST` / `ARRAY`, `STRUCT`, `MAP`, `UNION`, and any column whose type is not listed | the whole statement is read on rows |
+
+A column that holds only nulls on a page is a `Null` column on that page, as the
+row read infers. When the statement cannot be described (a bound parameter the
+planner cannot type), only plain Arrow types (booleans, integers, floats, text)
+are read as batches and everything else is read on rows.
+
+The Arrow column order follows `serde_json::Map`, i.e. the query's column order
+only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
+sorted by name, exactly like the file the row path writes. Byte metering differs
+by path (Arrow memory size on a batch, a JSON estimate on rows), so usage
+estimates move with the switch. Memory is one DuckDB chunk plus one page. Measured (median of 3, 2,000,000 rows to Parquet, a database file): 3.46x faster end to end than the row read, byte-identical output. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is
+`faucet_core::columnar::scalar`, proven by `faucet-conformance`'s
+`assert_scalar_matches_rows`. See
+[the runnable example](../../../cli/examples/duckdb_to_parquet.yaml).
 
 ## Timeouts, cancellation and retries
 

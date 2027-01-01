@@ -28,6 +28,7 @@ source:
     password: ${env:CH_PASSWORD}   # optional; sent as X-ClickHouse-Key
     query: SELECT id, email, updated_at FROM events
     batch_size: 1000       # records per StreamPage; 0 = whole result as one page
+    columnar: false        # opt-in scalar Arrow batches, see "Columnar reads"
 ```
 
 Do **not** append a `FORMAT` clause to `query` — the source sets the output
@@ -126,7 +127,49 @@ A query that returns two columns with one name (a join's `id`) is refused with `
 
 ## Capabilities
 
-A plain query source: no exactly-once, discovery or sharding. `faucet list --json` prints the declaration.
+A plain query source: no exactly-once, discovery or sharding; `scalar_columnar` when `columnar: true` on a full, batched read. `faucet list --json` prints the declaration.
+
+The only optional Cargo feature is `arrow` (`faucet-core/arrow`), which compiles the opt-in [columnar read](#columnar-reads); the CLI and umbrella `arrow` feature forwards it.
+
+## Columnar reads
+
+`columnar: true` (default `false`, #1191) reads a full, batched query into
+scalar Arrow batches instead of JSON records. It only has an effect when the
+destination is a Parquet file sink with an inferred schema and no rollover
+caps, and nothing in the pipeline needs the records (no transform, masking,
+quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
+overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
+`--limit` and `faucet serve` read rows. Incremental reads and `batch_size: 0`
+read rows.
+
+The columnar read is held to one contract: the batches read back, value for
+value and key for key, are the records the row read emits, in the same pages
+and with the same non-finite count. The response header names every column's
+type before the first row, so the read is decided from it: a statement with a
+column the batches cannot hold exactly is read on rows as a whole, and a cell
+that surprises the batch demotes the rest of the statement to rows (the page in
+progress is completed as a rows page to the same `batch_size` boundary).
+Nothing is coerced. Both cases are counted in
+`faucet_source_scalar_fallback_total{reason}` and logged once.
+
+| ClickHouse type (`Nullable` / `LowCardinality` ignored) | Arrow column |
+|---|---|
+| `Int8` … `Int64`, `UInt8` … `UInt32` | Int64 |
+| `UInt64` | Int64, or UInt64 on a page that holds a value above `i64::MAX` |
+| `Bool` | Boolean |
+| `String`, `FixedString`, `Date`, `Date32`, `DateTime`, `DateTime64`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16` | Utf8 (exactly the text the row read renders) |
+| `Float32`, `Float64`, `BFloat16` | the whole statement is read on rows: ClickHouse prints an integer-valued float as `1`, which the row read emits as an integer, so a Float column could not reproduce it |
+| `Int128`, `Int256`, `UInt128`, `UInt256`, `Decimal*`, `Array`, `Tuple`, `Map`, `Nested`, `JSON`, aggregate states, geo types, anything else | the whole statement is read on rows |
+
+The Arrow column order follows `serde_json::Map`, i.e. the query's column order
+only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
+sorted by name, exactly like the file the row path writes. Byte metering
+differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
+usage estimates move with the switch. The decoder is shared with the row read,
+so the saving is the per-row object map only. Measured (median of 3, 2,000,000 rows to Parquet, ClickHouse 23.3.8 container, a table without Float or Decimal columns): 1.83x faster end to end than the row read, byte-identical output. A table with a Float or Decimal column (or any other type listed above as read on rows) is read on rows as a whole and has no speed-up. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is
+`faucet_core::columnar::scalar`, proven by `faucet-conformance`'s
+`assert_scalar_matches_rows`. See
+[the runnable example](../../../cli/examples/clickhouse_to_parquet.yaml).
 
 ## Timeouts, cancellation and retries
 

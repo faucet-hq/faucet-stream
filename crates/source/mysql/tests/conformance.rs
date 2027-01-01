@@ -240,3 +240,17 @@ async fn conformance_declared_columns_truthful() {
         .expect("source");
     faucet_conformance::assert_declared_columns_truthful(&source).await;
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    let (_container, url) = start_mysql().await;
+    seed_events(&url, 2_500).await;
+    let mut config =
+        MysqlSourceConfig::new(&url, "SELECT id FROM events ORDER BY id").with_batch_size(1_000);
+    config.columnar = true;
+    let source = MysqlSource::new(config).await.expect("source new");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

@@ -94,6 +94,7 @@ pub struct Capabilities {
     range_digest: bool,
     reports_lag: bool,
     columnar: bool,
+    scalar_columnar: bool,
     native: bool,
     table_routing: bool,
     read_side_effects: bool,
@@ -319,6 +320,18 @@ impl Capabilities {
         self.columnar
     }
 
+    /// Offers the opt-in scalar columnar read (`Source::stream_scalar_pages`,
+    /// config `columnar: true`, #1191): scalar Arrow batches into a plain
+    /// Parquet destination, with the exact values and types of the row read.
+    /// Declared by the connector (no trait method expresses it) and, like the
+    /// other config-dependent flags, true only for a config that turns it on
+    /// and reads in a mode that can use it. A decorator never carries it: a
+    /// wrapper that forwards the scalar read is built by `forward_source!`
+    /// and is not asked.
+    pub fn scalar_columnar(&self) -> bool {
+        self.scalar_columnar
+    }
+
     /// Takes part in the native byte-passthrough path.
     pub fn native(&self) -> bool {
         self.native
@@ -442,6 +455,7 @@ impl CapabilitiesBuilder {
         range_digest,
         reports_lag,
         columnar,
+        scalar_columnar,
         native,
         table_routing,
         read_side_effects,
