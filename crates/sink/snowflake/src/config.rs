@@ -140,9 +140,12 @@ pub struct SnowflakeSinkConfig {
 #[serde(deny_unknown_fields)]
 pub struct SnowflakeStageConfig {
     /// Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a
-    /// schema-relative `MY_STAGE`. Must already exist and reference `url`.
+    /// schema-relative `MY_STAGE` (an identifier path; parts may be
+    /// double-quoted; an optional leading `@` is accepted). Must already exist
+    /// and reference `url`.
     /// (Internal named stages use the `PUT` driver command, which the SQL REST
     /// API does not support, so only external stages work here.)
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub stage: String,
     /// Object-store URL of the stage's backing location, e.g.
     /// `s3://bucket/prefix/`, `gs://bucket/prefix/`, or
@@ -274,6 +277,66 @@ pub(crate) fn normalize_match_by_column_name(
     }
 }
 
+/// Validate a stage reference (`@`-prefixed or not) and return it without the
+/// `@`: one to three dot-separated parts, each either an unquoted identifier
+/// (`[A-Za-z_][A-Za-z0-9_$]*`) or a double-quoted one (`""` escapes a quote).
+/// The stage is written into `COPY INTO ... FROM @<stage>/<file>` verbatim, so
+/// anything that is not an identifier path (`;`, `/`, whitespace, `(`, a stray
+/// quote) is refused rather than reaching the statement.
+pub(crate) fn normalize_stage_name(value: &str) -> Result<String, faucet_core::FaucetError> {
+    let bad = || {
+        faucet_core::FaucetError::Config(format!(
+            "snowflake bulk_load: `stage` must be an identifier path such as `MY_STAGE`, \
+             `SCHEMA.MY_STAGE` or `DB.SCHEMA.MY_STAGE` (parts may be \"double-quoted\"), \
+             got {value:?}"
+        ))
+    };
+    let name = value.trim();
+    let name = name.strip_prefix('@').unwrap_or(name);
+    let bytes = name.as_bytes();
+    let (mut i, mut parts) = (0usize, 0usize);
+    loop {
+        match bytes.get(i) {
+            Some(b'"') => {
+                i += 1;
+                let start = i;
+                loop {
+                    match bytes.get(i) {
+                        None => return Err(bad()),
+                        Some(b'"') if bytes.get(i + 1) == Some(&b'"') => i += 2,
+                        Some(b'"') => break,
+                        Some(_) => i += 1,
+                    }
+                }
+                if i == start {
+                    return Err(bad());
+                }
+                i += 1;
+            }
+            Some(b) if b.is_ascii_alphabetic() || *b == b'_' => {
+                i += 1;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+                {
+                    i += 1;
+                }
+            }
+            _ => return Err(bad()),
+        }
+        parts += 1;
+        match bytes.get(i) {
+            None => break,
+            Some(b'.') => i += 1,
+            Some(_) => return Err(bad()),
+        }
+    }
+    if parts > 3 {
+        return Err(bad());
+    }
+    Ok(name.to_string())
+}
+
 fn default_match_by_column_name() -> String {
     "CASE_INSENSITIVE".to_string()
 }
@@ -375,6 +438,44 @@ impl SnowflakeSinkConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stage_names_are_identifier_paths() {
+        for ok in [
+            "MY_STAGE",
+            "@my_stage",
+            "S.my_stage$1",
+            "db.schema.stage",
+            "\"My Stage\"",
+            "db.\"a\"\"b\".stage",
+            "_x",
+        ] {
+            assert_eq!(
+                normalize_stage_name(ok).unwrap(),
+                ok.trim_start_matches('@'),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "",
+            "@",
+            "x; DROP TABLE t",
+            "s/../",
+            "a b",
+            "a(b)",
+            "a.b.c.d",
+            "a..b",
+            ".a",
+            "a.",
+            "1abc",
+            "\"\"",
+            "\"unterminated",
+            "a\"b\"",
+            "stage'--",
+        ] {
+            assert!(normalize_stage_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     fn sample_auth() -> SnowflakeAuth {

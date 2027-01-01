@@ -485,6 +485,7 @@ impl SnowflakeDriver {
         if let Some(stage) = config.bulk_load.as_mut() {
             stage.match_by_column_name =
                 crate::config::normalize_match_by_column_name(&stage.match_by_column_name)?;
+            stage.stage = crate::config::normalize_stage_name(&stage.stage)?;
         }
         // `bulk_load` (Arrow columnar COPY) only functions with the `arrow`
         // feature compiled in — reject a config that requests it otherwise so

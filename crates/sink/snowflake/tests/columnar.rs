@@ -205,3 +205,34 @@ async fn columnar_write_without_bulk_load_errors() {
     let err = sink.write_batch_columnar(&batch()).await.unwrap_err();
     assert!(format!("{err}").contains("bulk_load"), "{err}");
 }
+
+/// `bulk_load.stage` is written into the COPY statement, so it must be an
+/// identifier path: anything else is refused when the sink is built.
+#[test]
+fn a_stage_that_is_not_an_identifier_path_is_refused_at_construction() {
+    let build = |stage: &str| {
+        SnowflakeSink::new(
+            SnowflakeSinkConfig::new(
+                "xy12345",
+                "WH",
+                "DB",
+                "PUBLIC",
+                "EVENTS",
+                SnowflakeAuth::OAuth { token: "t".into() },
+            )
+            .with_bulk_load(SnowflakeStageConfig {
+                stage: stage.into(),
+                url: "file:///tmp/stage/".into(),
+                storage_options: Default::default(),
+                match_by_column_name: "CASE_INSENSITIVE".into(),
+                purge: false,
+                credentials: Default::default(),
+            }),
+        )
+    };
+    assert!(build("@EVENTS_STAGE").is_ok());
+    for bad in ["x; DROP TABLE t", "s/../", "a b", "a(b)"] {
+        let err = build(bad).err().expect("must be refused");
+        assert!(err.to_string().contains("`stage`"), "{bad}: {err}");
+    }
+}
