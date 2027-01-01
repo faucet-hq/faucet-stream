@@ -1150,3 +1150,35 @@ async fn rollback_preserves_adjacent_real_keys() {
         ]
     );
 }
+
+/// The two statements every journaled page runs over the whole journal are
+/// index-backed (they scanned the table before, so a page got slower as the
+/// journal grew).
+#[tokio::test]
+async fn the_per_page_journal_statements_use_an_index() {
+    let (_dir, url) = fresh_db(CREATE_USERS).await;
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[user(1, "a", "r1")]).await.unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect");
+    for sql in [
+        "SELECT coalesce(max(last_touch), 0) FROM _faucet_run_journal",
+        "SELECT EXISTS (SELECT 1 FROM _faucet_run_journal WHERE run_id = 'r1' \
+         AND table_name = 'users' COLLATE NOCASE AND first_touch IS NULL)",
+    ] {
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(&pool)
+            .await
+            .expect("plan")
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INDEX"), "{sql}: {plan}");
+        assert!(!plan.contains("SCAN _faucet_run_journal"), "{sql}: {plan}");
+    }
+    pool.close().await;
+}

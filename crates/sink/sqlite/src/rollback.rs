@@ -466,6 +466,25 @@ impl SqliteDriver {
                 .map_err(|e| sink_err("upgrade journal", e))?;
             }
         }
+        // Two per-page statements would otherwise scan the whole journal:
+        // the touch-order `max(last_touch)` and the legacy-journal probe
+        // (`run_id`, `table_name` compared NOCASE, `first_touch IS NULL`).
+        // `IF NOT EXISTS`: a no-op once built. Building it on an existing very
+        // large journal takes the write lock once, at first use.
+        for ddl in [
+            format!(
+                "CREATE INDEX IF NOT EXISTS faucet_run_journal_last_touch ON {JOURNAL} (last_touch)"
+            ),
+            format!(
+                "CREATE INDEX IF NOT EXISTS faucet_run_journal_run_touch ON {JOURNAL} \
+                 (run_id, table_name COLLATE NOCASE, first_touch)"
+            ),
+        ] {
+            sqlx::query(&ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("index journal", e))?;
+        }
         Ok(())
     }
 
