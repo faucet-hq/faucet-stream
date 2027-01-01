@@ -114,7 +114,7 @@ pub fn record_catalog_schema_version(kind: &'static str) {
 }
 
 /// A finished run stored more invocations than
-/// [`crate::serve::runner::LARGE_INVOCATION_LIST`] (#1190).
+/// `LARGE_INVOCATION_LIST` (#1190).
 pub fn record_large_invocation_list() {
     metrics::counter!("faucet_serve_run_invocations_large_total").increment(1);
 }

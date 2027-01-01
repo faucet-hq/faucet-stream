@@ -253,9 +253,8 @@ async fn claim_shared_window(
     }
     let window_ms = (debounce_secs as i64).saturating_mul(1000);
     let key = window_key(name);
-    let unavailable = |e: crate::serve::history::HistoryError| {
-        ServeError::Unavailable(format!("webhook trigger '{name}': {e}"))
-    };
+    // The one mapping of a history error: unreachable is 503, anything else 500.
+    let unavailable = ServeError::from;
     let now_ms = state
         .history()
         .db_now()

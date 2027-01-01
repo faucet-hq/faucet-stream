@@ -438,7 +438,7 @@ pub fn detached_in_flight() -> usize {
 /// [`fire`] off the caller's task: a run's execution slot and in-flight guard
 /// are released when the run finishes, not after up to three 10 s attempts
 /// against a receiver that hangs. Tracked, so shutdown can wait for pending
-/// deliveries ([`drain_detached`]). Past [`MAX_DETACHED`] it delivers inline.
+/// deliveries ([`drain_detached`]). Past `MAX_DETACHED` it delivers inline.
 pub async fn fire_detached(rec: &RunRecord) {
     use std::sync::atomic::Ordering;
     if rec
