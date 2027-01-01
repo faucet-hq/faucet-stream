@@ -2070,8 +2070,14 @@ impl RestDriver {
                 let now = self.run_now();
                 let step = win.step_duration()?;
                 let lookback = win.lookback_duration()?;
-                let (windows, truncated) =
-                    faucet_core::enumerate_windows(start_instant, now, step, lookback, win.max_windows);
+                let (windows, truncated) = faucet_core::enumerate_windows_granular(
+                    start_instant,
+                    now,
+                    step,
+                    lookback,
+                    win.max_windows,
+                    win.granularity_duration()?,
+                );
                 if truncated {
                     tracing::warn!(
                         max_windows = win.max_windows,

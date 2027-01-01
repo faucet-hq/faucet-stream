@@ -302,7 +302,7 @@ pub use util::{
 pub use verify::{IntegrityCheck, LengthCheck, VerifyingReader};
 pub use window::{
     WINDOW_END_PLACEHOLDER, WINDOW_PLACEHOLDER, WINDOW_START_PLACEHOLDER, Window, WindowBind,
-    WindowSpec, enumerate_windows, parse_step,
+    WindowSpec, enumerate_windows, enumerate_windows_granular, parse_step,
 };
 pub use write_mode::{
     DeleteMarker, KeyTuple, OverwriteScope, WriteMode, WritePlan, WritePlanRef, WriteSpec,
