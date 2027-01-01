@@ -1,7 +1,7 @@
 //! Confluent JSON Schema: payload is plain JSON, wrapped in the Confluent
 //! wire envelope and optionally validated against the registered schema.
 
-use crate::schema_registry::{client::SchemaRegistryClient, envelope};
+use crate::schema_registry::{client::SchemaRegistryClient, envelope, fault};
 use faucet_core::FaucetError;
 use serde_json::Value;
 
@@ -35,9 +35,11 @@ pub async fn decode(
                     key.push('\u{0}');
                     key.push_str(text);
                 }
-                let validator = client.parsed("json-schema", &key, |_| {
-                    compile(&registered.schema, &references)
-                })?;
+                let validator = client
+                    .parsed("json-schema", &key, |_| {
+                        compile(&registered.schema, &references)
+                    })
+                    .map_err(fault::registry)?;
                 client.remember_compiled("json-schema", schema_id, validator.clone());
                 validator
             }

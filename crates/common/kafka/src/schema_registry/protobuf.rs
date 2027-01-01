@@ -12,7 +12,7 @@
 //! 0.14) and the workspace (prost 0.13). The protobuf wire format is binary-
 //! compatible so the roundtrip is safe.
 
-use crate::schema_registry::{client::SchemaRegistryClient, envelope};
+use crate::schema_registry::{client::SchemaRegistryClient, envelope, fault};
 use faucet_core::FaucetError;
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
@@ -71,7 +71,8 @@ pub async fn decode(client: &SchemaRegistryClient, bytes: &[u8]) -> Result<Value
                 .into_iter()
                 .map(|(name, s)| (name, s.schema))
                 .collect();
-            let compiled = compiled_with(client, &registered.schema, &imports)?;
+            let compiled = compiled_with(client, &registered.schema, &imports)
+                .map_err(fault::registry)?;
             client.remember_compiled("protobuf", schema_id, compiled.clone());
             compiled
         }

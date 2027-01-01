@@ -683,6 +683,27 @@ fn build_sr_client(
     cfg.map(SchemaRegistryClient::new).transpose()
 }
 
+/// What a failed decode does to the run.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeDecision {
+    Skip,
+    Fail,
+}
+
+/// `on_decode_error: skip` applies only to a failure of the message's own
+/// bytes. A schema-registry or other infrastructure failure always fails the
+/// run: skipping it would advance the bookmark past messages that were fine.
+fn decide(policy: OnDecodeError, e: &FaucetError) -> DecodeDecision {
+    #[cfg(feature = "schema-registry")]
+    let payload = faucet_common_kafka::schema_registry::fault::is_payload_fault(e);
+    #[cfg(not(feature = "schema-registry"))]
+    let payload = matches!(e, FaucetError::Source(_) | FaucetError::Json(_));
+    match policy {
+        OnDecodeError::Skip if payload => DecodeDecision::Skip,
+        _ => DecodeDecision::Fail,
+    }
+}
+
 /// Whether a consumer error event is one librdkafka recovers from on its own
 /// (a broker roll, a coordinator move, a timed-out request, a poll interval
 /// overrun that the next poll rejoins from). Those are logged and the poll
@@ -792,11 +813,11 @@ impl Source for KafkaSource {
                                         break;
                                     }
                                 }
-                                Err(e) => match self.config.on_decode_error {
-                                    OnDecodeError::Skip => {
+                                Err(e) => match decide(self.config.on_decode_error, &e) {
+                                    DecodeDecision::Skip => {
                                         tracing::warn!(error = %e, "kafka source: decode failed, skipping message");
                                     }
-                                    OnDecodeError::Fail => return Err(e),
+                                    DecodeDecision::Fail => return Err(e),
                                 },
                             }
                         }
@@ -943,11 +964,11 @@ impl Source for KafkaSource {
                                             stop = true;
                                         }
                                     }
-                                    Err(e) => match on_decode_error {
-                                        OnDecodeError::Skip => {
+                                    Err(e) => match decide(on_decode_error, &e) {
+                                        DecodeDecision::Skip => {
                                             tracing::warn!(error = %e, "kafka source: decode failed, skipping message");
                                         }
-                                        OnDecodeError::Fail => fatal = Some(e),
+                                        DecodeDecision::Fail => fatal = Some(e),
                                     },
                                 }
                             }
@@ -1384,6 +1405,30 @@ fn unrecorded_partitions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skip_applies_only_to_payload_faults() {
+        use super::{DecodeDecision::*, decide};
+        let payload = FaucetError::Source("avro decode: bad".into());
+        let infra = FaucetError::HttpStatus {
+            status: 503,
+            url: "http://registry".into(),
+            body: String::new(),
+        };
+        assert_eq!(decide(OnDecodeError::Skip, &payload), Skip);
+        assert_eq!(decide(OnDecodeError::Fail, &payload), Fail);
+        assert_eq!(decide(OnDecodeError::Skip, &infra), Fail);
+        assert_eq!(
+            decide(
+                OnDecodeError::Skip,
+                &FaucetError::Timeout {
+                    operation: "schema call".into(),
+                    after: std::time::Duration::from_secs(1)
+                }
+            ),
+            Fail
+        );
+    }
+
     /// A partition whose watermark lookup failed is reported unless the
     /// bookmark records it anyway (consumed this run, or in the start
     /// bookmark).

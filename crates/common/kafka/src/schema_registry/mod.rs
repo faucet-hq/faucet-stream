@@ -18,11 +18,12 @@ use crate::BasicAuth;
 pub mod avro;
 pub mod client;
 pub mod envelope;
+pub mod fault;
 pub mod json_schema;
 pub mod protobuf;
 
 /// Confluent Schema Registry connection settings.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaRegistryConfig {
     /// Base URL of the schema registry (`http://` or `https://`).
     #[schemars(extend("x-faucet-resource" = "url"))]
@@ -43,6 +44,17 @@ pub struct SchemaRegistryConfig {
     #[schemars(with = "u64")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub request_timeout: Duration,
+}
+
+impl std::fmt::Debug for SchemaRegistryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaRegistryConfig")
+            .field("url", &faucet_core::redact_uri_credentials(&self.url))
+            .field("auth", &self.auth)
+            .field("cache_capacity", &self.cache_capacity)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 fn default_cache_capacity() -> usize {
@@ -67,7 +79,7 @@ impl SchemaRegistryConfig {
         let parsed = url::Url::parse(&self.url).map_err(|e| {
             faucet_core::FaucetError::Config(format!(
                 "schema_registry.url '{}' is not a valid URL: {e}",
-                self.url
+                faucet_core::redact_uri_credentials(&self.url)
             ))
         })?;
         match parsed.scheme() {
@@ -77,6 +89,11 @@ impl SchemaRegistryConfig {
                     "schema_registry.url scheme must be http or https, got '{other}'"
                 )));
             }
+        }
+        if self.request_timeout.is_zero() {
+            return Err(faucet_core::FaucetError::Config(
+                "schema_registry.request_timeout must be at least 1 second".into(),
+            ));
         }
         if self.cache_capacity == 0 {
             return Err(faucet_core::FaucetError::Config(

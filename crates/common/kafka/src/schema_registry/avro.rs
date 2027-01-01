@@ -1,6 +1,6 @@
 //! Avro encode/decode wrapped in the Confluent wire envelope.
 
-use crate::schema_registry::{client::SchemaRegistryClient, envelope};
+use crate::schema_registry::{client::SchemaRegistryClient, envelope, fault};
 use apache_avro::reader::datum::GenericDatumReader;
 use apache_avro::writer::datum::GenericDatumWriter;
 use apache_avro::{Schema, types::Value as AvroValue};
@@ -29,12 +29,18 @@ pub async fn decode(client: &SchemaRegistryClient, bytes: &[u8]) -> Result<Value
         None => {
             let registered = client.get_schema(schema_id).await?;
             registered.expect_type("AVRO")?;
+            // Every step up to a built codec concerns the registry's schema,
+            // not the message: a failure is a registry fault.
             let codec = if registered.references.is_empty() {
-                parse(client, &registered.schema)?
+                parse(client, &registered.schema).map_err(fault::registry)?
             } else {
                 let deps = client.references(&registered).await?;
                 let texts: Vec<&str> = deps.iter().map(|(_, s)| s.schema.as_str()).collect();
-                parse(client, &inline_references(&registered.schema, &texts)?)?
+                parse(
+                    client,
+                    &inline_references(&registered.schema, &texts).map_err(fault::registry)?,
+                )
+                .map_err(fault::registry)?
             };
             client.remember_compiled("avro", schema_id, codec.clone());
             codec
