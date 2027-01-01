@@ -46,7 +46,7 @@ pub fn parse_line(line: &str) -> Result<SingerMessage, String> {
     }
     let value: Value =
         faucet_core::fidelity::from_str(trimmed).map_err(|e| format!("not valid JSON: {e}"))?;
-    message_from_value(&value)
+    message_from_value(value)
 }
 
 /// Why a tap's stdout line is not a usable Singer message.
@@ -107,22 +107,25 @@ pub fn parse_tap_line(line: &str) -> Result<SingerMessage, LineError> {
             "missing or non-string `type` field".into(),
         ));
     }
-    message_from_value(&value).map_err(|reason| LineError::Broken {
+    message_from_value(value).map_err(|reason| LineError::Broken {
         message_type,
         reason,
     })
 }
 
-fn message_from_value(value: &Value) -> Result<SingerMessage, String> {
+/// The message `value` carries. It takes the record, schema and state
+/// sub-trees out of the parsed value instead of cloning them.
+fn message_from_value(mut value: Value) -> Result<SingerMessage, String> {
     let obj = value
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| "message is not a JSON object".to_string())?;
     let msg_type = obj
         .get("type")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing or non-string `type` field".to_string())?;
+        .ok_or_else(|| "missing or non-string `type` field".to_string())?
+        .to_string();
 
-    match msg_type {
+    match msg_type.as_str() {
         "RECORD" => {
             let stream = obj
                 .get("stream")
@@ -130,9 +133,9 @@ fn message_from_value(value: &Value) -> Result<SingerMessage, String> {
                 .ok_or_else(|| "RECORD missing `stream`".to_string())?
                 .to_string();
             let record = obj
-                .get("record")
-                .ok_or_else(|| "RECORD missing `record`".to_string())?
-                .clone();
+                .get_mut("record")
+                .map(Value::take)
+                .ok_or_else(|| "RECORD missing `record`".to_string())?;
             if !record.is_object() {
                 return Err("RECORD `record` is not an object".to_string());
             }
@@ -145,9 +148,9 @@ fn message_from_value(value: &Value) -> Result<SingerMessage, String> {
                 .ok_or_else(|| "SCHEMA missing `stream`".to_string())?
                 .to_string();
             let schema = obj
-                .get("schema")
-                .ok_or_else(|| "SCHEMA missing `schema`".to_string())?
-                .clone();
+                .get_mut("schema")
+                .map(Value::take)
+                .ok_or_else(|| "SCHEMA missing `schema`".to_string())?;
             Ok(SingerMessage::Schema {
                 stream,
                 schema,
@@ -157,13 +160,13 @@ fn message_from_value(value: &Value) -> Result<SingerMessage, String> {
         }
         "STATE" => {
             let value = obj
-                .get("value")
-                .ok_or_else(|| "STATE missing `value`".to_string())?
-                .clone();
+                .get_mut("value")
+                .map(Value::take)
+                .ok_or_else(|| "STATE missing `value`".to_string())?;
             Ok(SingerMessage::State { value })
         }
-        other => Ok(SingerMessage::Other {
-            message_type: other.to_string(),
+        _ => Ok(SingerMessage::Other {
+            message_type: msg_type,
         }),
     }
 }
