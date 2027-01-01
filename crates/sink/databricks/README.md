@@ -299,3 +299,7 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 ## Redirects
 
 A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
+
+## Staging uploads
+
+The Parquet encode of a staged page runs off the async worker on a multi-thread runtime, and a Files API retry reuses one body buffer.

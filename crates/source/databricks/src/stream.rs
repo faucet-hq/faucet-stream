@@ -12,13 +12,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
 use faucet_common_databricks::{
     ErrorSide, StatementClient, StatementOptions, resolve_authorization, value_to_param_string,
 };
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
 use faucet_core::util::sql_scan::{Lex, replace_code_token, trim_statement};
 use faucet_core::{FaucetError, SharedAuthProvider, Source, Stream, StreamPage};
+use futures::StreamExt as _;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};

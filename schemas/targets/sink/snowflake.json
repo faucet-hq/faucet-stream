@@ -204,8 +204,9 @@
       "type": "object",
       "properties": {
         "stage": {
-          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE`. Must already exist and reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
-          "type": "string"
+          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE` (an identifier path; parts may be\ndouble-quoted; an optional leading `@` is accepted). Must already exist\nand reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
+          "type": "string",
+          "x-faucet-format": "name"
         },
         "url": {
           "description": "Object-store URL of the stage's backing location, e.g.\n`s3://bucket/prefix/`, `gs://bucket/prefix/`, or\n`azure://container/prefix/`. Uploaded Parquet files land here and are\nthen loaded via `@stage/<file>`.",

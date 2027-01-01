@@ -518,3 +518,7 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 ## Bulk-load stage name
 
 `bulk_load.stage` is written into `COPY INTO ... FROM @<stage>/<file>`, so it must be an identifier path: one to three parts separated by dots, each either an unquoted identifier (`[A-Za-z_][A-Za-z0-9_$]*`) or a double-quoted one. An optional leading `@` is accepted. Anything else (`;`, `/`, whitespace, `(`) is refused when the sink is built.
+
+## Authentication
+
+A key-pair JWT is signed once and reused for 50 minutes (it lives an hour); a `401` drops it so the next request signs a fresh one.

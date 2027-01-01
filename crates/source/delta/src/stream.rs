@@ -148,9 +148,7 @@ impl DeltaSource {
             .within(&self.calls, "get")
             .await?
             .map_err(|e| {
-                FaucetError::Source(format!(
-                    "delta: could not open data file '{path}': {e}"
-                ))
+                FaucetError::Source(format!("delta: could not open data file '{path}': {e}"))
             })?;
         Ok(builder)
     }

@@ -1170,7 +1170,11 @@ async fn a_wide_partition_fanout_is_bounded_and_lossless() {
     sink.write_batch(&records).await.expect("write_batch");
     sink.flush().await.expect("flush commits");
     let rows = read_rows(&dir, "wide").await;
-    assert_eq!(rows.len(), 1_000, "no row is lost or repeated by early closes");
+    assert_eq!(
+        rows.len(),
+        1_000,
+        "no row is lost or repeated by early closes"
+    );
     for (i, r) in rows.iter().enumerate() {
         assert_eq!(r["id"], i as i64);
     }

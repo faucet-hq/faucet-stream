@@ -567,9 +567,13 @@ fn write_transaction(
                 DuckdbColumnMapping::Json { column } => {
                     insert_json(guard, &config.table_name, column, c)?
                 }
-                DuckdbColumnMapping::AutoMap => {
-                    insert_auto_map(guard, &config.table_name, c, config.create_table, &mut resolved)?
-                }
+                DuckdbColumnMapping::AutoMap => insert_auto_map(
+                    guard,
+                    &config.table_name,
+                    c,
+                    config.create_table,
+                    &mut resolved,
+                )?,
             };
         }
         Ok(total)

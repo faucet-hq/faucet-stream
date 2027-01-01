@@ -80,6 +80,14 @@
       "type": "boolean",
       "default": false
     },
+    "chunk_concurrency": {
+      "description": "Presigned result links of one response downloaded at the same time\n(default `1`: one after the other; `1` to `16`). Links are consumed in\norder, so rows, chunk checks and error attribution do not change; only\nthe downloads overlap. Each in-flight link holds one decoded chunk\n(up to about 100 MB) in memory, so raise it only with headroom.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-caller-max": 4
+    },
     "result_disposition": {
       "description": "How the row path fetches results: `external_links` (default) downloads\neach chunk from a presigned URL, so results of any size stream;\n`inline` keeps them in the API response, which Databricks caps at\n25 MiB. Use `inline` only when the client cannot reach the workspace's\ncloud storage.",
       "$ref": "#/$defs/ResultDisposition",

@@ -2479,7 +2479,10 @@ pub fn plaintext_clickhouse_hosts(doc: &Value) -> Vec<String> {
 }
 
 fn clickhouse_plain_http_host(cfg: &serde_json::Map<String, Value>) -> Option<String> {
-    let host = match (cfg.get("url").and_then(Value::as_str), cfg.get("host").and_then(Value::as_str)) {
+    let host = match (
+        cfg.get("url").and_then(Value::as_str),
+        cfg.get("host").and_then(Value::as_str),
+    ) {
         (Some(url), _) => {
             let parsed = url::Url::parse(url).ok()?;
             if parsed.scheme() != "http" {

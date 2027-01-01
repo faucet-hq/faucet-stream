@@ -955,7 +955,7 @@ async fn chunk_concurrency_keeps_order_and_error_attribution() {
         config.chunk_concurrency = concurrency;
         let rows = DatabricksSource::new(config)
             .unwrap()
-            .with_endpoint_base(&server.uri())
+            .with_endpoint_base(server.uri())
             .fetch_with_context(&HashMap::new())
             .await
             .unwrap();

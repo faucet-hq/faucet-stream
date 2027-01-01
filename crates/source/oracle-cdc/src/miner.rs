@@ -264,8 +264,8 @@ impl FoldIndex {
         if self.stale {
             *self = Self::default();
         }
-        for pos in self.indexed..events.len() {
-            self.add(pos, &events[pos]);
+        for (pos, e) in events.iter().enumerate().skip(self.indexed) {
+            self.add(pos, e);
         }
         self.indexed = events.len();
     }
@@ -613,7 +613,8 @@ impl Miner {
         let id = self.id();
         let txn = self.txn(&row.xid, row.scn);
         if dml.kind == DmlKind::Update
-            && let Some(pos) = txn.fold_target(&dml.owner, &dml.table, row_id.as_deref(), &dml.conditions)
+            && let Some(pos) =
+                txn.fold_target(&dml.owner, &dml.table, row_id.as_deref(), &dml.conditions)
         {
             let had_row_id = txn.events[pos].row_id.is_some();
             let prev = &mut txn.events[pos];
@@ -853,10 +854,6 @@ mod tests {
     use super::*;
     use faucet_common_oracle::typed_text_to_json;
 
-    /// The value-fidelity corpus (#885): the wide row as the literals LogMiner
-    /// renders for each column family decodes back unchanged. An Oracle
-    /// `NUMBER` carries no scale in its value, so `1.50` reads as `1.5`; a
-    /// zero-length string is `NULL`; there is no negative zero.
     #[test]
     fn the_fold_index_finds_what_the_linear_scan_finds() {
         // A deterministic pseudo-random mix of events with and without ROW_IDs,
@@ -901,7 +898,11 @@ mod tests {
                 }
                 _ => {
                     let mut e = base_event(step, "O", table, rid.clone(), step);
-                    e.op = if next(4) == 0 { EventOp::Delete } else { EventOp::Insert };
+                    e.op = if next(4) == 0 {
+                        EventOp::Delete
+                    } else {
+                        EventOp::Insert
+                    };
                     e.after = Some(img(next(40)));
                     txn.events.push(e);
                 }
@@ -909,6 +910,10 @@ mod tests {
         }
     }
 
+    /// The value-fidelity corpus (#885): the wide row as the literals LogMiner
+    /// renders for each column family decodes back unchanged. An Oracle
+    /// `NUMBER` carries no scale in its value, so `1.50` reads as `1.5`; a
+    /// zero-length string is `NULL`; there is no negative zero.
     #[test]
     fn the_fidelity_corpus_decodes_unchanged() {
         use faucet_conformance::fidelity;

@@ -411,7 +411,12 @@ impl PageCoalescer {
 
     /// Whether the buffered records should be cut into a page now.
     /// `batch_size == 0` is the aggregate mode and never cuts early.
-    pub fn due(&self, batch_size: usize, max_wait: std::time::Duration, now: std::time::Instant) -> bool {
+    pub fn due(
+        &self,
+        batch_size: usize,
+        max_wait: std::time::Duration,
+        now: std::time::Instant,
+    ) -> bool {
         if batch_size == 0 || self.buf.is_empty() {
             return false;
         }
@@ -906,7 +911,11 @@ mod coalescer_tests {
         assert!(!c.due(5, Duration::from_secs(1), t));
         c.push(vec![json!(3), json!(4), json!(5), json!(6)], t);
         assert!(c.due(5, Duration::from_secs(1), t));
-        assert_eq!(c.take().len(), 6, "a unit larger than the room is not split");
+        assert_eq!(
+            c.take().len(),
+            6,
+            "a unit larger than the room is not split"
+        );
         assert!(c.is_empty());
     }
 

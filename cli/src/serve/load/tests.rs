@@ -2759,11 +2759,12 @@ async fn caller_hosts_are_judged_as_the_client_dials_them() {
 /// host; TLS, loopback and private hosts, and operator-authored (open) configs pass.
 #[test]
 fn a_caller_clickhouse_password_is_not_sent_over_plain_http_to_a_public_host() {
-    let cfg = |config: serde_json::Value| {
-        serde_json::json!({ "pipeline": { "source": { "type": "clickhouse", "config": config } } })
-    };
+    let cfg = |config: serde_json::Value| serde_json::json!({ "pipeline": { "source": { "type": "clickhouse", "config": config } } });
     let public = cfg(serde_json::json!({ "url": "http://ch.example.com:8123", "password": "p" }));
-    assert_eq!(plaintext_clickhouse_hosts(&public), vec!["ch.example.com".to_string()]);
+    assert_eq!(
+        plaintext_clickhouse_hosts(&public),
+        vec!["ch.example.com".to_string()]
+    );
     let by_host = cfg(serde_json::json!({ "host": "ch.example.com", "password": "p" }));
     assert_eq!(plaintext_clickhouse_hosts(&by_host).len(), 1);
     for safe in [
@@ -2781,11 +2782,17 @@ fn a_caller_clickhouse_password_is_not_sent_over_plain_http_to_a_public_host() {
         ..Default::default()
     };
     let refs = crate::serve::references::ServeReferencePolicy::from_args(&args).unwrap();
-    let caller = refs.for_origin(BodyOrigin::Caller { allow_subprocess: false }, None);
+    let caller = refs.for_origin(
+        BodyOrigin::Caller {
+            allow_subprocess: false,
+        },
+        None,
+    );
     assert!(matches!(
         screen_plaintext_credentials(&public, &caller),
         Err(ServeError::Forbidden(_))
     ));
     let trusted = refs.for_origin(BodyOrigin::Trusted, None);
-    screen_plaintext_credentials(&public, &trusted).expect("an operator's config is only warned about");
+    screen_plaintext_credentials(&public, &trusted)
+        .expect("an operator's config is only warned about");
 }

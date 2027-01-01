@@ -26,9 +26,9 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultFileNameGenerator, DefaultLocationGenerator,
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
-use std::collections::HashMap;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 // ── Compression mapping ───────────────────────────────────────────────────────
@@ -99,7 +99,8 @@ impl Partitioned {
         let bytes = part.get_array_memory_size() as u64;
         if !self.open.contains_key(key.data()) {
             let writer = self.builder.build(Some(key.clone())).await?;
-            self.open.insert(key.data().clone(), OpenWriter { writer, bytes: 0 });
+            self.open
+                .insert(key.data().clone(), OpenWriter { writer, bytes: 0 });
         }
         let slot = self
             .open

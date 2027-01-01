@@ -167,45 +167,45 @@ impl PlannedColumn {
             }
             return Ok(Value::Null);
         }
-        let planned =
-            match self.kind {
-                DecodeKind::Probe => None,
-                DecodeKind::Json => match typed::<String>(raw) {
-                    Some(text) => return json_text_to_value(&text, &self.name, json),
-                    None => None,
-                },
-                DecodeKind::Text => typed::<String>(raw).map(Value::String),
-                DecodeKind::I64 => typed::<i64>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::I32 => typed::<i32>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::I16 => typed::<i16>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::U64 => typed::<u64>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::U32 => typed::<u32>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::U16 => typed::<u16>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::U8 => typed::<u8>(raw).map(|v| Value::Number(v.into())),
-                DecodeKind::F32 => typed::<f32>(raw).map(faucet_core::fidelity::float32),
-                DecodeKind::F64 => typed::<f64>(raw).map(faucet_core::fidelity::float64),
-                DecodeKind::Bool => typed::<bool>(raw).map(Value::Bool),
-                DecodeKind::DateTimeUtc => {
-                    typed::<DateTime<Utc>>(raw).map(|v| Value::String(v.to_rfc3339()))
+        let planned = match self.kind {
+            DecodeKind::Probe => None,
+            DecodeKind::Json => match typed::<String>(raw) {
+                Some(text) => return json_text_to_value(&text, &self.name, json),
+                None => None,
+            },
+            DecodeKind::Text => typed::<String>(raw).map(Value::String),
+            DecodeKind::I64 => typed::<i64>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::I32 => typed::<i32>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::I16 => typed::<i16>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::U64 => typed::<u64>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::U32 => typed::<u32>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::U16 => typed::<u16>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::U8 => typed::<u8>(raw).map(|v| Value::Number(v.into())),
+            DecodeKind::F32 => typed::<f32>(raw).map(faucet_core::fidelity::float32),
+            DecodeKind::F64 => typed::<f64>(raw).map(faucet_core::fidelity::float64),
+            DecodeKind::Bool => typed::<bool>(raw).map(Value::Bool),
+            DecodeKind::DateTimeUtc => {
+                typed::<DateTime<Utc>>(raw).map(|v| Value::String(v.to_rfc3339()))
+            }
+            DecodeKind::DateTime => {
+                typed::<NaiveDateTime>(raw).map(|v| Value::String(v.to_string()))
+            }
+            DecodeKind::Date => typed::<NaiveDate>(raw).map(|v| Value::String(v.to_string())),
+            DecodeKind::Time => {
+                typed::<sqlx::mysql::types::MySqlTime>(raw).map(|v| Value::String(time_text(&v)))
+            }
+            // MySQL sends a DECIMAL as its exact text at the declared scale; a plain
+            // digit string is that value already. Anything else (and a negative zero,
+            // which the decimal type renders without its sign) takes the typed decode.
+            DecodeKind::Decimal => {
+                match typed::<String>(raw.clone()).filter(|t| plain_decimal(t)) {
+                    Some(text) => Some(Value::String(text)),
+                    None => typed::<sqlx::types::BigDecimal>(raw)
+                        .map(|v| Value::String(v.to_plain_string())),
                 }
-                DecodeKind::DateTime => {
-                    typed::<NaiveDateTime>(raw).map(|v| Value::String(v.to_string()))
-                }
-                DecodeKind::Date => typed::<NaiveDate>(raw).map(|v| Value::String(v.to_string())),
-                DecodeKind::Time => typed::<sqlx::mysql::types::MySqlTime>(raw)
-                    .map(|v| Value::String(time_text(&v))),
-                // MySQL sends a DECIMAL as its exact text at the declared scale; a plain
-                // digit string is that value already. Anything else (and a negative zero,
-                // which the decimal type renders without its sign) takes the typed decode.
-                DecodeKind::Decimal => {
-                    match typed::<String>(raw.clone()).filter(|t| plain_decimal(t)) {
-                        Some(text) => Some(Value::String(text)),
-                        None => typed::<sqlx::types::BigDecimal>(raw)
-                            .map(|v| Value::String(v.to_plain_string())),
-                    }
-                }
-                DecodeKind::Bytes { text } => typed::<Vec<u8>>(raw).map(|v| bytes_to_json(v, text)),
-            };
+            }
+            DecodeKind::Bytes { text } => typed::<Vec<u8>>(raw).map(|v| bytes_to_json(v, text)),
+        };
         match planned {
             Some(v) => Ok(v),
             None => mysql_decoded(row, &self.name, text_columns),
@@ -294,10 +294,18 @@ mod decimal_text_tests {
 
     #[test]
     fn only_plain_decimal_text_skips_the_typed_decode() {
-        for ok in ["0", "0.00", "12", "-12.50", "123456789012345678901234567890.123456789012345678901234567890"] {
+        for ok in [
+            "0",
+            "0.00",
+            "12",
+            "-12.50",
+            "123456789012345678901234567890.123456789012345678901234567890",
+        ] {
             assert!(plain_decimal(ok), "{ok}");
         }
-        for not in ["", "-", "-0", "-0.00", "1.", ".5", "+1", "007", "1e5", "1.2.3", "NaN", " 1"] {
+        for not in [
+            "", "-", "-0", "-0.00", "1.", ".5", "+1", "007", "1e5", "1.2.3", "NaN", " 1",
+        ] {
             assert!(!plain_decimal(not), "{not}");
         }
     }

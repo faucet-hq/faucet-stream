@@ -141,10 +141,10 @@ async fn fetch_page(
         .map_err(|e| sdk_error_parts(&e))?;
     Ok(PageOut {
         items: out
-                .items()
-                .iter()
-                .map(|i| config.value_format.item_to_json(i))
-                .collect(),
+            .items()
+            .iter()
+            .map(|i| config.value_format.item_to_json(i))
+            .collect(),
         last: out.last_evaluated_key().cloned(),
         capacity: out.consumed_capacity().and_then(|c| c.capacity_units()),
     })

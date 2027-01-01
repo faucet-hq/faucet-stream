@@ -194,7 +194,9 @@ impl MysqlDriver {
         plan: &faucet_core::WritePlan,
     ) -> Result<Vec<JournalColumn>, FaucetError> {
         let lock = |m: &std::sync::Mutex<Option<Vec<JournalColumn>>>| {
-            m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         };
         if let Some(cached) = lock(&self.journal_columns_cache) {
             let known: std::collections::HashSet<String> =
