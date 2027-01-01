@@ -2583,13 +2583,25 @@ fn check_resolving(
     if !policy.refuses_local_hosts() {
         return Ok(());
     }
-    let key = format!("dns:{}", r.value);
+    let key = dns_memo_key(r.kind, r.syntax, &r.value);
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }
     let answer = offload(|| policy.check_resolved(r));
     screen_memo_put(&key, Access::Write, true, answer.is_err());
     answer
+}
+
+/// The memo key of one value's DNS screening. The grammar decides which hosts
+/// a value names, so the kind and the syntax are part of the key: the answer
+/// for a plain string must not stand for the same text read as an ADO string
+/// or a broker list (#1194 round 2, R2S5).
+fn dns_memo_key(
+    kind: ResourceKind,
+    syntax: Option<faucet_core::resolve::UrlSyntax>,
+    value: &str,
+) -> String {
+    format!("dns:{kind:?}:{syntax:?}:{value}")
 }
 
 /// [`check_resolving`] for a URL written as a plain string.
@@ -2601,7 +2613,7 @@ pub(crate) fn check_url_resolving(
     if !policy.refuses_local_hosts() {
         return Ok(());
     }
-    let key = format!("dns:{url}");
+    let key = dns_memo_key(ResourceKind::Url, None, url);
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }

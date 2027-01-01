@@ -2914,3 +2914,19 @@ fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
     assert!(check_url_resolving(&tenant, "http://192.168.0.5/x").is_err());
     assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
 }
+
+/// PR #1194 round 2 (R2S5): one value screened under two grammars is resolved
+/// under each: the memo key carries the kind and the syntax.
+#[test]
+fn the_dns_memo_keeps_the_grammar_apart() {
+    use faucet_core::resolve::{ResourceKind, UrlSyntax};
+    let v = "db.example.com:5432";
+    let plain = dns_memo_key(ResourceKind::Url, None, v);
+    assert_ne!(plain, dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v));
+    assert_ne!(
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::Ado), v),
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
+    assert_ne!(plain, dns_memo_key(ResourceKind::Path, None, v));
+    assert_eq!(plain, dns_memo_key(ResourceKind::Url, None, v));
+}
