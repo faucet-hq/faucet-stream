@@ -811,6 +811,40 @@ mod tests {
         assert_eq!(json["pending"]["attempts"], 3);
     }
 
+    /// A frozen v2 state (`last_attempt_at`, `kept` set) reads and writes back
+    /// byte for byte, a v1 reader's view of it still decodes, and the
+    /// capabilities a writer must wait for are advertised (PR #1194 review).
+    #[test]
+    fn a_v2_state_is_frozen_and_its_capabilities_are_advertised() {
+        let text = include_str!("../../../tests/fixtures/triggers/dataset-state-v2.json");
+        let parsed: State = serde_json::from_str(text).unwrap();
+        let want: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), want);
+        let pending = parsed.pending.as_ref().unwrap();
+        assert_eq!(pending.attempts, 3);
+        assert!(pending.kept);
+        assert_eq!(
+            pending.last_attempt_at,
+            Some("2027-01-01T00:00:10Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // An older release's reader ignores the v2 fields it does not know.
+        let mut v1_view = want.clone();
+        for key in ["last_attempt_at", "kept"] {
+            v1_view["pending"].as_object_mut().unwrap().remove(key);
+        }
+        let old: State = serde_json::from_value(v1_view).unwrap();
+        assert_eq!(old.pending.as_ref().unwrap().last_attempt_at, None);
+        for cap in [
+            crate::serve::history::CAP_TRIGGER_STATE_V2,
+            crate::serve::history::CAP_SHARD_START,
+        ] {
+            assert!(
+                crate::serve::history::INSTANCE_CAPABILITIES.contains(&cap),
+                "{cap}"
+            );
+        }
+    }
+
     #[test]
     fn errors_count_once_per_interval() {
         let st = State::fresh(&params(WaitFor::Any, &["a"]), "e".into(), 0, t(0))
