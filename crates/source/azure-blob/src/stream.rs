@@ -170,7 +170,7 @@ impl AzureBlobSource {
             FaucetError::Source(format!("azure list error for container '{container}': {e}"))
         };
         // Accept one listed blob; false once `max_objects` is reached.
-        let mut take = |meta: object_store::ObjectMeta, names: &mut Vec<String>| -> bool {
+        let take = |meta: object_store::ObjectMeta, names: &mut Vec<String>| -> bool {
             let name = meta.location.to_string();
             if !(name.is_empty()
                 || !name.starts_with(effective_prefix)

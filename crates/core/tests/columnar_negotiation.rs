@@ -1438,7 +1438,9 @@ async fn a_drift_failure_on_the_columnar_path_keeps_the_quarantined_rows() {
 }
 
 /// A columnar sink reporting `{id, name}` and recording each batch's columns.
-struct IdNameSink(Arc<std::sync::Mutex<Vec<(Vec<String>, usize)>>>);
+type Seen = Arc<std::sync::Mutex<Vec<(Vec<String>, usize)>>>;
+
+struct IdNameSink(Seen);
 
 #[async_trait]
 impl Sink for IdNameSink {
