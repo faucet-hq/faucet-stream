@@ -166,10 +166,11 @@ mod imp {
             self.len == 0
         }
 
-        async fn fetch(&mut self, range: Range<u64>) -> Result<Bytes, ParquetError> {
+        /// The bounds and size checks of a read of `range`.
+        fn check(&self, range: &Range<u64>) -> Result<(), ParquetError> {
             let wanted = range.end.saturating_sub(range.start);
             if wanted == 0 {
-                return Ok(Bytes::new());
+                return Ok(());
             }
             let (start, end) = (range.start, range.end);
             if end > self.len {
@@ -189,6 +190,16 @@ mod imp {
                     self.display, self.max_range_bytes
                 )));
             }
+            Ok(())
+        }
+
+        async fn fetch(&mut self, range: Range<u64>) -> Result<Bytes, ParquetError> {
+            let wanted = range.end.saturating_sub(range.start);
+            if wanted == 0 {
+                return Ok(Bytes::new());
+            }
+            self.check(&range)?;
+            let (start, end) = (range.start, range.end);
             let bytes = self.inner.read_range(range).await.map_err(|e| {
                 external(format!(
                     "ranged read of '{}' (bytes {start}..{end}) failed: {e}",
@@ -214,6 +225,34 @@ mod imp {
     impl<R: RangeRead> AsyncFileReader for RangedParquetReader<R> {
         fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ParquetError>> {
             self.fetch(range).boxed()
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, Result<Vec<Bytes>, ParquetError>> {
+            async move {
+                // Each original range passes the same checks a single read
+                // does; only then are nearby ones merged into one request.
+                for r in &ranges {
+                    self.check(r)?;
+                }
+                let max_merged = self.max_range_bytes.min(32 << 20);
+                let plans = crate::file_format::ranges::plan_ranges(
+                    &ranges,
+                    crate::file_format::ranges::DEFAULT_COALESCE_GAP,
+                    max_merged,
+                );
+                let mut out = vec![Bytes::new(); ranges.len()];
+                for plan in &plans {
+                    let merged = self.fetch(plan.range.clone()).await?;
+                    for (i, b) in crate::file_format::ranges::slice_parts(&merged, plan) {
+                        out[i] = b;
+                    }
+                }
+                Ok(out)
+            }
+            .boxed()
         }
 
         fn get_metadata<'a>(
@@ -657,5 +696,33 @@ mod tests {
         let e = default.get_bytes(0..over).await.unwrap_err().to_string();
         assert!(e.contains("(max_object_bytes)"), "{e}");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    #[tokio::test]
+    async fn byte_ranges_are_merged_into_fewer_reads_with_identical_bytes() {
+        use ::parquet::arrow::async_reader::AsyncFileReader;
+        let data = object();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mem = Mem {
+            data: data.clone(),
+            truncate: false,
+            reads: reads.clone(),
+        };
+        let mut r = RangedParquetReader::new(mem, data.len() as u64, "f");
+        let ranges = vec![0..4, 8..12, 4..8];
+        let got = r.get_byte_ranges(ranges.clone()).await.unwrap();
+        for (rg, b) in ranges.iter().zip(&got) {
+            assert_eq!(&b[..], &data[rg.start as usize..rg.end as usize]);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A range past the end is refused before any read.
+        let before = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            r.get_byte_ranges(vec![0..4, 0..data.len() as u64 + 1])
+                .await
+                .is_err()
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), before);
     }
 }

@@ -66,6 +66,8 @@ mod lines;
 #[cfg(feature = "file-format-orc")]
 pub mod orc;
 pub mod parquet_io;
+#[cfg(feature = "file-format-parquet")]
+pub mod ranges;
 #[cfg(feature = "file-format-xml")]
 pub mod xml;
 
