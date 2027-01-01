@@ -150,9 +150,9 @@ impl faucet_core::Source for MongoSource {
         }
 
         // Substitute context placeholders into filter, projection, and sort.
-        let filter = substitute_optional_value(&self.config.filter, context);
-        let projection = substitute_optional_value(&self.config.projection, context);
-        let sort = substitute_optional_value(&self.config.sort, context);
+        let filter = substitute_optional_value(&self.config.filter, context)?;
+        let projection = substitute_optional_value(&self.config.projection, context)?;
+        let sort = substitute_optional_value(&self.config.sort, context)?;
 
         let db = self.client.database(&self.config.database);
         let collection = db.collection::<Document>(&self.config.collection);
@@ -242,9 +242,9 @@ impl faucet_core::Source for MongoSource {
                 )
             } else {
                 (
-                    substitute_optional_value(&self.config.filter, context),
-                    substitute_optional_value(&self.config.projection, context),
-                    substitute_optional_value(&self.config.sort, context),
+                    substitute_optional_value(&self.config.filter, context)?,
+                    substitute_optional_value(&self.config.projection, context)?,
+                    substitute_optional_value(&self.config.sort, context)?,
                 )
             };
 
@@ -432,16 +432,30 @@ fn descriptor_for_collection(
 fn substitute_optional_value(
     value: &Option<Value>,
     context: &std::collections::HashMap<String, Value>,
-) -> Option<Value> {
-    value.as_ref().map(|v| substitute_tree(v, context))
+) -> Result<Option<Value>, FaucetError> {
+    value
+        .as_ref()
+        .map(|v| substitute_tree(v, context))
+        .transpose()
 }
 
 /// Suffix of a whole-value placeholder that binds the parent value as text
 /// (`"{customers.id:str}"`).
 const TEXT_SUFFIX: &str = ":str";
 
-fn substitute_tree(value: &Value, context: &std::collections::HashMap<String, Value>) -> Value {
-    match value {
+/// Refusal for a parent value that would be read as a query operator.
+fn operator_refusal(what: &str) -> FaucetError {
+    FaucetError::Source(format!(
+        "mongodb: parent value for {what} would be read as a query operator; only plain \
+         values can be substituted"
+    ))
+}
+
+fn substitute_tree(
+    value: &Value,
+    context: &std::collections::HashMap<String, Value>,
+) -> Result<Value, FaucetError> {
+    Ok(match value {
         Value::String(s) => {
             let key = s
                 .strip_prefix('{')
@@ -452,31 +466,41 @@ fn substitute_tree(value: &Value, context: &std::collections::HashMap<String, Va
             if let Some(base) = key.and_then(|k| k.strip_suffix(TEXT_SUFFIX))
                 && context.contains_key(base)
             {
-                return Value::String(faucet_core::util::substitute_context(
+                return Ok(Value::String(faucet_core::util::substitute_context(
                     &format!("{{{base}}}"),
                     context,
-                ));
+                )));
             }
-            match key.and_then(|k| context.get(k)) {
-                Some(typed) => typed.clone(),
+            match key.and_then(|k| context.get(k).map(|v| (k, v))) {
+                Some((name, typed)) => {
+                    if faucet_core::util::reads_as_query_operator(typed) {
+                        return Err(operator_refusal(&format!("'{name}'")));
+                    }
+                    typed.clone()
+                }
                 None => Value::String(faucet_core::util::substitute_context(s, context)),
             }
         }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|v| substitute_tree(v, context)).collect())
-        }
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    (
-                        faucet_core::util::substitute_context(k, context),
-                        substitute_tree(v, context),
-                    )
-                })
-                .collect(),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| substitute_tree(v, context))
+                .collect::<Result<_, _>>()?,
         ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let key = faucet_core::util::substitute_context(k, context);
+                // A substituted key that turned into an operator name.
+                if key.starts_with('$') && !k.starts_with('$') {
+                    return Err(operator_refusal(&format!("key '{k}'")));
+                }
+                out.insert(key, substitute_tree(v, context)?);
+            }
+            Value::Object(out)
+        }
         other => other.clone(),
-    }
+    })
 }
 
 /// Convert a `serde_json::Value` to a `bson::Document`.
@@ -658,7 +682,7 @@ mod tests {
     #[test]
     fn substitute_optional_value_none_passthrough() {
         let ctx: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-        let out = substitute_optional_value(&None, &ctx);
+        let out = substitute_optional_value(&None, &ctx).unwrap();
         assert!(out.is_none(), "None input must yield None output");
     }
 
@@ -670,7 +694,9 @@ mod tests {
         // The placeholder lives inside a JSON string value; substitution must
         // preserve JSON validity (string stays a string).
         let filter = Some(json!({"owner": "{user_id}"}));
-        let out = substitute_optional_value(&filter, &ctx).expect("Some input yields Some output");
+        let out = substitute_optional_value(&filter, &ctx)
+            .unwrap()
+            .expect("Some input yields Some output");
         assert_eq!(out, json!({"owner": "abc-123"}));
     }
 
@@ -678,7 +704,7 @@ mod tests {
     fn substitute_optional_value_no_placeholder_is_identity() {
         let ctx: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
         let proj = Some(json!({"_id": 0, "name": 1}));
-        let out = substitute_optional_value(&proj, &ctx).unwrap();
+        let out = substitute_optional_value(&proj, &ctx).unwrap().unwrap();
         assert_eq!(out, json!({"_id": 0, "name": 1}));
     }
 
@@ -689,7 +715,7 @@ mod tests {
         let mut ctx: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
         ctx.insert("name".into(), json!("a\"b"));
         let filter = Some(json!({"n": "{name}"}));
-        let out = substitute_optional_value(&filter, &ctx).unwrap();
+        let out = substitute_optional_value(&filter, &ctx).unwrap().unwrap();
         assert_eq!(out, json!({"n": "a\"b"}));
     }
 
@@ -702,7 +728,7 @@ mod tests {
             [("id".to_string(), json!(42)), ("s".to_string(), json!("x"))].into();
         let filter = Some(json!({"a": "{id:str}", "b": "{s:str}", "c": "{nope:str}"}));
         assert_eq!(
-            substitute_optional_value(&filter, &ctx).unwrap(),
+            substitute_optional_value(&filter, &ctx).unwrap().unwrap(),
             json!({"a": "42", "b": "x", "c": "{nope:str}"})
         );
     }
@@ -721,7 +747,7 @@ mod tests {
             "label": "order-{id}",
             "{f}": {"$in": ["{id}", "{missing}"]},
         }));
-        let out = substitute_optional_value(&filter, &ctx).unwrap();
+        let out = substitute_optional_value(&filter, &ctx).unwrap().unwrap();
         assert_eq!(
             out,
             json!({
@@ -854,5 +880,42 @@ mod tests {
             err.to_string().contains("catalog discovery failed"),
             "typed error: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod operator_injection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx(k: &str, v: Value) -> std::collections::HashMap<String, Value> {
+        std::collections::HashMap::from([(k.to_string(), v)])
+    }
+
+    #[test]
+    fn a_parent_value_that_is_an_operator_is_refused() {
+        let filter = Some(json!({"owner": "{id}"}));
+        for bad in [
+            json!({"$ne": null}),
+            json!({"a": [{"$regex": ".*"}]}),
+            json!([{"$gt": 1}]),
+        ] {
+            let err = substitute_optional_value(&filter, &ctx("id", bad)).unwrap_err();
+            assert!(err.to_string().contains("'id'"), "{err}");
+        }
+        // Plain values still substitute, typed.
+        let ok = substitute_optional_value(&filter, &ctx("id", json!(7))).unwrap();
+        assert_eq!(ok, Some(json!({"owner": 7})));
+        let ok = substitute_optional_value(&filter, &ctx("id", json!({"a": 1}))).unwrap();
+        assert_eq!(ok, Some(json!({"owner": {"a": 1}})));
+    }
+
+    #[test]
+    fn a_key_that_becomes_an_operator_is_refused_but_a_configured_one_is_kept() {
+        let bad = Some(json!({"{k}": 1}));
+        assert!(substitute_optional_value(&bad, &ctx("k", json!("$where"))).is_err());
+        let configured = Some(json!({"n": {"$gt": "{v}"}}));
+        let ok = substitute_optional_value(&configured, &ctx("v", json!(3))).unwrap();
+        assert_eq!(ok, Some(json!({"n": {"$gt": 3}})));
     }
 }

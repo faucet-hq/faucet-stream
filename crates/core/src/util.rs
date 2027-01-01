@@ -224,6 +224,19 @@ pub fn records_fingerprint(records: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// Whether `value` is, or contains at any depth, an object with a
+/// `$`-prefixed key: what a document database reads as an operator when the
+/// value is spliced into a query filter.
+pub fn reads_as_query_operator(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, v)| k.starts_with('$') || reads_as_query_operator(v)),
+        Value::Array(a) => a.iter().any(reads_as_query_operator),
+        _ => false,
+    }
+}
+
 /// `$` + `.name` segments + an optional trailing `[*]`; `None` for anything
 /// else.
 fn plain_path(p: &str) -> Option<(Vec<&str>, bool)> {
