@@ -1205,9 +1205,12 @@ mod tests {
             second.try_execution_fence().await.unwrap(),
             ExecutionFenceAttempt::Busy
         ));
+        // A literal `f-_part_` is a different output from `f-{part}`: its swap
+        // area carries a digest now, so it no longer shares the fence (FILES-L9;
+        // the aliasing this used to assert was the defect).
         assert!(matches!(
             colliding.try_execution_fence().await.unwrap(),
-            ExecutionFenceAttempt::Busy
+            ExecutionFenceAttempt::Held(_)
         ));
         fence
             .scope(fence.scope(second.write_side_file("ledger", "held")))

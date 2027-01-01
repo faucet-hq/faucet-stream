@@ -87,8 +87,26 @@ impl SinkIdentity for GcsIdentity {
 
 /// The object-key layout a run writes under: `prefix` followed by the `path`
 /// template, so two pipelines writing different paths are different datasets.
+///
+/// With a `path` the writer drops the prefix's leading `/` from the key it
+/// writes, so the layout (and the dataset URI built from it) does too;
+/// without one the prefix is the key as written.
 fn object_key_layout(prefix: &str, path: Option<&str>) -> String {
-    format!("{prefix}{}", path.unwrap_or_default())
+    match path {
+        Some(path) => {
+            if prefix.starts_with('/') {
+                tracing::warn!(
+                    prefix,
+                    "object keys are written without the prefix's leading `/` when `path` is set; \
+                     files an earlier release wrote are under the same trimmed key"
+                );
+            }
+            format!("{prefix}{path}")
+                .trim_start_matches('/')
+                .to_string()
+        }
+        None => prefix.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +127,16 @@ mod tests {
         assert_eq!(sink.format(), FileFormat::JsonLines);
         assert_eq!(sink.inner.backend().bucket(), "b");
         assert!(sink.config_schema().is_object());
+    }
+
+    #[test]
+    fn the_layout_follows_the_key_the_writer_uses() {
+        assert_eq!(
+            object_key_layout("/exports/", Some("a.csv")),
+            "exports/a.csv"
+        );
+        assert_eq!(object_key_layout("/exports/", None), "/exports/");
+        assert_eq!(object_key_layout("p/", Some("a.csv")), "p/a.csv");
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ keywords = ["s3", "aws", "storage", "sink", "pipeline"]
 categories.workspace = true
 
 [dependencies]
+tracing.workspace = true
 faucet-core.workspace = true
 faucet-common-file.workspace = true
 faucet-common-s3.workspace = true

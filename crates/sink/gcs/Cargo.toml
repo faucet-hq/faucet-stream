@@ -11,6 +11,7 @@ keywords = ["gcs", "gcp", "storage", "sink", "pipeline"]
 categories.workspace = true
 
 [dependencies]
+tracing.workspace = true
 faucet-core.workspace = true
 faucet-common-file.workspace = true
 faucet-common-gcs.workspace = true

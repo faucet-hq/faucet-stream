@@ -210,6 +210,8 @@ and part claims (`append-claim-<file name>`) for numbered appends. A backend
 without atomic side-file creation can still use the existing uncoordinated
 append and overwrite paths.
 
+The `<name>` / `<tag>` of the swap area, commit ledger and writer scratch directory is the template name with every character outside `[A-Za-z0-9._-]` mapped to `_` (so `part-{part}.jsonl` is `part-_part_.jsonl`). A template with any other unsafe character (or a literal `_part_`) gets `.h<16 hex>` (a digest of the exact name) appended, so two templates in one directory that differ only in those characters never share a swap area, ledger or lock. A swap area an earlier release left under the old lossy name for such a template is not adopted; `NameTemplate::legacy_swap_dir_name` names it.
+
 `if_exists: error` requires atomic creation of a separate
 `name-claim-<file name>` reservation. Each reservation covers publication,
 settlement and later flushes. Local writers release their own reservations

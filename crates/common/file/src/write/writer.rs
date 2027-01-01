@@ -2525,8 +2525,63 @@ impl std::io::Write for ByteCount {
 }
 
 fn estimate(v: &Value) -> usize {
-    let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, v).map_or(0, |()| count.0) + 1
+    json_len(v) + 1
+}
+
+/// The exact length of `v` as serde_json writes it, computed by walking the
+/// value: no allocation and no second serializer pass. Only a float leaf is
+/// measured by the real serializer (its shortest round-trip text has no
+/// closed-form length), so the result equals `serde_json::to_vec(v).len()`.
+fn json_len(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i64_len(i)
+            } else if let Some(u) = n.as_u64() {
+                digits(u)
+            } else {
+                let mut count = ByteCount(0);
+                serde_json::to_writer(&mut count, n).map_or(0, |()| count.0)
+            }
+        }
+        Value::String(s) => str_len(s),
+        Value::Array(a) => 2 + a.iter().map(json_len).sum::<usize>() + a.len().saturating_sub(1),
+        Value::Object(m) => {
+            2 + m
+                .iter()
+                .map(|(k, v)| str_len(k) + 1 + json_len(v))
+                .sum::<usize>()
+                + m.len().saturating_sub(1)
+        }
+    }
+}
+
+fn digits(mut n: u64) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn i64_len(i: i64) -> usize {
+    digits(i.unsigned_abs()) + usize::from(i < 0)
+}
+
+/// A JSON string with its quotes, escaped as serde_json writes it.
+fn str_len(s: &str) -> usize {
+    2 + s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum::<usize>()
 }
 
 #[cfg(test)]

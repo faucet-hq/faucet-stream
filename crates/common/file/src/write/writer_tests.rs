@@ -173,6 +173,61 @@ fn rows(n: usize) -> Vec<Value> {
 }
 
 #[test]
+fn json_len_equals_the_serialized_length_for_every_shape() {
+    let mut corpus = vec![
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(0),
+        json!(-7),
+        json!(i64::MIN),
+        json!(i64::MAX),
+        json!(u64::MAX),
+        json!(-0.0),
+        json!(1e300),
+        json!(0.1),
+        json!(1.5e-7),
+        json!(""),
+        json!("plain"),
+        json!("quote\" back\\ nl\n cr\r tab\t bs\u{8} ff\u{c} nul\u{0} us\u{1f} del\u{7f}"),
+        json!("caf\u{e9} \u{4e2d}\u{6587} \u{1f600}"),
+        json!([]),
+        json!({}),
+        json!([[], {}, [[]], {"": ""}]),
+        json!({"a\"b": [1, 2.5, "x"], "\u{e9}": {"k": null}}),
+    ];
+    // Deterministic pseudo-random values.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..1000 {
+        let mut items = Vec::new();
+        for _ in 0..(next() % 5) {
+            let leaf = match next() % 6 {
+                0 => json!(next() as i64),
+                1 => json!(next()),
+                2 => json!((next() % 100_000) as f64 / 7.0),
+                3 => json!(
+                    char::from_u32((next() % 0x800) as u32 + 1)
+                        .map_or(String::new(), |c| c.to_string())
+                ),
+                4 => json!(null),
+                _ => json!(next() % 2 == 0),
+            };
+            items.push(leaf);
+        }
+        corpus.push(json!({"k": items, "n": {"x": next() % 10}}));
+    }
+    for v in &corpus {
+        assert_eq!(json_len(v), serde_json::to_vec(v).unwrap().len(), "{v}");
+    }
+}
+
+#[test]
 fn estimate_is_the_json_length_plus_a_newline() {
     let old = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len()) + 1;
     for v in [

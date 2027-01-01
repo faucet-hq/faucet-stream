@@ -198,9 +198,41 @@ impl NameTemplate {
 
     /// The swap area's name for an overwrite run of this template: hidden
     /// and made of path-safe characters.
+    ///
+    /// A name made of safe characters and `{part}` tokens only keeps the tag
+    /// it always had. Any other name (an unsafe character, or a literal
+    /// `_part_` that would alias the token) gets a digest of the exact name
+    /// appended, so two templates whose names differ only in unsafe characters
+    /// never share a swap area, commit ledger or writer scratch directory.
     pub fn swap_dir_name(&self) -> String {
-        let tag: String = self
+        let lossy = self.legacy_swap_tag();
+        let plain = self
             .name
+            .replace(PART_TOKEN, "")
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && !self.name.replace(PART_TOKEN, "").contains("_part_");
+        if plain {
+            return format!("{SWAP_PREFIX}{lossy}");
+        }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.name.as_bytes());
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        // Keep the whole name (plus `.commits` / `.run-<token>`) under the
+        // 255-byte file-name limit however long the template is.
+        let head: String = lossy.chars().take(120).collect();
+        format!("{SWAP_PREFIX}{head}.h{hex}")
+    }
+
+    /// The swap area's name before the digest tag existed (every character
+    /// outside `[A-Za-z0-9._-]` mapped to `_`): the name an earlier release
+    /// left behind for a template that now carries a digest.
+    pub fn legacy_swap_dir_name(&self) -> String {
+        format!("{SWAP_PREFIX}{}", self.legacy_swap_tag())
+    }
+
+    fn legacy_swap_tag(&self) -> String {
+        self.name
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -209,8 +241,7 @@ impl NameTemplate {
                     '_'
                 }
             })
-            .collect();
-        format!("{SWAP_PREFIX}{tag}")
+            .collect()
     }
 
     /// The directory holding this template's overwrite commit ledger
@@ -288,8 +319,12 @@ mod tests {
     #[test]
     fn a_replaced_aside_is_hidden_from_readers_but_never_swept_as_scratch() {
         assert!(is_replaced_aside("part-00001.jsonl.faucet-replaced"));
-        assert!(is_unfinished_output_name("part-00001.jsonl.faucet-replaced"));
-        assert!(is_unfinished_output_key("dir/part-00001.jsonl.faucet-replaced"));
+        assert!(is_unfinished_output_name(
+            "part-00001.jsonl.faucet-replaced"
+        ));
+        assert!(is_unfinished_output_key(
+            "dir/part-00001.jsonl.faucet-replaced"
+        ));
         assert!(!is_scratch_name("part-00001.jsonl.faucet-replaced"));
         assert!(!is_unfinished_output_name("part-00001.jsonl"));
     }
@@ -360,11 +395,58 @@ mod tests {
     }
 
     #[test]
+    fn templates_differing_only_in_unsafe_characters_get_distinct_swap_areas() {
+        let tag = |name: &str| t(name, false).1.swap_dir_name();
+        // Safe names keep the name an earlier release gave them.
+        assert_eq!(
+            tag("out/part-{part}.jsonl"),
+            ".faucet-overwrite-part-_part_.jsonl"
+        );
+        // Unsafe characters no longer collapse onto each other (FILES-L9).
+        assert_ne!(tag("out/my report.csv"), tag("out/my_report.csv"));
+        assert_ne!(tag("out/donn\u{e9}es.csv"), tag("out/donn_es.csv"));
+        assert_ne!(tag("out/a-{part}.csv"), tag("out/a-_part_.csv"));
+        let hashed = t("out/my report.csv", false).1;
+        assert!(
+            hashed
+                .swap_dir_name()
+                .starts_with(".faucet-overwrite-my_report.csv.h")
+        );
+        assert_eq!(
+            hashed.legacy_swap_dir_name(),
+            ".faucet-overwrite-my_report.csv"
+        );
+        assert!(is_swap_dir_name(&hashed.swap_dir_name()));
+        // A tokened area of one template is never read as another's.
+        let other = t("out/my_report.csv", false).1;
+        assert_eq!(
+            other.swap_run_token(&format!("{}.run-67000000abcdef", hashed.swap_dir_name())),
+            None
+        );
+        assert_eq!(
+            hashed.swap_run_token(&format!("{}.run-67000000abcdef", hashed.swap_dir_name())),
+            Some("67000000abcdef".to_string())
+        );
+        // A very long name stays under the 255-byte file-name limit.
+        let long = t(&format!("out/{} x.csv", "n".repeat(240)), false).1;
+        assert!(long.commit_ledger_dir_name().len() < 255);
+    }
+
+    #[test]
     fn swap_names_scratch_and_selection() {
         let (_, l) = t("out/x y-{part}.jsonl", false);
-        assert_eq!(l.swap_dir_name(), ".faucet-overwrite-x_y-_part_.jsonl");
+        // An unsafe character adds a digest to the tag (FILES-L9); the lossy
+        // name an earlier release used stays reachable for the upgrade notice.
+        assert_eq!(
+            l.legacy_swap_dir_name(),
+            ".faucet-overwrite-x_y-_part_.jsonl"
+        );
+        assert!(
+            l.swap_dir_name()
+                .starts_with(".faucet-overwrite-x_y-_part_.jsonl.h")
+        );
         let run = l.swap_run_dir_name(Some("67000000abcdef"));
-        assert_eq!(run, ".faucet-overwrite-x_y-_part_.jsonl.run-67000000abcdef");
+        assert_eq!(run, format!("{}.run-67000000abcdef", l.swap_dir_name()));
         assert_eq!(l.swap_run_dir_name(None), l.swap_dir_name());
         assert!(is_swap_dir_name(&run));
         assert_eq!(l.swap_run_token(&run).as_deref(), Some("67000000abcdef"));
