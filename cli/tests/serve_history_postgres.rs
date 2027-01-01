@@ -1708,6 +1708,98 @@ async fn postgres_idempotency_confirm_vs_takeover_lock_order() {
     assert_eq!(confirm_wins + takeover_wins, 20);
 }
 
+/// #1190 SERVE-CORE-L13: the request digest of a confirmed claim answers a
+/// replay before the config is loaded, only for the run that made the claim,
+/// and a takeover clears it.
+#[tokio::test]
+async fn postgres_idempotency_claim_keeps_its_request_digest() {
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        unique("digest"),
+    )
+    .await
+    .unwrap();
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("k-digest", "fp", "run1", w)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    // A claim with no digest (a release that predates them) replays nothing
+    // by digest.
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w).await.unwrap(),
+        None
+    );
+    h.idempotency_set_digest("k-digest", "run1", "d1")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d2", w).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+        None
+    );
+    // A digest written for another run than the claim's is refused.
+    h.idempotency_set_digest("k-digest", "run9", "d9")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d9", w).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    // An expired claim replays nothing, and a takeover of it (another run, its
+    // own request) never matches the digest of the run it replaced.
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", Duration::ZERO)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        h.claim_idempotency("k-digest", "fp2", "run2", Duration::ZERO)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w).await.unwrap(),
+        None
+    );
+    h.idempotency_set_digest("k-digest", "run2", "d2")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d2", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run2")
+    );
+}
+
 /// #1168 R441: while another session holds a conflicting table lock, the
 /// migration waits in short bounded steps: a writer on the table is never
 /// stuck behind its queued lock request for more than about the migration's
@@ -2298,6 +2390,9 @@ async fn postgres_feed_settings_lenient_and_retention_statements() {
     assert!(lenient.unreadable[0].key.ends_with("/b"));
 
     let uid = lenient.rows[0].uid.clone();
+    // One instant for every token built below: the compare-and-delete matches
+    // the stored body exactly.
+    let created = Utc::now();
     let token = |id: &str| FeedTokenRecord {
         id: id.into(),
         feed: uid.clone(),
@@ -2370,6 +2465,3 @@ async fn postgres_feed_settings_lenient_and_retention_statements() {
         "the newest version survives pruning"
     );
 }
-    // One instant for every token built below: the compare-and-delete matches
-    // the stored body exactly.
-    let created = Utc::now();

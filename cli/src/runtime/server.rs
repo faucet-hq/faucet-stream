@@ -864,6 +864,39 @@ pub(crate) fn check_replay_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The run a request with `digest` under `key` replays, when the server can
+/// tell without loading the config: every member records and trusts request
+/// digests, the key's claim is this request's, and its run is still there
+/// and visible to the caller. Any failure falls back to the full path.
+async fn replay_by_digest(
+    state: &ServerState,
+    principal: &Principal,
+    key: &str,
+    digest: &str,
+) -> Option<SubmitResponse> {
+    match members_have(state, crate::serve::history::CAP_IDEM_REQUEST_DIGEST).await {
+        Ok(true) => {}
+        _ => return None,
+    }
+    let scoped = runner::idempotency_scope(principal.tenant(), key);
+    let run_id = match state
+        .history()
+        .idempotency_by_digest(&scoped, digest, state.idempotency_retention())
+        .await
+    {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::debug!(error = %e, "idempotency digest lookup failed; taking the full path");
+            return None;
+        }
+    };
+    let replay = runner::replay_response(state, &principal.actor(), &run_id)
+        .await
+        .ok()?;
+    crate::serve::metrics::record_idempotency_hit();
+    Some(replay)
+}
+
 /// The hosts an operator wrote into the body of `req` when it is a tenant's
 /// run of an operator's template; `None` for any other run.
 fn operator_hosts_of(principal: &Principal, req: &SubmitRequest) -> Option<Vec<String>> {
@@ -1005,6 +1038,17 @@ pub async fn submit(
         }
         None => principal,
     };
+    // A replay of a request the server already accepted is answered from its
+    // stored digest, before the config is loaded, its secrets fetched or the
+    // tenant's admission counted (#1190, SERVE-CORE-L13). Only an exact digest
+    // match for the run that made the claim short-circuits; anything else
+    // takes the full path, whose claim decides replay or conflict.
+    req.request_digest = runner::request_digest(state, principal, &req);
+    if let (Some(digest), Some(key)) = (&req.request_digest, &req.idempotency_key)
+        && let Some(replay) = replay_by_digest(state, principal, key, digest).await
+    {
+        return Ok(SubmitOutcome::Accepted(replay));
+    }
     let admitted = admit(
         state,
         principal,
@@ -2741,6 +2785,7 @@ mod templates {
             } else {
                 materialized.caller_fields.clone()
             },
+            request_digest: None,
             server_key: body.server_key,
             feed: body.feed.clone(),
             pipeline_name_suffix: body.pipeline_name_suffix.clone(),

@@ -4734,3 +4734,115 @@ async fn concurrent_limited_feed_inserts_settle_to_the_limit() {
     assert_eq!((inserted, refused), (3, 7));
     assert_eq!(s.feed_count().await.unwrap(), 3);
 }
+
+/// #1190 SERVE-CORE-L13: the request digest of a confirmed claim answers a
+/// replay before the config is loaded, only for the run that made the claim.
+#[tokio::test]
+async fn an_idempotency_claim_keeps_its_request_digest_at_the_sql_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "digest.db").await;
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("k", "fp", "run1", w).await.unwrap(),
+        Claim::Fresh
+    );
+    // A claim with no digest (a release that predates them) replays nothing
+    // by digest.
+    assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+    h.idempotency_set_digest("k", "run1", "d1").await.unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    assert_eq!(h.idempotency_by_digest("k", "d2", w).await.unwrap(), None);
+    assert_eq!(
+        h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+        None
+    );
+    // A digest written for another run than the claim's is refused.
+    h.idempotency_set_digest("k", "run9", "d9").await.unwrap();
+    assert_eq!(h.idempotency_by_digest("k", "d9", w).await.unwrap(), None);
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    // An expired claim replays nothing, and a takeover of it (another run, its
+    // own request) never matches the digest of the run it replaced.
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", Duration::ZERO)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        h.claim_idempotency("k", "fp2", "run2", Duration::ZERO)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+    h.idempotency_set_digest("k", "run2", "d2").await.unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k", "d2", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run2")
+    );
+}
+
+/// A database written before request digests: its claims still read (replay,
+/// conflict), have no digest, and take one once the column is added.
+#[tokio::test]
+async fn a_claim_stored_before_request_digests_still_reads() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idem-old.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "CREATE TABLE faucet_serve_idem (key TEXT PRIMARY KEY, run_id TEXT NOT NULL, \
+             fingerprint TEXT NOT NULL, claimed_at TEXT NOT NULL, phase TEXT)",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query("INSERT INTO faucet_serve_idem VALUES ('old','run-old','fp',?, 'confirmed')")
+            .bind(Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let h = SqliteHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        "t".to_string(),
+    )
+    .await
+    .unwrap();
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("old", "fp", "run-new", w)
+            .await
+            .unwrap(),
+        Claim::Replay("run-old".into())
+    );
+    assert_eq!(h.idempotency_by_digest("old", "d", w).await.unwrap(), None);
+    h.idempotency_set_digest("old", "run-old", "d")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("old", "d", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run-old")
+    );
+}

@@ -279,3 +279,60 @@ async fn a_tenant_run_reaches_the_host_its_template_names_but_not_one_a_param_su
     );
 }
 
+/// #1190 SERVE-CORE-L13: a replay of a keyed request is answered from its
+/// stored digest before the tenant's admission is counted, so a client that
+/// retries while its tenant is at its run limit gets its run back, not a 429;
+/// a different key is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_request_is_answered_before_the_tenants_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rows"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"id": 1}]))
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&rows)
+        .await;
+    let api = spawn(dir.path(), &rows.uri()).await;
+    let (code, t) = api
+        .post(
+            "admin-tok",
+            "/v1/tenants",
+            json!({"id": "acme", "limits": {"max_concurrent_runs": 1}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{t}");
+    let out = dir.path().join("tenants/acme/out.jsonl");
+    let body = format!(
+        "version: 1\nkind: pipeline\nname: slow-rows\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
+        rows.uri(),
+        out.display()
+    );
+    let (code, reg) = api
+        .post(
+            "admin-tok",
+            "/v1/templates",
+            json!({"config": body, "launch": true}),
+        )
+        .await;
+    assert_eq!(code, 201, "{reg}");
+    let url = "/v1/tenants/acme/templates/slow-rows/runs";
+    let (code, first) = api
+        .post("op-tok", url, json!({"idempotency_key": "k1"}))
+        .await;
+    assert_eq!(code, 202, "{first}");
+    let (code, again) = api
+        .post("op-tok", url, json!({"idempotency_key": "k1"}))
+        .await;
+    assert_eq!(code, 202, "a replay is not admitted again: {again}");
+    assert_eq!(again["run_id"], first["run_id"], "{again}");
+    let (code, other) = api
+        .post("op-tok", url, json!({"idempotency_key": "k2"}))
+        .await;
+    assert_eq!(code, 429, "{other}");
+    let rec = api.wait_run(first["run_id"].as_str().unwrap()).await;
+    assert_eq!(rec["status"], "completed", "{rec}");
+}

@@ -854,7 +854,13 @@ Request body:
   another callback is a `409`, not a silent replay that drops the new
   destination. A claim made before the upgrade, or by an older member, has no
   callback in its identity and still replays while any cluster member lacks
-  the `idem_callback` capability. A `doctor_first` preflight runs only after
+  the `idem_callback` capability. A retry that repeats a request exactly (its
+  body and every field that changes the run, under the same key) is answered
+  with the run the first one made before the config is loaded: it does not
+  fetch secrets, count the tenant's concurrent runs or re-check policy, so a
+  client retrying while its tenant is at its limit gets its run back, not a
+  `429`. The answer is used only while every cluster member records the request
+  digest (`idem_request_digest`); any other retry takes the full path above. A `doctor_first` preflight runs only after
   the key is claimed, so a replay or a conflict never probes; a retry that
   arrives while the first request still probes answers `503` (`idempotency_in_doubt`).
   The key is confirmed in the same transaction that records the run. A retry

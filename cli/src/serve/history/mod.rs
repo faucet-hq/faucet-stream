@@ -894,6 +894,14 @@ pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
 /// (#1190): a same-key retry with another callback is a conflict. The fold is
 /// used only once every member advertises this.
 pub const CAP_IDEM_CALLBACK: &str = "idem_callback";
+/// A replica records the digest of a confirmed idempotency claim's request
+/// (`faucet_serve_idem.request_digest`) and may answer a replay from it before
+/// loading the config. The read is used only once every member advertises
+/// this, so a member that predates it (and whose takeover never clears the
+/// digest) is never trusted with one; the digest is also bound to the run id it
+/// was written for, so a takeover by such a member cannot leave a digest that
+/// matches another run.
+pub const CAP_IDEM_REQUEST_DIGEST: &str = "idem_request_digest";
 /// A sharded parent run carries the `started_at` its shards measure their
 /// timeout and duration budget from (#1190, SERVE-CORE-M3).
 pub const CAP_SHARD_START: &str = "shard_start";
@@ -932,6 +940,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_DB_CLOCK,
     CAP_IDEM_CONFIRM,
     CAP_IDEM_CALLBACK,
+    CAP_IDEM_REQUEST_DIGEST,
     CAP_CONNECTION_GENERATION,
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
@@ -1551,6 +1560,37 @@ pub trait RunHistory: Send + Sync {
         let _ = policy;
         self.claim_idempotency(key, fingerprint, run_id, window)
             .await
+    }
+
+    /// Record `digest`, the digest of the request that made `run_id`'s
+    /// idempotency claim on `key` (already confirmed: its run is recorded), so
+    /// a replay of the same request is answered before its config is loaded
+    /// ([`idempotency_by_digest`](Self::idempotency_by_digest)). Only while
+    /// the claim still names `run_id`; best-effort, a missing digest only means
+    /// the replay takes the full path. Default: nothing kept.
+    async fn idempotency_set_digest(
+        &self,
+        key: &str,
+        run_id: &str,
+        digest: &str,
+    ) -> Result<(), HistoryError> {
+        let _ = (key, run_id, digest);
+        Ok(())
+    }
+
+    /// The run a request with this `digest` replays: the run of `key`'s
+    /// unexpired (`window`) claim when the digest stored for exactly that run
+    /// equals `digest`. `None` for anything else — no claim, another request,
+    /// a claim without a digest — and the caller takes the full path.
+    /// Default: never.
+    async fn idempotency_by_digest(
+        &self,
+        key: &str,
+        digest: &str,
+        window: Duration,
+    ) -> Result<Option<String>, HistoryError> {
+        let _ = (key, digest, window);
+        Ok(None)
     }
 
     /// Record a new run together with the confirmation of its idempotency
