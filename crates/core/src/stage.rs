@@ -945,7 +945,10 @@ impl CompiledCdcUnwrap {
                 || field == "table"
         };
         let mut take = |field: &str| -> Option<Value> {
-            let slot = rec.as_object_mut()?.get_mut(field).filter(|v| v.is_object())?;
+            let slot = rec
+                .as_object_mut()?
+                .get_mut(field)
+                .filter(|v| v.is_object())?;
             if shared(field) && !(is_delete && field == s.before_field) {
                 Some(slot.clone())
             } else {
@@ -3129,11 +3132,28 @@ mod tests {
     fn unpivot_refuses_name_collisions() {
         let mut same = upspec(&[], None, &[]);
         same.value_name = "k".into();
-        assert!(same.compile().unwrap_err().to_string().contains("equals value_name"));
+        assert!(
+            same.compile()
+                .unwrap_err()
+                .to_string()
+                .contains("equals value_name")
+        );
         let mut key_id = upspec(&["k"], None, &[]);
-        assert!(key_id.compile().unwrap_err().to_string().contains("also an id_field"));
+        assert!(
+            key_id
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("also an id_field")
+        );
         key_id = upspec(&["v"], None, &[]);
-        assert!(key_id.compile().unwrap_err().to_string().contains("also an id_field"));
+        assert!(
+            key_id
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("also an id_field")
+        );
         // An explicit column list that overlaps the ids is allowed: the id is kept.
         assert!(upspec(&["a"], None, &["a", "b"]).compile().is_ok());
     }

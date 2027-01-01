@@ -3825,7 +3825,12 @@ mod tests {
     #[test]
     fn select_moves_fields_and_handles_duplicates() {
         let rec = json!({"a": {"deep": [1, 2]}, "b": 2, "c": 3});
-        let fields = ["b".to_owned(), "a".to_owned(), "b".to_owned(), "zz".to_owned()];
+        let fields = [
+            "b".to_owned(),
+            "a".to_owned(),
+            "b".to_owned(),
+            "zz".to_owned(),
+        ];
         assert_eq!(
             select_fields(rec, &fields),
             json!({"b": 2, "a": {"deep": [1, 2]}})

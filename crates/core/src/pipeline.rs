@@ -939,8 +939,7 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             .find(|(f, t, _)| {
                 !(*f == crate::compat::Feature::Cleanup
                     && matches!(t, crate::compat::Target::Capability(_)))
-            })
-            {
+            }) {
                 return Err(FaucetError::Config((*reason).to_owned()));
             }
             if let Some(dlq) = &self.dlq {

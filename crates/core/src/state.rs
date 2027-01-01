@@ -447,7 +447,10 @@ fn open_state_file(
 ) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).mode(mode).custom_flags(libc::O_NOFOLLOW);
+    options
+        .write(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW);
     if exclusive {
         options.create_new(true);
     } else {

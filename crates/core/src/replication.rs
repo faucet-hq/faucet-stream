@@ -1449,14 +1449,21 @@ mod tests {
             vec![ts1.clone(), junk.clone(), ts2.clone()],
             vec![junk.clone(), ts2.clone(), ts1.clone()],
         ] {
-            assert_eq!(max_replication_value(&page, "t"), Some(&json!("2024-01-02T00:00:00Z")));
+            assert_eq!(
+                max_replication_value(&page, "t"),
+                Some(&json!("2024-01-02T00:00:00Z"))
+            );
         }
         let kept = filter_incremental(
             vec![json!({"t": "2024-01-03T00:00:00Z"}), junk],
             "t",
             &json!("2024-01-02T00:00:00Z"),
         );
-        assert_eq!(kept.len(), 2, "the foreign value is kept, the new row is read");
+        assert_eq!(
+            kept.len(),
+            2,
+            "the foreign value is kept, the new row is read"
+        );
         // A text cursor that is sometimes decimal-looking keeps both rows in
         // either order.
         for page in [

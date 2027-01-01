@@ -754,6 +754,10 @@ fn plan_ordered_by<'a>(
     let mut run_start: Option<usize> = None;
     let mut run_is_delete = false;
     let mut seen = Collisions::default();
+    // Distinct integers of at most 2^53 in magnitude have distinct exact and
+    // `f64` folds, so no two typed-different keys can collide: the weak
+    // identities (most of the per-row cost) are not needed.
+    let exact_ints = keys_are_exact_integers(page, &spec.key);
     let flush = |start: usize, end: usize, plans: &mut Vec<WritePlanRef<'a>>| {
         let mut plan = plan_writes_by(&page[start..end], spec, &identity);
         plan.failed.clear();
@@ -769,7 +773,11 @@ fn plan_ordered_by<'a>(
             WriteMode::Append | WriteMode::Overwrite => false,
         };
         let typed = identity(&key);
-        let identities = weak_key_identity_with(&key, fold);
+        let identities = if exact_ints {
+            Vec::new()
+        } else {
+            weak_key_identity_with(&key, fold)
+        };
         let collides = seen.collides(&typed, &identities);
         match run_start {
             Some(start) if is_delete != run_is_delete || collides => {
@@ -787,6 +795,28 @@ fn plan_ordered_by<'a>(
         flush(start, page.len(), &mut plans);
     }
     plans
+}
+
+/// Whether every readable key component of the page is an integer that an
+/// `f64` holds exactly (|n| <= 2^53). Rows with a missing or null key column
+/// are skipped, as the planner skips them.
+fn keys_are_exact_integers(page: &[Value], key: &[String]) -> bool {
+    const LIMIT: i128 = 1 << 53;
+    !key.is_empty()
+        && page.iter().all(|rec| {
+            let Some(obj) = rec.as_object() else {
+                return true;
+            };
+            key.iter().all(|col| match obj.get(col) {
+                None | Some(Value::Null) => true,
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| n.as_u64().map(i128::from))
+                    .is_some_and(|v| v.abs() <= LIMIT),
+                Some(_) => false,
+            })
+        })
 }
 
 /// The rows of a keyed page whose key cannot be read, with the reason —
@@ -913,6 +943,42 @@ pub fn key_to_filter(k: &KeyTuple) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CORE-PIPE-L13: the integer fast path applies only where no two distinct
+    /// keys can fold together, and it plans exactly what the general path does.
+    #[test]
+    fn the_integer_key_fast_path_is_exact_and_bounded() {
+        let key = vec!["id".to_owned()];
+        let page = |ids: &[i64]| -> Vec<Value> { ids.iter().map(|i| json!({ "id": i })).collect() };
+        assert!(keys_are_exact_integers(&page(&[1, -5, 1 << 53]), &key));
+        assert!(!keys_are_exact_integers(&page(&[(1 << 53) + 1]), &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": "1"})], &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": 1.5})], &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": true})], &key));
+        // A missing key column is skipped, as the planner skips the row.
+        assert!(keys_are_exact_integers(
+            &[json!({"id": 1}), json!({"x": 1})],
+            &key
+        ));
+        let spec = WriteSpec {
+            write_mode: WriteMode::Upsert,
+            key: key.clone(),
+            delete_marker: Some(DeleteMarker {
+                field: "op".into(),
+                values: vec!["d".into()],
+            }),
+            ..Default::default()
+        };
+        let rows = vec![
+            json!({"id": 1, "v": 1}),
+            json!({"id": 1, "op": "d"}),
+            json!({"id": 2, "v": 2}),
+        ];
+        let plans = plan_writes_typed_ordered_borrowed(&rows, &spec);
+        // Page order is kept: upsert 1, delete 1, upsert 2.
+        assert_eq!(plans.len(), 3, "{plans:?}");
+        assert_eq!(plans[1].deletes.len(), 1);
+    }
 
     /// The plan as it was built when every row was cloned as it was read.
     fn reference_plan(page: &[Value], spec: &WriteSpec) -> WritePlan {
