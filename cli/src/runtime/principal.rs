@@ -73,19 +73,31 @@ impl Principal {
 
     /// The reference policy the operation's runtime HTTP clients check their
     /// requests and redirects against: the caller policy for a body a caller
-    /// supplied, none otherwise.
+    /// supplied; for a tenant's run on an operator's body, the tenant's
+    /// private-network refusal; none otherwise.
     #[cfg(feature = "serve")]
     pub fn reference_policy(
         &self,
     ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
-        self.caller_body.then(|| {
-            std::sync::Arc::new(crate::serve::references::installed().for_origin(
-                crate::serve::load::BodyOrigin::Caller {
-                    allow_subprocess: false,
-                },
-                self.tenant.as_deref(),
-            ))
-        })
+        if self.caller_body {
+            return Some(std::sync::Arc::new(
+                crate::serve::references::installed().for_origin(
+                    crate::serve::load::BodyOrigin::Caller {
+                        allow_subprocess: false,
+                    },
+                    self.tenant.as_deref(),
+                ),
+            ));
+        }
+        // A tenant's run is confined even when its body is an operator's
+        // template: its params are the tenant's.
+        // (A body the operator's own file supplied has host access by design.)
+        if matches!(self.origin, Origin::ServerFile) {
+            return None;
+        }
+        self.tenant
+            .as_ref()
+            .map(|_| std::sync::Arc::new(crate::serve::references::installed().tenant_runtime()))
     }
 
     /// No runtime reference policy outside `faucet serve`.
@@ -272,6 +284,16 @@ mod tests {
         rec.caller_config = false;
         let p = Principal::stored(&state, runtime(), &rec);
         assert_eq!(p.origin(), Origin::Trusted);
+        // PR #1194 review: a tenant's run on an operator's body still runs
+        // under the tenant's private-network refusal.
+        let policy = p.reference_policy().expect("a tenant run is scoped");
+        assert!(policy.refuses_local_hosts());
+        assert!(policy.check_url("http://127.0.0.1:9/x").is_err());
+        assert!(policy.check_url("https://api.example.com/x").is_ok());
+        rec.tenant = None;
+        let p = Principal::stored(&state, runtime(), &rec);
+        assert!(p.reference_policy().is_none(), "no tenant, no operator scope");
+        rec.tenant = Some("acme".into());
         rec.host_access = true;
         let p = Principal::stored(&state, runtime(), &rec);
         assert_eq!(p.origin(), Origin::ServerFile);

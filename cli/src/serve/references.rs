@@ -165,6 +165,14 @@ impl ServeReferencePolicy {
         self.tenant_root.as_deref()
     }
 
+    /// The policy every run of `tenant` executes under, whatever the origin
+    /// of its body (a template's params are the tenant's): private and
+    /// loopback hosts, by literal, by DNS answer and by redirect hop, are
+    /// refused unless `--tenant-allow-internal-host` lists them.
+    pub fn tenant_runtime(&self) -> ReferencePolicy {
+        ReferencePolicy::open().with_local_hosts_refused(self.tenant_allow_hosts.clone())
+    }
+
     /// The policy a body of `origin` loads under, for `tenant` when the run is
     /// one.
     pub fn for_origin(&self, origin: BodyOrigin, tenant: Option<&str>) -> ReferencePolicy {
