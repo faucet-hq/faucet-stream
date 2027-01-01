@@ -299,7 +299,7 @@ impl ClickHouseDriver {
             // refuses further accumulator writes.
             if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
                 self.poison(&e);
-                return Err(e);
+                return Err(outcome_unknown(&e));
             }
             if done < keep_end {
                 let mut rows = rows;
@@ -619,16 +619,15 @@ impl ClickHouseDriver {
         }
         match self.commit_group(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-            Err((0, e)) => {
-                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
-                    self.poison(&e);
-                }
-                Err(e)
+            Err((_, e)) if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown => {
+                // The INSERT may have been applied (a read timeout or a reset
+                // after the body was sent): the page fails whole and typed, so
+                // nothing is dead-lettered or resent and the bookmark stays.
+                self.poison(&e);
+                Err(outcome_unknown(&e))
             }
+            Err((0, e)) => Err(e),
             Err((done, e)) => {
-                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
-                    self.poison(&e);
-                }
                 let message = e.to_string();
                 Ok((0..records.len())
                     .map(|i| {
@@ -868,6 +867,14 @@ mod staging_tests {
         );
         c.staging = Some(staging("s3://b/p"));
         assert!(ClickHouseSink::new(c).unwrap().supports_staged_load());
+    }
+}
+
+/// The typed failure for an insert that may have landed.
+pub(crate) fn outcome_unknown(e: &FaucetError) -> FaucetError {
+    FaucetError::OutcomeUnknown {
+        operation: "clickhouse insert".into(),
+        message: e.to_string(),
     }
 }
 

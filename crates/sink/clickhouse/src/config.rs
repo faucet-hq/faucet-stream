@@ -182,7 +182,7 @@ impl ClickHouseSinkConfig {
 
     /// Validate connection, table, and batch size.
     pub fn validate(&self) -> Result<(), FaucetError> {
-        self.connection.validate()?;
+        self.connection.validate_for_sink()?;
         validate_batch_size(self.batch_size)?;
         if self.table.trim().is_empty() {
             return Err(FaucetError::Config(

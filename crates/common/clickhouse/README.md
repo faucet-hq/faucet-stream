@@ -12,7 +12,7 @@ they share:
 - **`ClickHouseConnection`** — endpoint (`url` **or** `host` + `http_port` +
   `tls`), target `database`, and optional `user` / `password`. Flattened into
   both end configs so the wire shape is identical on the source and the sink.
-  Its `Debug` impl masks the password as `***`.
+  Its `Debug` impl masks the password as `***`. `read_timeout_secs` (default 300, `null` = unbounded, refused by the sink via `validate_for_sink`) sets the client's read timeout.
 - **`base_url()`** — resolves the `scheme://host:port` base URL (no trailing
   slash) the HTTP interface is reached at.
 - **`build_client`** — the single place a reqwest `Client` is constructed.
