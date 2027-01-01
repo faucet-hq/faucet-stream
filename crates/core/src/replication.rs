@@ -799,6 +799,49 @@ pub struct ReplicationBind {
     /// instead of `max(record[replication_key])`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advance_from: Option<String>,
+    /// `into: path` only: percent-encode the bookmark text before it is placed
+    /// in the URL path (default `true`), so a value holding `/`, `?` or `#`
+    /// cannot address another resource. `false` substitutes it as written.
+    #[serde(default = "default_encode_path")]
+    pub encode_path: bool,
+}
+
+fn default_encode_path() -> bool {
+    true
+}
+
+/// Percent-encode a bookmark for one URL path segment: unreserved characters,
+/// `:` and `+` stay, and an existing `%XX` escape is kept rather than encoded
+/// again.
+fn encode_path_value(text: &str) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+    const KEEP: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b':')
+        .remove(b'+');
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.extend(utf8_percent_encode(&text[start..i], KEEP));
+            out.push_str(&text[i..i + 3]);
+            i += 3;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend(utf8_percent_encode(&text[start..], KEEP));
+    out
 }
 
 impl ReplicationBind {
@@ -823,6 +866,30 @@ impl ReplicationBind {
     pub fn render(&self, bookmark: &Value) -> Result<String, FaucetError> {
         let formatted = format_bookmark(bookmark, self.format)?;
         Ok(self.template.replace(BIND_PLACEHOLDER, &formatted))
+    }
+
+    /// [`render`](Self::render) for a value that becomes part of a URL path
+    /// (`into: path`): the bookmark text is percent-encoded so a `/`, `?`, `#`
+    /// or space in it cannot change which resource is addressed, and `.` / `..`
+    /// are refused. `:` and `+` stay as they are (date bookmarks keep their
+    /// URLs), and an already percent-encoded value is not encoded twice. The
+    /// operator's own template text is never encoded. `encode_path: false`
+    /// substitutes the text as written (the same as `render`).
+    pub fn render_path(&self, bookmark: &Value) -> Result<String, FaucetError> {
+        let formatted = format_bookmark(bookmark, self.format)?;
+        if !self.encode_path {
+            return Ok(self.template.replace(BIND_PLACEHOLDER, &formatted));
+        }
+        if formatted == "." || formatted == ".." {
+            return Err(FaucetError::Source(format!(
+                "replication bind '{}': the bookmark value '{formatted}' is a path traversal \
+                 segment and cannot be placed in the URL path",
+                self.name
+            )));
+        }
+        Ok(self
+            .template
+            .replace(BIND_PLACEHOLDER, &encode_path_value(&formatted)))
     }
 }
 
@@ -1411,9 +1478,32 @@ mod tests {
             template: template.to_owned(),
             format,
             advance_from: None,
+            encode_path: true,
             path: None,
             value_type: BindValueType::String,
         }
+    }
+
+    /// CORE-PIPE-L2: a bookmark placed in a URL path cannot change the path.
+    #[test]
+    fn render_path_encodes_the_value_and_never_twice() {
+        let b = bind(BindTarget::Path, "v${bookmark}", BindFormat::Raw);
+        assert_eq!(
+            b.render_path(&json!("a/b?c#d e")).unwrap(),
+            "va%2Fb%3Fc%23d%20e"
+        );
+        // Date bookmarks keep their spelling; an encoded value is not re-encoded.
+        assert_eq!(
+            b.render_path(&json!("2024-01-01T00:00:00+05:30")).unwrap(),
+            "v2024-01-01T00:00:00+05:30"
+        );
+        assert_eq!(b.render_path(&json!("a%2Fb")).unwrap(), "va%2Fb");
+        assert_eq!(b.render_path(&json!("100%")).unwrap(), "v100%25");
+        assert!(b.render_path(&json!("..")).is_err());
+        assert!(b.render_path(&json!(".")).is_err());
+        let mut raw = b.clone();
+        raw.encode_path = false;
+        assert_eq!(raw.render_path(&json!("a/b")).unwrap(), "va/b");
     }
 
     #[test]

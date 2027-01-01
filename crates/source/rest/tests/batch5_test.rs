@@ -899,6 +899,7 @@ async fn buffered_incremental_with_advance_from_returns_response_position() {
             template: "gte|${bookmark}".to_owned(),
             format: faucet_core::BindFormat::Iso8601,
             advance_from: Some("$.max_updated".to_owned()),
+            encode_path: true,
             path: None,
             value_type: Default::default(),
         });

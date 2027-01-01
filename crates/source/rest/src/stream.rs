@@ -2607,7 +2607,11 @@ impl RestDriver {
                 name: bind.name.clone(),
                 path: bind.path.clone(),
                 value_type: bind.value_type,
-                rendered: bind.render(bm)?,
+                rendered: if bind.into == faucet_core::BindTarget::Path {
+                    bind.render_path(bm)?
+                } else {
+                    bind.render(bm)?
+                },
             })),
             None => Ok(None),
         }

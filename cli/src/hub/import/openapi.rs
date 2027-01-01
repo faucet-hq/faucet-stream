@@ -2364,6 +2364,7 @@ impl Mapper<'_> {
                         template: faucet_core::replication::BIND_PLACEHOLDER.to_string(),
                         format,
                         advance_from: None,
+                        encode_path: true,
                     },
                 ))
             }

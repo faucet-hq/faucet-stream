@@ -1674,6 +1674,7 @@ mod tests {
             template: "${bookmark}".to_owned(),
             format: BindFormat::Raw,
             advance_from: None,
+            encode_path: true,
             path: None,
             value_type: Default::default(),
         }
