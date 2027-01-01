@@ -533,3 +533,7 @@ differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
 usage estimates move with the switch. Measured (median of 3, 2,000,000 rows to Parquet, MySQL 8.4 container): 2.26x faster end to end than the row read, byte-identical output. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is `faucet_core::columnar::scalar`,
 proven by `faucet-conformance`'s `assert_scalar_matches_rows`. See
 [the runnable example](../../../cli/examples/mysql_to_parquet.yaml).
+
+## Row reads
+
+A buffered row is taken without the per-call wrapper (`faucet_core::io::ready_first`); a read that would wait still gets the full timeout, deadline and cancel. A query may end in `;`, `-- ` or `#` comments under `replication: incremental`, `shard:` and `faucet verify`.

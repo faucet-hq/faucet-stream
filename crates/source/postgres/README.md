@@ -491,3 +491,7 @@ A `bytea` cursor compares as `decode($n, 'base64')` of the base64 bookmark it
 emitted, and a `json` / `jsonb` cursor binds the bookmark's JSON text (so the
 string `"1"` and the number `1` stay different). Stored bookmarks are unchanged.
 `${bookmark}` inside a string literal or comment is not a bind token.
+
+## Row reads and numeric declarations
+
+A buffered row is taken without the per-call wrapper (`faucet_core::io::ready_first`); a read that would wait still gets the full timeout, deadline and cancel. `numeric(p,s)` declarations decode the signed scale PostgreSQL 15+ stores; a negative scale or one past the precision is typed from the values instead of a wrong declaration. A query may end in `;` or a comment under `replication: incremental`.

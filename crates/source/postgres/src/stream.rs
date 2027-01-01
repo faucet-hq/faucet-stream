@@ -297,9 +297,14 @@ impl PostgresSource {
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
+            // One buffered row per step: a ready row skips the call wrapper; a
+            // pending read still gets the full timeout, deadline and cancel.
+            while let Some(row) = faucet_core::io::ready_first(
+                &steps,
+                "query",
+                bounded_read(self.config.read_timeout_secs, rows.try_next()),
+            )
+            .await?
             {
                 #[cfg(feature = "arrow")]
                 {
