@@ -1431,7 +1431,20 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                 let cancelled = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
                 match &run_result {
                     Ok(_) if !cancelled => {
-                        wrapped_sink.commit_overwrite().await?;
+                        if let Err(e) = wrapped_sink.commit_overwrite().await {
+                            // A failed swap leaves the staging copy behind:
+                            // discard it now rather than leaving it to the
+                            // abandoned-staging sweep (CORE-PIPE-L6). The commit
+                            // error is the one returned.
+                            if let Err(abort) = wrapped_sink.abort_overwrite().await {
+                                tracing::warn!(
+                                    error = %abort,
+                                    "failed to discard overwrite staging after a failed commit; \
+                                     the destination is unchanged"
+                                );
+                            }
+                            return Err(e);
+                        }
                         if let Some(accounts) = self.row_accounts.as_deref() {
                             accounts.confirm();
                         }
@@ -3509,6 +3522,38 @@ mod tests {
             !log.contains(&"commit".to_string()),
             "a failed run must never commit the swap: {log:?}"
         );
+    }
+
+    /// CORE-PIPE-L6: a swap that fails leaves staging behind, so the run
+    /// discards it and still returns the commit error.
+    #[tokio::test]
+    async fn a_failed_overwrite_commit_discards_staging() {
+        struct CommitFails(Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait]
+        impl Sink for CommitFails {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                Ok(records.len())
+            }
+            fn is_overwrite(&self) -> bool {
+                true
+            }
+            async fn commit_overwrite(&self) -> Result<(), FaucetError> {
+                self.0.lock().unwrap().push("commit".into());
+                Err(FaucetError::Sink("swap failed".into()))
+            }
+            async fn abort_overwrite(&self) -> Result<(), FaucetError> {
+                self.0.lock().unwrap().push("abort".into());
+                Ok(())
+            }
+        }
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let err = Pipeline::new(&source, &CommitFails(events.clone()))
+            .run()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("swap failed"), "{err}");
+        assert_eq!(*events.lock().unwrap(), vec!["commit", "abort"]);
     }
 
     #[tokio::test]

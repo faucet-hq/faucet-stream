@@ -1725,7 +1725,13 @@ async fn finish_sinks(outcomes: &[NodeOutcome], complete: bool) -> Result<(), Fa
                 (Some(d), Some(bm)) => d.store.put(&d.key, bm).await,
                 _ => Ok(()),
             },
-            Err(e) => Err(e),
+            Err(e) => {
+                // The swap failed, so this sink's staging copy is still there:
+                // discard it as well as the later sinks' (CORE-PIPE-L6). A
+                // bookmark failure after a successful swap leaves it alone.
+                abort_quietly(f.sink).await;
+                Err(e)
+            }
         };
         if let Err(e) = committed {
             for rest in &sinks[i + 1..] {
