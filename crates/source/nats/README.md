@@ -39,6 +39,7 @@ unacked page). The final page's acks are flushed before the run ends.
 - `idle_timeout_secs` restarts when the pipeline resumes the source after a
   page, not when the last message arrived, so a slow sink cannot consume the
   idle window.
+- A core subscription ends cleanly only on `max_messages`, `idle_timeout_secs` or cancellation. If it ends on its own, the connection is gone for good (the client spent its 60 reconnect attempts): the messages already received are delivered as a last page, then the run fails with an error naming the subject, instead of finishing green with fewer messages.
 - `faucet doctor` (`check`) never subscribes or pulls: it connects, flushes and,
   for JetStream, reads the stream and consumer info and the ack policy. Core NATS
   has no side-effect-free read probe, so its subscribe probe is reported as

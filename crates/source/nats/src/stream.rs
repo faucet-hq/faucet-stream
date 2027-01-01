@@ -537,6 +537,10 @@ impl NatsSource {
                 let mut buffer: Vec<Value> = Vec::with_capacity(cap);
                 let mut total = 0usize;
                 let mut last_at = Instant::now();
+                // Set when the subscription ended on its own: the source never
+                // unsubscribes before the loop ends, so that can only mean the
+                // connection is gone (the client spent its reconnect budget).
+                let mut closed = false;
 
                 // Shutdown is the pipeline's cancel token, not a process-wide
                 // signal handler a library must not install (#789 MSG-89).
@@ -573,7 +577,10 @@ impl NatsSource {
                                 stop = true;
                             }
                         }
-                        Polled::Closed => stop = true,
+                        Polled::Closed => {
+                            stop = true;
+                            closed = true;
+                        }
                         Polled::Skipped => {}
                         Polled::Idle => {
                             if idle_expired(deadline) {
@@ -593,13 +600,27 @@ impl NatsSource {
                     }
                 }
 
+                // Messages already received are delivered first (a queue-group
+                // consumer has consumed them), then the run fails: a dropped
+                // connection must not look like a finished read.
                 if !buffer.is_empty() {
                     yield StreamPage { records: buffer, bookmark: None };
+                }
+                if closed {
+                    Err(closed_error(&self.config.subject))?;
                 }
                 tracing::info!(messages = total, "nats source: core stream complete");
             }
         })
     }
+}
+
+/// The failure for a core subscription that ended on its own.
+fn closed_error(subject: &str) -> FaucetError {
+    FaucetError::Source(format!(
+        "nats: the subscription to '{subject}' closed (the connection was lost and could not be \
+         re-established, or the client shut down); the read did not finish"
+    ))
 }
 
 /// Compute the poll timeout for this iteration and the idle deadline (if any).
@@ -850,6 +871,15 @@ fn with_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_closed_subscription_is_a_source_error_naming_the_subject() {
+        let e = closed_error("orders.created");
+        assert!(matches!(e, FaucetError::Source(_)));
+        let text = e.to_string();
+        assert!(text.contains("'orders.created'"), "{text}");
+        assert!(text.contains("did not finish"), "{text}");
+    }
+
     /// The value-fidelity corpus (#885): every record, serialized the way a
     /// producer sends it, decodes back unchanged.
     #[test]
