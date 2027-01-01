@@ -48,6 +48,10 @@ pub struct S3Checksums {
     pub crc64nvme: Option<String>,
     pub sha256: Option<String>,
     pub etag: Option<String>,
+    /// The ETag is not a digest of the body: the object is server-side
+    /// encrypted (SSE-KMS, DSSE-KMS and SSE-C ETags are not an MD5, and
+    /// S3-compatible stores differ on SSE-S3). The MD5 fallback is skipped.
+    pub etag_opaque: bool,
 }
 
 impl S3Checksums {
@@ -59,7 +63,7 @@ impl S3Checksums {
             || full_object(&self.crc64nvme).is_some()
             || full_object(&self.crc32c).is_some()
             || full_object(&self.crc32).is_some()
-            || self.etag.as_deref().and_then(non_multipart_md5).is_some()
+            || (!self.etag_opaque && self.etag.as_deref().and_then(non_multipart_md5).is_some())
     }
 }
 
@@ -82,7 +86,8 @@ pub fn checksum_check(c: &S3Checksums) -> Option<Box<dyn IntegrityCheck>> {
     if let Some(b64) = full_object(&c.crc32) {
         return Some(Box::new(CrcCheck::new_u32(&CRC32, "CRC32", b64.clone())));
     }
-    if let Some(tag) = &c.etag
+    if !c.etag_opaque
+        && let Some(tag) = &c.etag
         && let Some(hex) = non_multipart_md5(tag)
     {
         return Some(Box::new(Md5HexCheck::new(hex)));
@@ -241,6 +246,30 @@ impl IntegrityCheck for Md5HexCheck {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_opaque_etag_is_never_treated_as_an_md5() {
+        let md5_looking = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
+        let opaque = S3Checksums {
+            etag: Some(md5_looking.clone()),
+            etag_opaque: true,
+            ..Default::default()
+        };
+        assert!(checksum_check(&opaque).is_none());
+        assert!(!opaque.has_verifiable());
+        let plain = S3Checksums {
+            etag: Some(md5_looking),
+            ..Default::default()
+        };
+        assert!(checksum_check(&plain).is_some());
+        // An additive checksum is still verified on an encrypted object.
+        let with_sha = S3Checksums {
+            sha256: Some("AAAA".into()),
+            etag_opaque: true,
+            ..Default::default()
+        };
+        assert!(checksum_check(&with_sha).is_some());
+    }
+
     use super::*;
     use faucet_core::VerifyingReader;
     use tokio::io::AsyncReadExt as _;
@@ -385,6 +414,7 @@ mod tests {
             crc64nvme: Some("AAAAAAAAAAA=".into()),
             sha256: Some("AA==".into()),
             etag: Some("\"5d41402abc4b2a76b9719d911017c592\"".into()),
+            ..Default::default()
         };
         let kept = without_composite(c.clone(), false);
         assert!(kept.crc32.is_some() && kept.sha256.is_some());

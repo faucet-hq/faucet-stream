@@ -351,25 +351,104 @@ fn unfinished_output(path: &Path) -> bool {
     faucet_common_file::write::is_unfinished_output_path(path)
 }
 
+/// What a local listing left out, for the warning and the all-skipped guard.
+#[derive(Default)]
+struct Skipped {
+    hidden: usize,
+    example: Option<String>,
+}
+
+impl Skipped {
+    fn hidden(&mut self, p: &Path) {
+        self.hidden += 1;
+        if self.example.is_none() {
+            self.example = Some(p.display().to_string());
+        }
+    }
+}
+
+/// Whether `e` says the entry is gone (renamed or removed after it was
+/// listed): such an entry is skipped rather than failing the listing.
+fn vanished(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// `path` as a glob pattern whose existing leading directories are taken
+/// literally (their glob characters escaped), so `/data/export [2026]/*.jsonl`
+/// globs only `*.jsonl` inside the directory that exists.
+fn glob_pattern(path: &str) -> String {
+    let comps: Vec<_> = Path::new(path).components().collect();
+    let mut prefix = std::path::PathBuf::new();
+    let mut literal = 0;
+    for (i, c) in comps.iter().enumerate() {
+        // The last component is the pattern's own.
+        if i + 1 == comps.len() {
+            break;
+        }
+        let next = prefix.join(c.as_os_str());
+        let root = matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        );
+        if root || next.is_dir() {
+            prefix = next;
+            literal = i + 1;
+        } else {
+            break;
+        }
+    }
+    if literal == 0 {
+        return path.to_string();
+    }
+    let rest: std::path::PathBuf = comps[literal..].iter().collect();
+    let mut escaped = glob::Pattern::escape(&prefix.to_string_lossy());
+    if !escaped.ends_with(std::path::MAIN_SEPARATOR) {
+        escaped.push(std::path::MAIN_SEPARATOR);
+    }
+    format!("{escaped}{}", rest.to_string_lossy())
+}
+
 /// List the regular files `path` names: itself, a directory's files
-/// (recursively when asked), or a glob's matches. Symlinks are followed; an
-/// unreadable entry fails the listing with its path. A directory or glob
-/// listing skips a file sink's unfinished output (scratch files and the
-/// swap area of an uncommitted overwrite).
+/// (recursively when asked), or a glob's matches. A path that exists is read
+/// literally whatever characters it holds (`report[1].jsonl`, `export [2026]/`);
+/// otherwise a path with glob characters is a pattern, its existing leading
+/// directories taken literally. Symlinks are followed; an unreadable entry
+/// fails the listing with its path, but one that vanished meanwhile (or a
+/// dangling link) is skipped. A directory or glob listing skips a file sink's
+/// unfinished output (scratch files and the swap area of an uncommitted
+/// overwrite); a directory listing also skips names below the root that start
+/// with `_` or `.` (Spark markers, `.DS_Store`), which a glob such as `dir/*`
+/// reads.
 pub fn list_local(path: &str, recursive: bool) -> Result<Vec<Candidate>, FaucetError> {
     let mut out = Vec::new();
-    if is_glob(path) {
-        let matches = glob::glob(path)
+    let exists = std::fs::metadata(path).is_ok();
+    if !exists && is_glob(path) {
+        let pattern = glob_pattern(path);
+        let matches = glob::glob(&pattern)
             .map_err(|e| FaucetError::Config(format!("file source: bad glob {path:?}: {e}")))?;
         for entry in matches {
-            let p = entry.map_err(|e| io_err(e.path(), e.error()))?;
+            let p = match entry {
+                Ok(p) => p,
+                Err(e) if vanished(e.error()) => continue,
+                Err(e) => return Err(io_err(e.path(), e.error())),
+            };
             if unfinished_output(&p) {
                 continue;
             }
-            let meta = std::fs::metadata(&p).map_err(|e| io_err(&p, e))?;
+            let meta = match std::fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if vanished(&e) => {
+                    tracing::debug!(path = %p.display(), "file source: entry vanished during the listing");
+                    continue;
+                }
+                Err(e) => return Err(io_err(&p, e)),
+            };
             if meta.is_file() {
                 out.push(local_candidate(p.to_string_lossy().into_owned(), &meta));
             }
+        }
+        if out.is_empty() {
+            tracing::warn!(path, "file source: the path matched no files");
         }
         return Ok(out);
     }
@@ -386,12 +465,40 @@ pub fn list_local(path: &str, recursive: bool) -> Result<Vec<Candidate>, FaucetE
     // on the path, and a listing that switched alias between runs would
     // re-read or skip files.
     let mut links = std::collections::VecDeque::new();
-    walk(root, recursive, &mut seen, &mut links, &mut out)?;
+    let mut skipped = Skipped::default();
+    walk(root, recursive, &mut seen, &mut links, &mut out, &mut skipped)?;
     while let Some(link) = links.pop_front() {
-        let canonical = std::fs::canonicalize(&link).map_err(|e| io_err(&link, e))?;
+        let canonical = match std::fs::canonicalize(&link) {
+            Ok(c) => c,
+            Err(e) if vanished(&e) => {
+                tracing::warn!(path = %link.display(), "file source: skipping a dangling symlink");
+                continue;
+            }
+            Err(e) => return Err(io_err(&link, e)),
+        };
         if seen.insert(canonical) {
-            walk(&link, recursive, &mut seen, &mut links, &mut out)?;
+            walk(&link, recursive, &mut seen, &mut links, &mut out, &mut skipped)?;
         }
+    }
+    if skipped.hidden > 0 {
+        tracing::warn!(
+            path,
+            skipped = skipped.hidden,
+            example = skipped.example.as_deref().unwrap_or(""),
+            "file source: skipped names starting with '_' or '.' (name the files with a glob \
+             such as 'dir/*' to read them)"
+        );
+        if out.is_empty() {
+            // Every listed file was skipped: reading nothing here could empty
+            // an overwrite destination, so it is an error instead.
+            return Err(FaucetError::Source(format!(
+                "file source: every file under '{path}' starts with '_' or '.' and was \
+                 skipped (e.g. '{}'); use a glob such as '{path}/*' to read them",
+                skipped.example.as_deref().unwrap_or("")
+            )));
+        }
+    } else if out.is_empty() {
+        tracing::warn!(path, "file source: the path matched no files");
     }
     Ok(out)
 }
@@ -406,14 +513,20 @@ fn walk(
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     links: &mut std::collections::VecDeque<std::path::PathBuf>,
     out: &mut Vec<Candidate>,
+    skipped: &mut Skipped,
 ) -> Result<(), FaucetError> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
-        let entry = entry.map_err(|e| io_err(dir, e))?;
-        let is_link = entry
-            .file_type()
-            .map_err(|e| io_err(&entry.path(), e))?
-            .is_symlink();
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if vanished(&e) => continue,
+            Err(e) => return Err(io_err(dir, e)),
+        };
+        let is_link = match entry.file_type() {
+            Ok(t) => t.is_symlink(),
+            Err(e) if vanished(&e) => continue,
+            Err(e) => return Err(io_err(&entry.path(), e)),
+        };
         entries.push((entry.path(), is_link));
     }
     entries.sort();
@@ -421,15 +534,41 @@ fn walk(
         if unfinished_output(&p) {
             continue;
         }
-        let meta = std::fs::metadata(&p).map_err(|e| io_err(&p, e))?;
+        let hidden = p
+            .file_name()
+            .map(|n| faucet_common_file::is_hidden_object(&n.to_string_lossy(), ""))
+            .unwrap_or(false);
+        if hidden {
+            skipped.hidden(&p);
+            continue;
+        }
+        let meta = match std::fs::metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) if vanished(&e) => {
+                if is_link {
+                    tracing::warn!(path = %p.display(), "file source: skipping a dangling symlink");
+                } else {
+                    tracing::debug!(path = %p.display(), "file source: entry vanished during the listing");
+                }
+                continue;
+            }
+            Err(e) => return Err(io_err(&p, e)),
+        };
         if meta.is_dir() {
             if !recursive {
                 continue;
             }
             if is_link {
                 links.push_back(p);
-            } else if seen.insert(std::fs::canonicalize(&p).map_err(|e| io_err(&p, e))?) {
-                walk(&p, recursive, seen, links, out)?;
+            } else {
+                let canonical = match std::fs::canonicalize(&p) {
+                    Ok(c) => c,
+                    Err(e) if vanished(&e) => continue,
+                    Err(e) => return Err(io_err(&p, e)),
+                };
+                if seen.insert(canonical) {
+                    walk(&p, recursive, seen, links, out, skipped)?;
+                }
             }
         } else if meta.is_file() {
             out.push(local_candidate(p.to_string_lossy().into_owned(), &meta));
@@ -440,6 +579,62 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn literal_paths_with_glob_characters_are_read_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("export [2026]")).unwrap();
+        std::fs::write(d.join("export [2026]/a.jsonl"), "{}\n").unwrap();
+        std::fs::write(d.join("report[1].jsonl"), "{}\n").unwrap();
+        let by_dir = list_local(d.join("export [2026]").to_str().unwrap(), false).unwrap();
+        assert_eq!(by_dir.len(), 1);
+        let by_file = list_local(d.join("report[1].jsonl").to_str().unwrap(), false).unwrap();
+        assert_eq!(by_file.len(), 1);
+        // A glob under an existing directory that holds pattern characters.
+        let pat = format!("{}/export [2026]/*.jsonl", d.display());
+        assert_eq!(list_local(&pat, false).unwrap().len(), 1);
+        // A pattern matching nothing is empty, not an error.
+        assert!(list_local(&format!("{}/nope*.jsonl", d.display()), false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn hidden_names_are_skipped_in_a_directory_but_read_through_a_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("part-0.jsonl"), "{}\n").unwrap();
+        std::fs::write(d.join("_SUCCESS"), "").unwrap();
+        std::fs::write(d.join(".part-0.jsonl.crc"), "x").unwrap();
+        std::fs::create_dir_all(d.join("_temporary")).unwrap();
+        std::fs::write(d.join("_temporary/x.jsonl"), "{}\n").unwrap();
+        let listed = list_local(d.to_str().unwrap(), true).unwrap();
+        let names: Vec<_> = listed.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].ends_with("part-0.jsonl"));
+        let globbed = list_local(&format!("{}/*", d.display()), false).unwrap();
+        assert!(globbed.len() >= 3);
+    }
+
+    #[test]
+    fn a_directory_of_only_hidden_files_is_an_error_not_an_empty_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("_SUCCESS"), "").unwrap();
+        let err = list_local(dir.path().to_str().unwrap(), false).unwrap_err();
+        assert!(err.to_string().contains("skipped"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_does_not_fail_the_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("a.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(d.join("missing"), d.join("dangling")).unwrap();
+        let listed = list_local(d.to_str().unwrap(), true).unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
     use super::*;
 
     #[cfg(unix)]

@@ -525,6 +525,8 @@ impl S3Source {
                     crc64nvme: response.checksum_crc64_nvme().map(str::to_string),
                     sha256: response.checksum_sha256().map(str::to_string),
                     etag: response.e_tag().map(str::to_string),
+                    etag_opaque: response.server_side_encryption().is_some()
+                        || response.sse_customer_algorithm().is_some(),
                 },
                 matches!(
                     response.checksum_type(),
@@ -535,8 +537,10 @@ impl S3Source {
                 Some(check) => checks.push(check),
                 None => tracing::warn!(
                     key = %key,
+                    encrypted = advertised.etag_opaque,
                     "verify_checksum is enabled but S3 advertised no verifiable checksum for \
-                     this object; relying on the length check only"
+                     this object (a server-side encrypted object's ETag is not a body digest); \
+                     relying on the length check only"
                 ),
             }
         }
