@@ -34,26 +34,37 @@ const STAGE_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 struct StagedObjects {
     s3: S3Client,
     bucket: String,
-    keys: Vec<String>,
+    keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl StagedObjects {
-    async fn delete(mut self) {
-        let keys = std::mem::take(&mut self.keys);
+    /// Record `key` as staged **before** its upload starts: an upload that
+    /// lands but whose answer is lost (or whose future is dropped) is still
+    /// deleted. Deleting a key that never landed is a no-op.
+    fn push(&self, key: String) {
+        self.keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(key);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.keys.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    async fn delete(self) {
+        let keys = self.take();
         delete_staged(&self.s3, &self.bucket, keys).await;
     }
 }
 
 impl Drop for StagedObjects {
     fn drop(&mut self) {
-        if self.keys.is_empty() {
+        let keys = self.take();
+        if keys.is_empty() {
             return;
         }
-        let (s3, bucket, keys) = (
-            self.s3.clone(),
-            self.bucket.clone(),
-            std::mem::take(&mut self.keys),
-        );
+        let (s3, bucket) = (self.s3.clone(), self.bucket.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { delete_staged(&s3, &bucket, keys).await });
         }
@@ -256,7 +267,7 @@ impl RedshiftDriver {
             // refuses further accumulator writes.
             if redshift_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
                 self.poison(&e);
-                return Err(e);
+                return Err(outcome_unknown(&e));
             }
             if done < keep_end {
                 let mut rows = rows;
@@ -595,43 +606,43 @@ impl RedshiftDriver {
             RedshiftCopyFormat::Jsonl => "jsonl",
             RedshiftCopyFormat::Csv => "csv",
         };
-        let mut staged = StagedObjects {
+        let staged = StagedObjects {
             s3: s3.clone(),
             bucket: bucket.to_string(),
-            keys: Vec::new(),
+            keys: std::sync::Mutex::new(Vec::new()),
         };
-        let mut loaded = 0;
-        let mut parts = Vec::new();
-        for chunk in chunks.iter().filter(|c| !c.is_empty()) {
-            // A record sharing no column with the table would load as an
-            // all-NULL row, so it is skipped, as on the INSERT path (#862 L-118).
-            let chunk = utc_wall_times(chunk, &typed);
-            let (records, skipped) = loadable_records(&chunk, &table_columns)?;
-            if skipped > 0 {
-                tracing::warn!(
-                    table = %self.config.table_name,
-                    skipped,
-                    "redshift: skipped record(s) with no column matching the table \
-                     (would have loaded an all-NULL row)"
-                );
-            }
-            let body = match copy_cfg.format {
-                RedshiftCopyFormat::Jsonl => serialize_jsonl(&records)?,
-                RedshiftCopyFormat::Csv => serialize_csv(&records, &table_columns)?,
-            };
-            let key = self.staging_key(ext);
-            self.upload(calls, s3, bucket, &key, body).await?;
-            staged.keys.push(key.clone());
-            parts.push(key);
-            loaded += records.len();
-        }
+        // Serialize and upload each chunk, at most `upload_concurrency` at a
+        // time (default one: a chunk is built only when the previous one is
+        // uploaded). Results come back in chunk order, so the manifest lists
+        // the parts in order; the first failure stops the rest.
+        let nonempty: Vec<&[Value]> = chunks.iter().copied().filter(|c| !c.is_empty()).collect();
+        let uploaded = faucet_core::batching::map_concurrent(
+            0..nonempty.len(),
+            copy_cfg.upload_concurrency,
+            |i| {
+                self.stage_chunk(
+                    calls,
+                    s3,
+                    bucket,
+                    ext,
+                    &copy_cfg,
+                    nonempty[i],
+                    &typed,
+                    &table_columns,
+                    &staged,
+                )
+            },
+        )
+        .await?;
+        let loaded: usize = uploaded.iter().map(|(_, n)| n).sum();
+        let parts: Vec<String> = uploaded.into_iter().map(|(k, _)| k).collect();
         let (source, manifest) = if parts.len() == 1 {
             (s3_uri(bucket, &parts[0]), false)
         } else {
             let key = self.staging_key("manifest");
+            staged.push(key.clone());
             self.upload(calls, s3, bucket, &key, manifest_body(bucket, &parts))
                 .await?;
-            staged.keys.push(key.clone());
             (s3_uri(bucket, &key), true)
         };
         let columns = match copy_cfg.format {
@@ -658,6 +669,43 @@ impl RedshiftDriver {
         Ok(loaded)
     }
 
+    /// Serialize one chunk and upload it as a staged object (its key is
+    /// recorded before the upload starts); returns the key and the row count.
+    #[allow(clippy::too_many_arguments)] // one per-chunk unit of `copy_chunks`
+    async fn stage_chunk(
+        &self,
+        calls: &CallSlot,
+        s3: &S3Client,
+        bucket: &str,
+        ext: &str,
+        copy_cfg: &crate::config::RedshiftCopySpec,
+        chunk: &[Value],
+        typed: &[(String, String)],
+        table_columns: &[String],
+        staged: &StagedObjects,
+    ) -> Result<(String, usize), FaucetError> {
+        // A record sharing no column with the table would load as an all-NULL
+        // row, so it is skipped, as on the INSERT path (#862 L-118).
+        let chunk = utc_wall_times(chunk, typed);
+        let (records, skipped) = loadable_records(&chunk, table_columns)?;
+        if skipped > 0 {
+            tracing::warn!(
+                table = %self.config.table_name,
+                skipped,
+                "redshift: skipped record(s) with no column matching the table \
+                 (would have loaded an all-NULL row)"
+            );
+        }
+        let body = match copy_cfg.format {
+            RedshiftCopyFormat::Jsonl => serialize_jsonl(&records)?,
+            RedshiftCopyFormat::Csv => serialize_csv(&records, table_columns)?,
+        };
+        let key = self.staging_key(ext);
+        staged.push(key.clone());
+        self.upload(calls, s3, bucket, &key, body).await?;
+        Ok((key, records.len()))
+    }
+
     /// Upload one staged object.
     async fn upload(
         &self,
@@ -676,7 +724,10 @@ impl RedshiftDriver {
                 .await
                 .map(|_| ())
                 .map_err(|e| {
-                    FaucetError::Sink(format!("redshift: S3 upload failed for key '{key}': {e}"))
+                    FaucetError::Custom(Box::new(S3UploadFailed {
+                        key: key.to_string(),
+                        message: e.to_string(),
+                    }))
                 })
         })
         .await
@@ -1141,8 +1192,12 @@ impl RedshiftDriver {
         match self.commit_group(calls, &loadable).await {
             Ok(()) => Ok(outcomes),
             Err((done, e)) => {
+                // The statement may have been applied: the page fails whole and
+                // typed, so no row is dead-lettered (and then also loaded) or
+                // resent, and the bookmark stays.
                 if redshift_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
                     self.poison(&e);
+                    return Err(outcome_unknown(&e));
                 }
                 if done == 0 && loadable.len() == records.len() {
                     return Err(e);
@@ -1373,6 +1428,36 @@ impl SinkDriver for RedshiftDriver {
 #[cfg(test)]
 mod tests;
 
+/// A staged-object upload failed. It precedes the `COPY` statement, so it can
+/// never have changed the table: [`redshift_fate`] answers `NotApplied` for it
+/// by this type, not by its message.
+#[derive(Debug)]
+pub(crate) struct S3UploadFailed {
+    key: String,
+    message: String,
+}
+
+impl std::fmt::Display for S3UploadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "redshift: S3 upload failed for key '{}': {}",
+            self.key, self.message
+        )
+    }
+}
+
+impl std::error::Error for S3UploadFailed {}
+
+/// The typed failure for a statement that may have been applied: never
+/// dead-lettered, never resent; the bookmark stays.
+pub(crate) fn outcome_unknown(e: &FaucetError) -> FaucetError {
+    FaucetError::OutcomeUnknown {
+        operation: "redshift statement".into(),
+        message: e.to_string(),
+    }
+}
+
 /// Whether a failed Redshift statement may have been applied: one the server
 /// answered with an error (a failed Data API statement, a wire `Database`
 /// error) is rolled back and definitive; a lost answer, poll failure, timeout
@@ -1390,6 +1475,7 @@ pub(crate) fn redshift_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
         {
             OutcomeFate::NotApplied
         }
+        FaucetError::Custom(inner) if inner.is::<S3UploadFailed>() => OutcomeFate::NotApplied,
         other => faucet_core::io::fate_of_http(other),
     }
 }
@@ -1420,5 +1506,54 @@ mod fate_tests {
             redshift_fate(&sink("redshift data api: polling failed")),
             Unknown
         );
+    }
+
+    #[test]
+    fn an_s3_upload_failure_is_not_applied_by_type_not_by_message() {
+        use faucet_core::io::OutcomeFate::{NotApplied, Unknown};
+        let upload = FaucetError::Custom(Box::new(S3UploadFailed {
+            key: "k".into(),
+            message: "connection reset".into(),
+        }));
+        assert_eq!(redshift_fate(&upload), NotApplied);
+        assert!(upload.to_string().contains("S3 upload failed for key 'k'"));
+        // the same words in an ordinary sink error prove nothing
+        assert_eq!(
+            redshift_fate(&FaucetError::Sink(
+                "redshift: S3 upload failed for key 'k': connection reset".into()
+            )),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_typed_and_never_a_per_row_error() {
+        let e = FaucetError::Sink("redshift: INSERT failed: connection reset".into());
+        match outcome_unknown(&e) {
+            FaucetError::OutcomeUnknown { operation, message } => {
+                assert_eq!(operation, "redshift statement");
+                assert!(message.contains("connection reset"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn staged_keys_are_recorded_before_the_upload_and_taken_once() {
+        let staged = StagedObjects {
+            s3: {
+                let cfg = aws_sdk_s3::Config::builder()
+                    .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                    .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                    .build();
+                S3Client::from_conf(cfg)
+            },
+            bucket: "b".into(),
+            keys: std::sync::Mutex::new(Vec::new()),
+        };
+        staged.push("a".into());
+        staged.push("b".into());
+        assert_eq!(staged.take(), ["a", "b"]);
+        assert!(staged.take().is_empty());
     }
 }

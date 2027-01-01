@@ -380,6 +380,7 @@ fn config(
             region: Some(stores::MINIO_REGION.into()),
             endpoint_url: Some(env.minio.replace("127.0.0.1", "localhost")),
             credentials: Default::default(),
+            upload_concurrency: 1,
         }),
         copy_format: RedshiftCopyFormat::Jsonl,
         staging_bucket: None,
