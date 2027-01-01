@@ -31,6 +31,21 @@ pub struct DuckdbSourceConfig {
     /// emitted in a single page. Useful for small lookup tables.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Read the query into scalar Arrow batches when the destination is a
+    /// Parquet file sink with an inferred schema and nothing needs the records
+    /// (opt-in, default `false`; needs the crate's `arrow` feature, otherwise
+    /// it is ignored with one warning).
+    ///
+    /// The batches equal, value for value and key for key, the records the row
+    /// read emits, in the same pages and with the same non-finite count. A
+    /// statement with a column that has no exact scalar kind (`HUGEINT`,
+    /// `INTERVAL`, nested types, ...) is read on rows as a whole; a chunk the
+    /// batch cannot hold exactly demotes the rest of the statement to rows.
+    /// `batch_size: 0` and every other destination or pipeline pass read rows.
+    /// Usage byte estimates differ between the two reads (Arrow memory size on
+    /// a batch, a JSON estimate on rows).
+    #[serde(default)]
+    pub columnar: bool,
     /// Confine the query to the opened database: no file or network access
     /// (`read_text`, `read_csv`, `ATTACH`, `COPY`, httpfs), no extension
     /// install/autoload, and the configuration locked so the query cannot
@@ -53,6 +68,7 @@ impl DuckdbSourceConfig {
             query: query.into(),
             read_only: false,
             batch_size: DEFAULT_BATCH_SIZE,
+            columnar: false,
             sandbox: false,
         }
     }
@@ -70,6 +86,12 @@ impl DuckdbSourceConfig {
     /// single [`StreamPage`](faucet_core::StreamPage).
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size;
+        self
+    }
+
+    /// Read into scalar Arrow batches when possible (see [`Self::columnar`]).
+    pub fn with_columnar(mut self, columnar: bool) -> Self {
+        self.columnar = columnar;
         self
     }
 

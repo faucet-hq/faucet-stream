@@ -158,6 +158,23 @@ fn cursor_is_float32(describe: &str, column: &str) -> Result<bool, FaucetError> 
     }
 }
 
+/// One page of a read: rows, or (scalar columnar read) a batch.
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
 impl ClickHouseSource {
     /// The literal the cursor compares with instead of the bookmark: for a
     /// `Float32` column and a non-integer bookmark, its single-precision
@@ -191,6 +208,144 @@ impl ClickHouseSource {
             })?;
         let body = self.client.text(resp).await?;
         Ok(cursor_is_float32(&body, &ctx.column)?.then(|| float_bound_literal(bound)))
+    }
+
+    /// The one read loop behind [`Source::stream_pages`] and
+    /// [`Source::stream_scalar_pages`]: `scalar_batches` lets a full read build
+    /// scalar Arrow batches (decided from the response header).
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let batch_size = self.config.batch_size;
+        let chunk = if batch_size == 0 {
+            usize::MAX
+        } else {
+            batch_size
+        };
+        let cap = if batch_size == 0 { 1024 } else { batch_size };
+        let start = self.current_start();
+        let (query, incr) = build_effective_query(&self.config, context, start.as_ref());
+        let mut tracker = incr.as_ref().map(IncrementalCtx::tracker);
+
+        Box::pin(async_stream::try_stream! {
+            let calls = self.calls.get();
+            let literal = self.cursor_literal(&calls, &query, incr.as_ref()).await?;
+            let query = match &literal {
+                Some(lit) => {
+                    build_effective_query_with(&self.config, context, start.as_ref(), Some(lit)).0
+                }
+                None => query,
+            };
+            let typed = cursor_wrap_with(query.clone(), incr.as_ref(), true, literal.as_deref());
+            let text = cursor_wrap_with(query, incr.as_ref(), false, literal.as_deref());
+            let resp = self.client.call(&calls, "query", self.request(typed.clone())).await?;
+            let resp = match check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await {
+                Err(e) if typed != text && is_type_mismatch(&e) => {
+                    tracing::debug!(error = %e, "ClickHouse: retrying with the bookmark as text");
+                    let resp = self.client.call(&calls, "query", self.request(text)).await?;
+                    check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?
+                }
+                other => other?,
+            };
+            let mut body = resp.bytes_stream();
+            let reads = calls.clone().with_roundtrip_metering(false);
+
+            let mut buf: Vec<u8> = Vec::new();
+            let limit = self.client.max_response_bytes();
+            let mut decoder = crate::decode::CompactDecoder::default();
+            let mut page: Vec<Value> = Vec::with_capacity(cap);
+            let mut total = 0usize;
+            // The scalar columnar read (Full only: it keeps no bookmark).
+            #[cfg(feature = "arrow")]
+            let mut scalar = (scalar_batches && tracker.is_none())
+                .then(|| crate::columnar::ScalarState::new(batch_size));
+            #[cfg(not(feature = "arrow"))]
+            let _ = scalar_batches;
+
+            while let Some(chunk_result) = next_chunk(&reads, &mut body).await? {
+                let bytes = chunk_result.map_err(FaucetError::Http)?;
+                let complete = append_chunk(&mut buf, &bytes, limit, &self.base_url)?;
+                for line in lines_in(&buf[..complete]) {
+                    #[cfg(feature = "arrow")]
+                    if let Some(state) = scalar.as_mut() {
+                        if let Some(ready) = state.line(&mut decoder, line, &calls)? {
+                            total += match &ready {
+                                faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                            };
+                            yield ReadPage::from(ready);
+                        }
+                        continue;
+                    }
+                    let Some(value) = decoder.push_line(line)? else { continue };
+                    if tracker.as_mut().is_none_or(|t| t.admit(&value)) {
+                        page.push(value);
+                        if page.len() >= chunk {
+                            let ready = std::mem::replace(&mut page, Vec::with_capacity(cap));
+                            total += ready.len();
+                            let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                            yield ReadPage::Rows(StreamPage { records: ready, bookmark });
+                        }
+                    }
+                }
+                buf.drain(..complete);
+            }
+            // Trailing line without a terminating newline (ClickHouse always
+            // newline-terminates, but be robust).
+            #[cfg(feature = "arrow")]
+            if let Some(state) = scalar.as_mut() {
+                if let Some(ready) = state.line(&mut decoder, &buf, &calls)? {
+                    total += match &ready {
+                                faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                            };
+                    yield ReadPage::from(ready);
+                }
+            } else if let Some(value) = decoder.push_line(&buf)?
+                .filter(|v| tracker.as_mut().is_none_or(|t| t.admit(v)))
+            {
+                page.push(value);
+            }
+            #[cfg(not(feature = "arrow"))]
+            if let Some(value) = decoder.push_line(&buf)?
+                .filter(|v| tracker.as_mut().is_none_or(|t| t.admit(v)))
+            {
+                page.push(value);
+            }
+            // The header must have arrived: a body cut before it is not an
+            // empty result, and must not move an incremental bookmark.
+            decoder.finish()?;
+
+            #[cfg(feature = "arrow")]
+            let last = match scalar.as_mut() {
+                Some(state) => state.finish()?,
+                None => None,
+            };
+            #[cfg(feature = "arrow")]
+            if let Some(ready) = last {
+                total += match &ready {
+                    faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                    faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                };
+                yield ReadPage::from(ready);
+            }
+            if !page.is_empty() || tracker.is_some() {
+                total += page.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: page, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "ClickHouse incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(rows = total, batch_size, query = %self.config.query, "ClickHouse source stream complete");
+        })
     }
 
     /// Validate the config and build the reusable HTTP client.
@@ -543,89 +698,55 @@ impl Source for ClickHouseSource {
         context: &'a HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
-        let chunk = if batch_size == 0 {
-            usize::MAX
-        } else {
-            batch_size
-        };
-        let cap = if batch_size == 0 { 1024 } else { batch_size };
-        let start = self.current_start();
-        let (query, incr) = build_effective_query(&self.config, context, start.as_ref());
-        let mut tracker = incr.as_ref().map(IncrementalCtx::tracker);
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let calls = self.calls.get();
-            let literal = self.cursor_literal(&calls, &query, incr.as_ref()).await?;
-            let query = match &literal {
-                Some(lit) => {
-                    build_effective_query_with(&self.config, context, start.as_ref(), Some(lit)).0
-                }
-                None => query,
-            };
-            let typed = cursor_wrap_with(query.clone(), incr.as_ref(), true, literal.as_deref());
-            let text = cursor_wrap_with(query, incr.as_ref(), false, literal.as_deref());
-            let resp = self.client.call(&calls, "query", self.request(typed.clone())).await?;
-            let resp = match check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await {
-                Err(e) if typed != text && is_type_mismatch(&e) => {
-                    tracing::debug!(error = %e, "ClickHouse: retrying with the bookmark as text");
-                    let resp = self.client.call(&calls, "query", self.request(text)).await?;
-                    check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?
-                }
-                other => other?,
-            };
-            let mut body = resp.bytes_stream();
-            let reads = calls.with_roundtrip_metering(false);
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-            let mut buf: Vec<u8> = Vec::new();
-            let limit = self.client.max_response_bytes();
-            let mut decoder = crate::decode::CompactDecoder::default();
-            let mut page: Vec<Value> = Vec::with_capacity(cap);
-            let mut total = 0usize;
-
-            while let Some(chunk_result) = next_chunk(&reads, &mut body).await? {
-                let bytes = chunk_result.map_err(FaucetError::Http)?;
-                let complete = append_chunk(&mut buf, &bytes, limit, &self.base_url)?;
-                for line in lines_in(&buf[..complete]) {
-                    let Some(value) = decoder.push_line(line)? else { continue };
-                    if tracker.as_mut().is_none_or(|t| t.admit(&value)) {
-                        page.push(value);
-                        if page.len() >= chunk {
-                            let ready = std::mem::replace(&mut page, Vec::with_capacity(cap));
-                            total += ready.len();
-                            let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                            yield StreamPage { records: ready, bookmark };
-                        }
-                    }
-                }
-                buf.drain(..complete);
-            }
-            // Trailing line without a terminating newline (ClickHouse always
-            // newline-terminates, but be robust).
-            if let Some(value) = decoder.push_line(&buf)?
-                .filter(|v| tracker.as_mut().is_none_or(|t| t.admit(v)))
-            {
-                page.push(value);
-            }
-            // The header must have arrived: a body cut before it is not an
-            // empty result, and must not move an incremental bookmark.
-            decoder.finish()?;
-
-            if !page.is_empty() || tracker.is_some() {
-                total += page.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: page, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "ClickHouse incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, ClickHouseReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                crate::columnar::note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
+    }
 
-            tracing::info!(rows = total, batch_size, query = %self.config.query, "ClickHouse source stream complete");
-        })
+    fn capabilities(&self) -> faucet_core::Capabilities {
+        faucet_core::Capabilities::of_source(self)
+            .to_builder()
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, ClickHouseReplication::Full),
+            )
+            .build()
     }
 
     fn config_schema(&self) -> Value {

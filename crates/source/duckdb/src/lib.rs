@@ -10,6 +10,8 @@
 //! DuckDB is the de-facto embedded analytics engine; this connector mirrors the
 //! [`faucet-source-sqlite`](https://docs.rs/faucet-source-sqlite) query source.
 
+#[cfg(feature = "arrow")]
+mod columnar;
 pub mod config;
 mod convert;
 pub mod stream;
@@ -24,10 +26,41 @@ pub use stream::DuckdbSource;
 pub const DESCRIPTOR: faucet_core::ConnectorDescriptor =
     faucet_core::ConnectorDescriptor::new("duckdb", capabilities);
 
-/// The query's columns are declared from its `DESCRIBE` (#955).
-fn capabilities(_config: &faucet_core::Value) -> faucet_core::Capabilities {
+/// The query's columns are declared from its `DESCRIBE` (#955); the scalar
+/// columnar read is offered when the crate has `arrow` and the config turns it
+/// on with batching (the kind-level view, `Null`, answers true: some config
+/// enables it).
+fn capabilities(config: &faucet_core::Value) -> faucet_core::Capabilities {
+    use faucet_core::capabilities::config::bool_field;
     faucet_core::Capabilities::plain_source()
         .to_builder()
         .declared_columns(true)
+        .scalar_columnar(
+            cfg!(feature = "arrow")
+                && (config.is_null()
+                    || (bool_field(config, "columnar", false)
+                        && config
+                            .get("batch_size")
+                            .and_then(faucet_core::Value::as_u64)
+                            != Some(0))),
+        )
         .build()
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scalar_columnar_follows_the_config() {
+        let on = |c: faucet_core::Value| DESCRIPTOR.capabilities(&c).scalar_columnar();
+        let arrow = cfg!(feature = "arrow");
+        assert_eq!(on(json!({"columnar": true})), arrow);
+        assert!(!on(json!({})));
+        assert!(!on(json!({"columnar": false})));
+        assert!(!on(json!({"columnar": true, "batch_size": 0})));
+        assert_eq!(on(faucet_core::Value::Null), arrow);
+        assert!(DESCRIPTOR.capabilities(&json!({})).declared_columns());
+    }
 }

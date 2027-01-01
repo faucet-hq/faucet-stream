@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["mssql", "sqlserver", "sql", "etl", "pipeline"]
 categories.workspace = true
 
+[features]
+# The opt-in scalar columnar read (`columnar: true`, #1191).
+arrow = ["faucet-core/arrow"]
+
 [dependencies]
 faucet-core.workspace = true
 faucet-common-mssql.workspace = true
@@ -31,7 +35,7 @@ tokio.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
-faucet-conformance = { workspace = true, features = ["containers"] }
+faucet-conformance = { workspace = true, features = ["containers", "arrow"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json.workspace = true
 schemars.workspace = true

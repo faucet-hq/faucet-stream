@@ -41,12 +41,54 @@ pub struct PostgresSource {
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// recorder. `read_timeout_secs` stays the per-read bound.
     calls: CallSlot,
+    /// Test seam: demote a scalar read to rows after this many rows, as a cell
+    /// the batch cannot hold exactly would (see [`Self::demote_scalar_read_after_rows`]).
+    #[cfg(feature = "arrow")]
+    demote_after_rows: Option<(usize, faucet_core::columnar::scalar::Reason)>,
 }
 
 enum ReadPage {
     Rows(StreamPage),
     #[cfg(feature = "arrow")]
     Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
+/// Count and log a scalar read served on rows.
+#[cfg(feature = "arrow")]
+fn note_fallback(
+    calls: &faucet_core::CallContext,
+    reason: faucet_core::columnar::scalar::Reason,
+    detail: &str,
+) {
+    calls.scalar_fallback(reason.as_str());
+    faucet_core::columnar::scalar::log_fallback_once(calls, "postgres", reason, detail);
+}
+
+/// Count and log the one demotion of a statement's read.
+#[cfg(feature = "arrow")]
+fn note_demotion(
+    calls: &faucet_core::CallContext,
+    demotion: Option<faucet_core::columnar::scalar::Demotion>,
+) {
+    if let Some(d) = demotion {
+        calls.scalar_fallback(d.reason.as_str());
+        tracing::info!(
+            row = d.row,
+            column = %d.column,
+            reason = d.reason.as_str(),
+            "PostgreSQL columnar read demoted to rows for the rest of the statement"
+        );
+    }
 }
 
 impl PostgresSource {
@@ -79,7 +121,31 @@ impl PostgresSource {
             start_bookmark: Mutex::new(None),
             described: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         })
+    }
+
+    /// Force a `columnar: true` read to demote to rows after `rows` rows of the
+    /// statement, exactly as a cell outside its column's scalar kind does.
+    /// For tests of the demoted read; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some((rows, faucet_core::columnar::scalar::Reason::CellSurprise));
+        self
+    }
+
+    /// Like [`Self::demote_scalar_read_after_rows`], but demotes at the row
+    /// boundary with the reason a statement whose columns changed under the
+    /// plan has (`backend`). For tests; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_as_backend_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some((rows, faucet_core::columnar::scalar::Reason::Backend));
+        self
     }
 
     /// Run one server read as a backend call named `op`.
@@ -204,7 +270,7 @@ impl PostgresSource {
 
             let calls = self.calls.get();
             calls.record("query");
-            let steps = calls.with_roundtrip_metering(false);
+            let steps = calls.clone().with_roundtrip_metering(false);
             let mut rows = query.fetch(&self.pool);
             let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
             let initial_capacity = if batch_size == 0 { 1024 } else { batch_size };
@@ -213,9 +279,11 @@ impl PostgresSource {
             let json = self.json_context();
             let mut plan = None;
             #[cfg(feature = "arrow")]
-            let mut scalar_page = None;
+            let mut scalar: Option<(faucet_core::columnar::scalar::ScalarPager, crate::plan::DecodePlan)> = None;
             #[cfg(feature = "arrow")]
             let mut decide_format = scalar_batches && tracker.is_none();
+            #[cfg(feature = "arrow")]
+            let mut fed_rows = 0usize;
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
@@ -228,13 +296,44 @@ impl PostgresSource {
                     if decide_format {
                         decide_format = false;
                         let candidate = crate::plan::DecodePlan::for_row(&row, &json)?;
-                        scalar_page = crate::columnar::ScalarPage::new(candidate, initial_capacity);
+                        match crate::columnar::start(&candidate, batch_size) {
+                            crate::columnar::Start::Scalar(pager) => scalar = Some((pager, candidate)),
+                            crate::columnar::Start::Rows(reason) => {
+                                note_fallback(&calls, reason, "the statement has a column with no exact scalar kind");
+                            }
+                        }
                     }
-                    if let Some(page) = &mut scalar_page {
-                        page.push(&row, &json)?;
-                        if page.len() == chunk {
-                            total += page.len();
-                            yield ReadPage::Batch(page.finish()?);
+                    if let Some((pager, scalar_plan)) = scalar.as_mut() {
+                        if let Some((_, reason)) = self
+                            .demote_after_rows
+                            .filter(|(after, _)| pager.is_scalar() && *after == fed_rows)
+                        {
+                            let demotion = pager.demote_at_row_boundary(reason)?;
+                            note_demotion(&calls, demotion);
+                        }
+                        fed_rows += 1;
+                        if pager.is_scalar() && !scalar_plan.matches(&row) {
+                            // The statement's columns changed under the plan:
+                            // read the rest as rows, as the row path re-plans.
+                            let demotion = pager.demote_at_row_boundary(
+                                faucet_core::columnar::scalar::Reason::Backend,
+                            )?;
+                            note_demotion(&calls, demotion);
+                        }
+                        let page = if pager.is_scalar() {
+                            let demotion = crate::columnar::feed_row(pager, scalar_plan, &row, &json)?;
+                            note_demotion(&calls, demotion);
+                            pager.end_row()?
+                        } else {
+                            let record = decode_row(&mut plan, &row, &json)?;
+                            pager.push_record(record)?
+                        };
+                        if let Some(page) = page {
+                            total += match &page {
+                                faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                            };
+                            yield ReadPage::from(page);
                         }
                         continue;
                     }
@@ -266,9 +365,15 @@ impl PostgresSource {
                 }
             }
             #[cfg(feature = "arrow")]
-            if let Some(page) = scalar_page.as_mut().filter(|page| page.len() != 0) {
-                total += page.len();
-                yield ReadPage::Batch(page.finish()?);
+            if let Some((pager, _)) = scalar.as_mut() {
+                let last = pager.finish()?;
+                if let Some(page) = last {
+                    total += match &page {
+                        faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                        faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                    };
+                    yield ReadPage::from(page);
+                }
             }
             if !buffer.is_empty() || tracker.is_some() {
                 total += buffer.len();
@@ -1359,18 +1464,29 @@ impl faucet_core::Source for PostgresSource {
         _batch_size: usize,
     ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
         use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-        (self.config.columnar
-            && self.config.batch_size != 0
-            && matches!(self.config.replication, PostgresReplication::Full))
-        .then(|| {
-            Box::pin(self.read_pages(context, true).map(|page| {
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, PostgresReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
+                );
+                None
+            }
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
                 page.map(|page| match page {
                     ReadPage::Rows(page) => ScalarReadPage::Rows(page),
                     ReadPage::Batch(page) => ScalarReadPage::Batch(page),
                 })
-            })) as faucet_core::columnar::ScalarRead<'a>
-        })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
     }
 
     async fn fetch_with_context_incremental(
@@ -1438,6 +1554,12 @@ impl faucet_core::Source for PostgresSource {
             .range_read(true)
             .range_digest(true)
             .declared_columns(true)
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, PostgresReplication::Full),
+            )
             .build()
     }
 
@@ -2323,6 +2445,8 @@ mod tests {
             described: Mutex::new(None),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
         }
     }
 

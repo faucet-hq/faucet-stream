@@ -331,3 +331,44 @@ async fn conformance_declared_columns_truthful() {
     let source = MssqlSource::new(scfg).await.expect("source new");
     faucet_conformance::assert_declared_columns_truthful(&source).await;
 }
+
+/// Check 29: the opt-in scalar columnar read equals the row read (#1191).
+#[cfg(feature = "arrow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_scalar_matches_rows() {
+    use faucet_conformance::tds::{Reply, TdsServer, TdsType, TdsValue};
+    let server = TdsServer::start().await.unwrap();
+    server.on(
+        "SELECT id FROM dbo.t",
+        Reply::rows(
+            &[("id", TdsType::BigInt)],
+            (1..=25).map(|i| vec![TdsValue::Int(i)]).collect(),
+        ),
+    );
+    server.on(
+        "sp_describe_first_result_set",
+        Reply::rows(
+            &[
+                ("name", TdsType::NVarChar),
+                ("system_type_name", TdsType::NVarChar),
+                ("is_hidden", TdsType::Bit),
+            ],
+            vec![vec![
+                TdsValue::Str("id".into()),
+                TdsValue::Str("bigint".into()),
+                TdsValue::Bool(false),
+            ]],
+        ),
+    );
+    let mut config = MssqlSourceConfig::new(server.url(), "SELECT id FROM dbo.t");
+    config.connection.tls = faucet_common_mssql::MssqlTls {
+        mode: faucet_common_mssql::MssqlTlsMode::Disable,
+        ca_cert_path: None,
+    };
+    config.max_connections = 1;
+    config.batch_size = 10;
+    config.columnar = true;
+    let source = MssqlSource::new(config).await.expect("source new");
+    faucet_conformance::assert_scalar_matches_rows(&source, &["id"]).await;
+    faucet_conformance::assert_column_order_lane();
+}

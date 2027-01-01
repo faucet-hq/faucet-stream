@@ -89,6 +89,23 @@ pub struct SpannerSourceConfig {
     /// [`DEFAULT_BATCH_SIZE`].
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Read the result as typed Arrow columns instead of one JSON object per
+    /// row, when the destination is the Parquet file sink (default `false`).
+    ///
+    /// The columns equal the records the row path emits, value for value, and
+    /// pages cut at the same `batch_size`, so the output does not change. It
+    /// applies only to a full read with `batch_size` above `0` and only when
+    /// every result column is `BOOL`, `INT64`, `ENUM`, `FLOAT32`, `FLOAT64` or a
+    /// text-rendered type (`STRING`, `TIMESTAMP`, `DATE`, `NUMERIC`, `UUID`,
+    /// `INTERVAL`, `BYTES`, `PROTO`); a result with a `JSON`, `ARRAY` or
+    /// `STRUCT` column is read on rows as a whole, and a cell that does not
+    /// have its column's shape moves the rest of the statement to rows.
+    /// Incremental reads always use rows. Needs the crate's `arrow` feature
+    /// (otherwise the read stays on rows). The source byte counters measure
+    /// Arrow memory rather than the JSON estimate while a batch is read, so
+    /// usage estimates differ between the two paths.
+    #[serde(default)]
+    pub columnar: bool,
     /// Read at a timestamp this many seconds in the past instead of a strong
     /// read. Stale reads can be served by any replica, offloading the leader
     /// — at the cost of missing rows committed within the staleness window.
@@ -121,6 +138,7 @@ impl std::fmt::Debug for SpannerSourceConfig {
             .field("query", &self.query)
             .field("params", &self.params)
             .field("batch_size", &self.batch_size)
+            .field("columnar", &self.columnar)
             .field("exact_staleness_secs", &self.exact_staleness_secs)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
@@ -161,6 +179,7 @@ impl SpannerSourceConfig {
             query: query.into(),
             params: HashMap::new(),
             batch_size: default_batch_size(),
+            columnar: false,
             exact_staleness_secs: None,
             replication: SpannerReplication::Full,
             state_key: None,
@@ -294,6 +313,18 @@ mod tests {
 
     fn base() -> SpannerSourceConfig {
         SpannerSourceConfig::new("p", "i", "d", "SELECT * FROM t")
+    }
+
+    #[test]
+    fn columnar_is_off_by_default_and_parses() {
+        assert!(!base().columnar);
+        let cfg: SpannerSourceConfig = serde_json::from_value(json!({
+            "project_id": "p", "instance": "i", "database": "d",
+            "query": "SELECT 1 AS a", "columnar": true
+        }))
+        .unwrap();
+        assert!(cfg.columnar);
+        cfg.validate().unwrap();
     }
 
     #[test]

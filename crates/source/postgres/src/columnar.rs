@@ -1,168 +1,146 @@
+//! The opt-in scalar columnar read (`columnar: true`, #1113, #1191).
+//!
+//! The shared decide / accumulate / demote machinery is
+//! [`faucet_core::columnar::scalar`]; this module maps the statement's decode
+//! plan onto it. A column is read into a scalar Arrow column only when its
+//! decoder yields exactly one JSON scalar shape (bool, integer, float, text),
+//! so the batch equals the records the row path emits; a statement with any
+//! other column (`json`, `jsonb`, an undecided decoder) is read on rows.
+
 use crate::plan::{DecodeKind, DecodePlan};
 use crate::stream::JsonContext;
-use arrow::array::{
-    Array, ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, NullArray, RecordBatch,
-    StringBuilder,
+use faucet_core::FaucetError;
+use faucet_core::columnar::scalar::{
+    Cell, Demotion, Reason, ScalarKind, ScalarPager, ScalarSchema,
 };
-use arrow::datatypes::{Field, Schema};
-use faucet_core::columnar::ColumnarPage;
-use faucet_core::{FaucetError, Value};
 use sqlx::postgres::PgRow;
 use sqlx::{Row, ValueRef};
-use std::sync::Arc;
 
-enum Column {
-    Bool(BooleanBuilder),
-    Int(Int64Builder),
-    Float(Float64Builder),
-    Text(StringBuilder),
-}
-
-impl Column {
-    fn for_kind(kind: DecodeKind, capacity: usize) -> Option<Self> {
-        Some(match kind {
-            DecodeKind::Json { .. } | DecodeKind::Probe => return None,
-            DecodeKind::Bool => Self::Bool(BooleanBuilder::with_capacity(capacity)),
-            DecodeKind::Int2 | DecodeKind::Int4 | DecodeKind::Int8 => {
-                Self::Int(Int64Builder::with_capacity(capacity))
-            }
-            DecodeKind::Float4 | DecodeKind::Float8 => {
-                Self::Float(Float64Builder::with_capacity(capacity))
-            }
-            _ => Self::Text(StringBuilder::with_capacity(capacity, capacity)),
-        })
-    }
-
-    fn append(&mut self, name: &str, value: Value) -> Result<(), FaucetError> {
-        match (self, value) {
-            (Self::Bool(b), Value::Bool(v)) => b.append_value(v),
-            (Self::Int(b), Value::Number(v)) if v.is_i64() => b.append_option(v.as_i64()),
-            (Self::Float(b), Value::Number(v)) if v.is_f64() => b.append_option(v.as_f64()),
-            (Self::Text(b), Value::String(v)) => Self::append_text(b, name, &v)?,
-            (Self::Bool(b), Value::Null) => b.append_null(),
-            (Self::Int(b), Value::Null) => b.append_null(),
-            (Self::Float(b), Value::Null) => b.append_null(),
-            (Self::Text(b), Value::Null) => b.append_null(),
-            _ => {
-                return Err(FaucetError::Source(format!(
-                    "PostgreSQL column {name:?} changed its scalar representation during the read"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn append_text(
-        builder: &mut StringBuilder,
-        name: &str,
-        value: &str,
-    ) -> Result<(), FaucetError> {
-        if builder.values_slice().len().saturating_add(value.len()) > i32::MAX as usize {
-            return Err(FaucetError::Source(format!(
-                "PostgreSQL column {name:?} exceeds the maximum Arrow string size per page"
-            )));
-        }
-        builder.append_value(value);
-        Ok(())
-    }
-
-    fn finish(&mut self) -> ArrayRef {
-        let array: ArrayRef = match self {
-            Self::Bool(b) => Arc::new(b.finish()),
-            Self::Int(b) => Arc::new(b.finish()),
-            Self::Float(b) => Arc::new(b.finish()),
-            Self::Text(b) => Arc::new(b.finish()),
-        };
-        if array.null_count() == array.len() {
-            Arc::new(NullArray::new(array.len()))
-        } else {
-            array
-        }
+/// The scalar kind a decoder's values have, or `None` when its values are not
+/// one scalar shape. Exhaustive on purpose: a new decoder must decide here.
+pub(crate) fn scalar_kind(kind: DecodeKind) -> Option<ScalarKind> {
+    match kind {
+        DecodeKind::Json { .. } | DecodeKind::Probe => None,
+        DecodeKind::Bool => Some(ScalarKind::Bool),
+        DecodeKind::Int2 | DecodeKind::Int4 | DecodeKind::Int8 => Some(ScalarKind::Int),
+        DecodeKind::Float4 | DecodeKind::Float8 => Some(ScalarKind::Float),
+        // Rendered as text by the row path: text, decimals, temporal values,
+        // uuids and base64 binary.
+        DecodeKind::Text { .. }
+        | DecodeKind::TimestampTz { .. }
+        | DecodeKind::Timestamp { .. }
+        | DecodeKind::Date { .. }
+        | DecodeKind::Time
+        | DecodeKind::Uuid
+        | DecodeKind::Numeric
+        | DecodeKind::Decimal
+        | DecodeKind::Bytes => Some(ScalarKind::Text),
     }
 }
 
-pub(crate) struct ScalarPage {
-    plan: DecodePlan,
-    builders: Vec<Column>,
-    rows: usize,
+/// How a statement is read.
+pub(crate) enum Start {
+    /// Scalar batches, with the pager that builds them.
+    Scalar(ScalarPager),
+    /// The statement is read on rows.
+    Rows(Reason),
 }
 
-impl ScalarPage {
-    pub(crate) fn new(plan: DecodePlan, capacity: usize) -> Option<Self> {
-        if plan.columns().is_empty()
-            || plan
-                .columns()
-                .iter()
-                .any(|column| matches!(column.kind, DecodeKind::Json { .. } | DecodeKind::Probe))
+/// Decide from the statement's plan (the first row's columns).
+pub(crate) fn start(plan: &DecodePlan, batch_size: usize) -> Start {
+    let columns = plan.columns();
+    if columns.is_empty() {
+        return Start::Rows(Reason::EmptyColumns);
+    }
+    let mut kinds = Vec::with_capacity(columns.len());
+    for column in columns {
+        match scalar_kind(column.kind) {
+            Some(kind) => kinds.push(kind),
+            None => return Start::Rows(Reason::UnsupportedType),
+        }
+    }
+    let names = columns.iter().map(|c| c.name.clone()).collect();
+    match ScalarSchema::new(names, kinds) {
+        Some(schema) => Start::Scalar(ScalarPager::scalar(schema, batch_size)),
+        None => Start::Rows(Reason::EmptyColumns),
+    }
+}
+
+/// Feed one row's cells to the pager (scalar mode, or the remainder of a row
+/// whose cell demoted it) and return the first demotion, if any. The caller
+/// completes the row with [`ScalarPager::end_row`].
+pub(crate) fn feed_row(
+    pager: &mut ScalarPager,
+    plan: &DecodePlan,
+    row: &PgRow,
+    json: &JsonContext<'_>,
+) -> Result<Option<Demotion>, FaucetError> {
+    let mut demotion = None;
+    for (idx, column) in plan.columns().iter().enumerate() {
+        // Plain text: borrowed straight from the wire, no allocation.
+        if let DecodeKind::Text {
+            decimal: false,
+            time: false,
+        } = column.kind
+            && let Ok(raw) = row.try_get_raw(idx)
         {
-            return None;
-        }
-        let capacity = capacity.min(1024);
-        let builders = plan
-            .columns()
-            .iter()
-            .map(|column| Column::for_kind(column.kind, capacity))
-            .collect::<Option<_>>()?;
-        Some(Self {
-            plan,
-            builders,
-            rows: 0,
-        })
-    }
-
-    pub(crate) fn push(&mut self, row: &PgRow, json: &JsonContext<'_>) -> Result<(), FaucetError> {
-        if !self.plan.matches(row) {
-            return Err(FaucetError::Source(
-                "PostgreSQL result columns changed during a scalar batch read".into(),
-            ));
-        }
-        for (idx, (column, builder)) in self
-            .plan
-            .columns()
-            .iter()
-            .zip(&mut self.builders)
-            .enumerate()
-        {
-            if let (
-                Column::Text(text),
-                DecodeKind::Text {
-                    decimal: false,
-                    time: false,
-                },
-            ) = (&mut *builder, column.kind)
-                && let Ok(raw) = row.try_get_raw(idx)
-            {
-                if raw.is_null() {
-                    text.append_null();
-                    continue;
-                }
-                if let Ok(value) = raw.as_str() {
-                    Column::append_text(text, &column.name, value)?;
-                    continue;
-                }
+            if raw.is_null() {
+                demotion = demotion.or(pager.cell(idx, Cell::Null)?);
+                continue;
             }
-            builder.append(&column.name, column.decode(row, idx, json)?)?;
+            if let Ok(text) = raw.as_str() {
+                demotion = demotion.or(pager.cell(idx, Cell::Text(text))?);
+                continue;
+            }
         }
-        self.rows += 1;
-        Ok(())
+        // Decoded exactly as the row path decodes it; a non-finite float is
+        // counted here, once, and stored as null.
+        let value = column.decode(row, idx, json)?;
+        demotion = demotion.or(pager.cell(idx, Cell::Value(value))?);
     }
+    Ok(demotion)
+}
 
-    pub(crate) fn len(&self) -> usize {
-        self.rows
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub(crate) fn finish(&mut self) -> Result<ColumnarPage, FaucetError> {
-        let arrays: Vec<_> = self.builders.iter_mut().map(Column::finish).collect();
-        let fields: Vec<_> = self
-            .plan
-            .columns()
-            .iter()
-            .zip(&arrays)
-            .map(|(column, array)| Field::new(&column.name, array.data_type().clone(), true))
-            .collect();
-        self.rows = 0;
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-            .map(|batch| ColumnarPage::new(batch, None))
-            .map_err(|e| FaucetError::Source(format!("PostgreSQL scalar batch: {e}")))
+    /// Every decoder is classified, and only one scalar shape each.
+    #[test]
+    fn every_decoder_kind_is_classified() {
+        assert_eq!(scalar_kind(DecodeKind::Json { jsonb: true }), None);
+        assert_eq!(scalar_kind(DecodeKind::Probe), None);
+        assert_eq!(scalar_kind(DecodeKind::Bool), Some(ScalarKind::Bool));
+        for kind in [DecodeKind::Int2, DecodeKind::Int4, DecodeKind::Int8] {
+            assert_eq!(scalar_kind(kind), Some(ScalarKind::Int));
+        }
+        for kind in [DecodeKind::Float4, DecodeKind::Float8] {
+            assert_eq!(scalar_kind(kind), Some(ScalarKind::Float));
+        }
+        let texts = [
+            DecodeKind::Text {
+                decimal: false,
+                time: false,
+            },
+            DecodeKind::Text {
+                decimal: true,
+                time: false,
+            },
+            DecodeKind::TimestampTz { sentinel: None },
+            DecodeKind::Timestamp {
+                sentinel: Some(false),
+            },
+            DecodeKind::Date {
+                sentinel: Some(true),
+            },
+            DecodeKind::Time,
+            DecodeKind::Uuid,
+            DecodeKind::Numeric,
+            DecodeKind::Decimal,
+            DecodeKind::Bytes,
+        ];
+        for kind in texts {
+            assert_eq!(scalar_kind(kind), Some(ScalarKind::Text), "{kind:?}");
+        }
     }
 }

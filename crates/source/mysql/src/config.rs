@@ -28,6 +28,21 @@ pub struct MysqlSourceConfig {
     /// jobs) that prefer one large request to many small ones.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Read a full, batched query into scalar Arrow batches when the
+    /// destination is a Parquet file sink with an inferred schema and nothing
+    /// needs the records (opt-in, default `false`; needs the crate's `arrow`
+    /// feature, otherwise it is ignored with one warning).
+    ///
+    /// The batches equal, value for value and key for key, the records the row
+    /// read emits, in the same pages and with the same non-finite count. A
+    /// statement with a `JSON` column or any column without one exact scalar
+    /// shape is read on rows as a whole; a cell the batch cannot hold exactly
+    /// demotes the rest of the statement to rows. Incremental reads,
+    /// `batch_size: 0`, and every other destination or pipeline pass read rows.
+    /// Usage byte estimates differ between the two reads (Arrow memory size on
+    /// a batch, a JSON estimate on rows).
+    #[serde(default)]
+    pub columnar: bool,
 
     /// Optional primary-key range sharding for clustered (Mode B) execution.
     ///
@@ -157,6 +172,7 @@ impl std::fmt::Debug for MysqlSourceConfig {
             .field("query", &self.query)
             .field("max_connections", &self.max_connections)
             .field("batch_size", &self.batch_size)
+            .field("columnar", &self.columnar)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
             .finish()
@@ -171,6 +187,7 @@ impl MysqlSourceConfig {
             query: query.into(),
             max_connections: 10,
             batch_size: DEFAULT_BATCH_SIZE,
+            columnar: false,
             shard: None,
             read_timeout_secs: default_read_timeout_secs(),
             metadata_timeout_secs: default_metadata_timeout_secs(),

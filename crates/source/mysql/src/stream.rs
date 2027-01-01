@@ -9,7 +9,7 @@ use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
 use faucet_core::{FaucetError, Stream, StreamPage};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::{Column, MySqlPool, Row};
@@ -31,6 +31,57 @@ pub struct MysqlSource {
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// recorder. `read_timeout_secs` stays the per-read bound.
     calls: CallSlot,
+    /// Test seam: demote a scalar read to rows after this many rows (see
+    /// [`Self::demote_scalar_read_after_rows`]).
+    #[cfg(feature = "arrow")]
+    demote_after_rows: Option<usize>,
+    /// Test seam: treat the statement's shape as changed after this many rows
+    /// (see [`Self::change_scalar_shape_after_rows`]).
+    #[cfg(feature = "arrow")]
+    shape_change_after_rows: Option<usize>,
+}
+
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
+}
+
+#[cfg(feature = "arrow")]
+impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
+    fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
+        match page {
+            faucet_core::columnar::ScalarReadPage::Rows(page) => Self::Rows(page),
+            faucet_core::columnar::ScalarReadPage::Batch(page) => Self::Batch(page),
+        }
+    }
+}
+
+/// Count and log a scalar read served on rows.
+#[cfg(feature = "arrow")]
+fn note_fallback(calls: &CallContext, reason: faucet_core::columnar::scalar::Reason, detail: &str) {
+    calls.scalar_fallback(reason.as_str());
+    faucet_core::columnar::scalar::log_fallback_once(calls, "mysql", reason, detail);
+}
+
+/// Count and log the one demotion of a statement's read.
+#[cfg(feature = "arrow")]
+fn note_demotion(calls: &CallContext, demotion: Option<faucet_core::columnar::scalar::Demotion>) {
+    if let Some(d) = demotion {
+        calls.scalar_fallback(d.reason.as_str());
+        tracing::info!(
+            row = d.row,
+            column = %d.column,
+            reason = d.reason.as_str(),
+            "MySQL columnar read demoted to rows for the rest of the statement"
+        );
+    }
+}
+
+/// Whether `columnar: true` is asked of a build that cannot honour it.
+#[cfg(not(feature = "arrow"))]
+fn columnar_ignored(config: &MysqlSourceConfig) -> bool {
+    config.columnar
 }
 
 /// Quote a MySQL identifier with backticks (MySQL's default identifier
@@ -76,6 +127,14 @@ impl MysqlSource {
             // went away.
             .map_err(|e| FaucetError::Config(format!("MySQL connection failed: {e}")))?;
 
+        #[cfg(not(feature = "arrow"))]
+        if columnar_ignored(&config) {
+            tracing::warn!(
+                connector = "mysql",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
+
         Ok(Self {
             config,
             pool,
@@ -83,7 +142,33 @@ impl MysqlSource {
             json_warned: Mutex::new(Default::default()),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
+            #[cfg(feature = "arrow")]
+            shape_change_after_rows: None,
         })
+    }
+
+    /// Force a `columnar: true` read to demote to rows after `rows` rows of
+    /// the statement, exactly as a cell outside its column's scalar kind
+    /// does. For tests of the demoted read; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn demote_scalar_read_after_rows(mut self, rows: usize) -> Self {
+        self.demote_after_rows = Some(rows);
+        self
+    }
+
+    /// Make a `columnar: true` read see the statement's column shape change
+    /// after `rows` rows, so the plan no longer matches and the rest is read on
+    /// rows (the `Reason::Backend` demotion). For tests; never set in production.
+    #[doc(hidden)]
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn change_scalar_shape_after_rows(mut self, rows: usize) -> Self {
+        self.shape_change_after_rows = Some(rows);
+        self
     }
 
     /// The cursor column and starting position of an incremental read.
@@ -686,6 +771,142 @@ fn is_hard_failure(e: &FaucetError) -> bool {
 }
 
 impl MysqlSource {
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let batch_size = self.config.batch_size;
+
+        Box::pin(async_stream::try_stream! {
+            let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
+            let text_columns = self.text_columns(&query_str, &bind_values).await?;
+            let query = bind_params(sqlx::query(&query_str), &bind_values);
+
+            let calls = self.calls.get();
+            calls.record("query");
+            let steps = calls.clone().with_roundtrip_metering(false);
+            let mut rows = query.fetch(&self.pool);
+            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
+            let initial_capacity = if batch_size == 0 { 1024 } else { batch_size };
+            let mut buffer: Vec<Value> = Vec::with_capacity(initial_capacity);
+            let mut total = 0usize;
+            let mut checked = false;
+            let json = self.json_context();
+            let mut plan = None;
+            #[cfg(feature = "arrow")]
+            let mut scalar: Option<(faucet_core::columnar::scalar::ScalarPager, crate::plan::DecodePlan)> = None;
+            #[cfg(feature = "arrow")]
+            let mut fed_rows = 0usize;
+            #[cfg(feature = "arrow")]
+            let mut decide_format = scalar_batches && tracker.is_none();
+            #[cfg(not(feature = "arrow"))]
+            let _ = scalar_batches;
+
+            while let Some(row) = steps
+                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
+                .await?
+            {
+                if !checked {
+                    check_unique_columns(&row)?;
+                    checked = true;
+                }
+                #[cfg(feature = "arrow")]
+                {
+                    if decide_format {
+                        decide_format = false;
+                        let candidate = crate::plan::DecodePlan::for_row(&row, &text_columns);
+                        match crate::columnar::start(&candidate, batch_size) {
+                            crate::columnar::Start::Scalar(pager) => scalar = Some((pager, candidate)),
+                            crate::columnar::Start::Rows(reason) => {
+                                note_fallback(&calls, reason, "the statement has a column with no exact scalar kind");
+                            }
+                        }
+                    }
+                    if let Some((pager, scalar_plan)) = scalar.as_mut() {
+                        if pager.is_scalar() && self.demote_after_rows == Some(fed_rows) {
+                            let demotion = pager.demote_at_row_boundary(
+                                faucet_core::columnar::scalar::Reason::CellSurprise,
+                            )?;
+                            note_demotion(&calls, demotion);
+                        }
+                        let shape_changed = self.shape_change_after_rows.is_some_and(|n| fed_rows >= n);
+                        fed_rows += 1;
+                        if pager.is_scalar() && (shape_changed || !scalar_plan.matches(&row)) {
+                            // The statement's columns changed under the plan:
+                            // read the rest as rows, as the row path re-plans.
+                            let demotion = pager.demote_at_row_boundary(
+                                faucet_core::columnar::scalar::Reason::Backend,
+                            )?;
+                            note_demotion(&calls, demotion);
+                        }
+                        let page = if pager.is_scalar() {
+                            let demotion = crate::columnar::feed_row(
+                                pager, scalar_plan, &row, &text_columns, &json,
+                            )?;
+                            note_demotion(&calls, demotion);
+                            pager.end_row()?
+                        } else {
+                            let record = decode_row(&mut plan, &row, &text_columns, &json)?;
+                            pager.push_record(record)?
+                        };
+                        if let Some(page) = page {
+                            total += match &page {
+                                faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                                faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                            };
+                            yield ReadPage::from(page);
+                        }
+                        continue;
+                    }
+                }
+                let record = decode_row(&mut plan, &row, &text_columns, &json)?;
+                if let Some(t) = tracker.as_mut() {
+                    t.resolve_column(&record)?;
+                }
+                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
+                    buffer.push(record);
+                }
+                if buffer.len() >= chunk {
+                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(initial_capacity));
+                    total += page.len();
+                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                    yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                }
+            }
+            #[cfg(feature = "arrow")]
+            if let Some((pager, _)) = scalar.as_mut() {
+                let last = pager.finish()?;
+                if let Some(page) = last {
+                    total += match &page {
+                        faucet_core::columnar::ScalarReadPage::Rows(p) => p.records.len(),
+                        faucet_core::columnar::ScalarReadPage::Batch(p) => p.num_rows(),
+                    };
+                    yield ReadPage::from(page);
+                }
+            }
+            if !buffer.is_empty() || tracker.is_some() {
+                total += buffer.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "MySQL incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(
+                rows = total,
+                batch_size,
+                query = %self.config.query,
+                "MySQL source stream complete",
+            );
+        })
+    }
+
     /// Bound a metadata or planning round trip (describe, charset probe,
     /// catalog, shard bounds, digest) by `secs` seconds (`0` = no limit): the
     /// row-read timeout never covered them, so a server that stopped answering
@@ -1073,67 +1294,43 @@ impl faucet_core::Source for MysqlSource {
         context: &'a std::collections::HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
-            let text_columns = self.text_columns(&query_str, &bind_values).await?;
-            let query = bind_params(sqlx::query(&query_str), &bind_values);
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+        use faucet_core::columnar::scalar::{Gate, ScalarGate};
 
-            let calls = self.calls.get();
-            calls.record("query");
-            let steps = calls.with_roundtrip_metering(false);
-            let mut rows = query.fetch(&self.pool);
-            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
-            let initial_capacity = if batch_size == 0 { 1024 } else { batch_size };
-            let mut buffer: Vec<Value> = Vec::with_capacity(initial_capacity);
-            let mut total = 0usize;
-            let mut checked = false;
-            let json = self.json_context();
-            let mut plan = None;
-
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
-            {
-                if !checked {
-                    check_unique_columns(&row)?;
-                    checked = true;
-                }
-                let record = decode_row(&mut plan, &row, &text_columns, &json)?;
-                if let Some(t) = tracker.as_mut() {
-                    t.resolve_column(&record)?;
-                }
-                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
-                    buffer.push(record);
-                }
-                if buffer.len() >= chunk {
-                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(initial_capacity));
-                    total += page.len();
-                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                    yield StreamPage { records: page, bookmark };
-                }
-            }
-            if !buffer.is_empty() || tracker.is_some() {
-                total += buffer.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "MySQL incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
+        match ScalarGate::decide(
+            self.config.columnar,
+            self.config.batch_size,
+            !matches!(self.config.replication, MysqlReplication::Full),
+        ) {
+            Gate::Off => None,
+            Gate::Rows(reason) => {
+                note_fallback(
+                    &self.calls.get(),
+                    reason,
+                    "the read cannot be scalar batches",
                 );
+                None
             }
-
-            tracing::info!(
-                rows = total,
-                batch_size,
-                query = %self.config.query,
-                "MySQL source stream complete",
-            );
-        })
+            Gate::Scalar => Some(Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>),
+        }
     }
 
     async fn fetch_with_context_incremental(
@@ -1201,6 +1398,12 @@ impl faucet_core::Source for MysqlSource {
             .range_read(true)
             .range_digest(true)
             .declared_columns(true)
+            .scalar_columnar(
+                cfg!(feature = "arrow")
+                    && self.config.columnar
+                    && self.config.batch_size != 0
+                    && matches!(self.config.replication, MysqlReplication::Full),
+            )
             .build()
     }
 
@@ -1489,6 +1692,15 @@ fn key_discovery_error(e: sqlx::Error) -> FaucetError {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    #[cfg(not(feature = "arrow"))]
+    #[test]
+    fn columnar_without_the_arrow_feature_is_reported_as_ignored() {
+        let mut config = super::MysqlSourceConfig::new("mysql://root@127.0.0.1:1/db", "SELECT 1");
+        assert!(!super::columnar_ignored(&config));
+        config.columnar = true;
+        assert!(super::columnar_ignored(&config));
+    }
+
     use super::*;
 
     #[test]
@@ -1771,6 +1983,10 @@ mod tests {
             json_warned: Mutex::new(Default::default()),
             start_bookmark: Mutex::new(None),
             calls: CallSlot::new(CallContext::new().without_timeout()),
+            #[cfg(feature = "arrow")]
+            demote_after_rows: None,
+            #[cfg(feature = "arrow")]
+            shape_change_after_rows: None,
         }
     }
 

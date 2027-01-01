@@ -72,6 +72,7 @@ faucet run pipeline.yaml
 |-------|------|---------|-------------|
 | `max_connections` | int | `10` | Maximum pooled connections. |
 | `batch_size` | int | `1000` | Records per emitted `StreamPage`. **`0` = no batching**: the entire result set is emitted as a single page (good for small lookup tables, or sinks that prefer one large request). |
+| `columnar` | bool | `false` | Opt-in scalar Arrow batches for a full, batched read into a Parquet file sink with an inferred schema; see [Columnar reads](#columnar-reads). Needs the crate's `arrow` feature (otherwise ignored with one warning). |
 | `shard` | object | *(unset)* | Optional [Mode B sharding](#sharded-execution-cluster-mode-b): `{ key: <integer column> }`. Opts the source into primary-key range splitting under `faucet serve --cluster`; no effect on a plain `faucet run`. |
 | `statement_timeout_secs` | int (seconds) | `300` | Bounds the query's first response and every wait for the next row. **`0` disables** (wait indefinitely). |
 | `state_key` | string | *(derived)* | Explicit state-store key for the incremental bookmark. When unset, a stable key is derived from the server's host, port and database plus a fingerprint of the query (`connection_url` or `connection_string`). Before #930 A39-F011 it named the `connection_url` host only, so two databases on one server shared a bookmark. That earlier key is not migrated, because its bookmark may belong to another database: a library pipeline relying on the derived key starts once from its initial position after upgrading (set `state_key` to pin it). The query fingerprint changed in #839 (a fixed FNV-1a hash replaced Rust's `DefaultHasher`, which is not stable across releases), so a library pipeline relying on the derived key starts once from its initial position after upgrading; set `state_key` to pin it. Runs through the `faucet` CLI are unaffected — the CLI keys state by pipeline and row. |
@@ -330,7 +331,7 @@ For incremental replication, set `cfg.replication` to `MssqlReplication::Increme
 
 ## Feature flags
 
-This crate has no optional features of its own; enable it in the CLI/umbrella via the `source-mssql` feature (included in the `source` and `full` aggregates, but not in the CLI default build).
+The only optional Cargo feature is `arrow` (`faucet-core/arrow`), which compiles the opt-in [columnar read](#columnar-reads); the CLI and umbrella `arrow` feature forwards it. Enable the connector in the CLI/umbrella via the `source-mssql` feature (included in the `source` and `full` aggregates, but not in the CLI default build).
 
 ## Troubleshooting / FAQ
 
@@ -397,7 +398,7 @@ Outside the cluster coordinator the `shard` config has **no effect** — a plain
 
 ## Capabilities
 
-Declares `discover` and `range_read` (`faucet verify` reads one integer-key range), and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
+Declares `scalar_columnar` (when `columnar: true` on a full, batched read), `discover` and `range_read` (`faucet verify` reads one integer-key range), and `shardable` when a `shard:` block is set. `faucet list --json` prints the declaration.
 
 ## Timeouts, cancellation and retries
 
@@ -418,3 +419,42 @@ different column list) is refused on both the buffered and the paged path: merge
 sets with `UNION ALL`. A trailing empty set (a procedure's status set) is
 tolerated. A `@bookmark` token inside a string literal, comment or a longer
 variable (`@bookmark_old`) is not bound.
+
+## Columnar reads
+
+`columnar: true` (default `false`, #1191) reads a full, batched query into
+scalar Arrow batches instead of JSON records. It only has an effect when the
+destination is a Parquet file sink with an inferred schema and no rollover
+caps, and nothing in the pipeline needs the records (no transform, masking,
+quality, contract, drift, DLQ, resilience, exactly-once, keyed write or
+overwrite pass). It applies to a plain `faucet run` only: lineage, a catalog,
+`--limit` and `faucet serve` read rows. Incremental reads and `batch_size: 0`
+read rows.
+
+The columnar read is held to one contract: the batches read back, value for
+value and key for key, are the records the row read emits, in the same pages
+and with the same non-finite count. Columns are typed from the one
+`sp_describe_first_result_set` the source already runs for the exact `MONEY`
+read (it is not repeated); a statement SQL Server cannot describe, or with a
+column that has no exact scalar shape, is read on rows as a whole. A cell that
+comes out in another shape than its column's type demotes the rest of the
+statement to rows (the page in progress is completed as a rows page to the
+same `batch_size` boundary). Nothing is coerced. Both cases are counted in
+`faucet_source_scalar_fallback_total{reason}` and logged once. The decoder is
+the row read's own, so every rendering goes through `faucet_core::fidelity`.
+
+| SQL Server type | Arrow column |
+|---|---|
+| `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | Int64 |
+| `BIT` | Boolean |
+| `FLOAT`, `REAL` | Float64 (through the same `fidelity` renderings as the row read; `NaN` / `Inf` become a counted null) |
+| `DECIMAL`, `NUMERIC`, `MONEY`, `SMALLMONEY`, `CHAR`, `VARCHAR`, `NCHAR`, `NVARCHAR`, `TEXT`, `NTEXT`, `XML`, `UNIQUEIDENTIFIER`, `BINARY`, `VARBINARY`, `IMAGE`, `ROWVERSION`, `DATE`, `TIME`, `DATETIME`, `DATETIME2`, `SMALLDATETIME`, `DATETIMEOFFSET` | Utf8 (exactly the text the row read renders: exact decimals at their scale, binary as base64, instants as ISO text) |
+| `SQL_VARIANT`, `HIERARCHYID`, `GEOGRAPHY`, `GEOMETRY`, `JSON`, `VECTOR`, and any other type | the whole statement is read on rows |
+
+The Arrow column order follows `serde_json::Map`, i.e. the query's column order
+only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
+sorted by name, exactly like the file the row path writes. Byte metering
+differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
+usage estimates move with the switch. Measured (median of 3, 2,000,000 rows to Parquet, SQL Server 2022 container under amd64 emulation): 1.81x faster end to end than the row read, byte-identical output. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is `faucet_core::columnar::scalar`,
+proven by `faucet-conformance`'s `assert_scalar_matches_rows`. See
+[the runnable example](../../../cli/examples/mssql_to_parquet.yaml).

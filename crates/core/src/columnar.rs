@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 mod direct;
+pub mod scalar;
 
 /// A page of records in **columnar** (Arrow) form, the columnar analogue of
 /// [`StreamPage`](crate::StreamPage).
@@ -65,10 +66,21 @@ pub type ScalarRead<'a> = std::pin::Pin<
 >;
 
 pub(crate) enum ScalarRoute<'a> {
+    /// The read starts with rows: the ordinary row loop runs it.
     Rows(crate::forward::__forward::Pages<'a, crate::StreamPage>),
-    Batches(crate::forward::__forward::Pages<'a, ColumnarPage>),
+    /// The read starts with a batch. Batch and rows pages follow in one stream;
+    /// once a rows page has been seen a batch is an error (the source demotes
+    /// to rows for the rest of the statement and never goes back).
+    Batches(crate::forward::__forward::Pages<'a, ScalarReadPage>),
 }
 
+/// Poll a scalar read's first page and choose the loop that runs it.
+///
+/// The first page is polled here, before the pipeline's lag poller and the
+/// code after the scalar block, so for every `columnar: true` read the first
+/// backend read happens before the lag poll; the batch route does not poll the
+/// lag poller (a pre-existing property of the columnar loop). A cancel before
+/// the first page ends the read without polling the source.
 pub(crate) async fn route_scalar_pages<'a>(
     mut pages: ScalarRead<'a>,
     cancel: Option<&crate::CancellationToken>,
@@ -89,11 +101,19 @@ pub(crate) async fn route_scalar_pages<'a>(
     let batches = matches!(first, Some(Ok(ScalarReadPage::Batch(_))));
     let pages = futures::stream::iter(first).chain(pages);
     if batches {
-        ScalarRoute::Batches(Box::pin(pages.map(|page| match page? {
-            ScalarReadPage::Batch(page) => Ok(page),
-            ScalarReadPage::Rows(_) => Err(FaucetError::Source(
-                "source switched to rows after starting a scalar batch read".into(),
-            )),
+        let mut demoted = false;
+        ScalarRoute::Batches(Box::pin(pages.map(move |page| {
+            let page = page?;
+            match &page {
+                ScalarReadPage::Rows(_) => demoted = true,
+                ScalarReadPage::Batch(_) if demoted => {
+                    return Err(FaucetError::Source(
+                        "source returned a scalar batch after a rows page".into(),
+                    ));
+                }
+                ScalarReadPage::Batch(_) => {}
+            }
+            Ok(page)
         })))
     } else {
         ScalarRoute::Rows(Box::pin(pages.map(|page| match page? {
@@ -103,6 +123,20 @@ pub(crate) async fn route_scalar_pages<'a>(
             )),
         })))
     }
+}
+
+/// Drain a scalar read into its pages. For conformance helpers and tests: the
+/// pipeline itself streams.
+#[doc(hidden)]
+pub async fn collect_scalar_read(
+    mut read: ScalarRead<'_>,
+) -> Result<Vec<ScalarReadPage>, FaucetError> {
+    use futures::StreamExt as _;
+    let mut pages = Vec::new();
+    while let Some(page) = read.next().await {
+        pages.push(page?);
+    }
+    Ok(pages)
 }
 
 /// Map any display-able error into a [`FaucetError::Transform`] with context.
@@ -1763,13 +1797,39 @@ mod scalar_route_tests {
             pages.next().await,
             Some(Err(FaucetError::Source(_)))
         ));
+    }
 
-        let input = stream::iter([Ok(batch()), Ok(rows())]);
+    #[tokio::test]
+    async fn pass_through_demoted_rows_after_batch() {
+        use super::{ColumnarPage, values_to_record_batch_inferred};
+
+        let rows = || {
+            ScalarReadPage::Rows(StreamPage {
+                records: vec![json!({"id": 7})],
+                bookmark: None,
+            })
+        };
+        let batch = || {
+            ScalarReadPage::Batch(ColumnarPage::new(
+                values_to_record_batch_inferred(&[json!({"id": 7})]).unwrap(),
+                None,
+            ))
+        };
+        // A rows page after a batch is the demotion and passes through; a
+        // batch after that rows page is refused.
+        let input = stream::iter([Ok(batch()), Ok(rows()), Ok(batch())]);
         let ScalarRoute::Batches(mut pages) = route_scalar_pages(Box::pin(input), None).await
         else {
             panic!("expected batches");
         };
-        assert!(pages.next().await.unwrap().is_ok());
+        assert!(matches!(
+            pages.next().await,
+            Some(Ok(ScalarReadPage::Batch(_)))
+        ));
+        assert!(matches!(
+            pages.next().await,
+            Some(Ok(ScalarReadPage::Rows(_)))
+        ));
         assert!(matches!(
             pages.next().await,
             Some(Err(FaucetError::Source(_)))

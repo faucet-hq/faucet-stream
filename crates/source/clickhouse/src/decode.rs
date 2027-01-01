@@ -35,7 +35,9 @@ enum Kind {
     AsIs,
 }
 
-fn kind_of(type_name: &str) -> Kind {
+/// A type name without its `Nullable(` / `LowCardinality(` wrappers, in either
+/// nesting order.
+pub(crate) fn unwrapped(type_name: &str) -> &str {
     let mut t = type_name.trim();
     loop {
         let inner = ["Nullable(", "LowCardinality("]
@@ -46,7 +48,11 @@ fn kind_of(type_name: &str) -> Kind {
             None => break,
         }
     }
-    match t {
+    t
+}
+
+fn kind_of(type_name: &str) -> Kind {
+    match unwrapped(type_name) {
         "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
             Kind::Integer
         }
@@ -73,7 +79,7 @@ fn cell(kind: Kind, v: Value) -> Value {
 enum State {
     Names,
     Types(Vec<String>),
-    Rows(Vec<String>, Vec<Kind>),
+    Rows(Vec<String>, Vec<String>, Vec<Kind>),
 }
 
 /// Line-at-a-time decoder: the first line names the columns, the second gives
@@ -111,6 +117,35 @@ fn strings(line: Value, what: &str) -> Result<Vec<String>, FaucetError> {
 impl CompactDecoder {
     /// Feed one response line; returns a record for a data row.
     pub(crate) fn push_line(&mut self, line: &[u8]) -> Result<Option<Value>, FaucetError> {
+        Ok(self.push_cells(line)?.map(|cells| self.record(cells)))
+    }
+
+    /// The record a data row's decoded cells make (the row path's shape: one
+    /// key per column, in header order).
+    pub(crate) fn record(&self, cells: Vec<Value>) -> Value {
+        let State::Rows(names, ..) = &self.state else {
+            return Value::Null;
+        };
+        let mut map = Map::with_capacity(names.len());
+        for (name, v) in names.iter().zip(cells) {
+            map.insert(name.clone(), v);
+        }
+        Value::Object(map)
+    }
+
+    /// The column names and type names, once the header has been read.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+    pub(crate) fn header(&self) -> Option<(&[String], &[String])> {
+        match &self.state {
+            State::Rows(names, types, _) => Some((names, types)),
+            _ => None,
+        }
+    }
+
+    /// Feed one response line; returns the decoded cells of a data row, the
+    /// one decoding both the row path ([`push_line`](Self::push_line)) and the
+    /// scalar columnar read use.
+    pub(crate) fn push_cells(&mut self, line: &[u8]) -> Result<Option<Vec<Value>>, FaucetError> {
         let text = std::str::from_utf8(line)
             .map_err(|e| FaucetError::Source(format!("ClickHouse: non-UTF-8 response line: {e}")))?
             .trim();
@@ -137,18 +172,16 @@ impl CompactDecoder {
                     )));
                 }
                 let kinds = types.iter().map(|t| kind_of(t)).collect();
-                self.state = State::Rows(names, kinds);
+                self.state = State::Rows(names, types, kinds);
                 Ok(None)
             }
-            State::Rows(names, kinds) => {
-                let row = match value {
-                    Value::Array(cells) if cells.len() == names.len() => {
-                        let mut map = Map::with_capacity(names.len());
-                        for ((name, kind), v) in names.iter().zip(&kinds).zip(cells) {
-                            map.insert(name.clone(), cell(*kind, v));
-                        }
-                        Value::Object(map)
-                    }
+            State::Rows(names, types, kinds) => {
+                let cells = match value {
+                    Value::Array(cells) if cells.len() == names.len() => cells
+                        .into_iter()
+                        .zip(&kinds)
+                        .map(|(v, kind)| cell(*kind, v))
+                        .collect::<Vec<_>>(),
                     other => {
                         return Err(FaucetError::Source(format!(
                             "ClickHouse: expected a row of {} cells, got {other}",
@@ -156,8 +189,8 @@ impl CompactDecoder {
                         )));
                     }
                 };
-                self.state = State::Rows(names, kinds);
-                Ok(Some(row))
+                self.state = State::Rows(names, types, kinds);
+                Ok(Some(cells))
             }
         }
     }
