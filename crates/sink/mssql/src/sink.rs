@@ -809,7 +809,7 @@ impl MssqlDriver {
         // H6). Forcing a transaction makes the chunk atomic so re-running is safe.
         let txn = self.config.transaction_per_batch || rows.len() > per_insert;
         if txn {
-            // `BEGIN TRAN` goes out with the first INSERT, in one batch.
+            // `BEGIN TRAN` is its own round trip (see `begin_deferred`).
             self.begin_deferred(conn).await?;
         }
 
@@ -971,7 +971,7 @@ impl MssqlDriver {
         // `max_connections: 1` pool.
         self.column_infos().await?;
         let mut conn = self.checkout().await?;
-        // `BEGIN TRAN` goes out with the first statement, in one batch.
+        // `BEGIN TRAN` is its own round trip (see `begin_deferred`).
         self.begin_deferred(&mut conn).await?;
 
         match self.apply_plans_no_txn(&mut conn, plans).await {
