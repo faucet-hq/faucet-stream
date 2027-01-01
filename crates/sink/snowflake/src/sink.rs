@@ -619,6 +619,9 @@ impl SnowflakeDriver {
             })
             .await?
             .map_err(|e| FaucetError::Sink(format!("Snowflake request failed: {e}")))?;
+        // A redirect may have turned the statement POST into a GET whose 2xx
+        // says nothing about the statement.
+        faucet_core::http::refuse_followed_redirect(&url, &resp)?;
 
         let status = resp.status();
         if !status.is_success() {

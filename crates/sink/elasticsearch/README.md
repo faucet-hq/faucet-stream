@@ -469,6 +469,10 @@ serves the write paths with row accounting. Every request is a call through
 the run's call context with the same op labels as before. The public type and
 config are unchanged.
 
+## Redirects
+
+A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.

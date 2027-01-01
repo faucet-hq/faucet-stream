@@ -308,6 +308,8 @@ impl FilesApiStager {
             let resp = outcome.map_err(|e| {
                 FaucetError::Sink(format!("databricks sink: Files API {method} {path}: {e}"))
             })?;
+            // A PUT / DELETE the server redirected may not have been applied.
+            faucet_core::http::refuse_followed_redirect(url.as_str(), &resp)?;
             let status = resp.status();
             if status.is_success() || (method == reqwest::Method::DELETE && status.as_u16() == 404)
             {

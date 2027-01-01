@@ -458,6 +458,10 @@ are unchanged.
 The `bulk_load` upload authenticates with `bulk_load.credentials` (default: the store's default chain, i.e. the server's own identity). A config submitted to `faucet serve` by a caller may use the server's identity only when the server runs with `--allow-host-credentials` (never for a tenant), so a caller names `access_key` (`s3://`), `service_account_json_file` / `service_account_json_inline` (`gs://`), or `account_key` / `sas_token` (`az://`). The same check runs when the upload store is built.
 Keys in `bulk_load.storage_options` count the way `object_store` reads them: static keys (an id with its secret, a service-account key, an account key or SAS) are the config's own; a key naming a role, profile, metadata endpoint or workload identity uses the server's identity even beside static keys.
 
+## Redirects
+
+A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.

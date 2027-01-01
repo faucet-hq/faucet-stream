@@ -812,7 +812,13 @@ impl StatementClient {
                 })
                 .await?;
             let resp = match sent {
-                Ok(r) => r,
+                Ok(r) => {
+                    if verb == Verb::Post {
+                        // A redirect may have turned the submit into a GET.
+                        faucet_core::http::refuse_followed_redirect(url, &r)?;
+                    }
+                    r
+                }
                 Err(e) => {
                     if verb == Verb::Get && attempt < self.options.max_retries {
                         self.calls

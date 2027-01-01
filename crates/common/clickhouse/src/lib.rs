@@ -181,6 +181,9 @@ pub fn http_client(_conn: &ClickHouseConnection) -> Result<faucet_core::http::Cl
         .read_timeout(HTTP_READ_TIMEOUT)
         .sensitive_header(USER_HEADER)
         .sensitive_header(KEY_HEADER)
+        // Queries and inserts are POSTs: never let a redirect turn one into a
+        // GET that answers 200 without the statement having run.
+        .refuse_method_changing_redirects(true)
         .build()
 }
 

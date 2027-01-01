@@ -259,6 +259,7 @@ pub struct ClientBuilder {
     inner: reqwest::ClientBuilder,
     max_response_bytes: Option<u64>,
     max_redirects: usize,
+    refuse_method_changing_redirects: bool,
     sensitive: Vec<HeaderName>,
     defaults: HeaderMap,
     credential_hosts: Vec<CredentialHost>,
@@ -294,6 +295,7 @@ impl ClientBuilder {
             inner: reqwest::Client::builder(),
             max_response_bytes: Some(DEFAULT_MAX_RESPONSE_BYTES),
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            refuse_method_changing_redirects: false,
             sensitive: Vec::new(),
             defaults: HeaderMap::new(),
             credential_hosts: Vec::new(),
@@ -392,6 +394,20 @@ impl ClientBuilder {
     /// Follow at most `n` redirects (`0` returns the redirect response).
     pub fn max_redirects(mut self, n: usize) -> Self {
         self.max_redirects = n;
+        self
+    }
+
+    /// Make this client safe for **writes**: a request whose method is not
+    /// `GET` or `HEAD` is never carried through a redirect that would drop or
+    /// change it. A `301`, `302` or `303` answer to such a request (a login
+    /// page or an ingress turning a `POST` into a `GET` looks like a success
+    /// to a status check), and any redirect whose body cannot be replayed
+    /// (`307` / `308` to another origin, an unreadable `Location`), comes back
+    /// as a non-retriable [`FaucetError::HttpStatus`] naming the status and the
+    /// target origin. A same-origin `307` / `308` still replays the method and
+    /// body. Off by default, so readers are unchanged.
+    pub fn refuse_method_changing_redirects(mut self, on: bool) -> Self {
+        self.refuse_method_changing_redirects = on;
         self
     }
 
@@ -526,6 +542,7 @@ impl ClientBuilder {
                 .build()?,
             max_response_bytes: self.max_response_bytes,
             max_redirects: self.max_redirects,
+            refuse_method_changing_redirects: self.refuse_method_changing_redirects,
             sensitive: self.sensitive.into(),
             defaults: self.defaults,
             credential_hosts: self.credential_hosts.into(),
@@ -632,6 +649,7 @@ pub struct Client {
     inner: reqwest::Client,
     max_response_bytes: Option<u64>,
     max_redirects: usize,
+    refuse_method_changing_redirects: bool,
     sensitive: Arc<[HeaderName]>,
     defaults: HeaderMap,
     credential_hosts: Arc<[CredentialHost]>,
@@ -878,14 +896,28 @@ impl Client {
             {
                 return Ok(resp);
             }
+            let writes = self.refuse_method_changing_redirects
+                && method != Method::GET
+                && method != Method::HEAD;
             let Some(next_url) = resp
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|loc| resp.url().join(loc).ok())
             else {
+                if writes {
+                    return Err(write_redirect_refused(status, &url, None));
+                }
                 return Ok(resp);
             };
+            if writes
+                && matches!(
+                    status,
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                )
+            {
+                return Err(write_redirect_refused(status, &url, Some(&next_url)));
+            }
             let from = resp.url().clone();
             if hops >= self.max_redirects {
                 return Err(FaucetError::HttpStatus {
@@ -894,6 +926,7 @@ impl Client {
                     body: format!("too many redirects (more than {})", self.max_redirects),
                 });
             }
+            let next_url_seen = next_url.clone();
             let keep_headers = keeps_headers(&self.credential_hosts, &from, &next_url);
             let Some(next) = redirect_request(
                 status,
@@ -905,6 +938,9 @@ impl Client {
                 &self.sensitive,
                 keep_headers,
             ) else {
+                if writes {
+                    return Err(write_redirect_refused(status, &url, Some(&next_url_seen)));
+                }
                 return Ok(resp);
             };
             hops += 1;
@@ -1011,6 +1047,55 @@ impl Client {
 /// credential host and the hop keeps its scheme.
 fn keeps_headers(hosts: &[CredentialHost], from: &Url, to: &Url) -> bool {
     from.scheme() == to.scheme() && hosts.iter().any(|h| h.matches(to))
+}
+
+/// For a connector that hands out a plain [`reqwest::Client`]
+/// ([`ClientBuilder::build_reqwest`]), which follows same-origin redirects
+/// itself: fail a **write** whose answer came from another URL than the one it
+/// was sent to, since a redirect may have turned it into a `GET` (`301` /
+/// `302` / `303` on a `POST`) and the `2xx` is then no proof the body landed.
+/// Call it on the response of every `POST` / `PUT` / `PATCH` / `DELETE`
+/// before reading its status.
+pub fn refuse_followed_redirect(
+    sent: &str,
+    response: &reqwest::Response,
+) -> Result<(), FaucetError> {
+    let Ok(sent_url) = Url::parse(sent) else {
+        return Ok(());
+    };
+    if *response.url() == sent_url {
+        return Ok(());
+    }
+    Err(FaucetError::HttpStatus {
+        status: 302,
+        url: crate::util::redact_uri_credentials(sent_url.as_str()),
+        body: format!(
+            "the request was redirected to {} before it was answered; a write is not trusted \
+             across a redirect that may have changed its method or dropped its body, so it \
+             was not counted as delivered. Point the connector at the final URL",
+            response.url().origin().ascii_serialization()
+        ),
+    })
+}
+
+/// The error for a write a redirect would have changed or dropped. It names
+/// the status and the origin only (never a path or credentials) and says how to
+/// fix the configuration.
+fn write_redirect_refused(status: StatusCode, sent: &Url, to: Option<&Url>) -> FaucetError {
+    let target = match to {
+        Some(u) => format!("redirecting to {}", u.origin().ascii_serialization()),
+        None => "with a redirect that has no usable Location".to_string(),
+    };
+    FaucetError::HttpStatus {
+        status: status.as_u16(),
+        url: crate::util::redact_uri_credentials(sent.as_str()),
+        body: format!(
+            "the endpoint answered {} {target}; a write is not sent again through a redirect \
+             that changes its method or leaves its origin, so it was not delivered. Point the \
+             connector at the final URL (https, when the redirect is from http to https)",
+            status.as_u16()
+        ),
+    }
 }
 
 /// The request for the next redirect hop, or `None` when the hop is not
@@ -2625,5 +2710,171 @@ mod tests {
         assert_eq!(text.len(), 2048);
         assert!(text.bytes().all(|b| b == b'a'));
         server.abort();
+    }
+
+    /// `POST /go` answers `status` with `Location: to`; `/final` records what
+    /// arrives (method + body).
+    fn post_redirector(status: AxStatus, to: String, hits: Arc<Mutex<Vec<String>>>) -> Router {
+        let h = hits.clone();
+        Router::new()
+            .route(
+                "/go",
+                any(move || {
+                    let to = to.clone();
+                    async move { (status, [("location", to)]).into_response() }
+                }),
+            )
+            .route(
+                "/final",
+                any(move |m: axum::http::Method, body: String| {
+                    let h = h.clone();
+                    async move {
+                        h.lock().unwrap().push(format!("{m} {body}"));
+                        "ok"
+                    }
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn a_write_client_refuses_a_redirect_that_drops_the_body() {
+        for status in [
+            AxStatus::MOVED_PERMANENTLY,
+            AxStatus::FOUND,
+            AxStatus::SEE_OTHER,
+        ] {
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let base = serve(post_redirector(status, "/final".into(), hits.clone())).await;
+            let client = Client::builder()
+                .refuse_method_changing_redirects(true)
+                .build()
+                .unwrap();
+            let err = client
+                .send(client.post(format!("{base}/go")).body("rows"))
+                .await
+                .unwrap_err();
+            match &err {
+                FaucetError::HttpStatus {
+                    status: s, body, ..
+                } => {
+                    assert_eq!(*s, status.as_u16());
+                    assert!(body.contains("was not delivered"), "{body}");
+                    assert!(body.contains("127.0.0.1"), "{body}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(!err.is_retriable(), "{err}");
+            assert!(
+                hits.lock().unwrap().is_empty(),
+                "/final must not be fetched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_client_still_replays_a_same_origin_307_and_308() {
+        for status in [AxStatus::TEMPORARY_REDIRECT, AxStatus::PERMANENT_REDIRECT] {
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let base = serve(post_redirector(status, "/final".into(), hits.clone())).await;
+            let client = Client::builder()
+                .refuse_method_changing_redirects(true)
+                .build()
+                .unwrap();
+            let resp = client
+                .send(client.post(format!("{base}/go")).body("rows"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(*hits.lock().unwrap(), vec!["POST rows".to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_client_refuses_a_307_to_another_origin_and_a_missing_location() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let other = serve(post_redirector(AxStatus::OK, String::new(), hits.clone())).await;
+        let base = serve(post_redirector(
+            AxStatus::TEMPORARY_REDIRECT,
+            format!("{other}/final"),
+            hits.clone(),
+        ))
+        .await;
+        let client = Client::builder()
+            .refuse_method_changing_redirects(true)
+            .build()
+            .unwrap();
+        let err = client
+            .send(client.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::HttpStatus { status: 307, body, .. } if body.contains("not delivered")),
+            "{err:?}"
+        );
+        assert!(hits.lock().unwrap().is_empty());
+
+        let router = Router::new().route("/go", any(|| async { AxStatus::FOUND.into_response() }));
+        let base = serve(router).await;
+        let err = client
+            .send(client.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::HttpStatus { status: 302, body, .. } if body.contains("no usable Location")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_and_default_clients_are_unchanged_by_the_write_policy() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let base = serve(post_redirector(
+            AxStatus::FOUND,
+            "/final".into(),
+            hits.clone(),
+        ))
+        .await;
+        // Off by default: a POST answered 302 is followed as a GET.
+        let plain = Client::new().unwrap();
+        let resp = plain
+            .send(plain.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(*hits.lock().unwrap(), vec!["GET ".to_string()]);
+        // On, a GET is still followed.
+        hits.lock().unwrap().clear();
+        let writer = Client::builder()
+            .refuse_method_changing_redirects(true)
+            .build()
+            .unwrap();
+        let resp = writer.send(writer.get(format!("{base}/go"))).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(hits.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_plain_reqwest_write_answered_from_another_url_is_refused() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let base = serve(post_redirector(
+            AxStatus::FOUND,
+            "/final".into(),
+            hits.clone(),
+        ))
+        .await;
+        let raw = Client::builder().build_reqwest().unwrap();
+        let sent = format!("{base}/go");
+        let resp = raw.post(&sent).body("rows").send().await.unwrap();
+        let err = refuse_followed_redirect(&sent, &resp).unwrap_err();
+        assert!(!err.is_retriable());
+        assert!(
+            err.to_string().contains("not counted as delivered"),
+            "{err}"
+        );
+        // An answer from the URL it was sent to passes.
+        let direct = format!("{base}/final");
+        let resp = raw.post(&direct).body("rows").send().await.unwrap();
+        assert!(refuse_followed_redirect(&direct, &resp).is_ok());
+        assert!(refuse_followed_redirect("not a url", &resp).is_ok());
     }
 }
