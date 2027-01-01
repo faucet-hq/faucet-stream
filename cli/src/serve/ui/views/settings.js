@@ -46,6 +46,8 @@ export async function renderSettings(host, params) {
   const { detail } = layout(host, "canvas");
   setCrumbs(["Admin", "Settings"]);
   let ready = null;
+  /** `GET /v1/cluster`: the members, behind the token (the anonymous /readyz lists none). */
+  let clusterInfo = null;
   let running = null;
   let reload = null; // { path, at, by } after a reload in this session
   let reloading = false; // a reload request is in flight
@@ -87,7 +89,7 @@ export async function renderSettings(host, params) {
   const server = () => {
     const r = ready;
     const cl = (r && r.cluster) || {};
-    const members = cl.members || [];
+    const members = (clusterInfo && clusterInfo.members) || [];
     const facts = r
       ? [
           kv("History", r.history_ok ? html`<span class="ok">healthy</span>` : html`<span class="bad">degraded</span>`, historyKind(r)),
@@ -183,11 +185,13 @@ export async function renderSettings(host, params) {
   }
 
   paint();
-  const [r] = await Promise.all([
+  const [r, c] = await Promise.all([
     fetch("/readyz").then((x) => x.json()).catch(() => null),
+    api("/v1/cluster").catch(() => null),
     loadRunning(false),
   ]);
   ready = r;
+  clusterInfo = c;
   paint();
   if (params.query.get("token") === "1") {
     setQuery({ token: "" }, { replace: true });

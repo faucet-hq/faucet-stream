@@ -1746,6 +1746,68 @@ async fn a_server_that_never_read_its_definitions_answers_503_not_401() {
     assert_eq!(bad_token.body, no_feed.body);
 }
 
+/// PR #1194 review (A-2, SERVE-AUTO-M2 / decision 8): a feed whose stored row
+/// cannot be read, or whose token row cannot be read, answers its own senders
+/// 503 (the unreadable row may be theirs); an unknown name and every feed with
+/// readable rows keep their answers (401 / 202).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_row_blinds_only_the_feed_it_belongs_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    srv.state.feeds().stop_scheduling();
+    let (orders_uid, orders_token) = srv
+        .feed(json!({"name": "orders", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (_, broken_token) = srv
+        .feed(json!({"name": "broken", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (_, tokened_uid_feed) = srv
+        .feed(json!({"name": "damaged-token", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let damaged_uid = service::find(&srv.state, None, "damaged-token")
+        .await
+        .unwrap()
+        .feed
+        .uid
+        .as_str()
+        .to_string();
+    let _ = (orders_uid, tokened_uid_feed);
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE faucet_feeds SET body = 'not json' WHERE feed_key LIKE '%/broken'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE faucet_feed_tokens SET body = 'not json' WHERE feed = ?")
+        .bind(&damaged_uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+
+    let broken = srv.push("broken", &broken_token, r#"{"n": 1}"#).await;
+    assert_eq!(broken.status, 503, "{}", broken.body);
+    assert!(broken.retry_after.is_some());
+    let damaged = srv
+        .push("damaged-token", "fdt_anything", r#"{"n": 1}"#)
+        .await;
+    assert_eq!(damaged.status, 503, "{}", damaged.body);
+    // Readable feeds are untouched, and an unknown name is still a bad token.
+    assert_eq!(
+        srv.push("orders", &orders_token, r#"{"n": 1}"#)
+            .await
+            .status,
+        202
+    );
+    let unknown = srv.push("no-such-feed", &orders_token, r#"{"n": 1}"#).await;
+    assert_eq!(unknown.status, 401, "{}", unknown.body);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_requests_share_commits_and_lose_or_repeat_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -2870,5 +2932,168 @@ async fn a_feed_change_belongs_to_the_tenant_that_owns_the_feed() {
     assert_eq!(
         call(M::GET, &own_at, "acme-admin-tok", None).await.status,
         404
+    );
+}
+
+/// #1190 SERVE-AUTO-M1: a large signed NDJSON body (verified, split and built
+/// off the async worker) stores exactly the events sent, deduplicated by
+/// `body_path`, and a bad signature on it is still refused. While large posts
+/// are in flight `/healthz` keeps answering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_signed_body_is_handled_off_the_async_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    srv.feed(json!({
+        "name": "bulk",
+        "ingest": {
+            "auth": {"signature": {
+                "header": "X-Signature", "secret": "hmac-secret-bulk", "prefix": "sha256=",
+                "timestamp_header": "X-Timestamp", "tolerance_secs": 300
+            }},
+            "dedupe": {"body_path": "id"}
+        }
+    }))
+    .await;
+    // 3,000 events of ~90 bytes (~270 KiB), two of them repeating an id.
+    let mut body = String::new();
+    for i in 0..3_000 {
+        let id = if i == 2_999 { 0 } else { i };
+        body.push_str(&format!(
+            "{{\"id\": {id}, \"pad\": \"{}\"}}\n",
+            "x".repeat(60)
+        ));
+    }
+    let now = chrono::Utc::now().timestamp();
+    let signed = |body: &str, secret: &str| {
+        format!(
+            "sha256={}",
+            sign(secret, format!("{now}.{body}").as_bytes())
+        )
+    };
+    let send = |body: String, signature: String| {
+        srv.send(
+            srv.client
+                .post(srv.url("/v1/feeds/bulk/events"))
+                .header("content-type", "application/x-ndjson")
+                .header("x-timestamp", now.to_string())
+                .header("x-signature", signature)
+                .body(body),
+        )
+    };
+    let healthy = async {
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let r = srv.client.get(srv.url("/healthz")).send().await.unwrap();
+            assert!(r.status().is_success());
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let good = signed(&body, "hmac-secret-bulk");
+    let (ok, _) = tokio::join!(send(body.clone(), good), healthy);
+    assert_eq!(ok.status, 202, "{}", ok.body);
+    assert_eq!(
+        ok.body["ids"].as_array().unwrap().len(),
+        3_000,
+        "{}",
+        ok.body
+    );
+    assert_eq!(ok.body["duplicates"], 1, "{}", ok.body);
+    let bad = send(body.clone(), signed(&body, "another-secret")).await;
+    assert_eq!(bad.status, 401, "{}", bad.body);
+}
+
+/// A stored token row this server cannot decode (a newer release's shape) is
+/// tied to its feed by the row's feed column: a sender to THAT feed whose
+/// credential finds no match is told to retry (503), never that it is
+/// unauthorized (401); the readable tokens keep working, and a token row
+/// naming no defined feed blinds nobody (#1190, SERVE-HIST-M2, A-4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_token_row_answers_503_not_401_and_the_rest_keep_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    let (uid, token) = srv
+        .feed(json!({"name": "orders", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (_, other_token) = srv
+        .feed(json!({"name": "other", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    // A row for a feed nobody defined blinds no feed; a row of `orders` may be
+    // a sender's own token, so `orders` answers 503 to a credential it cannot
+    // match.
+    for (id, feed) in [
+        ("tok-stray", "x".to_string()),
+        ("tok-bad", uid.as_str().to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
+             VALUES (?, ?, '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
+        )
+        .bind(id)
+        .bind(feed)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+    assert_eq!(srv.push("orders", &token, r#"{"n": 1}"#).await.status, 202);
+    assert_eq!(
+        srv.push("other", &other_token, r#"{"n": 1}"#).await.status,
+        202
+    );
+    assert_eq!(srv.push("other", "fdt_wrong", "{}").await.status, 401);
+    let wrong = srv.push("orders", "fdt_wrong", "{}").await;
+    assert_eq!(wrong.status, 503, "{}", wrong.body);
+    assert!(wrong.retry_after.is_some());
+}
+
+/// PR #1194 review (A-4): an unreadable stored token row makes only ITS feed
+/// answer 503 (the row may be the sender's own token); every other feed, and
+/// an unknown name, keep answering 401 to a bad token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_token_row_blinds_only_its_own_feed() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    let (_, good_token) = srv
+        .feed(json!({"name": "good", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (bad_uid, _) = srv
+        .feed(json!({"name": "damaged", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let url = format!("sqlite:{}", dir.path().join("history.db").display());
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let hit = sqlx::query("UPDATE faucet_feed_tokens SET body = 'not json' WHERE feed = ?")
+        .bind(bad_uid.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(hit.rows_affected(), 1);
+    srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+
+    let wrong = "f".repeat(40);
+    let damaged = srv.push("damaged", &wrong, r#"{"id": 1}"#).await;
+    assert_eq!(damaged.status, 503, "{}", damaged.body);
+    assert_eq!(
+        srv.push("good", &wrong, r#"{"id": 1}"#).await.status,
+        401,
+        "another feed's bad token is still unauthorized"
+    );
+    assert_eq!(
+        srv.push("no-such-feed", &wrong, r#"{"id": 1}"#)
+            .await
+            .status,
+        401,
+        "an unknown name is not told apart"
+    );
+    assert_eq!(
+        srv.push("good", &good_token, r#"{"id": 1}"#).await.status,
+        202
     );
 }

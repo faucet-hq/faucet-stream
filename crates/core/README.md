@@ -276,7 +276,7 @@ let body: serde_json::Value = client.json(resp).await?;
 `faucet_core::http::Client` wraps reqwest: redirects followed by faucet, which
 drops credential headers (and never replays a body) on a hop to another
 origin; bounded buffered reads (`max_response_bytes`, 1 GiB default); one
-status-error shape. `faucet_core::batching` re-chunks under the `batch_size`
+status-error shape. A client built for **writes** (`ClientBuilder::refuse_method_changing_redirects(true)`) never carries a non-`GET`/`HEAD` request through a redirect that drops or changes it: a `301` / `302` / `303` answer, or a `307` / `308` whose body cannot be replayed (another origin, including `http` to `https`), is a non-retriable `HttpStatus` naming the status and target origin, so a login page or ingress redirect cannot make a `POST` look delivered. A same-origin `307` / `308` still replays. For a plain reqwest client (`build_reqwest`), `http::refuse_followed_redirect(sent_url, &response)` fails a write answered from another URL. `faucet_core::batching` re-chunks under the `batch_size`
 contract (`chunks`, `into_chunks`) and bounds concurrency (`map_concurrent`,
 `for_each_concurrent`, `ConcurrencyLimit`).
 
@@ -412,6 +412,8 @@ location's scheme) builds the upload store through
 `StageUploader::from_location_with`, which refuse the default chain where the
 task may not use the host's identity; `staging_host_identity(config,
 pointer)` is the descriptor's answer for a `staging:` block.
+
+`faucet_core::object_path(key)` (feature `object-path`, provider-less; on with `staging`) turns a configured object key or prefix into the `object_store` path with every character kept raw (`Path::from` percent-encodes `%`, `#`, `[` … a second time, so the wire key differs from the configured one). Every object-store connector uses it; `crates/core/tests/object_path_scan.rs` fails on a `Path::from` of a non-literal key elsewhere.
 
 ## Config schema quality
 

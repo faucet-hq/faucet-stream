@@ -542,6 +542,7 @@ mod serve {
             grafana_url: None,
             references: Default::default(),
             pools: Default::default(),
+            limits: Default::default(),
         };
         let mut config = ServeConfig::from_args(args).unwrap();
         config.log_level = "warn".into();

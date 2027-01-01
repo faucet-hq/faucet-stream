@@ -20,6 +20,26 @@ pub struct ServerState {
     inner: Arc<Inner>,
 }
 
+/// The `--default-config` merge base, its digest and when it was loaded:
+/// one value, so a reader and a reload can never disagree about which base a
+/// digest belongs to (#1190, SERVE-CORE-L22).
+struct DefaultBase {
+    value: Option<Arc<Value>>,
+    digest: Option<String>,
+    loaded_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl DefaultBase {
+    fn new(value: Option<Value>, digest: Option<String>) -> Self {
+        let loaded_at = value.as_ref().map(|_| chrono::Utc::now());
+        Self {
+            value: value.map(Arc::new),
+            digest,
+            loaded_at,
+        }
+    }
+}
+
 struct Inner {
     auth: AuthMode,
     prometheus: Option<PrometheusHandle>,
@@ -31,14 +51,21 @@ struct Inner {
     log_export: Arc<crate::serve::log_export::LogExport>,
     /// The `--default-config` merge base, hot-reloadable via `POST /v1/reload`
     /// (#198). An `RwLock` so a reload can swap it while runs read it.
-    default_base: RwLock<Option<Value>>,
-    /// Digest of the unresolved `--default-config` document (#1168, R300).
-    default_base_digest: RwLock<Option<String>>,
+    ///
+    /// The merge base, its digest and its load time are one value, swapped
+    /// together (#1190, SERVE-CORE-L22): a reader never sees a digest that
+    /// describes another base than the one it merged with.
+    default_base: RwLock<DefaultBase>,
     /// Path the default-config was loaded from, so a reload can re-read it.
     default_config_path: Option<PathBuf>,
-    /// When the current merge base was loaded (startup or the last reload).
-    default_loaded_at: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Serializes hot reloads so the last one to start is the last one to land.
+    reload_lock: tokio::sync::Mutex<()>,
     idempotency_retention: Duration,
+    /// `--max-run-concurrency`: the ceiling on a run's `concurrency`.
+    max_run_concurrency: usize,
+    /// `--retain-terminal-runs`: how long finished runs (and their dataset
+    /// events) are kept.
+    retain_terminal_runs: Duration,
     probe_timeout: Duration,
     /// Default retention window (days) for local sink outputs (#587), so the
     /// cleanup handlers and the console can honour and display it.
@@ -54,6 +81,9 @@ struct Inner {
     /// The run-history backend: `memory`, `sqlite` or `postgres` (#1049).
     history_kind: &'static str,
     cluster: crate::serve::cluster::ClusterHandle,
+    /// This process's instance id (the one its heartbeat and leases carry),
+    /// set once at startup; empty before that and in tests that do not set it.
+    instance_id: std::sync::OnceLock<String>,
     #[cfg(feature = "triggers")]
     triggers: crate::serve::triggers::health::TriggersHandle,
     /// The loaded `--templates-sync` file (RFC 0006), when the server was
@@ -147,22 +177,21 @@ impl ServerState {
                 history,
                 log_hub,
                 log_export: Arc::new(crate::serve::log_export::LogExport::from_config(config)),
-                default_loaded_at: RwLock::new(default_base.as_ref().map(|_| chrono::Utc::now())),
-                default_base: RwLock::new(default_base),
-                default_base_digest: RwLock::new(None),
+                default_base: RwLock::new(DefaultBase::new(default_base, None)),
+                reload_lock: tokio::sync::Mutex::new(()),
                 default_config_path: config.default_config_path.clone(),
                 idempotency_retention: config.idempotency_retention,
+                max_run_concurrency: config.max_run_concurrency,
+                retain_terminal_runs: config.retain_terminal_runs,
                 probe_timeout: config.probe_timeout,
                 local_output_retention_days: config.local_output_retention_days,
                 local_output_in_flight_grace: config.local_output_in_flight_grace,
                 preview: config.preview,
                 callback_allow_hosts: config.callback_allow_hosts.clone(),
-                persistent_history: !matches!(
-                    config.history,
-                    crate::serve::config::HistoryBackendSpec::Memory
-                ),
+                persistent_history: !config.history.is_volatile(),
                 history_kind: config.history.kind(),
                 cluster: crate::serve::cluster::ClusterHandle::from_config(config),
+                instance_id: std::sync::OnceLock::new(),
                 #[cfg(feature = "triggers")]
                 triggers,
                 #[cfg(feature = "templates-sync")]
@@ -290,6 +319,20 @@ impl ServerState {
             .clone()
     }
 
+    /// An identity of the vault key in force (its address; `0` with no vault
+    /// or in a build without `encryption`): it changes when the key is
+    /// replaced, so a cache keyed by it is not reused across a rotation.
+    pub fn vault_generation(&self) -> usize {
+        #[cfg(feature = "encryption")]
+        {
+            self.vault().map_or(0, |v| Arc::as_ptr(&v) as usize)
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            0
+        }
+    }
+
     /// The tenant runtime.
     #[cfg(feature = "tenants")]
     pub fn tenants(&self) -> Arc<crate::serve::tenants::TenantsRuntime> {
@@ -415,6 +458,16 @@ impl ServerState {
             .clone()
     }
 
+    /// Record this process's instance id (server startup; the first call wins).
+    pub fn set_instance_id(&self, id: &str) {
+        let _ = self.inner.instance_id.set(id.to_string());
+    }
+
+    /// This process's instance id; empty when none was set.
+    pub fn instance_id(&self) -> &str {
+        self.inner.instance_id.get().map_or("", String::as_str)
+    }
+
     /// Attach the loaded template-sync file (server startup).
     #[cfg(feature = "templates-sync")]
     pub fn set_templates_sync(&self, file: Arc<crate::templates::sync::SyncFile>) {
@@ -516,7 +569,20 @@ impl ServerState {
     /// A snapshot of the `--default-config` merge base (cloned under the read
     /// lock, so a concurrent hot reload can't tear it).
     pub fn default_base(&self) -> Option<Value> {
-        self.inner.default_base.read().unwrap().clone()
+        self.inner
+            .default_base
+            .read()
+            .unwrap()
+            .value
+            .as_deref()
+            .cloned()
+    }
+
+    /// The merge base and its digest read under one lock: what an admission
+    /// records, so the digest always describes the base the run merged with.
+    pub fn default_base_snapshot(&self) -> (Option<Arc<Value>>, Option<String>) {
+        let g = self.inner.default_base.read().unwrap();
+        (g.value.clone(), g.digest.clone())
     }
 
     /// The digest of the `--default-config` document as composed, before any
@@ -524,12 +590,18 @@ impl ServerState {
     /// records at admission so a claim on a replica with other defaults fails
     /// (#1168, R300). `None` without a default config.
     pub fn default_base_digest(&self) -> Option<String> {
-        self.inner.default_base_digest.read().unwrap().clone()
+        self.inner.default_base.read().unwrap().digest.clone()
     }
 
     /// Set the digest of the default config's unresolved document.
     pub fn set_default_base_digest(&self, digest: Option<String>) {
-        *self.inner.default_base_digest.write().unwrap() = digest;
+        self.inner.default_base.write().unwrap().digest = digest;
+    }
+
+    /// Hold this guard across a reload (compose, parse, swap) so two reloads
+    /// never interleave.
+    pub async fn lock_reload(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.reload_lock.lock().await
     }
 
     /// The run-history backend: `memory`, `sqlite` or `postgres` (#1049).
@@ -544,15 +616,30 @@ impl ServerState {
     }
 
     /// Atomically swap the `--default-config` merge base (hot reload, #198).
+    /// The digest is cleared: use [`Self::set_default_base_with_digest`] when
+    /// the digest of the same composed text is known.
     pub fn set_default_base(&self, base: Option<Value>) {
-        *self.inner.default_loaded_at.write().unwrap() = base.as_ref().map(|_| chrono::Utc::now());
-        *self.inner.default_base.write().unwrap() = base;
+        *self.inner.default_base.write().unwrap() = DefaultBase::new(base, None);
+    }
+
+    /// Swap the merge base, its digest and its load time as one value.
+    pub fn set_default_base_with_digest(&self, base: Option<Value>, digest: Option<String>) {
+        *self.inner.default_base.write().unwrap() = DefaultBase::new(base, digest);
     }
 
     /// When the current `--default-config` merge base was loaded (#998):
     /// at startup or by the last reload; `None` without one.
     pub fn default_loaded_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        *self.inner.default_loaded_at.read().unwrap()
+        self.inner.default_base.read().unwrap().loaded_at
+    }
+
+    /// The most concurrent connections or fetches one run may use.
+    pub fn retain_terminal_runs(&self) -> Duration {
+        self.inner.retain_terminal_runs
+    }
+
+    pub fn max_run_concurrency(&self) -> usize {
+        self.inner.max_run_concurrency
     }
 
     pub fn idempotency_retention(&self) -> Duration {
@@ -732,6 +819,11 @@ mod tests {
             auth,
             max_concurrent_runs: 4,
             max_queued_runs: 32,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -808,6 +900,39 @@ mod tests {
         assert_eq!(s.default_base(), Some(serde_json::json!({"version": 1})));
         s.set_default_base(None);
         assert!(s.default_base().is_none());
+    }
+
+    /// #1190 SERVE-CORE-L22: the base and its digest are one value; a reader
+    /// never sees the digest of another base.
+    #[test]
+    fn the_default_base_and_its_digest_are_swapped_as_a_pair() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let s = state(AuthMode::None);
+        s.set_default_base_with_digest(Some(serde_json::json!({"n": 0})), Some("0".into()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 1u32;
+                while !stop.load(Ordering::Relaxed) {
+                    s.set_default_base_with_digest(
+                        Some(serde_json::json!({"n": i})),
+                        Some(i.to_string()),
+                    );
+                    i += 1;
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let (value, digest) = s.default_base_snapshot();
+            let n = value.unwrap()["n"].as_u64().unwrap();
+            assert_eq!(digest.unwrap(), n.to_string());
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(s.default_loaded_at().is_some());
+        s.set_default_base(None);
+        assert_eq!(s.default_base_snapshot().1, None);
     }
 
     // The reload handler is a no-op (200 `reloaded:false`) when the server was

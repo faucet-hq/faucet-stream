@@ -68,6 +68,7 @@ fn args(port: u16, history: String) -> faucet_cli::cli::ServeArgs {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

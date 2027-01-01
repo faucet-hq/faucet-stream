@@ -20,6 +20,53 @@ use redis::{ClientTlsConfig, ConnectionAddr, IntoConnectionInfo, TlsCertificates
 /// Applies to `rediss://` URLs only.
 pub type RedisTls = faucet_core::TlsOptions;
 
+/// Default for the source's and sink's `request_timeout_secs`: how long one
+/// command may wait for its response.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
+
+/// `Some(`[`DEFAULT_REQUEST_TIMEOUT_SECS`]`)`, the serde default of
+/// `request_timeout_secs` (an absent field is the bound, `null` is none).
+pub fn default_request_timeout_secs() -> Option<u64> {
+    Some(DEFAULT_REQUEST_TIMEOUT_SECS)
+}
+
+/// Reject a zero `request_timeout_secs` (`None` means no bound, for the
+/// caller to allow or refuse).
+pub fn validate_request_timeout(who: &str, secs: Option<u64>) -> Result<(), FaucetError> {
+    if secs == Some(0) {
+        return Err(FaucetError::Config(format!(
+            "{who}: request_timeout_secs must be greater than 0 (or null for no bound)"
+        )));
+    }
+    Ok(())
+}
+
+/// The connection-manager settings the source and sink share: three
+/// reconnect attempts with a short backoff, a 10 s connect bound and
+/// `request_timeout_secs` as the bound on each command's response (`None` =
+/// none). A peer that accepts the connection and then goes silent (a
+/// blackholed route, a stopped process) fails the command after it instead of
+/// holding the run forever.
+pub fn manager_config(request_timeout_secs: Option<u64>) -> redis::aio::ConnectionManagerConfig {
+    redis::aio::ConnectionManagerConfig::new()
+        .set_number_of_retries(3)
+        .set_min_delay(std::time::Duration::from_millis(2))
+        .set_max_delay(std::time::Duration::from_secs(1))
+        .set_connection_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_response_timeout(request_timeout_secs.map(std::time::Duration::from_secs))
+}
+
+/// TCP keepalive on every connection: probe after 30 s idle, every 10 s, so
+/// the kernel notices a dead peer between commands too.
+fn with_keepalive(info: redis::ConnectionInfo) -> redis::ConnectionInfo {
+    use redis::io::tcp::{TcpSettings, socket2::TcpKeepalive};
+    let keepalive = TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let settings = TcpSettings::default().set_keepalive(keepalive);
+    info.set_tcp_settings(settings)
+}
+
 /// Build a client for `url` with `tls` applied.
 ///
 /// Every failure is a [`FaucetError::Config`]: an invalid URL, `tls`
@@ -30,6 +77,8 @@ pub fn build_client(url: &str, tls: &RedisTls) -> Result<redis::Client, FaucetEr
     let info = url
         .into_connection_info()
         .map_err(|e| FaucetError::Config(format!("invalid Redis URL: {e}")))?;
+    // Before the TLS branch, so every exit below carries it.
+    let info = with_keepalive(info);
     let url_insecure = matches!(info.addr(), ConnectionAddr::TcpTls { insecure: true, .. });
     if url_insecure && !tls.insecure_skip_verify {
         tracing::warn!("redis: the URL's #insecure fragment disables certificate verification");
@@ -111,6 +160,49 @@ mod tests {
         assert!(insecure(
             &build_client("rediss://h:1/#insecure", &RedisTls::default()).unwrap()
         ));
+    }
+
+    #[test]
+    fn every_client_carries_tcp_keepalive() {
+        let plain = build_client("redis://127.0.0.1:6379", &RedisTls::default()).unwrap();
+        assert!(
+            plain
+                .get_connection_info()
+                .tcp_settings()
+                .keepalive()
+                .is_some()
+        );
+        let tls = build_client("rediss://h:1/#insecure", &RedisTls::default()).unwrap();
+        assert!(
+            tls.get_connection_info()
+                .tcp_settings()
+                .keepalive()
+                .is_some()
+        );
+        let fixture = TlsFixture::generate();
+        let pem = RedisTls {
+            ca_cert_pem: Some(fixture.ca_pem().to_string()),
+            ..Default::default()
+        };
+        let custom = build_client("rediss://h:1", &pem).unwrap();
+        assert!(
+            custom
+                .get_connection_info()
+                .tcp_settings()
+                .keepalive()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_request_timeout_default_and_validation() {
+        assert_eq!(default_request_timeout_secs(), Some(300));
+        assert!(validate_request_timeout("x", Some(1)).is_ok());
+        assert!(validate_request_timeout("x", None).is_ok());
+        let err = validate_request_timeout("redis sink", Some(0)).unwrap_err();
+        assert!(err.to_string().contains("request_timeout_secs"), "{err}");
+        let _ = manager_config(Some(5));
+        let _ = manager_config(None);
     }
 
     #[test]

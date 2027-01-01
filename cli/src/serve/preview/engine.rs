@@ -109,6 +109,75 @@ pub const PREVIEW_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// streams at.
 pub const PREVIEW_UNLIMITED_PAGE_ROWS: usize = faucet_core::DEFAULT_BATCH_SIZE;
 
+/// How one read is paged so the byte budget can bind before a page is in
+/// memory (#1190, G-SERVE-M3): a page arrives whole, so its size is what the
+/// budget cannot interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagePlan {
+    /// The longest line or record the read accepts.
+    pub max_line: usize,
+    /// Rows per page asked of the source.
+    pub page_rows: usize,
+}
+
+/// A line limit never below this, so a small test budget does not reject
+/// ordinary lines.
+const MIN_LINE_BYTES: usize = 1024 * 1024;
+/// Pages never smaller than this many rows.
+const MIN_PAGE_ROWS: usize = 32;
+/// Pages never larger than this many rows.
+const MAX_PAGE_ROWS: usize = 1000;
+
+impl PagePlan {
+    /// The plan for a response-size budget: a line is at most a sixteenth of
+    /// the budget, a page at most about two budgets of such lines.
+    pub fn for_budget(max_bytes: usize) -> Self {
+        let max_line = (max_bytes / 16).max(MIN_LINE_BYTES);
+        let page_rows =
+            (max_bytes.saturating_mul(2) / max_line).clamp(MIN_PAGE_ROWS, MAX_PAGE_ROWS);
+        Self {
+            max_line,
+            page_rows,
+        }
+    }
+
+    /// `config` with the source's own page size and line limit lowered to the
+    /// plan, for the keys the connector declares. A `batch_size` the config
+    /// leaves out is set to the plan's page size; a `batch_size` of `0` ("do not batch") is left
+    /// alone, it is the caller's choice and never sent by the handler.
+    pub fn apply(&self, kind: &str, mut config: Value) -> Value {
+        let declared = |key: &str| {
+            kind == super::jsonl::KIND
+                || crate::registry::cached_connector_schema(true, kind)
+                    .is_some_and(|s| s.get("properties").is_some_and(|p| p.get(key).is_some()))
+        };
+        let Some(obj) = config.as_object_mut() else {
+            return config;
+        };
+        if declared("batch_size") {
+            // A page arrives whole, so a key the config leaves out would page
+            // at the source's own default (often 1000 rows of up to
+            // `max_line` each): the plan's page size is inserted instead.
+            let lowered = match obj.get("batch_size").and_then(Value::as_u64) {
+                Some(0) => None,
+                Some(n) if n <= self.page_rows as u64 => None,
+                _ => Some(self.page_rows as u64),
+            };
+            if let Some(n) = lowered {
+                obj.insert("batch_size".into(), Value::from(n));
+            }
+        }
+        if declared("max_line_bytes") {
+            let lowered = match obj.get("max_line_bytes").and_then(Value::as_u64) {
+                Some(n) => n.min(self.max_line as u64),
+                None => self.max_line as u64,
+            };
+            obj.insert("max_line_bytes".into(), Value::from(lowered));
+        }
+        config
+    }
+}
+
 /// The non-row bounds on one read.
 ///
 /// Separated from the constants above, and passed in rather than read from them,
@@ -241,7 +310,8 @@ async fn read_inner(
         RowCap::Rows(n) => Some(n.max(1).saturating_add(1)),
         RowCap::Unlimited => None,
     };
-    let source = build_source(&req.kind, req.config.clone(), auth).await?;
+    let plan = PagePlan::for_budget(bounds.max_bytes);
+    let source = build_source(&req.kind, plan.apply(&req.kind, req.config.clone()), auth).await?;
 
     let mut rows: Vec<Value> = Vec::new();
     if let Some(want) = want {
@@ -257,7 +327,9 @@ async fn read_inner(
         // The per-page hint. Never `0` ("drain into one page"): a bound that is
         // checked as pages arrive cannot interrupt a read that arrives all at
         // once. An unlimited read is unlimited in rows, paged all the same.
-        let hint = want.unwrap_or(PREVIEW_UNLIMITED_PAGE_ROWS);
+        let hint = want
+            .unwrap_or(PREVIEW_UNLIMITED_PAGE_ROWS)
+            .min(plan.page_rows);
         let mut pages = source.stream_pages(&context, hint);
         'outer: while let Some(page) = pages.next().await {
             let page = page?;
@@ -270,12 +342,27 @@ async fn read_inner(
                 if want.is_some_and(|want| rows.len() >= want) {
                     break 'outer;
                 }
-                if bytes >= bounds.max_bytes {
+                // The budget is a bound on what is returned: a record that
+                // would take the answer past it is the one left out (the first
+                // record is always kept, so an answer is never empty only
+                // because one record is large). #1190, G-SERVE-M3.
+                let size = approx_bytes(&record);
+                if !rows.is_empty() && bytes.saturating_add(size) > bounds.max_bytes {
                     capped_by = Some(Capped::Bytes);
                     break 'outer;
                 }
-                bytes += approx_bytes(&record);
+                bytes = bytes.saturating_add(size);
                 rows.push(record);
+            }
+            // With the budget spent no further page is pulled: a page arrives
+            // whole, so reading one more would hold it all in memory only to
+            // drop it. Whether more exists past the budget is not read to
+            // find out, so the answer says it was capped (it may have ended
+            // exactly here); a single page larger than the budget is bounded
+            // by its source, not by this loop.
+            if bytes >= bounds.max_bytes {
+                capped_by = Some(Capped::Bytes);
+                break;
             }
             // Checked between pages: a bound that can only be observed after a
             // page completes is still a bound, and it keeps the check off the
@@ -588,6 +675,77 @@ mod tests {
         }
     }
 
+    /// PR #1194 review (A-5, G-SERVE-M3): a read's page size and line limit
+    /// follow the byte budget, only for the keys a connector declares, and a
+    /// deliberate `batch_size: 0` is left alone.
+    #[test]
+    fn the_page_plan_follows_the_budget_and_touches_only_declared_keys() {
+        let default = PagePlan::for_budget(PREVIEW_MAX_BYTES);
+        assert_eq!(
+            default,
+            PagePlan {
+                max_line: 4 * 1024 * 1024,
+                page_rows: 32
+            }
+        );
+        let small = PagePlan::for_budget(64);
+        assert_eq!(small.max_line, 1024 * 1024, "never below the floor");
+        assert_eq!(small.page_rows, MIN_PAGE_ROWS);
+        assert!(PagePlan::for_budget(usize::MAX).page_rows <= MAX_PAGE_ROWS);
+
+        let lowered = default.apply(
+            "jsonl",
+            serde_json::json!({"path": "p", "batch_size": 5001, "max_line_bytes": 1u64 << 40}),
+        );
+        assert_eq!(lowered["batch_size"], 32);
+        assert_eq!(lowered["max_line_bytes"], 4 * 1024 * 1024);
+        // A smaller batch stays, an absent line limit gets the plan's, and
+        // the documented zero sentinel is not rewritten.
+        let kept = default.apply("jsonl", serde_json::json!({"path": "p", "batch_size": 10}));
+        assert_eq!(kept["batch_size"], 10);
+        assert_eq!(kept["max_line_bytes"], 4 * 1024 * 1024);
+        let zero = default.apply("jsonl", serde_json::json!({"path": "p", "batch_size": 0}));
+        assert_eq!(zero["batch_size"], 0);
+        // A declared `batch_size` the config omits is set to the plan's page
+        // size (R2C2), for a real connector as well as the built-in kind.
+        let omitted = default.apply("file", serde_json::json!({"path": "p"}));
+        assert_eq!(omitted["batch_size"], 32);
+        let null = default.apply("file", serde_json::json!({"path": "p", "batch_size": null}));
+        assert_eq!(null["batch_size"], 32);
+        // A kind that declares neither key is left as it was.
+        let other = default.apply(
+            "no-such-kind",
+            serde_json::json!({"batch_size": 5001, "x": 1}),
+        );
+        assert_eq!(other, serde_json::json!({"batch_size": 5001, "x": 1}));
+    }
+
+    /// PR #1194 review (A-5): a line past the plan's limit ends the read with
+    /// the source's own error instead of being buffered.
+    #[tokio::test]
+    async fn a_line_past_the_plans_limit_fails_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("wide.jsonl");
+        let blob = "x".repeat(1024 * 1024 + 1024);
+        std::fs::write(&p, format!("{{\"blob\":\"{blob}\"}}\n")).unwrap();
+        let req = PreviewRequest {
+            kind: "jsonl".into(),
+            config: serde_json::json!({ "path": p.to_string_lossy() }),
+            rows: RowCap::Rows(10),
+        };
+        let err = read_capped_with(
+            &req,
+            &AuthCatalog::new(),
+            Bounds {
+                max_bytes: 64,
+                ..Bounds::default()
+            },
+        )
+        .await
+        .expect_err("a line over the limit is an error");
+        assert!(err.to_string().to_lowercase().contains("line"), "{err}");
+    }
+
     #[tokio::test]
     async fn the_byte_budget_bounds_an_unlimited_read() {
         // The property that makes "preview the whole dataset" safe to offer: a
@@ -621,6 +779,68 @@ mod tests {
         assert!(page.rows.len() < 500, "the read must stop before EOF");
         assert!(!page.rows.is_empty(), "…but still return what it read");
         assert!(page.truncated());
+    }
+
+    #[tokio::test]
+    async fn the_byte_budget_stops_pulling_pages_and_the_answer_stays_within_it() {
+        // #1190 G-SERVE-M3: across pages, the budget ends the read (no further
+        // page is pulled once it is spent) and the returned rows never exceed
+        // it, except that the first record is always kept.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("paged.jsonl");
+        let blob = "x".repeat(1024);
+        let body: String = (0..400)
+            .map(|i| format!("{{\"i\":{i},\"blob\":\"{blob}\"}}\n"))
+            .collect();
+        std::fs::write(&p, body).unwrap();
+        let req = PreviewRequest {
+            kind: "jsonl".into(),
+            config: serde_json::json!({
+                "path": p.to_string_lossy(), "batch_size": 10, "limit": 0,
+            }),
+            rows: RowCap::Unlimited,
+        };
+        let bounds = Bounds {
+            max_bytes: 32 * 1024,
+            ..Bounds::default()
+        };
+        let page = read_capped_with(&req, &AuthCatalog::new(), bounds)
+            .await
+            .unwrap();
+        assert_eq!(page.capped_by, Some(Capped::Bytes));
+        assert!(page.truncated());
+        let total: usize = page.rows.iter().map(approx_bytes).sum();
+        assert!(total <= bounds.max_bytes, "{total} past the budget");
+        assert!(
+            page.pages_read <= 4,
+            "pages stop being pulled once the budget is spent: {}",
+            page.pages_read
+        );
+        assert!(!page.rows.is_empty() && page.rows.len() < 400);
+    }
+
+    #[tokio::test]
+    async fn one_record_larger_than_the_budget_is_still_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big.jsonl");
+        let blob = "x".repeat(4096);
+        std::fs::write(
+            &p,
+            format!("{{\"blob\":\"{blob}\"}}\n{{\"blob\":\"{blob}\"}}\n"),
+        )
+        .unwrap();
+        let page = read_capped_with(
+            &unlimited_request(&p.to_string_lossy()),
+            &AuthCatalog::new(),
+            Bounds {
+                max_bytes: 64,
+                ..Bounds::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.rows.len(), 1, "the first record alone, never none");
+        assert_eq!(page.capped_by, Some(Capped::Bytes));
     }
 
     #[tokio::test]
@@ -673,7 +893,12 @@ mod tests {
         assert!(page.truncated());
         // One page's worth, not zero rows and not the file: the deadline is
         // checked *after* a page, so the caller always gets something back.
-        assert_eq!(page.rows.len(), PREVIEW_UNLIMITED_PAGE_ROWS);
+        // A page is the plan's page size, which follows the byte budget
+        // (G-SERVE-M3), not the old fixed 1,000 rows.
+        assert_eq!(
+            page.rows.len(),
+            PagePlan::for_budget(bounds.max_bytes).page_rows
+        );
     }
 
     #[tokio::test]

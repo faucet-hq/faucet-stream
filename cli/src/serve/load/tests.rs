@@ -2754,3 +2754,282 @@ async fn caller_hosts_are_judged_as_the_client_dials_them() {
             .is_err()
     );
 }
+
+// ── #1190 SERVE-CORE-L28: a glob screen is bounded, memoized and off-worker ──
+
+#[cfg(unix)]
+#[test]
+fn a_glob_wider_than_its_budget_is_refused_for_a_caller_and_left_to_the_guard_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    // More entries than a walk may read, in one directory.
+    let wide = dir.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let d = dir.path().display().to_string();
+    // A tiny tree is walked to the end.
+    std::fs::write(wide.join("a.csv"), "x").unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/*.csv")),
+        Walked::Clear
+    ));
+    // A symlink escape is found well inside the budget.
+    std::os::unix::fs::symlink("/dev/zero", wide.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/e*")),
+        Walked::Escapes
+    ));
+    // The entry budget: walk with a budget of zero entries by making the
+    // counter start spent.
+    let mut walk = GlobWalk {
+        r: &r,
+        started: std::time::Instant::now(),
+        entries: GLOB_WALK_ENTRY_LIMIT,
+        matches: 0,
+        exhausted: false,
+    };
+    assert!(
+        !walk.walk(
+            std::path::Path::new("/"),
+            &d.split('/')
+                .filter(|s| !s.is_empty())
+                .chain(["wide", "*.csv"])
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(walk.exhausted, "reading past the entry limit ends the walk");
+}
+
+/// PR #1194 review: the glob walk budget belongs to the whole screening pass,
+/// so a second wide glob of one submission meets what the first left.
+#[cfg(unix)]
+#[test]
+fn glob_walks_of_one_pass_share_one_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    for i in 0..3 {
+        let sub = dir.path().join(format!("s{i}"));
+        std::fs::create_dir(&sub).unwrap();
+        for j in 0..5 {
+            std::fs::write(sub.join(format!("f{j}.csv")), "x").unwrap();
+        }
+    }
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*/*.csv");
+    with_screen_memo(|| {
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+        let (_, spent) = pass_budget().expect("inside a pass");
+        assert!(spent > 0, "the walk's entries are charged to the pass");
+        // A spent pass budget makes the next glob give up at once.
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Exhausted));
+    });
+    assert!(pass_budget().is_none(), "the budget ends with the pass");
+    // Outside a pass every walk has a budget of its own.
+    assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+}
+
+/// PR #1194 review: a panic inside a pass does not leave its memo behind.
+#[test]
+fn a_panicking_screening_pass_clears_its_memo() {
+    let caught = std::panic::catch_unwind(|| with_screen_memo(|| panic!("boom")));
+    assert!(caught.is_err());
+    assert!(screen_memo_get("/x", Access::Write, true).is_none());
+    assert!(pass_budget().is_none());
+    let outer = with_screen_memo(|| 1);
+    assert_eq!(outer, 1);
+}
+
+#[test]
+fn screening_memoizes_a_repeated_path_within_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv").display().to_string();
+    std::fs::write(&path, "x").unwrap();
+    with_screen_memo(|| {
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, true).is_none());
+        let first = path_protected(&path, Access::Read { recursive: false }, true);
+        assert_eq!(
+            screen_memo_get(&path, Access::Read { recursive: false }, true),
+            Some(first)
+        );
+        // Another access or origin is its own answer.
+        assert!(screen_memo_get(&path, Access::Write, true).is_none());
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, false).is_none());
+    });
+    assert!(
+        screen_memo_get(&path, Access::Read { recursive: false }, true).is_none(),
+        "the memo ends with the pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_screens_run_off_the_async_worker_on_a_multi_thread_runtime() {
+    // block_in_place panics on a current-thread runtime, so reaching here
+    // and returning the value proves the flavor guard and the offload.
+    assert_eq!(offload(|| 7), 7);
+}
+
+#[tokio::test]
+async fn blocking_screens_run_in_place_on_a_current_thread_runtime() {
+    assert_eq!(offload(|| 7), 7);
+}
+
+/// #1194 review (S3): the hosts an operator wrote into a template body are
+/// listed; a value a caller supplied, and a host from a token, never are.
+#[test]
+fn operator_written_hosts_skip_caller_values_and_tokens() {
+    let doc = serde_json::json!({
+        "pipeline": {
+            "source": {"type": "rest", "config": {
+                "url": "http://Billing.Internal:8080/v1",
+                "auth": {"type": "oauth2", "config": {"token_url": "https://idp.corp.example/token"}},
+                "other": "https://${param.host}/x",
+            }},
+            "sink": {"type": "http", "config": {"url": "http://10.9.9.9/in"}},
+        }
+    });
+    let mut fields = crate::params::CallerFields::default();
+    fields.insert("/pipeline/sink/config/url", "sink_url");
+    let hosts = operator_written_hosts(&doc, &fields);
+    assert!(hosts.contains(&"billing.internal".to_string()), "{hosts:?}");
+    assert!(hosts.contains(&"idp.corp.example".to_string()), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("10.9.9.9")), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("${")), "{hosts:?}");
+    // With no caller values the sink's host is the operator's.
+    let all = operator_written_hosts(&doc, &crate::params::CallerFields::default());
+    assert!(all.contains(&"10.9.9.9".to_string()), "{all:?}");
+}
+
+/// A tenant's connector host that is private is refused at submit, by literal
+/// (and by resolution, which the core policy tests cover); a public or an
+/// unresolvable name passes, and a policy that does not refuse private hosts
+/// never resolves.
+#[test]
+fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef};
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let r = |v: &str| ResourceRef::new("/host", ResourceKind::Url, v);
+    assert!(check_resolving(&tenant, &r("postgres://10.1.2.3/db")).is_err());
+    assert!(check_resolving(&tenant, &r("postgres://localhost/db")).is_err());
+    assert!(check_resolving(&tenant, &r("http://faucet-no-such-host.invalid/x")).is_ok());
+    assert!(check_url_resolving(&tenant, "http://192.168.0.5/x").is_err());
+    assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
+}
+
+/// PR #1194 round 3 (R3-2): with the memo active, the same text under two
+/// grammars is resolved under each (a counting resolver sees both), and an
+/// answer the memo holds for one grammar is not reused for the other.
+#[test]
+fn the_dns_memo_is_not_shared_between_grammars_in_one_pass() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef, UrlSyntax};
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _lookup = set_test_lookup(std::rc::Rc::new(move |host: &str| {
+        log.borrow_mut().push(host.to_string());
+        Ok(vec!["93.184.216.34:0".parse().unwrap()])
+    }));
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let value = "http://pub.test:9092";
+    with_screen_memo(|| {
+        let plain = ResourceRef::new("/u", ResourceKind::Url, value);
+        let list =
+            ResourceRef::new("/u", ResourceKind::Url, value).with_syntax(Some(UrlSyntax::UrlList));
+        check_resolving(&tenant, &plain).unwrap();
+        check_resolving(&tenant, &plain).unwrap();
+        assert_eq!(seen.borrow().len(), 1, "the same grammar reuses its answer");
+        check_resolving(&tenant, &list).unwrap();
+        assert_eq!(
+            seen.borrow().len(),
+            2,
+            "another grammar is resolved again: {:?}",
+            seen.borrow()
+        );
+    });
+}
+
+/// PR #1194 round 2 (R2S5): one value screened under two grammars is resolved
+/// under each: the memo key carries the kind and the syntax.
+#[test]
+fn the_dns_memo_keeps_the_grammar_apart() {
+    use faucet_core::resolve::{ResourceKind, UrlSyntax};
+    let v = "db.example.com:5432";
+    let plain = dns_memo_key(ResourceKind::Url, None, v);
+    assert_ne!(
+        plain,
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
+    assert_ne!(
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::Ado), v),
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
+    assert_ne!(plain, dns_memo_key(ResourceKind::Path, None, v));
+    assert_eq!(plain, dns_memo_key(ResourceKind::Url, None, v));
+}
+
+/// `**` walks zero or more directories, a literal segment is followed only
+/// when it exists, and a pattern that names nothing is clear.
+#[cfg(unix)]
+#[test]
+fn a_recursive_glob_walks_every_directory_below_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    let deep = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("f.csv"), "x").unwrap();
+    std::fs::write(dir.path().join("top.csv"), "x").unwrap();
+    let r = resolved().expect("the protected set is ready");
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/**/*.csv")),
+        Walked::Clear
+    ));
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/missing/*.csv")),
+        Walked::Clear
+    ));
+    // An invalid segment pattern matches nothing.
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/[/x")),
+        Walked::Clear
+    ));
+    // A symlink to a system file below a `**` is found.
+    std::os::unix::fs::symlink("/dev/zero", deep.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/**/escape")),
+        Walked::Escapes
+    ));
+}
+
+/// A glob too wide to screen is refused for a caller and left to the
+/// per-file guard for a trusted body; memo keys tell accesses apart.
+#[cfg(unix)]
+#[test]
+fn an_exhausted_glob_is_refused_only_for_a_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    std::fs::write(dir.path().join("a.csv"), "x").unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*.csv");
+    with_screen_memo(|| {
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(glob_match_escapes(&r, &pattern, true));
+        assert!(!glob_match_escapes(&r, &pattern, false));
+    });
+    assert!(
+        !glob_match_escapes(&r, &pattern, true),
+        "a fresh walk is clear"
+    );
+    with_screen_memo(|| {
+        screen_memo_put("p", Access::Read { recursive: false }, true, true);
+        screen_memo_put("p", Access::Read { recursive: true }, true, false);
+        screen_memo_put("p", Access::Write, true, true);
+        assert_eq!(
+            screen_memo_get("p", Access::Read { recursive: false }, true),
+            Some(true)
+        );
+        assert_eq!(
+            screen_memo_get("p", Access::Read { recursive: true }, true),
+            Some(false)
+        );
+        assert_eq!(screen_memo_get("p", Access::Write, true), Some(true));
+        assert_eq!(screen_memo_get("p", Access::Write, false), None);
+    });
+}

@@ -113,6 +113,31 @@ pub fn tenant_failed(trigger: &str, tenant: &str) {
     )
     .increment(1);
 }
+/// A trigger sits on a loop the catalog's edges suggest (#1190, DSTRIG-M1).
+pub fn loop_suspected(trigger: &str, suspected: bool) {
+    gauge!("faucet_serve_dataset_trigger_loop_suspected", "trigger" => trigger.to_string())
+        .set(if suspected { 1.0 } else { 0.0 });
+}
+
+/// A `dataset_updated` fire waited for the fire-rate guard (counted once per
+/// throttled episode; the fire is kept, not dropped).
+pub fn rate_limited(trigger: &str) {
+    counter!("faucet_serve_dataset_trigger_rate_limited_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
+
+/// Another live server holds this trigger's state under a different
+/// definition; this server skips it (#1190, DSTRIG-L10).
+pub fn definition_mismatch(trigger: &str, held: bool) {
+    gauge!("faucet_serve_dataset_trigger_definition_mismatch", "trigger" => trigger.to_string())
+        .set(if held { 1.0 } else { 0.0 });
+}
+
+/// A poll panicked and was turned into a failed poll (#1190, SERVE-AUTO-L21).
+pub fn watcher_panic(trigger: &str) {
+    counter!("faucet_serve_trigger_watcher_panics_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
 pub fn error(trigger: &str, kind: &'static str) {
     counter!("faucet_serve_trigger_errors_total", "trigger" => trigger.to_string(), "type" => kind)
         .increment(1);
@@ -211,5 +236,34 @@ mod tests {
             !names.contains("faucet_serve_trigger_last_fire_unix_seconds"),
             "last_fire must not be pre-emitted"
         );
+    }
+
+    #[test]
+    fn a_rate_limited_fire_is_counted_per_trigger() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            rate_limited("t1");
+            rate_limited("t1");
+        });
+        let count = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find_map(|(k, _, _, v)| {
+                let labelled = k.key().labels().any(|l| l.value() == "t1");
+                match v {
+                    DebugValue::Counter(c)
+                        if labelled
+                            && k.key().name()
+                                == "faucet_serve_dataset_trigger_rate_limited_total" =>
+                    {
+                        Some(c)
+                    }
+                    _ => None,
+                }
+            });
+        assert_eq!(count, Some(2));
     }
 }

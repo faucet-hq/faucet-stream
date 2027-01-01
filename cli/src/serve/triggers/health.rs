@@ -101,6 +101,11 @@ pub struct TriggerInfo {
     /// Dataset updated: the trigger's live position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset: Option<DatasetTriggerStatus>,
+    /// Dataset updated: why it reads unhealthy when a standing problem holds
+    /// (the last fire refused for good, a reference never seen), redacted.
+    /// It is this server's view: another replica may not share it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl TriggerInfo {
@@ -136,6 +141,7 @@ impl TriggerInfo {
             datasets: None,
             wait_for: None,
             dataset: None,
+            problem: None,
         };
         match &t.spec.kind {
             TriggerKind::Webhook {
@@ -291,6 +297,17 @@ impl TriggersHandle {
         }
     }
 
+    /// The names of the configured `dataset_updated` triggers (their state
+    /// lives in the settings store, one key per tenant of a fan-out).
+    pub fn dataset_trigger_names(&self) -> Vec<String> {
+        self.inner
+            .catalog
+            .iter()
+            .filter(|t| t.datasets.is_some())
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
     pub fn webhook(&self, name: &str) -> Option<Arc<CompiledTrigger>> {
         self.inner.webhooks.get(name).cloned()
     }
@@ -330,6 +347,19 @@ impl TriggersHandle {
             Arm::Busy
         } else {
             Arm::Coalesce
+        }
+    }
+
+    /// Learn a window another replica already holds (its stamp, read from the
+    /// history): later requests here coalesce without a history call until it
+    /// elapses. A newer local stamp is kept.
+    pub fn adopt_stamp(&self, name: &str, stamp: i64) {
+        let mut e = self.inner.debounce.entry(name.to_string()).or_default();
+        if stamp > e.stamp {
+            *e = Window {
+                stamp,
+                in_flight: false,
+            };
         }
     }
 
@@ -442,6 +472,13 @@ impl TriggersHandle {
                     t.errors_total = c.errors;
                 }
                 if t.datasets.is_some() {
+                    if !t.healthy {
+                        t.problem = self
+                            .inner
+                            .health
+                            .get(&t.name)
+                            .and_then(|h| h.last_error.clone());
+                    }
                     t.dataset = self.dataset_status(&t.name);
                 }
                 t
@@ -603,5 +640,74 @@ mod tests {
         assert_eq!(h.arm("a", window, 70_500), Arm::Busy);
         h.settle_fire("a", 70_000, previous, false);
         assert!(matches!(h.arm("a", window, 71_000), Arm::Fire { .. }));
+    }
+
+    fn dataset_trigger(name: &str) -> CompiledTrigger {
+        let spec: TriggerSpec = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "type": "dataset_updated",
+            "config": "x.yaml",
+            "datasets": ["0123456789abcdef"],
+        }))
+        .unwrap();
+        CompiledTrigger {
+            spec,
+            webhook_path: None,
+        }
+    }
+
+    /// A `dataset_updated` trigger is listed by name, carries its live
+    /// position into the snapshot and the listing, and shows the standing
+    /// problem that made it unhealthy.
+    #[test]
+    fn a_dataset_trigger_reports_its_position_and_problem() {
+        let h = TriggersHandle::from_compiled(&[dataset_trigger("d"), webhook("w")]);
+        assert_eq!(h.dataset_trigger_names(), vec!["d".to_string()]);
+        assert!(h.dataset_status("d").is_none());
+        let status = DatasetTriggerStatus {
+            cursor: 7,
+            backlog: 2,
+            ..Default::default()
+        };
+        h.set_dataset_status("d", status.clone());
+        assert_eq!(h.dataset_status("d"), Some(status.clone()));
+        let snap = h.snapshot();
+        assert_eq!(
+            snap.iter().find(|t| t.name == "d").unwrap().dataset,
+            Some(status.clone())
+        );
+        assert!(
+            snap.iter()
+                .find(|t| t.name == "w")
+                .unwrap()
+                .dataset
+                .is_none()
+        );
+
+        h.record_problem("d", "a fire was refused".into());
+        h.note_fired("d");
+        h.note_error("d");
+        let listed = h.list();
+        let d = listed.iter().find(|t| t.name == "d").unwrap();
+        assert!(!d.healthy);
+        assert_eq!(d.problem.as_deref(), Some("a fire was refused"));
+        assert_eq!(d.dataset, Some(status));
+        assert_eq!((d.fired_total, d.errors_total), (1, 1));
+        let w = listed.iter().find(|t| t.name == "w").unwrap();
+        assert!(w.dataset.is_none() && w.problem.is_none());
+    }
+
+    /// A window another replica holds is adopted; an older stamp is ignored.
+    #[test]
+    fn an_adopted_stamp_coalesces_until_it_elapses() {
+        let h = TriggersHandle::from_compiled(&[webhook("a")]);
+        h.adopt_stamp("a", 10_000);
+        assert!(h.arm_fire("a", 60_000, 20_000).is_none());
+        h.adopt_stamp("a", 5_000);
+        assert!(
+            h.arm_fire("a", 60_000, 30_000).is_none(),
+            "older stamp kept out"
+        );
+        assert!(h.arm_fire("a", 60_000, 70_000).is_some());
     }
 }

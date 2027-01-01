@@ -12,7 +12,7 @@ categories.workspace = true
 
 [dependencies]
 faucet-common-file.workspace = true
-faucet-core.workspace = true
+faucet-core = { workspace = true, features = ["object-path"] }
 faucet-common-azure.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -1150,7 +1150,10 @@ pub async fn notify_tenant(state: &ServerState, tenant: &str, event: crate::noti
                 return;
             }
         };
-    match crate::notify::Notifier::from_specs(&specs) {
+    // Outside any run, so the tenant's private-network refusal rides the
+    // notifier's own client.
+    let policy = Some(std::sync::Arc::new(state.references().tenant_runtime()));
+    match crate::notify::Notifier::from_specs_under(&specs, policy) {
         Ok(Some(n)) => n.emit(event).await,
         Ok(None) => {}
         Err(e) => tracing::warn!(tenant, error = %e, "tenant notifications skipped"),
@@ -1165,6 +1168,42 @@ pub fn validate_notifications(list: &[Value]) -> Result<(), String> {
     crate::notify::Notifier::from_specs(&specs)
         .map(|_| ())
         .map_err(|e| format!("notifications: {e}"))
+}
+
+/// Refuse a tenant `notifications:` list whose channel URLs the tenant
+/// private-network refusal does not allow (a literal private or loopback
+/// host, or a name that resolves to one), so the server never sends a
+/// tenant's notification into its own network. A URL whose host is still a
+/// `${…}` token is judged when it is sent, by the notifier's own policy.
+#[cfg(feature = "notify")]
+pub fn screen_notifications(state: &ServerState, list: &[Value]) -> Result<(), String> {
+    let specs: Vec<crate::notify::NotificationSpec> =
+        serde_json::from_value(Value::Array(list.to_vec()))
+            .map_err(|e| format!("notifications: {e}"))?;
+    let policy = state.references().tenant_runtime();
+    let mut refused = Vec::new();
+    for s in &specs {
+        let Some(url) = s.channel.target_url() else {
+            continue;
+        };
+        if let Err(e) = crate::serve::load::check_url_resolving(&policy, url) {
+            refused.push(format!(
+                "notifications `{}` ({}): {}",
+                s.name,
+                s.channel.kind(),
+                e.reason
+            ));
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    refused.sort();
+    Err(format!(
+        "a tenant's notification channels may not send into the server's private network: {}; \
+         the operator can allow a host with --tenant-allow-internal-host",
+        refused.join("; ")
+    ))
 }
 
 /// What deleting a tenant removed.
@@ -1186,6 +1225,11 @@ pub struct DeleteReport {
     /// positions and tokens (#1034).
     #[serde(default)]
     pub feeds: usize,
+    /// `dataset_updated` trigger states kept for the tenant (its position and
+    /// dataset URIs), deleted so a tenant re-created under the same id starts
+    /// fresh (#1190, DSTRIG-L6).
+    #[serde(default)]
+    pub trigger_state: usize,
     /// State keys that could not be deleted, with why. The tenant is deleted
     /// anyway; these keys are left for the operator.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1342,6 +1386,17 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
             .map_err(|e| ServeError::Unavailable(format!("purging the tenant's feeds: {e}")))?;
     }
 
+    // Every dataset trigger's state for this tenant in the store, not only
+    // the triggers this replica's file names (another replica's file, or a
+    // trigger since removed, may have written one). A trigger name never
+    // holds `:`, so `<name>:<tenant>` splits unambiguously.
+    #[cfg(feature = "triggers")]
+    {
+        report.trigger_state += delete_dataset_trigger_state(history.as_ref(), tenant)
+            .await
+            .map_err(store_err)?;
+    }
+
     let rt = state.tenants();
     for r in history.tenant_state_refs(tenant).await.map_err(store_err)? {
         match delete_state_key(rt.vault.as_deref(), &r).await {
@@ -1358,6 +1413,30 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
 }
 
 /// Delete one recorded state key and its markers from the store it lives in.
+/// Delete the dataset-trigger state of `tenant` under every trigger name in
+/// the settings store; returns how many keys went.
+#[cfg(feature = "triggers")]
+async fn delete_dataset_trigger_state(
+    history: &dyn crate::serve::history::RunHistory,
+    tenant: &str,
+) -> Result<usize, crate::serve::history::HistoryError> {
+    let prefix = crate::serve::triggers::dataset_state::STATE_PREFIX;
+    let mut deleted = 0;
+    for (key, _) in history.meta_list(prefix).await? {
+        let Some((name, owner)) = key
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            continue;
+        };
+        if owner == tenant && !name.is_empty() {
+            history.meta_delete(&key).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 async fn delete_state_key(vault: Option<&Vault>, r: &TenantStateRef) -> Result<(), String> {
     let spec = decode_state_spec(vault, r.spec.as_deref(), &r.tenant)?;
     let store = crate::state::build_state_store(&spec)
@@ -2613,9 +2692,13 @@ mod tests {
         state.history().connection_upsert(&own).await.unwrap();
         let sc = std::sync::Arc::new(scope(&state, "acme").await.unwrap());
         assert!(!sc.operator_connections.contains("own"));
+        // A tenant's files live under `<tenant root>/<tenant id>`.
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("acme").join("out.jsonl");
         let refs =
             crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
                 allow_url_host: vec!["data.example".into()],
+                tenant_path_root: Some(root.path().to_path_buf()),
                 ..Default::default()
             })
             .unwrap();
@@ -2626,7 +2709,7 @@ mod tests {
             serde_json::json!({ "version": 1, "pipeline": {
                 "source": { "type": "rest", "config": {
                     "base_url": "https://data.example", "path": "/x", "auth": { "ref": auth } } },
-                "sink": { "type": "jsonl", "config": { "path": "out.jsonl" } } } })
+                "sink": { "type": "jsonl", "config": { "path": out } } } })
             .to_string()
         };
         let load = |auth: &'static str| {
@@ -3296,6 +3379,40 @@ mod tests {
             decode_state_spec(None, Some("plain:{\"x\":1}"), "t")
                 .unwrap_err()
                 .contains("stored state spec")
+        );
+    }
+
+    /// PR #1194 review (A-8): a tenant's dataset-trigger state goes under
+    /// every trigger name in the store, and nothing else does.
+    #[cfg(feature = "triggers")]
+    #[tokio::test]
+    async fn deleting_a_tenant_clears_its_trigger_state_under_every_trigger_name() {
+        use crate::serve::history::RunHistory as _;
+        let h =
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60));
+        let key = crate::serve::triggers::dataset_state::state_key;
+        for k in [
+            key("in-file", Some("acme")),
+            key("removed-from-file", Some("acme")),
+            key("in-file", Some("globex")),
+            key("in-file", None),
+            key("acme", None),
+        ] {
+            h.meta_put(&k, "{}").await.unwrap();
+        }
+        assert_eq!(delete_dataset_trigger_state(&h, "acme").await.unwrap(), 2);
+        let left: Vec<String> = h
+            .meta_list(crate::serve::triggers::dataset_state::STATE_PREFIX)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(left.contains(&key("in-file", Some("globex"))));
+        assert!(
+            left.contains(&key("acme", None)),
+            "a trigger named like a tenant"
         );
     }
 

@@ -126,11 +126,74 @@ fn check_template(t: &ScheduleTemplate) -> Result<(), String> {
         return Err("template.overlay_version needs template.overlay".into());
     }
     for (k, v) in &t.params {
-        if let serde_json::Value::String(s) = v {
-            schedule_tokens(s).map_err(|e| format!("template.params.{k}: {e}"))?;
-        }
+        check_param_strings(v, &format!("template.params.{k}"))?;
     }
     Ok(())
+}
+
+/// Call `f` with every string leaf of `v` and its JSON path (`a.b[2]`).
+pub fn visit_strings(v: &serde_json::Value, path: &str, f: &mut impl FnMut(&str, &str)) {
+    match v {
+        serde_json::Value::String(s) => f(path, s),
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                visit_strings(item, &format!("{path}[{i}]"), f);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // A sealed secret param is a `{"$sealed": ...}` marker, never text
+            // the schedule substitutes into.
+            if map.contains_key("$sealed") {
+                return;
+            }
+            for (k, item) in map {
+                visit_strings(item, &format!("{path}.{k}"), f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `v` with `f` applied to every string leaf (sealed markers untouched).
+pub fn map_strings(v: &serde_json::Value, f: &impl Fn(&str) -> String) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(f(s)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|i| map_strings(i, f)).collect())
+        }
+        serde_json::Value::Object(map) if !map.contains_key("$sealed") => {
+            serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, i)| (k.clone(), map_strings(i, f)))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+/// Every string leaf of a param, at any depth, may hold only known
+/// `${schedule.*}` tokens: a param the template's bind would refuse on every
+/// tick (`${env:X}`, an unknown token) is refused when the schedule is saved
+/// (#1190, SERVE-AUTO-L4).
+fn check_param_strings(v: &serde_json::Value, root: &str) -> Result<(), String> {
+    let mut problem = None;
+    visit_strings(v, root, &mut |path, s| {
+        if problem.is_some() {
+            return;
+        }
+        if let Err(e) = schedule_tokens(s) {
+            problem = Some(format!("{path}: {e}"));
+            return;
+        }
+        let rest = substitute(s, "", "", "");
+        if rest.contains("${") {
+            problem = Some(format!(
+                "{path}: `${{` is only allowed as a `${{schedule.*}}` token in a schedule's params"
+            ));
+        }
+    });
+    problem.map_or(Ok(()), Err)
 }
 
 /// The floor in force: [`MIN_INTERVAL`]. Debug builds (the test suite) may
@@ -181,8 +244,8 @@ pub fn validate(spec: &ScheduleSpec) -> Result<CompiledSchedule, String> {
     }
     crate::serve::history::labels::check_submitted(&spec.run.labels, false)
         .map_err(|e| format!("run.labels: {e}"))?;
-    if spec.run.timeout_secs == Some(0) {
-        return Err("run.timeout_secs must be >= 1 (omit it for no timeout)".into());
+    if let Err(e) = crate::serve::runner::check_run_timeout(spec.run.timeout_secs) {
+        return Err(format!("run.{e}"));
     }
     if let Some(name) = &spec.run.name {
         schedule_tokens(name).map_err(|e| format!("run.name: {e}"))?;
@@ -241,6 +304,41 @@ mod tests {
         let mut base = json!({"name": "n", "cron": "0 2 * * *", "template": {"id": "t"}});
         crate::merge::merge_value(&mut base, v);
         serde_json::from_value(base).unwrap()
+    }
+
+    /// #1190 SERVE-AUTO-L4: tokens are checked and substituted at any depth.
+    #[test]
+    fn params_are_checked_and_substituted_at_any_depth() {
+        let params = json!({
+            "a": "x-${schedule.tick}",
+            "b": {"c": ["${schedule.name}", {"d": "${schedule.fired_at}"}], "n": 3},
+            "s": {"$sealed": "${schedule.tick}"}
+        });
+        let ok = spec(json!({"template": {"params": params.clone()}}));
+        assert!(validate(&ok).is_ok());
+        let out = map_strings(&params, &|s| substitute(s, "nm", "T", "F"));
+        assert_eq!(out["a"], "x-T");
+        assert_eq!(out["b"]["c"][0], "nm");
+        assert_eq!(out["b"]["c"][1]["d"], "F");
+        assert_eq!(out["b"]["n"], 3);
+        assert_eq!(
+            out["s"]["$sealed"], "${schedule.tick}",
+            "a sealed marker is left alone"
+        );
+        let mut paths = Vec::new();
+        visit_strings(&params, "p", &mut |path, _| paths.push(path.to_string()));
+        assert_eq!(paths, vec!["p.a", "p.b.c[0]", "p.b.c[1].d"]);
+
+        let unknown = err(json!({"template": {"params": {"o": {"l": ["${schedule.nope}"]}}}}));
+        assert!(
+            unknown.contains("template.params.o.l[0]") && unknown.contains("unknown token"),
+            "{unknown}"
+        );
+        let env = err(json!({"template": {"params": {"o": [{"k": "${env:HOME}"}]}}}));
+        assert!(
+            env.contains("template.params.o[0].k") && env.contains("only allowed"),
+            "{env}"
+        );
     }
 
     fn err(v: serde_json::Value) -> String {

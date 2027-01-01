@@ -73,6 +73,8 @@ pub mod local_outputs;
 pub mod masking;
 pub mod metadata;
 pub mod native;
+#[cfg(feature = "object-path")]
+pub mod object_path;
 pub mod object_rollover;
 pub mod observability;
 pub mod path_guard;
@@ -205,6 +207,8 @@ pub use native::{
     CsvDialect, NativeBatch, NativeFormat, NativeLoadCapability, NativeLoadContext, NativePayload,
     NativePlan, NativePlanInputs, plan_native_transfer,
 };
+#[cfg(feature = "object-path")]
+pub use object_path::object_path;
 pub use object_rollover::{CompletedObject, ObjectAccumulator, PageAccumulator};
 #[cfg(feature = "contract")]
 pub use observability::instrumented_apply_contract;

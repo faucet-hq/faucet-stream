@@ -17,6 +17,14 @@ pub const OUTCOMES: &[&str] = &[
 
 pub fn describe() {
     describe_gauge!(
+        "faucet_feed_ingest_blocking_in_flight",
+        "Ingest requests verifying, splitting or building events on the blocking pool"
+    );
+    describe_counter!(
+        "faucet_feed_ingest_busy_total",
+        "Ingest requests answered 503 because the blocking-work permits stayed taken"
+    );
+    describe_gauge!(
         "faucet_feed_depth",
         "Events in the feed that its slowest delivery has not delivered yet"
     );
@@ -173,6 +181,13 @@ pub fn maintenance_behind(feed: &str, behind: bool) {
     });
 }
 
+/// Stored rows of one source (`feed`, `feed_token`, `tenant`) the last
+/// refresh could not decode. Each source has its own series, so a later
+/// read in the same refresh never overwrites an earlier one's count.
+pub fn unreadable_rows(kind: &'static str, n: usize) {
+    crate::serve::metrics::history_unreadable(kind, n);
+}
+
 pub fn store_moved(feed: &str, moved: bool) {
     gauge!("faucet_feed_store_moved", "feed" => feed.to_string()).set(if moved {
         1.0
@@ -226,6 +241,21 @@ pub fn dedupe_hits(feed: &str, events: u64) {
     counter!("faucet_feed_dedupe_hits_total", "feed" => feed.to_string()).increment(events);
 }
 
+/// Ingest requests whose CPU work is on the blocking pool now.
+pub fn blocking_in_flight(delta: f64) {
+    if delta >= 0.0 {
+        gauge!("faucet_feed_ingest_blocking_in_flight").increment(delta);
+    } else {
+        gauge!("faucet_feed_ingest_blocking_in_flight").decrement(-delta);
+    }
+}
+
+/// An ingest request answered 503 because the blocking-work permits stayed
+/// taken for its whole wait.
+pub fn ingest_busy() {
+    counter!("faucet_feed_ingest_busy_total").increment(1);
+}
+
 pub fn replayed(feed: &str) {
     counter!("faucet_feed_ingest_replays_total", "feed" => feed.to_string()).increment(1);
 }
@@ -259,6 +289,10 @@ pub fn forget_feed(feed: &str, deliveries: &[String]) {
     depth(feed, 0);
     undelivered_ratio(feed, 0.0);
     held(feed, 0);
+    // The flags too, or a deleted feed keeps a standing alert (#1190,
+    // SERVE-AUTO-L16).
+    store_moved(feed, false);
+    maintenance_behind(feed, false);
     for d in deliveries {
         forget_delivery(feed, d);
     }

@@ -195,6 +195,27 @@ impl NatsConnectionConfig {
 /// (each waits with the client's growing backoff, a few minutes in total).
 pub const MAX_RECONNECTS: usize = 60;
 
+/// Test override of the reconnect budget (0 = none), so a test can exhaust it
+/// in seconds instead of minutes.
+static TEST_RECONNECT_BUDGET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Make every later connection give up after `n` reconnect attempts. For
+/// tests only; release builds ignore it.
+#[doc(hidden)]
+pub fn set_test_reconnect_budget(n: usize) {
+    TEST_RECONNECT_BUDGET.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The reconnect budget: [`MAX_RECONNECTS`] unless a debug-build test lowered it.
+fn reconnect_budget() -> usize {
+    let test = TEST_RECONNECT_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+    if cfg!(debug_assertions) && test > 0 {
+        return test;
+    }
+    MAX_RECONNECTS
+}
+
 /// Connect to NATS using the shared connection config.
 ///
 /// Applies the configured authentication mode, TLS requirement and connection
@@ -238,7 +259,7 @@ pub async fn connect(cfg: &NatsConnectionConfig) -> Result<async_nats::Client, F
     }
     // async-nats reconnects forever by default, so a long outage would wedge a
     // run with no error (#789 MSG-59).
-    options = options.max_reconnects(MAX_RECONNECTS);
+    options = options.max_reconnects(reconnect_budget());
     if let Some(name) = &cfg.name {
         options = options.name(name.clone());
     }

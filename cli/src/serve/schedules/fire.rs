@@ -200,12 +200,9 @@ pub fn body(
         .params
         .iter()
         .map(|(k, v)| {
-            let v = match v {
-                serde_json::Value::String(s) => serde_json::Value::String(
-                    super::validate::substitute(s, name, &tick_s, &fired_s),
-                ),
-                other => other.clone(),
-            };
+            let v = super::validate::map_strings(v, &|s| {
+                super::validate::substitute(s, name, &tick_s, &fired_s)
+            });
             (k.clone(), v)
         })
         .collect();

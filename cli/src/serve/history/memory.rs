@@ -27,6 +27,9 @@ struct IdemEntry {
     run_id: String,
     fingerprint: String,
     claimed_at: DateTime<Utc>,
+    /// The digest of the request that made the claim (set once its run is
+    /// recorded); a takeover builds a new entry, so it never outlives its run.
+    digest: Option<String>,
 }
 
 /// In-memory Data Movement Catalog state (#279). One `Mutex` guards the whole
@@ -73,6 +76,37 @@ struct DatasetEvents {
     events: Vec<super::DatasetEvent>,
     /// The highest `seq` a purge removed.
     purged_through: i64,
+    /// Per dataset, the positions in `events` of its events, ascending: a
+    /// reader walks only the watched datasets' events, not every event
+    /// (#1190, DSTRIG-L18). Rebuilt by [`DatasetEvents::reindex`] after any
+    /// removal, which moves positions.
+    by_dataset: std::collections::HashMap<String, Vec<usize>>,
+    /// The (run, dataset) pairs present, for the once-only insert.
+    pairs: std::collections::HashSet<(String, String)>,
+}
+
+impl DatasetEvents {
+    /// The events of `dataset`, oldest first.
+    fn of<'a>(&'a self, dataset: &str) -> impl DoubleEndedIterator<Item = &'a super::DatasetEvent> {
+        self.by_dataset
+            .get(dataset)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.events[i])
+    }
+
+    /// Rebuild the indexes after events were removed.
+    fn reindex(&mut self) {
+        self.by_dataset.clear();
+        self.pairs.clear();
+        for (i, e) in self.events.iter().enumerate() {
+            self.by_dataset
+                .entry(e.dataset_id.clone())
+                .or_default()
+                .push(i);
+            self.pairs.insert((e.run_id.clone(), e.dataset_id.clone()));
+        }
+    }
 }
 
 pub struct MemoryHistory {
@@ -363,17 +397,18 @@ impl MemoryHistory {
         writes: &[super::DatasetWrite],
     ) -> Result<(), HistoryError> {
         let mut st = self.events()?;
-        let depth = super::trigger_depth(&rec.labels);
+        let depth = super::chain_depth(&rec.labels, &rec.upstream_runs);
         for w in writes {
-            if st
-                .events
-                .iter()
-                .any(|e| e.run_id == rec.run_id && e.dataset_id == w.dataset_id)
-            {
+            if !st.pairs.insert((rec.run_id.clone(), w.dataset_id.clone())) {
                 continue;
             }
             st.seq += 1;
             let seq = st.seq;
+            let at = st.events.len();
+            st.by_dataset
+                .entry(w.dataset_id.clone())
+                .or_default()
+                .push(at);
             st.events.push(super::DatasetEvent {
                 seq,
                 run_id: rec.run_id.clone(),
@@ -471,6 +506,7 @@ impl RunHistory for MemoryHistory {
                         run_id: run_id.to_string(),
                         fingerprint: fingerprint.to_string(),
                         claimed_at: now,
+                        digest: None,
                     });
                     Ok(Claim::Fresh)
                 } else if e.get().fingerprint == fingerprint {
@@ -484,10 +520,37 @@ impl RunHistory for MemoryHistory {
                     run_id: run_id.to_string(),
                     fingerprint: fingerprint.to_string(),
                     claimed_at: now,
+                    digest: None,
                 });
                 Ok(Claim::Fresh)
             }
         }
+    }
+
+    async fn idempotency_set_digest(
+        &self,
+        key: &str,
+        run_id: &str,
+        digest: &str,
+    ) -> Result<(), HistoryError> {
+        if let Some(mut e) = self.idem.get_mut(key)
+            && e.run_id == run_id
+        {
+            e.digest = Some(digest.to_string());
+        }
+        Ok(())
+    }
+
+    async fn idempotency_by_digest(
+        &self,
+        key: &str,
+        digest: &str,
+        window: Duration,
+    ) -> Result<Option<String>, HistoryError> {
+        Ok(self.idem.get(key).and_then(|e| {
+            (!is_expired(e.claimed_at, Utc::now(), window) && e.digest.as_deref() == Some(digest))
+                .then(|| e.run_id.clone())
+        }))
     }
 
     fn set_file_pins(&self, pins: Vec<templates::Pin>) {
@@ -528,13 +591,25 @@ impl RunHistory for MemoryHistory {
         limit: usize,
     ) -> Result<Vec<super::DatasetEvent>, HistoryError> {
         let st = self.events()?;
-        Ok(st
-            .events
-            .iter()
-            .filter(|e| e.seq > after && datasets.contains(&e.dataset_id) && in_scope(scope, e))
-            .take(limit)
-            .cloned()
-            .collect())
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out: Vec<super::DatasetEvent> = Vec::new();
+        for d in datasets {
+            if seen.contains(&d.as_str()) {
+                continue;
+            }
+            seen.push(d);
+            // Each dataset's events are ascending: at most `limit` of each
+            // can be among the `limit` oldest of all.
+            out.extend(
+                st.of(d)
+                    .filter(|e| e.seq > after && in_scope(scope, e))
+                    .take(limit)
+                    .cloned(),
+            );
+        }
+        out.sort_by_key(|e| e.seq);
+        out.truncate(limit);
+        Ok(out)
     }
 
     async fn dataset_events_newest(
@@ -544,9 +619,8 @@ impl RunHistory for MemoryHistory {
         let st = self.events()?;
         let mut out = Vec::new();
         for (dataset, used) in &query.datasets {
-            if let Some(e) = st.events.iter().rev().find(|e| {
-                &e.dataset_id == dataset
-                    && e.seq > *used
+            if let Some(e) = st.of(dataset).rev().find(|e| {
+                e.seq > *used
                     && !e.rolled_back
                     && e.records >= query.min_records
                     && e.quarantined <= query.max_quarantined
@@ -568,11 +642,9 @@ impl RunHistory for MemoryHistory {
         let mut out = Vec::new();
         for (dataset, used) in &query.datasets {
             let waiting: Vec<&super::DatasetEvent> = st
-                .events
-                .iter()
+                .of(dataset)
                 .filter(|e| {
-                    &e.dataset_id == dataset
-                        && e.seq > *used
+                    e.seq > *used
                         && !e.rolled_back
                         && e.records >= query.min_records
                         && e.quarantined <= query.max_quarantined
@@ -581,7 +653,11 @@ impl RunHistory for MemoryHistory {
                         && in_scope(&query.scope, e)
                 })
                 .collect();
-            if let (Some(newest), Some(oldest)) = (waiting.last(), waiting.first()) {
+            let oldest = waiting
+                .iter()
+                .find(|e| query.oldest_floor.is_none_or(|f| e.finished_at >= f))
+                .or(waiting.last());
+            if let (Some(newest), Some(oldest)) = (waiting.last(), oldest) {
                 out.push(super::UnusedEvents {
                     newest: (*newest).clone(),
                     oldest_at: oldest.finished_at,
@@ -604,6 +680,24 @@ impl RunHistory for MemoryHistory {
         let mut st = self.events()?;
         let mut n = 0;
         for e in st.events.iter_mut().filter(|e| e.run_id == run_id) {
+            e.rolled_back = true;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    async fn mark_run_datasets_rolled_back(
+        &self,
+        run_id: &str,
+        dataset_ids: &[String],
+    ) -> Result<usize, HistoryError> {
+        let mut st = self.events()?;
+        let mut n = 0;
+        for e in st
+            .events
+            .iter_mut()
+            .filter(|e| e.run_id == run_id && dataset_ids.contains(&e.dataset_id))
+        {
             e.rolled_back = true;
             n += 1;
         }
@@ -635,32 +729,36 @@ impl RunHistory for MemoryHistory {
                 self.runs.get(c).map(|r| (r.submitted_at, r.run_id.clone()))
             }
         });
-        let mut rows: Vec<RunRecord> = self
+        // Order and page over the keys of the matching runs and clone only the
+        // page (#1190, SERVE-HIST-L1): a large retained set is not copied per
+        // request.
+        let mut keys: Vec<(DateTime<Utc>, String)> = self
             .runs
             .iter()
             .filter(|r| filter.matches(r))
-            .map(|r| r.clone())
+            .map(|r| (r.submitted_at, r.run_id.clone()))
             .collect();
         // (submitted_at DESC, run_id DESC)
-        rows.sort_by(|a, b| {
-            b.submitted_at
-                .cmp(&a.submitted_at)
-                .then_with(|| b.run_id.cmp(&a.run_id))
-        });
+        keys.sort_by(|a, b| b.cmp(a));
         if let Some(cursor) = &filter.cursor {
             if let Some((ts, id)) = crate::serve::history::decode_run_cursor(cursor) {
-                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
+                keys.retain(|(t, r)| (*t, r.as_str()) < (ts, id.as_str()));
             } else if let Some((ts, id)) = bare_boundary {
-                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
+                keys.retain(|(t, r)| (*t, r.as_str()) < (ts, id.as_str()));
             }
         }
         let limit = filter.limit.max(1);
-        let next_cursor = if rows.len() > limit {
-            Some(crate::serve::history::encode_run_cursor(&rows[limit - 1]))
+        let has_more = keys.len() > limit;
+        keys.truncate(limit);
+        let rows: Vec<RunRecord> = keys
+            .iter()
+            .filter_map(|(_, id)| self.runs.get(id).map(|r| r.clone()))
+            .collect();
+        let next_cursor = if has_more {
+            rows.last().map(crate::serve::history::encode_run_cursor)
         } else {
             None
         };
-        rows.truncate(limit);
         Ok(ListPage {
             runs: rows,
             next_cursor,
@@ -727,6 +825,7 @@ impl RunHistory for MemoryHistory {
                 keep
             });
             st.purged_through = gone;
+            st.reindex();
         }
         // Also drop stale idempotency claims so the map stays bounded.
         self.idem
@@ -1079,7 +1178,12 @@ impl RunHistory for MemoryHistory {
                 update.recorded_at,
             );
             if let Some(v) = new_version {
-                cat.schema_versions.entry(id.clone()).or_default().push(v);
+                let timeline = cat.schema_versions.entry(id.clone()).or_default();
+                timeline.push(v);
+                if timeline.len() > catalog::SCHEMA_VERSION_RETAIN {
+                    let excess = timeline.len() - catalog::SCHEMA_VERSION_RETAIN;
+                    timeline.drain(..excess);
+                }
             }
             if stat_ids_seen.insert(id.clone()) {
                 let points = cat.stats.entry(id.clone()).or_default();
@@ -1395,9 +1499,11 @@ impl RunHistory for MemoryHistory {
         st.sessions.retain(|_, s| s.tenant != id);
         st.state_refs.retain(|(t, _), _| t != id);
         drop(st);
-        self.events()?
-            .events
-            .retain(|e| e.tenant.as_deref() != Some(id));
+        {
+            let mut events = self.events()?;
+            events.events.retain(|e| e.tenant.as_deref() != Some(id));
+            events.reindex();
+        }
         self.schedule_map()?
             .retain(|_, r| r.tenant.as_deref() != Some(id));
         let mut gone = Vec::new();
@@ -2226,6 +2332,20 @@ impl RunHistory for MemoryHistory {
         Ok(true)
     }
 
+    async fn meta_list(&self, prefix: &str) -> Result<Vec<(String, DateTime<Utc>)>, HistoryError> {
+        // Not timestamped here; a process-local store never outlives a
+        // deployment, so everything reads as just written.
+        let now = Utc::now();
+        Ok(self
+            .meta
+            .lock()
+            .map_err(|_| HistoryError::Backend("meta lock poisoned".into()))?
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .map(|k| (k.clone(), now))
+            .collect())
+    }
+
     async fn meta_delete(&self, key: &str) -> Result<(), HistoryError> {
         self.meta
             .lock()
@@ -2312,6 +2432,32 @@ impl RunHistory for MemoryHistory {
         Ok(true)
     }
 
+    async fn feed_insert_limited(
+        &self,
+        feed: &super::feeds::FeedRecord,
+        tenant_max: u64,
+        other_feeds: u64,
+    ) -> Result<super::feeds::FeedInsert, HistoryError> {
+        use super::feeds::FeedInsert;
+        let mut map = self.feed_map()?;
+        let key = feed.key();
+        if map.contains_key(&key) {
+            return Ok(FeedInsert::Exists);
+        }
+        if let Some(tenant) = feed.tenant() {
+            let owned = other_feeds
+                + map
+                    .values()
+                    .filter(|r| r.live() && r.tenant() == Some(tenant))
+                    .count() as u64;
+            if owned >= tenant_max {
+                return Ok(FeedInsert::Limit(owned));
+            }
+        }
+        map.insert(key, feed.clone());
+        Ok(FeedInsert::Inserted)
+    }
+
     async fn feed_replace(
         &self,
         expected: &super::feeds::FeedRecord,
@@ -2381,6 +2527,20 @@ impl RunHistory for MemoryHistory {
         match map.get(&expected.id) {
             Some(current) if current == expected && new.id == expected.id => {
                 map.insert(new.id.clone(), new.clone());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn feed_token_delete(
+        &self,
+        expected: &super::feeds::FeedTokenRecord,
+    ) -> Result<bool, HistoryError> {
+        let mut map = self.feed_token_map()?;
+        match map.get(&expected.id) {
+            Some(current) if current == expected => {
+                map.remove(&expected.id);
                 Ok(true)
             }
             _ => Ok(false),
@@ -3253,6 +3413,65 @@ mod tests {
         assert_eq!(
             h.claim_idempotency("k", "fp2", "run3", w).await.unwrap(),
             Claim::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_claim_keeps_its_request_digest() {
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let w = Duration::from_secs(3600);
+        assert_eq!(
+            h.claim_idempotency("k", "fp", "run1", w).await.unwrap(),
+            Claim::Fresh
+        );
+        // A claim with no digest (a release that predates them) replays nothing
+        // by digest.
+        assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+        h.idempotency_set_digest("k", "run1", "d1").await.unwrap();
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run1")
+        );
+        assert_eq!(h.idempotency_by_digest("k", "d2", w).await.unwrap(), None);
+        assert_eq!(
+            h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+            None
+        );
+        // A digest written for another run than the claim's is refused.
+        h.idempotency_set_digest("k", "run9", "d9").await.unwrap();
+        assert_eq!(h.idempotency_by_digest("k", "d9", w).await.unwrap(), None);
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run1")
+        );
+        // An expired claim replays nothing, and a takeover of it (another run, its
+        // own request) never matches the digest of the run it replaced.
+        assert_eq!(
+            h.idempotency_by_digest("k", "d1", Duration::ZERO)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            h.claim_idempotency("k", "fp2", "run2", Duration::ZERO)
+                .await
+                .unwrap(),
+            Claim::Fresh
+        );
+        assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+        h.idempotency_set_digest("k", "run2", "d2").await.unwrap();
+        assert_eq!(
+            h.idempotency_by_digest("k", "d2", w)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run2")
         );
     }
 

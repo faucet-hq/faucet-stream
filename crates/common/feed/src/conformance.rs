@@ -69,6 +69,7 @@ macro_rules! checks {
 
 checks!(
     append_is_durable_ordered_and_gap_free,
+    append_by_reference_stores_what_append_stores,
     concurrent_appends_never_expose_a_gap,
     dedupe_within_the_window,
     dedupe_replaces_an_expired_row,
@@ -220,6 +221,55 @@ fn full_limit(result: Result<AppendAck>) -> FullLimit {
         Err(FeedError::Full { limit, .. }) => limit,
         other => panic!("expected a full refusal, got {other:?}"),
     }
+}
+
+/// `append_refs` stores exactly what `append` stores for the same events (a
+/// repeated dedupe key inside the batch included) and leaves the caller's
+/// events untouched.
+pub async fn append_by_reference_stores_what_append_stores(backend: &dyn Backend) {
+    let f = Fixture::open(backend).await;
+    let by_value = f.feed(StoreLimits::new().dedupe_window(TTL)).await;
+    let by_ref = f.feed(StoreLimits::new().dedupe_window(TTL)).await;
+    let sent = vec![
+        NewEvent::new("application/json", br#"{"a":1}"#.to_vec())
+            .header("x-event-id", "evt-1")
+            .dedupe_key("evt-1"),
+        NewEvent::new("text/plain", "plain \u{00e9}".as_bytes().to_vec()),
+        NewEvent::new("application/octet-stream", vec![0u8, 159, 255]).sealed(true),
+        NewEvent::new("application/json", br#"{"a":1}"#.to_vec()).dedupe_key("evt-1"),
+    ];
+    let a = f.append(&by_value, sent.clone()).await;
+    let refs: Vec<&NewEvent> = sent.iter().collect();
+    let b = f
+        .store
+        .append_refs(&f.calls, &by_ref, &refs)
+        .await
+        .expect("append_refs");
+    assert_eq!(
+        (a.first_seq, a.last_seq, a.duplicates, a.events.len()),
+        (b.first_seq, b.last_seq, b.duplicates, b.events.len())
+    );
+    for (x, y) in a.events.iter().zip(&b.events) {
+        assert_eq!((x.seq, x.duplicate), (y.seq, y.duplicate));
+    }
+    assert_eq!(b.duplicates, 1, "the repeated dedupe key is stored once");
+    let read = f
+        .store
+        .read(&f.calls, &by_ref, Seq(1), Seq(100))
+        .await
+        .expect("read");
+    assert_eq!(read.events.len(), 3);
+    assert_eq!(read.events[0].payload, sent[0].payload);
+    assert_eq!(read.events[2].payload, sent[2].payload);
+    assert!(read.events[2].sealed);
+    assert_eq!(read.events[0].headers, sent[0].headers);
+    // An empty slice stores nothing and answers an empty acknowledgement.
+    let none = f
+        .store
+        .append_refs(&f.calls, &by_ref, &[])
+        .await
+        .expect("append_refs of nothing");
+    assert!(none.events.is_empty());
 }
 
 /// An append returns after its events are stored, with consecutive sequence

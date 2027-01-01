@@ -576,7 +576,7 @@ fn list_root(prefix: &str) -> Option<ObjectPath> {
 /// `Path::from` would percent-encode characters such as `%`, `[` and `#` a
 /// second time and address a different blob.
 fn object_path(key: &str) -> ObjectPath {
-    ObjectPath::parse(key).unwrap_or_else(|_| ObjectPath::from(key))
+    faucet_core::object_path(key)
 }
 
 fn cap_keys(mut keys: Vec<String>, max: Option<usize>) -> Vec<String> {

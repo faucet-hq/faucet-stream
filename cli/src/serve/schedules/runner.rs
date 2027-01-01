@@ -508,6 +508,49 @@ impl Scheduler {
     }
 }
 
+/// Whether this is the first time `key` is reported unreadable (one log line
+/// per schedule, not one per reconcile).
+fn noted_unreadable(key: &str) -> bool {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Ok(mut seen) = SEEN.lock() else {
+        return false;
+    };
+    if seen.len() > 4096 {
+        seen.clear();
+    }
+    seen.insert(key.to_string())
+}
+
+/// The stored schedules: the whole list is read only when a stored row changed
+/// since the last read (its stamp moved), or the backend keeps no stamps.
+async fn stored_list(
+    state: &ServerState,
+) -> Result<crate::serve::history::Lenient<crate::serve::history::schedules::ScheduleRecord>, String>
+{
+    let history = state.history();
+    let rt = state.schedules();
+    // A stamp read that fails falls back to reading the list, which reports
+    // the error itself if the history is really down.
+    let stamps = history.schedule_stamps().await.ok().flatten();
+    if let Some(stamps) = &stamps
+        && let Some(cached) = rt.stored_if(stamps)
+    {
+        return Ok(cached.list);
+    }
+    // Stamps first: a write between the two reads leaves the cache one step
+    // behind, so the next reload sees a moved stamp and reads again.
+    let list = history
+        .schedule_list_lenient()
+        .await
+        .map_err(|e| e.to_string())?;
+    rt.remember_stored(stamps.map(|stamps| super::StoredList {
+        stamps,
+        list: list.clone(),
+    }));
+    Ok(list)
+}
+
 /// Every schedule this server should tick: the file's, then the stored ones.
 /// A stored schedule never shadows a file one (the API refuses the name).
 pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
@@ -518,13 +561,23 @@ pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
         .cloned()
         .map(|s| (s, None, Source::File, true))
         .collect();
-    let stored = state
-        .history()
-        .schedule_list()
-        .await
-        .map_err(|e| e.to_string())?;
+    // One row that does not decode (a newer release's field, damage) must not
+    // stop every other schedule: it is not ticked on this replica (a peer that
+    // understands it does), counted, and logged once (#1190, SERVE-HIST-M2).
+    let listed = stored_list(state).await?;
+    crate::serve::metrics::history_unreadable("schedule", listed.unreadable.len());
+    for bad in &listed.unreadable {
+        if noted_unreadable(&bad.key) {
+            tracing::warn!(schedule = %bad.key, error = %bad.error, "a stored schedule cannot be read on this server; it is not ticked here");
+        }
+    }
+    let stored = listed.rows;
+    // A set, not a scan of the file's schedules per stored one (#1190,
+    // SERVE-AUTO-L11).
+    let mut taken: std::collections::HashSet<String> =
+        out.iter().map(|(s, _, _, _)| s.name.clone()).collect();
     for r in stored {
-        if out.iter().any(|(s, _, _, _)| s.name == r.spec.name) {
+        if !taken.insert(r.spec.name.clone()) {
             continue;
         }
         let r = if r.id.is_empty() {
@@ -1018,9 +1071,20 @@ pub async fn run_with(state: ServerState, shutdown: CancellationToken, step_limi
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::serve::history::memory::MemoryHistory;
     use serde_json::json;
+
+    /// An unreadable stored schedule is reported once per key, not once per
+    /// reconcile.
+    #[test]
+    fn an_unreadable_schedule_is_noted_once_per_key() {
+        let key = format!("bad-{}", uuid::Uuid::new_v4());
+        assert!(noted_unreadable(&key));
+        assert!(!noted_unreadable(&key));
+        assert!(noted_unreadable(&format!("{key}-other")));
+    }
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -1269,7 +1333,9 @@ mod tests {
     /// A server on a shared (SQL) history, backed in memory for the test.
     async fn shared_state() -> ServerState {
         let mut config = crate::serve::test_support::test_config();
-        config.history = crate::serve::config::HistoryBackendSpec::Sqlite("sqlite::memory:".into());
+        config.history = crate::serve::config::HistoryBackendSpec::Sqlite(
+            "sqlite:/faucet-test-never-opened/history.db".into(),
+        );
         let state = crate::serve::test_support::state_from(&config);
         assert!(state.persistent_history());
         crate::templates::register(
@@ -1450,7 +1516,9 @@ mod tests {
         assert_eq!(e.noted_tzdata_hold, Some(tick));
         // The step hangs inside the tzdata check, before anything else clears the hold.
         let mut config = crate::serve::test_support::test_config();
-        config.history = crate::serve::config::HistoryBackendSpec::Sqlite("sqlite::memory:".into());
+        config.history = crate::serve::config::HistoryBackendSpec::Sqlite(
+            "sqlite:/faucet-test-never-opened/history.db".into(),
+        );
         let hung = ServerState::new(
             &config,
             None,

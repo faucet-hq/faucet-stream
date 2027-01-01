@@ -301,7 +301,9 @@ mod tests {
             Zone::parse("America/Vancouver").unwrap()
         ));
         let mut config = crate::serve::test_support::test_config();
-        config.history = crate::serve::config::HistoryBackendSpec::Sqlite("sqlite::memory:".into());
+        config.history = crate::serve::config::HistoryBackendSpec::Sqlite(
+            "sqlite:/faucet-test-never-opened/history.db".into(),
+        );
         let sql = crate::serve::test_support::state_from(&config);
         assert!(may_hold(&sql, Zone::parse("America/Vancouver").unwrap()));
         assert!(!may_hold(&sql, Zone::UTC));

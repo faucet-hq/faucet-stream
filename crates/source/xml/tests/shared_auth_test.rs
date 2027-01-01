@@ -228,3 +228,105 @@ async fn a_revoked_shared_token_is_refreshed_and_the_request_retried() {
     let records = stream.fetch_all().await.unwrap();
     assert_eq!(records.len(), 2);
 }
+
+/// A provider with the real providers' compare-and-set: `invalidate` refreshes
+/// only when the cached token is the one the caller says was rejected, and
+/// counts each refresh. The empty placeholder credential never matches.
+#[derive(Debug, Default)]
+struct CasProvider {
+    state: std::sync::Mutex<(u32, Vec<Credential>)>,
+}
+
+#[async_trait::async_trait]
+impl AuthProvider for CasProvider {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        Ok(Credential::Bearer(format!(
+            "t{}",
+            self.state.lock().unwrap().0
+        )))
+    }
+    async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let mut s = self.state.lock().unwrap();
+        s.1.push(stale.clone());
+        if *stale == Credential::Bearer(format!("t{}", s.0)) {
+            s.0 += 1;
+        }
+        Ok(Credential::Bearer(format!("t{}", s.0)))
+    }
+    fn provider_name(&self) -> &'static str {
+        "cas"
+    }
+}
+
+#[tokio::test]
+async fn invalidate_names_the_credential_that_was_sent() {
+    let server = MockServer::start().await;
+    mount_rejecting_t0(
+        &server,
+        "GET",
+        "/feed.xml",
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "application/xml")
+            .set_body_string(xml_response(1)),
+    )
+    .await;
+    let provider = Arc::new(CasProvider::default());
+    let stream = XmlStream::new(
+        XmlStreamConfig::new(server.uri(), "/feed.xml").records_element_path("root.item"),
+    )
+    .with_auth_provider(provider.clone());
+    assert_eq!(stream.fetch_all().await.unwrap().len(), 1);
+    let s = provider.state.lock().unwrap();
+    assert_eq!(
+        s.1,
+        vec![Credential::Bearer("t0".into())],
+        "stale = the sent token"
+    );
+    assert_eq!(s.0, 1, "the revoked token was refreshed exactly once");
+}
+
+#[tokio::test]
+async fn rows_sharing_a_revoked_token_refresh_it_once() {
+    let server = MockServer::start().await;
+    mount_rejecting_t0(
+        &server,
+        "GET",
+        "/feed.xml",
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "application/xml")
+            .set_body_string(xml_response(1)),
+    )
+    .await;
+    let provider = Arc::new(CasProvider::default());
+    let make = || {
+        XmlStream::new(
+            XmlStreamConfig::new(server.uri(), "/feed.xml").records_element_path("root.item"),
+        )
+        .with_auth_provider(provider.clone())
+    };
+    let (a, b) = (make(), make());
+    let (ra, rb) = tokio::join!(a.fetch_all(), b.fetch_all());
+    assert_eq!(ra.unwrap().len(), 1);
+    assert_eq!(rb.unwrap().len(), 1);
+    assert_eq!(
+        provider.state.lock().unwrap().0,
+        1,
+        "single refresh for both rows"
+    );
+}
+
+#[tokio::test]
+async fn a_second_rejection_after_reauth_is_returned_not_retried_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let stream = XmlStream::new(
+        XmlStreamConfig::new(server.uri(), "/feed.xml").records_element_path("root.item"),
+    )
+    .with_auth_provider(Arc::new(CasProvider::default()));
+    assert!(stream.fetch_all().await.is_err());
+}

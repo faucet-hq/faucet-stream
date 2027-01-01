@@ -204,6 +204,65 @@ spec:
             # this is on; tenants never.
             - name: FAUCET_SERVE_ALLOW_HOST_CREDENTIALS
               value: {{ .Values.serve.allowHostCredentials | default false | quote }}
+            {{- with .Values.serve.tenants.allowInternalHosts }}
+            # Loopback / private hosts a tenant's config may reach.
+            - name: FAUCET_SERVE_TENANT_ALLOW_INTERNAL_HOST
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.serve.maxRunConcurrency }}
+            # The ceiling on a run's `concurrency`.
+            - name: FAUCET_SERVE_MAX_RUN_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- /* A numeric 0 is a value (also through --set, which types integers int64); nil and "" are unset. */}}
+            {{- with .Values.serve.limits }}
+            {{- with .callbackConcurrency }}
+            - name: FAUCET_SERVE_CALLBACK_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .callbackHostConcurrency }}
+            - name: FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .headerReadTimeoutSecs }}
+            - name: FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .requestBodyIdleTimeoutSecs }}
+            - name: FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" .requestBodyTotalTimeoutSecs) (eq (toString .requestBodyTotalTimeoutSecs) "")) }}
+            - name: FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS
+              value: {{ .requestBodyTotalTimeoutSecs | int64 | quote }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" .writeTimeoutSecs) (eq (toString .writeTimeoutSecs) "")) }}
+            - name: FAUCET_SERVE_WRITE_TIMEOUT_SECS
+              value: {{ .writeTimeoutSecs | int64 | quote }}
+            {{- end }}
+            {{- with .maxConnections }}
+            - name: FAUCET_SERVE_MAX_CONNECTIONS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" .maxConnectionsPerPeer) (eq (toString .maxConnectionsPerPeer) "")) }}
+            - name: FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER
+              value: {{ .maxConnectionsPerPeer | int64 | quote }}
+            {{- end }}
+            {{- with .shutdownConnectionGraceSecs }}
+            - name: FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.serve.runLogLevel }}
+            # The level per-run logs are captured at.
+            - name: FAUCET_SERVE_RUN_LOG_LEVEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.serve.refuseTriggerLoops }}
+            # Refuse to start on a suspected dataset_updated trigger loop.
+            - name: FAUCET_SERVE_REFUSE_TRIGGER_LOOPS
+              value: "true"
+            {{- end }}
             {{- with .Values.serve.allowListen }}
             # Where a submitted config may open a listener.
             - name: FAUCET_SERVE_ALLOW_LISTEN

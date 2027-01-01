@@ -24,6 +24,7 @@ sink:
     database: default
     user: default          # optional; sent as X-ClickHouse-User
     password: ${env:CH_PASSWORD}   # optional; sent as X-ClickHouse-Key
+    read_timeout_secs: 300         # optional; time to the first response byte, default 300
     table: events          # may be schema-qualified, e.g. analytics.events
     batch_size: 1000       # records per INSERT; 0 = whole page in one request
     async_insert: false    # true → server-side async buffering (async_insert=1)
@@ -39,6 +40,8 @@ timestamps (`2024-01-01T05:00:00+05:30`, `…Z`, fractional seconds) load into
 existing `DateTime` / `DateTime64` columns.
 
 ### Authentication
+
+`connection.read_timeout_secs` (default `300`) bounds how long a request waits for its response to make progress: for a query, the time to the first result block and the gap between bytes after it. A query that computes longer before returning anything (a large `GROUP BY`) needs a larger value; pair it with a ClickHouse `max_execution_time` setting so the server aborts first. `null` is refused on the sink, since a hung insert could not be ended. A read timeout on an INSERT is an **unknown outcome** (`OutcomeUnknown`): the page fails whole, nothing is dead-lettered or resent, and the bookmark does not advance.
 
 Username + password (ClickHouse native HTTP auth), sent as the
 `X-ClickHouse-User` / `X-ClickHouse-Key` headers.
@@ -210,6 +213,10 @@ public type and config are unchanged.
 ## Caller configs under `faucet serve`
 
 The `staging` upload authenticates with `staging.credentials` (default: the store's default chain, i.e. the server's own identity). A config submitted to `faucet serve` by a caller may use the server's identity only when the server runs with `--allow-host-credentials` (never for a tenant), so a caller names `access_key` (`s3://`), `service_account_json_file` / `service_account_json_inline` (`gs://`), or `account_key` / `sas_token` (`az://`). The same check runs when the upload store is built.
+
+## Redirects
+
+A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
 
 ## License
 

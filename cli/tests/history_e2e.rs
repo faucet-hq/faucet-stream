@@ -68,6 +68,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
         host_access: false,
         caller_config: false,
         caller_params: Default::default(),
+        operator_hosts: None,
         pool: "default".into(),
         submitted_by: None,
         dlq_location: None,

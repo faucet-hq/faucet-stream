@@ -160,6 +160,19 @@ pub struct Pending {
     /// Submissions that ended in an error so far.
     #[serde(default)]
     pub attempts: u32,
+    /// When the last counted attempt was made (the database's clock). Errors
+    /// are counted once per poll interval cluster-wide, not once per
+    /// replica's poll. Only written while every live member understands it
+    /// ([`crate::serve::history::CAP_TRIGGER_STATE_V2`]); absent otherwise
+    /// and in a state from an older release (#1190, DSTRIG-M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    /// A drop outcome (queue full, tenant limit) for this fire was counted
+    /// once already, by whichever replica recorded it here; the others do not
+    /// count it again. Same capability rule as `last_attempt_at` (#1190,
+    /// DSTRIG-L13).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 impl Pending {
@@ -247,6 +260,13 @@ pub struct State {
     /// run's own finish time). Absent in a state from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
+    /// The instance that last wrote the state. A replica that finds a state
+    /// made under another definition yields to a writer that is still a live
+    /// cluster member instead of resetting it back and forth (#1190,
+    /// DSTRIG-L10). Absent in a state from before it, or one an older replica
+    /// rewrote: the state is then reset as it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
 }
 
 impl State {
@@ -272,6 +292,7 @@ impl State {
             used,
             pending: None,
             created_at: Some(now),
+            writer: None,
         }
     }
 
@@ -327,6 +348,35 @@ impl State {
         next
     }
 
+    /// Whether an error at `now` is a new attempt: at least `gap` since the
+    /// last counted one (or none yet), so N replicas polling together count
+    /// once per interval (#1190, DSTRIG-M2).
+    pub fn attempt_due(&self, now: DateTime<Utc>, gap: chrono::Duration) -> bool {
+        match self.pending.as_ref().and_then(|p| p.last_attempt_at) {
+            Some(last) => now.signed_duration_since(last) >= gap,
+            None => true,
+        }
+    }
+
+    /// [`attempted`](Self::attempted) that records when, for
+    /// [`attempt_due`](Self::attempt_due).
+    pub fn attempted_at(&self, now: DateTime<Utc>) -> Self {
+        let mut next = self.attempted();
+        if let Some(p) = next.pending.as_mut() {
+            p.last_attempt_at = Some(now);
+        }
+        next
+    }
+
+    /// This state with its pending fire marked as counted once for a drop.
+    pub fn kept(&self) -> Self {
+        let mut next = self.clone();
+        if let Some(p) = next.pending.as_mut() {
+            p.kept = true;
+        }
+        next
+    }
+
     /// This state after events were dropped without a fire (a chain past its
     /// depth limit): the events are used, the generation moves on.
     pub fn skipped(&self, consumed: &BTreeMap<String, i64>, newest_seq: i64) -> Self {
@@ -341,11 +391,14 @@ impl State {
     }
 }
 
+/// What every dataset trigger's state key starts with.
+pub const STATE_PREFIX: &str = "trigger_dataset:";
+
 /// The settings-store key of a trigger's state (a tenant's under `tenants:`).
 pub fn state_key(trigger: &str, tenant: Option<&str>) -> String {
     match tenant {
-        Some(t) => format!("trigger_dataset:{trigger}:{t}"),
-        None => format!("trigger_dataset:{trigger}"),
+        Some(t) => format!("{STATE_PREFIX}{trigger}:{t}"),
+        None => format!("{STATE_PREFIX}{trigger}"),
     }
 }
 
@@ -474,13 +527,20 @@ pub enum Settle {
 
 /// Map a fire outcome onto what happens to `pending`.
 pub fn settle(pending: &Pending, outcome: &FireOutcome) -> Settle {
+    settle_counting(pending, outcome, true)
+}
+
+/// [`settle`] where an error counts as an attempt only when `counts` (the
+/// interval since the last counted one has passed); an error that does not
+/// count is never the one that exhausts the attempts.
+pub fn settle_counting(pending: &Pending, outcome: &FireOutcome, counts: bool) -> Settle {
     match outcome {
         FireOutcome::Enqueued(_) | FireOutcome::Coalesced => Settle::Done,
         FireOutcome::Failed(e) | FireOutcome::Refused(e) => Settle::Failed(e.clone()),
         FireOutcome::Dropped(_) => Settle::Keep,
         FireOutcome::Error(e) => Settle::Error {
             message: e.clone(),
-            drop: pending.attempts + 1 >= MAX_ATTEMPTS,
+            drop: counts && pending.attempts + 1 >= MAX_ATTEMPTS,
         },
     }
 }
@@ -716,7 +776,96 @@ mod tests {
             depth: fire_depth(&events),
             events,
             attempts,
+            last_attempt_at: None,
+            kept: false,
         }
+    }
+
+    /// A state written by the release before the v2 pending fields reads, and
+    /// writes back byte for byte when nothing new is set: an older replica
+    /// and this one can share it (#1190, DSTRIG-M2 / L13, review item 15).
+    #[test]
+    fn a_v1_state_round_trips_unchanged_and_the_v2_fields_are_additive() {
+        for text in [
+            include_str!("../../../tests/fixtures/triggers/dataset-state-v1.json"),
+            include_str!("../../../tests/fixtures/triggers/dataset-state-v1-idle.json"),
+        ] {
+            let parsed: State = serde_json::from_str(text).unwrap();
+            let want: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), want);
+        }
+        let parsed: State = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/triggers/dataset-state-v1.json"
+        ))
+        .unwrap();
+        let pending = parsed.pending.as_ref().unwrap();
+        assert_eq!(
+            (pending.attempts, pending.last_attempt_at, pending.kept),
+            (2, None, false)
+        );
+        // Set, the new fields are there; an older reader ignores them.
+        let v2 = parsed.attempted_at(t(10)).kept();
+        let json = serde_json::to_value(&v2).unwrap();
+        assert!(json["pending"]["last_attempt_at"].is_string());
+        assert_eq!(json["pending"]["kept"], true);
+        assert_eq!(json["pending"]["attempts"], 3);
+    }
+
+    /// A frozen v2 state (`last_attempt_at`, `kept` set) reads and writes back
+    /// byte for byte, a v1 reader's view of it still decodes, and the
+    /// capabilities a writer must wait for are advertised (PR #1194 review).
+    #[test]
+    fn a_v2_state_is_frozen_and_its_capabilities_are_advertised() {
+        let text = include_str!("../../../tests/fixtures/triggers/dataset-state-v2.json");
+        let parsed: State = serde_json::from_str(text).unwrap();
+        let want: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), want);
+        let pending = parsed.pending.as_ref().unwrap();
+        assert_eq!(pending.attempts, 3);
+        assert!(pending.kept);
+        assert_eq!(
+            pending.last_attempt_at,
+            Some("2027-01-01T00:00:10Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // An older release's reader ignores the v2 fields it does not know.
+        let mut v1_view = want.clone();
+        for key in ["last_attempt_at", "kept"] {
+            v1_view["pending"].as_object_mut().unwrap().remove(key);
+        }
+        let old: State = serde_json::from_value(v1_view).unwrap();
+        assert_eq!(old.pending.as_ref().unwrap().last_attempt_at, None);
+        for cap in [
+            crate::serve::history::CAP_TRIGGER_STATE_V2,
+            crate::serve::history::CAP_SHARD_START,
+        ] {
+            assert!(
+                crate::serve::history::INSTANCE_CAPABILITIES.contains(&cap),
+                "{cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_count_once_per_interval() {
+        let st = State::fresh(&params(WaitFor::Any, &["a"]), "e".into(), 0, t(0))
+            .with_pending(pending(0));
+        let gap = chrono::Duration::seconds(15);
+        assert!(st.attempt_due(t(1), gap), "no attempt yet");
+        let after = st.attempted_at(t(1));
+        assert_eq!(after.pending.as_ref().unwrap().attempts, 1);
+        assert!(!after.attempt_due(t(10), gap), "inside the interval");
+        assert!(after.attempt_due(t(16), gap));
+        // An error that does not count never exhausts the attempts.
+        let last = pending(MAX_ATTEMPTS - 1);
+        let err = FireOutcome::Error("down".into());
+        assert!(matches!(
+            settle_counting(&last, &err, true),
+            Settle::Error { drop: true, .. }
+        ));
+        assert!(matches!(
+            settle_counting(&last, &err, false),
+            Settle::Error { drop: false, .. }
+        ));
     }
 
     #[test]

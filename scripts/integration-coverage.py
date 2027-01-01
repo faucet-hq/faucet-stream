@@ -60,7 +60,8 @@ def in_scope(path: str) -> bool:
     return bool(SCOPE.search(path)) and not EXEMPT.search(path)
 
 
-TEST_ATTR = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
+# `#[cfg(test)]`, and a gate that only adds to it: `#[cfg(all(test, feature = "x"))]`.
+TEST_ATTR = re.compile(r"^\s*#\[cfg\((?:test|all\(\s*test\s*(?:,[^\]]*)?\))\)\]\s*$")
 
 
 def test_module_lines(source: str) -> set[int]:

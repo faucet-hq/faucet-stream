@@ -26,6 +26,7 @@ source:
     database: default
     user: default          # optional; sent as X-ClickHouse-User
     password: ${env:CH_PASSWORD}   # optional; sent as X-ClickHouse-Key
+    read_timeout_secs: 300         # optional; time to the first response byte, default 300
     query: SELECT id, email, updated_at FROM events
     batch_size: 1000       # records per StreamPage; 0 = whole result as one page
     columnar: false        # opt-in scalar Arrow batches, see "Columnar reads"
@@ -52,6 +53,8 @@ An integer incremental cursor therefore orders numerically, and a decimal or
 wide-integer cursor (a string) is compared by value, not as text.
 
 ### Authentication
+
+`connection.read_timeout_secs` (default `300`) bounds how long a request waits for its response to make progress: for a query, the time to the first result block and the gap between bytes after it. A query that computes longer before returning anything (a large `GROUP BY`) needs a larger value; pair it with a ClickHouse `max_execution_time` setting so the server aborts first. `null` removes the client-side bound (the run's deadline and cancellation still apply).
 
 Username + password (ClickHouse native HTTP auth), sent as the
 `X-ClickHouse-User` / `X-ClickHouse-Key` headers (never URL query parameters, so

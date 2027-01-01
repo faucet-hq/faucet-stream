@@ -45,6 +45,10 @@ fn default_database() -> String {
     DEFAULT_DATABASE.to_string()
 }
 
+fn default_read_timeout_secs() -> Option<u64> {
+    Some(HTTP_READ_TIMEOUT.as_secs())
+}
+
 /// Shared connection configuration for the ClickHouse source and sink.
 ///
 /// The endpoint is specified **either** as a full `url`
@@ -83,6 +87,20 @@ pub struct ClickHouseConnection {
     /// ClickHouse password. When set, sent as the `X-ClickHouse-Key` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Seconds a request may wait for its response to make progress before it
+    /// fails: the time to the **first response byte** (for a query, the first
+    /// result block) and the gap between bytes after it. Defaults to 300.
+    ///
+    /// A query that computes for longer than this before it returns anything
+    /// (a large `GROUP BY`, a heavy join) needs a larger value. Pair it with a
+    /// ClickHouse `max_execution_time` setting so the server aborts before
+    /// this client bound does. `null` removes the client-side bound: the run's
+    /// deadline and cancellation still apply, but a half-open connection is
+    /// then bounded by nothing else. The sink refuses `null`. Also the idle
+    /// bound of an insert request.
+    #[serde(default = "default_read_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub read_timeout_secs: Option<u64>,
 }
 
 impl Default for ClickHouseConnection {
@@ -95,6 +113,7 @@ impl Default for ClickHouseConnection {
             database: default_database(),
             user: None,
             password: None,
+            read_timeout_secs: default_read_timeout_secs(),
         }
     }
 }
@@ -109,6 +128,7 @@ impl std::fmt::Debug for ClickHouseConnection {
             .field("database", &self.database)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("read_timeout_secs", &self.read_timeout_secs)
             .finish()
     }
 }
@@ -124,6 +144,13 @@ impl ClickHouseConnection {
 
     /// Validate that exactly one of `url` / `host` is set.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        if self.read_timeout_secs == Some(0) {
+            return Err(FaucetError::Config(
+                "ClickHouse `read_timeout_secs` must be greater than 0 (or null for no \
+                 client-side bound)"
+                    .into(),
+            ));
+        }
         match (&self.url, &self.host) {
             (Some(_), Some(_)) => Err(FaucetError::Config(
                 "ClickHouse config sets both `url` and `host`; set exactly one".into(),
@@ -133,6 +160,26 @@ impl ClickHouseConnection {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// [`validate`](Self::validate) for the **sink**, which also refuses
+    /// `read_timeout_secs: null`: an insert on a half-open connection would
+    /// otherwise hang the run with nothing to end it.
+    pub fn validate_for_sink(&self) -> Result<(), FaucetError> {
+        self.validate()?;
+        if self.read_timeout_secs.is_none() {
+            return Err(FaucetError::Config(
+                "ClickHouse sink: `read_timeout_secs: null` (no client-side bound) is not allowed \
+                 on a sink, since a hung insert could not be ended; set a number of seconds"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The idle read bound of the HTTP client built from this connection.
+    fn read_timeout(&self) -> Option<std::time::Duration> {
+        self.read_timeout_secs.map(std::time::Duration::from_secs)
     }
 
     /// Resolve the base URL (scheme://host:port, no trailing slash) of the
@@ -165,22 +212,28 @@ pub const HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Build a reqwest [`Client`](reqwest::Client) for the ClickHouse HTTP
 /// interface, with connect and idle-read timeouts. Kept in one place so both
 /// connectors share the client-construction path and connection pool.
-pub fn build_client(_conn: &ClickHouseConnection) -> Result<reqwest::Client, FaucetError> {
-    faucet_core::http::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .read_timeout(HTTP_READ_TIMEOUT)
-        .build_reqwest()
+pub fn build_client(conn: &ClickHouseConnection) -> Result<reqwest::Client, FaucetError> {
+    let mut builder = faucet_core::http::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
+    if let Some(read) = conn.read_timeout() {
+        builder = builder.read_timeout(read);
+    }
+    builder.build_reqwest()
 }
 
 /// [`build_client`] as a [`faucet_core::http::Client`], which runs requests
 /// through a [`CallContext`](faucet_core::io::CallContext) (#880) and drops
 /// credentials on a redirect to another origin.
-pub fn http_client(_conn: &ClickHouseConnection) -> Result<faucet_core::http::Client, FaucetError> {
-    faucet_core::http::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .read_timeout(HTTP_READ_TIMEOUT)
+pub fn http_client(conn: &ClickHouseConnection) -> Result<faucet_core::http::Client, FaucetError> {
+    let mut builder = faucet_core::http::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
+    if let Some(read) = conn.read_timeout() {
+        builder = builder.read_timeout(read);
+    }
+    builder
         .sensitive_header(USER_HEADER)
         .sensitive_header(KEY_HEADER)
+        // Queries and inserts are POSTs: never let a redirect turn one into a
+        // GET that answers 200 without the statement having run.
+        .refuse_method_changing_redirects(true)
         .build()
 }
 
@@ -442,6 +495,58 @@ mod tests {
         };
         assert!(both.validate().is_err());
         assert!(ClickHouseConnection::default().validate().is_err());
+    }
+
+    #[test]
+    fn read_timeout_defaults_to_300_and_null_means_unbounded() {
+        assert_eq!(
+            ClickHouseConnection::from_url("http://h:8123").read_timeout_secs,
+            Some(300)
+        );
+        let parsed: ClickHouseConnection =
+            serde_json::from_value(json!({"url": "http://h:8123"})).unwrap();
+        assert_eq!(parsed.read_timeout_secs, Some(300));
+        let parsed: ClickHouseConnection =
+            serde_json::from_value(json!({"url": "http://h:8123", "read_timeout_secs": null}))
+                .unwrap();
+        assert_eq!(parsed.read_timeout_secs, None);
+        // `null` survives a round trip rather than reverting to the default.
+        let again: ClickHouseConnection =
+            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert_eq!(again.read_timeout_secs, None);
+        let parsed: ClickHouseConnection =
+            serde_json::from_value(json!({"url": "http://h:8123", "read_timeout_secs": 900}))
+                .unwrap();
+        assert_eq!(parsed.read_timeout_secs, Some(900));
+        assert!(format!("{parsed:?}").contains("900"));
+    }
+
+    #[test]
+    fn a_zero_read_timeout_is_refused_and_the_sink_refuses_null() {
+        let mut conn = ClickHouseConnection::from_url("http://h:8123");
+        conn.read_timeout_secs = Some(0);
+        assert!(
+            conn.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("read_timeout_secs")
+        );
+        conn.read_timeout_secs = None;
+        assert!(conn.validate().is_ok(), "a source may run unbounded");
+        let err = conn.validate_for_sink().unwrap_err().to_string();
+        assert!(err.contains("not allowed on a sink"), "{err}");
+        conn.read_timeout_secs = Some(60);
+        assert!(conn.validate_for_sink().is_ok());
+    }
+
+    #[test]
+    fn the_clients_build_with_every_read_timeout_setting() {
+        for secs in [Some(1), Some(300), None] {
+            let mut conn = ClickHouseConnection::from_url("http://h:8123");
+            conn.read_timeout_secs = secs;
+            assert!(build_client(&conn).is_ok());
+            assert!(http_client(&conn).is_ok());
+        }
     }
 
     #[test]

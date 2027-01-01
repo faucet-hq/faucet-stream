@@ -248,6 +248,36 @@ serve:
   # keys. Never applies to a tenant. Keep it off when the pod's role reaches
   # anything a caller should not; set it the same on every replica.
   allowHostCredentials: false
+  # The most connections or fetches one run may ask for (`concurrency` on a
+  # submit; --max-run-concurrency). Unset: 1024.
+  maxRunConcurrency: null
+  # HTTP listener bounds. Unset: 15 s to send a request head, 30 s between
+  # reads of a request body, 4096 connections (more get a 503), 10 s for open
+  # connections to close after a shutdown signal.
+  limits:
+    headerReadTimeoutSecs: null
+    requestBodyIdleTimeoutSecs: null
+    # A request body must be complete this long after it started (default 300),
+    # a response write may stall this long (30), and one client address may hold
+    # this many connections (default half of maxConnections; 0 = no cap; behind
+    # a proxy every client shares its address, so leave it high or 0).
+    requestBodyTotalTimeoutSecs: null
+    writeTimeoutSecs: null
+    maxConnectionsPerPeer: null
+    maxConnections: null
+    shutdownConnectionGraceSecs: null
+    # Completion callbacks delivered at once (default 8) and per receiver host
+    # (default 1: one delivery at a time to a receiver from one replica; the
+    # order is best effort, a retry or a deferral can reorder).
+    callbackConcurrency: null
+    callbackHostConcurrency: null
+  # The level per-run logs (live tail, durable store, OTLP shipping) are
+  # captured at: error, warn, info, debug, trace or off (--run-log-level).
+  # Unset: the server's own log level.
+  runLogLevel: ""
+  # Refuse to start when the catalog suggests a dataset_updated trigger loop
+  # (--refuse-trigger-loops). Default: warn and let the run-time guards enforce.
+  refuseTriggerLoops: false
 
   # FAUCET_SERVE_ALLOW_LISTEN — where a config submitted over HTTP or MCP may
   # open a listener (a `webhook` source's `listen_addr`): `ADDR:PORT` or
@@ -305,6 +335,16 @@ serve:
     previousKeys: []
     #  - existingSecret: faucet-vault-old
     #    existingSecretKey: FAUCET_VAULT_KEY
+    # Hosts or CIDR networks a tenant's config may reach although they are
+    # loopback or private (--tenant-allow-internal-host; exact hosts and CIDRs,
+    # no wildcards). Default: none, so a tenant cannot reach the network the
+    # server runs in, except for the private hosts an operator's template names
+    # in its own body. A tenant's local files live under
+    # <serve.persistence.mountPath>/tenants/<tenant id>: a tenant that writes
+    # local files needs serve.persistence.enabled (or a volume there).
+    allowInternalHosts: []
+    #  - billing.internal
+    #  - 10.1.0.0/16
     # Execution pools this release's replicas serve (#957): `--pool` per entry.
     # A run carries one pool (the request's `pool`, else the config's `pool:`,
     # else `default`) and only a replica serving it claims the run. Empty =

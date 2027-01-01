@@ -144,8 +144,10 @@ pub fn build_submit_request(
     fired_at: &str,
 ) -> SubmitRequest {
     let name = compiled.name();
-    let mut labels = context::labels(name, event);
-    labels.extend(compiled.spec.run.labels.clone());
+    // The automatic labels (the chain depth among them) are applied last, so
+    // nothing a trigger file declares can hide a run's place in a chain.
+    let mut labels = compiled.spec.run.labels.clone();
+    labels.extend(context::labels(name, event));
     let run_name = compiled
         .spec
         .run
@@ -180,6 +182,7 @@ pub fn build_submit_request(
         server_file: true,
         sealed_params: None,
         caller_fields: Default::default(),
+        request_digest: None,
         server_key: true,
         feed: None,
         pipeline_name_suffix: None,
@@ -428,13 +431,38 @@ pub(super) async fn fire_targets(
         let (run, skipped) = crate::serve::handlers::tenants::resolve_tenants(state, selector)
             .await
             .map_err(|e| e.api_error().error.message)?;
+        // A skipped (suspended) tenant is named at INFO only when the set
+        // changes, and at DEBUG on every poll (#1190, DSTRIG-L22).
+        let now: std::collections::BTreeSet<String> =
+            skipped.iter().map(|s| s.tenant.clone()).collect();
+        let changed = {
+            static SEEN: std::sync::LazyLock<
+                std::sync::Mutex<
+                    std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+                >,
+            > = std::sync::LazyLock::new(Default::default);
+            let mut seen = SEEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = seen.insert(compiled.name().to_string(), now);
+            before.is_none_or(|b| seen.get(compiled.name()).is_some_and(|n| *n != b))
+        };
         for s in skipped {
-            tracing::info!(
-                trigger = compiled.name(),
-                tenant = %s.tenant,
-                reason = s.reason.as_deref().unwrap_or(""),
-                "tenant skipped"
-            );
+            if changed {
+                tracing::info!(
+                    trigger = compiled.name(),
+                    tenant = %s.tenant,
+                    reason = s.reason.as_deref().unwrap_or(""),
+                    "tenant skipped"
+                );
+            } else {
+                tracing::debug!(
+                    trigger = compiled.name(),
+                    tenant = %s.tenant,
+                    reason = s.reason.as_deref().unwrap_or(""),
+                    "tenant skipped"
+                );
+            }
         }
         Ok(run.into_iter().map(Some).collect())
     }
@@ -655,6 +683,30 @@ async fn fire_one_inner(
             }
             FireOutcome::Dropped(TENANT_LIMIT)
         }
+        // A server that is draining, or whose history is not answering, cannot
+        // take the run now: the fire is kept and tried again, never counted
+        // as an attempt that brings it nearer to being dropped (#1190,
+        // DSTRIG-M2).
+        Err(crate::serve::error::ServeError::Draining) => {
+            if !quiet() {
+                metrics::dropped(compiled.name(), "draining");
+            }
+            FireOutcome::Dropped("draining")
+        }
+        Err(
+            e @ (crate::serve::error::ServeError::Unavailable(_)
+            | crate::serve::error::ServeError::IdempotencyInDoubt { .. }),
+        ) => {
+            tracing::warn!(
+                trigger = compiled.name(),
+                error = %crate::secrets::registry::redact_message(&e.api_error().error.message),
+                "a trigger fire could not be submitted right now; it is kept"
+            );
+            if !quiet() {
+                metrics::dropped(compiled.name(), "unavailable");
+            }
+            FireOutcome::Dropped("unavailable")
+        }
         // Only the idempotency key naming a run (a receipt that this crossing
         // already submitted) settles a queue edge; any other conflict (a
         // tenant connection missing or needing re-auth, a limit) stopped the
@@ -752,8 +804,8 @@ pub fn template_body_tracked(
         params.insert(k.clone(), v);
     }
     let name = compiled.name();
-    let mut labels = context::labels(name, event);
-    labels.extend(compiled.spec.run.labels.clone());
+    let mut labels = compiled.spec.run.labels.clone();
+    labels.extend(context::labels(name, event));
     let body = crate::serve::handlers::templates::TriggerBody {
         params,
         version: selector("version", &tpl.version)?,
@@ -1220,6 +1272,27 @@ mod tests {
             FireOutcome::Error(m) => assert!(m.starts_with("recording the original key"), "{m}"),
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    /// A server that is draining cannot take the run: the fire is kept for a
+    /// later attempt, reported as dropped for `draining`.
+    #[tokio::test]
+    async fn a_fire_on_a_draining_server_is_kept_not_run() {
+        let state = crate::serve::test_support::test_state();
+        state.set_draining();
+        let mut c = compiled_webhook();
+        c.spec.config = Some(PipelineRef::Inline(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "csv", "config": {"path": "/tmp/in.csv"}},
+                "sink": {"type": "jsonl", "config": {"path": "/tmp/out.jsonl"}}
+            }
+        })));
+        let outcome = fire_one(&state, &c, &v2_object(), "f", None).await;
+        assert!(
+            matches!(outcome, FireOutcome::Dropped("draining")),
+            "{outcome:?}"
+        );
     }
 
     #[cfg(all(feature = "source-kafka", feature = "sink-jsonl"))]

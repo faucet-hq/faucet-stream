@@ -170,6 +170,7 @@ fn args(port: u16, allow_host_credentials: bool) -> ServeArgs {
             ..Default::default()
         },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

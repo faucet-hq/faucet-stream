@@ -231,10 +231,22 @@ pub struct Snapshot {
     by_key: HashMap<String, Arc<Feed>>,
     by_uid: HashMap<String, Arc<Feed>>,
     tokens: HashMap<String, FeedTokenRecord>,
+    /// Tokens that stopped being usable (revoked or expired): nothing accepts
+    /// them; the maintenance pass deletes them once they are old enough.
+    retired: Vec<FeedTokenRecord>,
     pub tenant_limits: HashMap<String, TenantLimits>,
     /// Stored feeds with a removal to finish: deleted ones, and ones that
     /// dropped a delivery.
     pub unfinished: Vec<FeedRecord>,
+    /// The keys of feeds that are defined but could not be prepared just now
+    /// (a `--feeds` file feed whose set-up failed, a stored feed that cannot
+    /// be built): a sender addressing one is told to retry (503), never that
+    /// it is unauthorized (#1190, SERVE-AUTO-M2).
+    pub unprepared: HashSet<String>,
+    /// The uids of feeds with a stored token row that could not be read: a
+    /// request for one of them that finds no token answers 503, since the
+    /// unreadable row may be its own. Any other name keeps answering 401.
+    pub token_unreadable: HashSet<String>,
     pub loaded_at: Instant,
     loaded: bool,
 }
@@ -260,9 +272,12 @@ impl Snapshot {
                 .map(|f| (f.uid.as_str().to_string(), f.clone()))
                 .collect(),
             tokens: tokens.into_iter().map(|t| (t.hash.clone(), t)).collect(),
+            retired: Vec::new(),
             feeds,
             tenant_limits,
             unfinished: Vec::new(),
+            unprepared: HashSet::new(),
+            token_unreadable: HashSet::new(),
             loaded_at: Instant::now(),
             loaded: true,
         }
@@ -279,6 +294,18 @@ impl Snapshot {
         self.by_key.get(&feed_key(tenant, name)).cloned()
     }
 
+    /// Whether the feed `name` of `tenant` exists and has a stored token row
+    /// that could not be read.
+    pub fn has_unreadable_tokens(&self, tenant: Option<&str>, name: &str) -> bool {
+        self.feed(tenant, name)
+            .is_some_and(|f| self.token_unreadable.contains(f.uid.as_str()))
+    }
+
+    /// Whether the feed `name` of `tenant` is defined but not prepared.
+    pub fn is_unprepared(&self, tenant: Option<&str>, name: &str) -> bool {
+        self.unprepared.contains(&feed_key(tenant, name))
+    }
+
     pub fn by_uid(&self, uid: &str) -> Option<Arc<Feed>> {
         self.by_uid.get(uid).cloned()
     }
@@ -286,6 +313,25 @@ impl Snapshot {
     /// The token whose SHA-256 (lowercase hex) is `hash`.
     pub fn token(&self, hash: &str) -> Option<&FeedTokenRecord> {
         self.tokens.get(hash)
+    }
+
+    /// The tokens of `feed_uid` that stopped being usable (revoked or
+    /// expired) before `before`: nothing accepts them, and they only widen
+    /// every refresh (#1190, SERVE-AUTO-L25).
+    pub fn retired_tokens(
+        &self,
+        feed_uid: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<FeedTokenRecord> {
+        self.retired
+            .iter()
+            .filter(|t| t.feed == feed_uid)
+            .filter(|t| {
+                let ended = t.revoked_at.into_iter().chain(t.expires_at).min();
+                ended.is_some_and(|e| e < before) && !t.usable(chrono::Utc::now())
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn age(&self) -> Duration {
@@ -401,6 +447,10 @@ pub fn start_of(start: crate::serve::history::feeds::StartSpec) -> Start {
     }
 }
 
+/// A stored feed's runnable form with the revision and update time it was
+/// built from.
+type BuiltFeed = (u64, chrono::DateTime<chrono::Utc>, usize, Arc<Feed>);
+
 /// The feeds runtime a server carries.
 pub struct FeedsRuntime {
     settings: FeedSettings,
@@ -419,6 +469,15 @@ pub struct FeedsRuntime {
     refreshing: tokio::sync::Mutex<()>,
     readiness: Mutex<Readiness>,
     bytes: Mutex<HashMap<String, (FeedBytes, Instant)>>,
+    /// The runnable form of each stored feed by uid, with the revision and
+    /// update time it was built from: a record changes only when written, so
+    /// an unchanged one is not cloned and its secret not opened again on every
+    /// refresh (#1190, SERVE-AUTO-L6).
+    built: Mutex<HashMap<String, BuiltFeed>>,
+    /// The last 24 hours' stored bytes per feed (an unbounded `SUM` over the
+    /// feed's events), computed at most once per [`BYTES_24H_TTL`] however
+    /// many views ask (#1190, SERVE-AUTO-L7).
+    bytes_24h: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Bytes24h>>>>>,
     guarantees: Mutex<HashMap<String, (String, Instant)>>,
     /// Feeds whose store binding matched, by uid: the store identity seen.
     bound: Mutex<HashMap<String, i64>>,
@@ -438,7 +497,67 @@ impl std::fmt::Debug for FeedsRuntime {
     }
 }
 
+/// How long a feed's 24-hour byte figure is reused.
+pub const BYTES_24H_TTL: Duration = Duration::from_secs(30);
+
+/// One feed's 24-hour byte figure, when it was computed and whether the last
+/// try to refresh it failed.
+#[derive(Debug, Clone, Copy)]
+struct Bytes24h {
+    value: Option<u64>,
+    as_of: chrono::DateTime<chrono::Utc>,
+    at: Instant,
+}
+
 impl FeedsRuntime {
+    /// The feed's stored bytes of the last 24 hours and when they were
+    /// counted: the cached figure while it is younger than
+    /// [`BYTES_24H_TTL`], else `compute`, with concurrent callers sharing one
+    /// computation. A failed computation returns the last figure (its `as_of`
+    /// shows how old it is), or `None` when there is none.
+    pub async fn bytes_24h<F, Fut>(
+        &self,
+        uid: &str,
+        compute: F,
+    ) -> (Option<u64>, Option<chrono::DateTime<chrono::Utc>>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<u64>>,
+    {
+        let slot = self
+            .bytes_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(uid.to_string())
+            .or_default()
+            .clone();
+        let mut held = slot.lock().await;
+        if let Some(have) = *held
+            && have.at.elapsed() < BYTES_24H_TTL
+        {
+            return (have.value, Some(have.as_of));
+        }
+        match compute().await {
+            Some(value) => {
+                *held = Some(Bytes24h {
+                    value: Some(value),
+                    as_of: chrono::Utc::now(),
+                    at: Instant::now(),
+                });
+                (Some(value), (*held).map(|h| h.as_of))
+            }
+            None => (*held).map_or((None, None), |h| (h.value, Some(h.as_of))),
+        }
+    }
+
+    /// Forget the cached 24-hour figure of a feed that just stored events.
+    pub fn forget_bytes_24h(&self, uid: &str) {
+        self.bytes_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(uid);
+    }
+
     pub fn new(settings: FeedSettings, file: spec::LoadedFile, stores: stores::Stores) -> Self {
         let owner = ClaimOwner::new(format!("serve:{}", uuid::Uuid::new_v4().simple()))
             .expect("`serve:` and 32 hex characters form a valid claim owner");
@@ -459,6 +578,8 @@ impl FeedsRuntime {
             refreshing: tokio::sync::Mutex::new(()),
             readiness: Mutex::new(Readiness::default()),
             bytes: Mutex::new(HashMap::new()),
+            built: Mutex::new(HashMap::new()),
+            bytes_24h: Mutex::new(HashMap::new()),
             guarantees: Mutex::new(HashMap::new()),
             bound: Mutex::new(HashMap::new()),
             moved: Mutex::new(HashMap::new()),
@@ -914,24 +1035,74 @@ impl FeedsRuntime {
         if history.degraded() {
             return Err("the run history is unreachable".into());
         }
-        let stored = history.feed_list().await.map_err(|e| e.to_string())?;
-        let tokens = history
-            .feed_token_list(None)
+        // A feed row that does not decode must not make every feed answer 503:
+        // it is reported (and its name answers 503 rather than 401) while the
+        // others keep working (#1190, SERVE-HIST-M2).
+        let listed = history
+            .feed_list_lenient()
             .await
             .map_err(|e| e.to_string())?;
+        metrics::unreadable_rows("feed", listed.unreadable.len());
+        let mut unreadable_feeds: HashSet<String> = HashSet::new();
+        for bad in &listed.unreadable {
+            unreadable_feeds.insert(bad.key.clone());
+            tracing::warn!(feed = %bad.key, error = %bad.error, "a stored feed cannot be read on this server");
+        }
+        let stored = listed.rows;
+        // An unreadable token row is tied to its feed (the lenient read keys
+        // it by the row's feed column): a request for that feed that finds
+        // no token answers 503, not 401 (#1190, SERVE-HIST-M2).
+        let token_list = history
+            .feed_token_list_lenient(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        metrics::unreadable_rows("feed_token", token_list.unreadable.len());
+        for bad in &token_list.unreadable {
+            tracing::warn!(feed_uid = %bad.key, error = %bad.error, "a stored feed token cannot be read on this server");
+        }
+        let token_unreadable: HashSet<String> = token_list
+            .unreadable
+            .iter()
+            .map(|bad| bad.key.clone())
+            .collect();
+        let tokens = token_list.rows;
         let mut tenants: HashSet<String> = HashSet::new();
         tenants.extend(stored.iter().filter_map(|r| r.tenant().map(String::from)));
         tenants.extend(self.file.feeds.iter().filter_map(|f| f.tenant.clone()));
+        // One statement for every tenant, not one per tenant with a feed
+        // (#1190, SERVE-AUTO-L6); a read error fails the refresh as before.
         let mut tenant_limits = HashMap::new();
-        for t in tenants {
-            if let Some(rec) = history.tenant_get(&t).await.map_err(|e| e.to_string())? {
-                tenant_limits.insert(t, rec.limits);
+        let mut unreadable_tenants: HashSet<String> = HashSet::new();
+        if !tenants.is_empty() {
+            let listed = history
+                .tenant_list_lenient()
+                .await
+                .map_err(|e| e.to_string())?;
+            metrics::unreadable_rows("tenant", listed.unreadable.len());
+            for bad in &listed.unreadable {
+                tracing::warn!(tenant = %bad.key, error = %bad.error, "a stored tenant cannot be read on this server");
+                unreadable_tenants.insert(bad.key.clone());
+            }
+            for rec in listed.rows {
+                if tenants.contains(&rec.id) {
+                    tenant_limits.insert(rec.id.clone(), rec.limits);
+                }
             }
         }
         let mut feeds: Vec<Arc<Feed>> = Vec::new();
+        let mut unprepared: HashSet<String> = unreadable_feeds;
         let mut taken: HashSet<String> = HashSet::new();
         for spec in &self.file.feeds {
             let key = feed_key(spec.tenant.as_deref(), &spec.name);
+            if spec
+                .tenant
+                .as_ref()
+                .is_some_and(|t| unreadable_tenants.contains(t))
+            {
+                // Its tenant's limits cannot be read here: fail closed.
+                unprepared.insert(key);
+                continue;
+            }
             let limits = spec.tenant.as_ref().and_then(|t| tenant_limits.get(t));
             match self.file_feed_resolved(state, spec, &key, limits).await {
                 Ok(feed) => {
@@ -939,12 +1110,14 @@ impl FeedsRuntime {
                     feeds.push(Arc::new(feed));
                 }
                 Err(e) => {
+                    unprepared.insert(key.clone());
                     tracing::warn!(feed = %spec.name, error = %e, "could not prepare a --feeds file feed; retrying")
                 }
             }
         }
         let mut unfinished = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
+        let mut seen_uids: HashSet<String> = HashSet::new();
         for record in stored {
             if !record.live() {
                 deleted.insert(record.uid.clone());
@@ -957,18 +1130,33 @@ impl FeedsRuntime {
             if taken.contains(&record.key()) {
                 continue;
             }
-            match feed_of_record(state, &record) {
-                Ok(feed) => feeds.push(Arc::new(feed)),
+            if record
+                .tenant()
+                .is_some_and(|t| unreadable_tenants.contains(t))
+            {
+                unprepared.insert(record.key());
+                continue;
+            }
+            match self.built_feed(state, &record) {
+                Ok(feed) => feeds.push(feed),
                 Err(e) => {
+                    unprepared.insert(record.key());
                     tracing::warn!(feed = %record.name(), error = %e, "skipping a stored feed that cannot be read")
                 }
             }
+            seen_uids.insert(record.uid.clone());
         }
+        self.built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|uid, _| seen_uids.contains(uid));
         let now = chrono::Utc::now();
-        let tokens = tokens
+        // A retired token is kept apart from the usable ones: nothing accepts
+        // it, but the maintenance pass still has to find it to delete it.
+        let (tokens, retired): (Vec<_>, Vec<_>) = tokens
             .into_iter()
-            .filter(|t| t.usable(now) && !deleted.contains(&t.feed))
-            .collect();
+            .filter(|t| !deleted.contains(&t.feed))
+            .partition(|t| t.usable(now));
         // Check that each feed's store holds its rows (a store that cannot
         // be opened now is checked on a later pass; until then nothing hands
         // it out for the feed).
@@ -993,13 +1181,40 @@ impl FeedsRuntime {
             }
         }
         let mut snapshot = Snapshot::new(feeds, tokens, tenant_limits);
+        snapshot.retired = retired;
         snapshot.unfinished = unfinished;
+        snapshot.unprepared = unprepared;
+        snapshot.token_unreadable = token_unreadable;
         let snapshot = Arc::new(snapshot);
         *self
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot.clone();
         Ok(snapshot)
+    }
+
+    /// [`feed_of_record`], reusing the last build of an unchanged record.
+    fn built_feed(&self, state: &ServerState, record: &FeedRecord) -> Result<Arc<Feed>, String> {
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The signature secret is opened with the vault: a different vault
+        // (a rotated key) must not reuse a build made with another.
+        let vault = state.vault_generation();
+        if let Some((revision, updated, built_with, feed)) = built.get(&record.uid)
+            && *revision == record.revision
+            && *updated == record.updated_at
+            && *built_with == vault
+        {
+            return Ok(feed.clone());
+        }
+        let feed = Arc::new(feed_of_record(state, record)?);
+        built.insert(
+            record.uid.clone(),
+            (record.revision, record.updated_at, vault, feed.clone()),
+        );
+        Ok(feed)
     }
 
     async fn file_feed_resolved(

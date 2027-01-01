@@ -61,12 +61,22 @@ fn unavailable(e: impl std::fmt::Display) -> ServeError {
     ServeError::Unavailable(format!("rollback intents: {e}"))
 }
 
-/// The ids of the open intents (empty when the history keeps no settings).
-pub async fn open_ids(state: &ServerState) -> Vec<String> {
+/// The ids of the open intents; a read or parse error is an error, never an
+/// empty list, so an outage cannot look like "nothing is open" (#1190,
+/// SERVE-CORE-L23).
+pub async fn read_ids(state: &ServerState) -> Result<Vec<String>, ServeError> {
     match state.history().meta_get(INDEX_KEY).await {
-        Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
-        _ => Vec::new(),
+        Ok(Some(text)) => serde_json::from_str(&text)
+            .map_err(|e| unavailable(format!("the index is unreadable: {e}"))),
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(unavailable(e)),
     }
+}
+
+/// The ids of the open intents (empty when the history keeps no settings, or
+/// cannot be read: use [`read_ids`] to tell the two apart).
+pub async fn open_ids(state: &ServerState) -> Vec<String> {
+    read_ids(state).await.unwrap_or_default()
 }
 
 /// The open intents, oldest first.
@@ -115,8 +125,73 @@ async fn update_index(
     Err(unavailable("the index kept changing; retry"))
 }
 
+/// The open count as this process last saw it (set with the gauge): what
+/// `/readyz` shows, so a probe costs no history read (#1190, SERVE-CORE-L3).
+static OPEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn gauge(open: usize) {
+    OPEN_COUNT.store(open, std::sync::atomic::Ordering::Relaxed);
     metrics::gauge!("faucet_serve_rollbacks_pending").set(open as f64);
+}
+
+/// The open count of the last read (no history read): at most one lease tick
+/// old.
+pub fn cached_count() -> usize {
+    OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Intents a server judged not finishable (their run stored no config, or
+/// they are past the automatic limit): not re-read every tick. Keyed by the
+/// history they belong to, so several servers in one process stay apart.
+fn settled() -> &'static std::sync::Mutex<std::collections::HashSet<(usize, String)>> {
+    static SETTLED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(usize, String)>>,
+    > = std::sync::OnceLock::new();
+    SETTLED.get_or_init(Default::default)
+}
+
+fn history_key(state: &ServerState) -> usize {
+    std::sync::Arc::as_ptr(&state.history()) as *const () as usize
+}
+
+/// When each orphaned id (in the index, no record) was first seen missing.
+fn orphans()
+-> &'static std::sync::Mutex<std::collections::HashMap<(usize, String), std::time::Instant>> {
+    static ORPHANS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, String), std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    ORPHANS.get_or_init(Default::default)
+}
+
+/// Whether a single server's orphan scan is due (every ten minutes).
+fn single_scan_due() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return false;
+    };
+    let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(600));
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
+/// Whether `id` has now been missing its record for [`STALE_GRACE`]; the
+/// first sighting starts the clock.
+fn orphan_expired(me: usize, id: &str) -> bool {
+    let grace = STALE_GRACE.to_std().unwrap_or_default();
+    let Ok(mut seen) = orphans().lock() else {
+        return false;
+    };
+    let first = *seen
+        .entry((me, id.to_string()))
+        .or_insert_with(std::time::Instant::now);
+    if first.elapsed() >= grace {
+        seen.remove(&(me, id.to_string()));
+        true
+    } else {
+        false
+    }
 }
 
 /// Remember `intent` before its rollback runs. Refused (503) at
@@ -148,14 +223,20 @@ pub async fn record(state: &ServerState, intent: &RollbackIntent) -> Result<(), 
         Ok(true)
     })
     .await;
-    if result.is_err() {
-        let _ = state
-            .history()
-            .meta_delete(&intent_key(&intent_id(
-                &intent.run_id,
-                &intent.invocation_id,
-            )))
-            .await;
+    if let Err(e) = &result {
+        // The record goes only when it is certain that the index does not name
+        // it: a definite refusal (the list is full), or a re-read that finds
+        // the id absent. After an ambiguous error the compare-and-set may
+        // have landed, and an index id must always have its record.
+        let refused =
+            matches!(e, ServeError::Unavailable(m) if m.starts_with("rollback_intents_full"));
+        let absent = match read_ids(state).await {
+            Ok(ids) => !ids.contains(&id),
+            Err(_) => false,
+        };
+        if refused || absent {
+            let _ = state.history().meta_delete(&intent_key(&id)).await;
+        }
     }
     result
 }
@@ -176,9 +257,37 @@ pub async fn clear(state: &ServerState, run_id: &str, invocation_id: &str) {
 
 /// Publish the open count (the gauge, and the figure `/readyz` shows).
 pub async fn report(state: &ServerState) -> usize {
-    let n = open_ids(state).await.len();
-    gauge(n);
-    n
+    match read_ids(state).await {
+        Ok(ids) => {
+            gauge(ids.len());
+            ids.len()
+        }
+        Err(e) => {
+            // An outage keeps the last figure instead of reporting zero.
+            metrics::counter!("faucet_serve_rollback_intents_unreadable_total").increment(1);
+            tracing::warn!(error = %e, "rollback intents: the index could not be read; keeping the last count");
+            cached_count()
+        }
+    }
+}
+
+/// A single server's orphan scan: one read per open intent; an index entry
+/// whose record stayed missing for the grace is dropped.
+async fn reap_single(state: &ServerState, me: usize, ids: &[String]) {
+    for id in ids {
+        if let Ok(None) = state.history().meta_get(&intent_key(id)).await
+            && orphan_expired(me, id)
+        {
+            tracing::warn!(id, "reaping a rollback intent whose record is gone");
+            let id = id.clone();
+            let _ = update_index(state, |ids| {
+                let before = ids.len();
+                ids.retain(|i| *i != id);
+                Ok(ids.len() != before)
+            })
+            .await;
+        }
+    }
 }
 
 /// Finish the open intents a clustered server can finish (#1168 O3): each one
@@ -189,11 +298,75 @@ pub async fn report(state: &ServerState) -> usize {
 /// gone (a person finished it) is reaped once it is older than
 /// [`STALE_GRACE`]. A single server only reports.
 pub async fn resume_open(state: &ServerState) {
-    let open = open(state).await;
-    metrics::gauge!("faucet_serve_rollbacks_pending").set(open.len() as f64);
-    if open.is_empty() || !state.cluster().enabled() {
+    // One read of the index sets the gauge; a single server reads nothing
+    // more (it only reports), and a cluster member loads an intent's record
+    // only while it might still be finished here (#1190, SERVE-CORE-L12).
+    let ids = match read_ids(state).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            metrics::counter!("faucet_serve_rollback_intents_unreadable_total").increment(1);
+            tracing::warn!(error = %e, "rollback intents: the index could not be read; keeping the last count");
+            return;
+        }
+    };
+    gauge(ids.len());
+    let me = history_key(state);
+    if let Ok(mut judged) = settled().lock() {
+        judged.retain(|(h, id)| *h != me || ids.contains(id));
+    }
+    if ids.is_empty() {
         return;
     }
+    if !state.cluster().enabled() {
+        // A single server only reports, and looks for orphans rarely: one
+        // read per open intent, off the per-tick path.
+        if single_scan_due() {
+            reap_single(state, me, &ids).await;
+        }
+        return;
+    }
+    let mut open = Vec::new();
+    for id in &ids {
+        if settled()
+            .lock()
+            .is_ok_and(|judged| judged.contains(&(me, id.clone())))
+        {
+            continue;
+        }
+        match state.history().meta_get(&intent_key(id)).await {
+            Ok(Some(text)) => match serde_json::from_str::<RollbackIntent>(&text) {
+                Ok(intent) => open.push(intent),
+                Err(e) => {
+                    // Possibly a newer release's record: never reaped.
+                    metrics::counter!("faucet_serve_rollback_intents_unparseable_total")
+                        .increment(1);
+                    tracing::warn!(id, error = %e, "an open rollback intent is unreadable; leaving it");
+                }
+            },
+            // A record is always written before its index entry, so a missing
+            // one is never transient: reaped once it stayed missing for a
+            // grace (the index could be the younger half of a racing write).
+            Ok(None) => {
+                if orphan_expired(me, id) {
+                    tracing::warn!(id, "reaping a rollback intent whose record is gone");
+                    let id = id.clone();
+                    let _ = update_index(state, |ids| {
+                        let before = ids.len();
+                        ids.retain(|i| *i != id);
+                        Ok(ids.len() != before)
+                    })
+                    .await;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    open.sort_by_key(|i| i.requested_at);
+    let judge = |intent: &RollbackIntent| {
+        if let Ok(mut judged) = settled().lock() {
+            judged.insert((me, intent_id(&intent.run_id, &intent.invocation_id)));
+        }
+    };
     for intent in open {
         let rec = match state.history().get(&intent.run_id).await {
             Ok(Some(rec)) => rec,
@@ -205,12 +378,14 @@ pub async fn resume_open(state: &ServerState) {
         };
         if rec.config_body.is_none() {
             tracing::warn!(run_id = %intent.run_id, "an interrupted rollback cannot be finished by the server: the run's config is not stored; use `faucet rollback --resume`");
+            judge(&intent);
             continue;
         }
         // The same rule as at run start: an undo requested long ago is not
         // finished automatically; a person checks it and resumes it.
         if Utc::now() - intent.requested_at > crate::rollback::MAX_AUTO_AGE {
             tracing::warn!(run_id = %intent.run_id, requested_at = %intent.requested_at, "an interrupted rollback is older than the automatic-completion limit; finish it with `faucet rollback --resume`");
+            judge(&intent);
             continue;
         }
         let principal = crate::runtime::Principal::new(

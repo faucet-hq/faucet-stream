@@ -64,6 +64,13 @@ pub struct RedisSinkConfig {
     /// (`XADD … MAXLEN ~ n`), trimming the oldest. Unbounded when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_max_len: Option<u64>,
+    /// Seconds one Redis command may wait for its response before it fails,
+    /// so a peer that stops answering (a blackholed route, a stopped process)
+    /// ends the run instead of holding it forever. Defaults to 300. `null`
+    /// removes the bound (the run's deadline and cancellation still apply); the sink refuses `null`, since a hung write could not be ended.
+    #[serde(default = "faucet_common_redis::default_request_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub request_timeout_secs: Option<u64>,
 }
 
 fn default_batch_size() -> usize {
@@ -93,6 +100,7 @@ impl RedisSinkConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             ttl_secs: None,
             stream_max_len: None,
+            request_timeout_secs: faucet_common_redis::default_request_timeout_secs(),
         }
     }
 
@@ -107,6 +115,14 @@ impl RedisSinkConfig {
     pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
         faucet_core::validate_batch_size(self.batch_size)?;
         self.tls.validate("redis sink")?;
+        faucet_common_redis::validate_request_timeout("redis sink", self.request_timeout_secs)?;
+        if self.request_timeout_secs.is_none() {
+            return Err(faucet_core::FaucetError::Config(
+                "redis sink: request_timeout_secs: null (no bound) is not allowed on a sink, since \
+                 a hung write could not be ended; set a number of seconds"
+                    .into(),
+            ));
+        }
         let err = |m: &str| Err(faucet_core::FaucetError::Config(format!("redis sink: {m}")));
         match (&self.sink_type, self.ttl_secs, self.stream_max_len) {
             (_, Some(0), _) => err("ttl_secs must be greater than 0"),

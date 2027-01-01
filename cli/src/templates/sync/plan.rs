@@ -161,9 +161,38 @@ impl SyncPlan {
 /// keys re-emitted in canonical YAML), so a formatting-only edit upstream does
 /// not register a new version. JSON bodies canonicalize the same way.
 pub fn body_hash(body: &str) -> CliResult<String> {
-    let value: crate::yaml::Value = crate::yaml::from_str(body)
-        .map_err(|e| CliError::Config(format!("body is not valid YAML/JSON: {e}")))?;
-    canonical_hash(&value)
+    memoized(b'r', body, || {
+        let value: crate::yaml::Value = crate::yaml::from_str(body)
+            .map_err(|e| CliError::Config(format!("body is not valid YAML/JSON: {e}")))?;
+        canonical_hash(&value)
+    })
+}
+
+/// Canonical hashes already computed, by (kind, SHA-256 of the body text): a
+/// body an origin keeps serving is parsed and re-serialized once per process,
+/// not on every pass (#1190, GAP5-L4). Bounded; a full memo starts over.
+fn memoized(
+    kind: u8,
+    body: &str,
+    compute: impl FnOnce() -> CliResult<String>,
+) -> CliResult<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const MEMO_CAP: usize = 8_192;
+    type Memo = Mutex<HashMap<(u8, [u8; 32]), String>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    let key = (kind, <[u8; 32]>::from(Sha256::digest(body.as_bytes())));
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(hit) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(hit.clone());
+    }
+    let hash = compute()?;
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.len() >= MEMO_CAP {
+        memo.clear();
+    }
+    memo.insert(key, hash.clone());
+    Ok(hash)
 }
 
 /// [`body_hash`] of a **stored** version, leaving out what the registry
@@ -171,20 +200,22 @@ pub fn body_hash(body: &str) -> CliResult<String> {
 /// suites. An origin's body never carries those (registration refuses them),
 /// so without this an origin body would never match its stored version.
 pub fn stored_body_hash(body: &str) -> CliResult<String> {
-    let mut value: crate::yaml::Value = crate::yaml::from_str(body)
-        .map_err(|e| CliError::Config(format!("body is not valid YAML/JSON: {e}")))?;
-    if let Some(map) = value.as_mapping_mut() {
-        let inherited = map
-            .get("tests")
-            .and_then(|t| t.get("inherited_from"))
-            .is_some();
-        if inherited {
-            map.remove("tests");
-        } else if let Some(t) = map.get_mut("tests").and_then(|t| t.as_mapping_mut()) {
-            t.remove("locked_suites");
+    memoized(b's', body, || {
+        let mut value: crate::yaml::Value = crate::yaml::from_str(body)
+            .map_err(|e| CliError::Config(format!("body is not valid YAML/JSON: {e}")))?;
+        if let Some(map) = value.as_mapping_mut() {
+            let inherited = map
+                .get("tests")
+                .and_then(|t| t.get("inherited_from"))
+                .is_some();
+            if inherited {
+                map.remove("tests");
+            } else if let Some(t) = map.get_mut("tests").and_then(|t| t.as_mapping_mut()) {
+                t.remove("locked_suites");
+            }
         }
-    }
-    canonical_hash(&value)
+        canonical_hash(&value)
+    })
 }
 
 fn canonical_hash(value: &crate::yaml::Value) -> CliResult<String> {
@@ -556,6 +587,51 @@ mod tests {
     }
 
     /// Comments and key order do not change the hash; content does.
+    /// A full memo starts over: an entry stored before the cap is recomputed.
+    #[test]
+    fn a_full_hash_memo_starts_over() {
+        let mut calls = 0;
+        let first_body = "name: cap-first\n";
+        memoized(b'z', first_body, || {
+            calls += 1;
+            Ok("a".into())
+        })
+        .unwrap();
+        for i in 0..8_300 {
+            memoized(b'z', &format!("name: cap-{i}\n"), || Ok("x".into())).unwrap();
+        }
+        memoized(b'z', first_body, || {
+            calls += 1;
+            Ok("a".into())
+        })
+        .unwrap();
+        assert_eq!(calls, 2, "the memo was cleared when it filled");
+    }
+
+    /// PR #1194 review (GAP5-L4): a hash is computed once per body text and
+    /// kind; an invalid body is an error every time, never memoized.
+    #[test]
+    fn body_hashes_are_memoized_per_kind_and_errors_are_not() {
+        let body = "version: 1\nname: memo\n";
+        let mut calls = 0;
+        let first = memoized(b'x', body, || {
+            calls += 1;
+            Ok("h1".into())
+        })
+        .unwrap();
+        let again = memoized(b'x', body, || {
+            calls += 1;
+            Ok("other".into())
+        })
+        .unwrap();
+        assert_eq!((first.as_str(), again.as_str(), calls), ("h1", "h1", 1));
+        // Another kind of hash of the same text is its own entry.
+        let other = memoized(b'y', body, || Ok("h2".into())).unwrap();
+        assert_eq!(other, "h2");
+        assert!(body_hash("a: [unclosed").is_err());
+        assert!(body_hash("a: [unclosed").is_err());
+    }
+
     #[test]
     fn body_hash_is_canonical() {
         let a = body_hash("version: 1\nname: a\n").unwrap();

@@ -218,20 +218,42 @@ fn a_refusal_that_passes_with_time_is_not_counted() {
         assert!(matches!(runner::classify(e), Refusal::Transient(_)));
     }
     for e in [
-        ServeError::NotFound,
         ServeError::Forbidden("params screen".into()),
-        ServeError::Conflict("the connection needs re-authorization".into()),
+        ServeError::BadConfig("bad".into()),
         ServeError::Unprocessable {
-            message: "policy refusal".into(),
+            message: "the config does not validate".into(),
             details: None,
         },
-        ServeError::BadConfig("bad".into()),
+    ] {
+        assert!(matches!(runner::classify(e), Refusal::Permanent(_)));
+    }
+    // A cause someone fixes elsewhere holds the delivery (recorded, backed
+    // off, not counted): a suspended tenant or a connection needing
+    // re-authorization (409), a missing template, a policy refusal (#1190,
+    // SERVE-AUTO-L17; these asserted Permanent, which counted them against
+    // the events and stalled the delivery).
+    for e in [
+        ServeError::NotFound,
+        ServeError::Conflict("the connection needs re-authorization".into()),
+        ServeError::Conflict("tenant 'acme' is suspended".into()),
+        ServeError::policy_refusal("1 violation(s)", None),
+    ] {
+        assert!(matches!(runner::classify(e), Refusal::Blocked(_)));
+    }
+    // PR #1194 review: a permanent 409, and an unrelated 422 that merely
+    // mentions a policy, are not held.
+    for e in [
+        ServeError::Conflict(crate::serve::runner::IDEMPOTENCY_CONFLICT.into()),
+        ServeError::Unprocessable {
+            message: "the pagination policy is invalid".into(),
+            details: None,
+        },
     ] {
         assert!(matches!(runner::classify(e), Refusal::Permanent(_)));
     }
     assert_eq!(
         runner::classify(ServeError::NotFound),
-        Refusal::Permanent("the template was not found".into())
+        Refusal::Blocked("the template was not found".into())
     );
 }
 
@@ -852,4 +874,102 @@ fn a_skip_retry_is_recognised_across_principal_spellings() {
     assert!(!same_principal("acme:alice", "alice", None));
     assert!(!same_principal("other:alice", "alice", Some("acme")));
     assert!(!same_principal("acme:alice", "acme:bob", Some("acme")));
+}
+
+/// #1190 SERVE-AUTO-L7: a feed's 24-hour byte figure is computed once per
+/// TTL however many views ask, concurrent callers share one computation, and
+/// a failed refresh keeps the last figure with its own `as_of`.
+#[tokio::test]
+async fn the_24_hour_bytes_are_counted_once_per_ttl() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rt = Arc::new(FeedsRuntime::new(
+        Default::default(),
+        spec::LoadedFile::default(),
+        stores::Stores::from_config(&crate::serve::test_support::test_config()),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = |n: Option<u64>| {
+        let calls = calls.clone();
+        move || async move {
+            #[allow(clippy::disallowed_methods)] // a test stand-in for a slow call
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            calls.fetch_add(1, Ordering::SeqCst);
+            n
+        }
+    };
+    let (a, b) = tokio::join!(
+        rt.bytes_24h("f1", counted(Some(7))),
+        rt.bytes_24h("f1", counted(Some(99)))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent callers share one read"
+    );
+    assert_eq!(a.0, Some(7));
+    assert_eq!(b.0, Some(7));
+    assert!(a.1.is_some());
+    let again = rt.bytes_24h("f1", counted(Some(1))).await;
+    assert_eq!(again.0, Some(7), "reused inside the TTL");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Another feed has its own figure; an unreadable store gives none.
+    assert_eq!(rt.bytes_24h("f2", counted(None)).await, (None, None));
+}
+
+/// PR #1194 review (AUTO-L6): an unchanged stored record is built once; a new
+/// revision is built again.
+#[test]
+fn an_unchanged_stored_feed_is_built_once() {
+    let state = crate::serve::test_support::test_state();
+    let rt = FeedsRuntime::new(
+        Default::default(),
+        spec::LoadedFile::default(),
+        stores::Stores::from_config(&crate::serve::test_support::test_config()),
+    );
+    let spec: FeedSpec = serde_json::from_value(json!({
+        "name": "orders", "ingest": {"auth": {"tokens": "managed"}}
+    }))
+    .unwrap();
+    let mut record = FeedRecord::new(spec, "alice", Utc::now());
+    let first = rt.built_feed(&state, &record).unwrap();
+    let again = rt.built_feed(&state, &record).unwrap();
+    assert!(Arc::ptr_eq(&first, &again), "reused, not rebuilt");
+    record.revision += 1;
+    record.updated_at += chrono::Duration::seconds(1);
+    let next = rt.built_feed(&state, &record).unwrap();
+    assert!(!Arc::ptr_eq(&first, &next), "a new revision is rebuilt");
+    assert_eq!(next.revision, record.revision);
+}
+
+/// PR #1194 review: the unreadable-rows gauge has one series per source, so
+/// the token and tenant reads of a refresh no longer overwrite the feed count.
+#[test]
+fn unreadable_rows_are_counted_per_source() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    ::metrics::with_local_recorder(&recorder, || {
+        crate::serve::feeds::metrics::unreadable_rows("feed", 2);
+        crate::serve::feeds::metrics::unreadable_rows("feed_token", 0);
+        crate::serve::feeds::metrics::unreadable_rows("tenant", 0);
+    });
+    let gauge = |kind: &str| {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| {
+                k.key().name() == "faucet_serve_history_unreadable"
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "kind" && l.value() == kind)
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => g.into_inner(),
+                _ => f64::NAN,
+            })
+    };
+    assert_eq!(gauge("feed"), Some(2.0));
+    assert_eq!(gauge("feed_token"), Some(0.0));
+    assert_eq!(gauge("tenant"), Some(0.0));
 }

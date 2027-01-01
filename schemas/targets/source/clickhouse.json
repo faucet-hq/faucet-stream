@@ -55,6 +55,17 @@
         "null"
       ]
     },
+    "read_timeout_secs": {
+      "description": "Seconds a request may wait for its response to make progress before it\nfails: the time to the **first response byte** (for a query, the first\nresult block) and the gap between bytes after it. Defaults to 300.\n\nA query that computes for longer than this before it returns anything\n(a large `GROUP BY`, a heavy join) needs a larger value. Pair it with a\nClickHouse `max_execution_time` setting so the server aborts before\nthis client bound does. `null` removes the client-side bound: the run's\ndeadline and cancellation still apply, but a half-open connection is\nthen bounded by nothing else. The sink refuses `null`. Also the idle\nbound of an insert request.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
     "query": {
       "description": "SQL `SELECT` query to run. The output format is set via the request\nsettings (`JSONCompactEachRowWithNamesAndTypes`, decoded by column\ntype), so **do not** append a `FORMAT` clause. Use\nthe literal `@bookmark` token to push the incremental cursor down into\nthe `WHERE` clause; use `{key}` tokens to inject parent-context values in\na matrix child.",
       "type": "string",

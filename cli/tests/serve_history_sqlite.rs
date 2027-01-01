@@ -99,6 +99,15 @@ async fn run_budget_grants_never_pass_the_ceiling() {
     a.budget_grant("orphan", (1, 0), (Some(5), None))
         .await
         .unwrap();
+    // The orphan sweep runs when a purge removed runs (or on its cadence, not
+    // on every call any more: SERVE-HIST-L4), so give this purge one to remove.
+    a.upsert(&rec(
+        "expired",
+        RunStatus::Completed,
+        Utc::now() - chrono::Duration::hours(3),
+    ))
+    .await
+    .unwrap();
     a.purge_expired(Duration::from_secs(3600)).await.unwrap();
     assert_eq!(a.budget_spent("orphan").await.unwrap(), None);
 }
@@ -598,6 +607,7 @@ async fn server_with_sqlite_history_persists_runs() {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     let mut config = ServeConfig::from_args(args).unwrap();
     config.log_level = "warn".into();
@@ -3035,6 +3045,38 @@ async fn schedules_round_trip_through_sqlite() {
     assert!(h.schedule_get("acme-nightly").await.unwrap().is_none());
 }
 
+/// PR #1194 review (AUTO-L11): a stored schedule's change stamp moves with
+/// every replace, including one that leaves `updated_at` alone (giving a
+/// legacy row its id), and a deleted schedule leaves the list.
+#[tokio::test]
+async fn schedule_stamps_move_with_every_replace() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "stamps.db").await;
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "nightly", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+    assert!(h.schedule_insert(&rec).await.unwrap());
+    let first = h.schedule_stamps().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "nightly");
+    assert_eq!(h.schedule_stamps().await.unwrap().unwrap(), first);
+
+    // Same `updated_at`, a longer body: still a different stamp.
+    let mut with_id = rec.clone();
+    with_id.id = uuid::Uuid::new_v4().to_string();
+    with_id.revision += 1;
+    assert!(h.schedule_replace(&rec, &with_id).await.unwrap());
+    let second = h.schedule_stamps().await.unwrap().unwrap();
+    assert_ne!(second, first);
+
+    assert!(h.schedule_delete("nightly").await.unwrap());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+}
+
 /// Leases and expiry use the database's clock: a lease the database still
 /// sees as live is never reclaimed, whatever this process's clock says, and a
 /// lease its owner wrote on its own clock (a member that does not advertise
@@ -3907,6 +3949,52 @@ async fn the_whole_graph_read_skips_and_counts_unreadable_edges() {
     assert_eq!(rooted.skipped, 2);
 }
 
+/// PR #1194 review (HIST-L7): the slim external read falls back to the plain
+/// one when a body is not valid JSON, so a damaged edge costs only itself.
+#[tokio::test]
+async fn a_damaged_edge_does_not_fail_the_slim_external_lineage_read() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "slim.db").await;
+    let obs = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    s.catalog_record(&CatalogUpdate {
+        run_id: "r1".into(),
+        pipeline: "p".into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![obs("csv://src", DatasetRole::Source)],
+        sink: obs("csv://dst", DatasetRole::Sink),
+        column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+    })
+    .await
+    .unwrap();
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("slim.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES ('x', 'y', '2026-01-01T00:00:00.000000000Z', 'not json')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let report = s.catalog_lineage_report(None, 3).await.unwrap();
+    assert_eq!(report.edges.len(), 1, "the readable edge is returned");
+    assert_eq!(report.skipped, 1, "the damaged one is counted");
+    let public = serde_json::to_value(&report.edges[0]).unwrap();
+    assert!(
+        public["writers"][0].get("column_lineage").is_none(),
+        "{public}"
+    );
+}
+
 /// A migration step that hit a lock timeout (SQLSTATE 55P03) is retried, and
 /// one that failed any other way is not (#1168, R441).
 #[tokio::test]
@@ -3998,6 +4086,33 @@ mod catalog_timeline {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// #1190 SERVE-HIST-L12: the schema timeline keeps the newest 200 versions;
+    /// the dataset's version counter keeps counting.
+    #[tokio::test]
+    async fn the_schema_timeline_is_bounded_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "bounded.db").await;
+        for i in 0..250 {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": { format!("c{i}"): {"type": "integer"} }
+            });
+            s.catalog_record(&update(&format!("r{i}"), schema))
+                .await
+                .unwrap();
+        }
+        let detail = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.dataset.schema_versions, 250);
+        let versions: Vec<u32> = detail.schema_timeline.iter().map(|v| v.version).collect();
+        assert_eq!(versions.len(), 200);
+        assert_eq!(versions.first(), Some(&51));
+        assert_eq!(versions.last(), Some(&250));
     }
 
     /// A failing timeline insert rolls the whole observation back (no dataset
@@ -4184,9 +4299,10 @@ mod catalog_timeline {
         assert_eq!(timeline(&s).await.len(), 1);
     }
 
-    /// Nothing prunes the timeline (run retention included), so a heal never
-    /// recreates a pruned row on every observation: the only statements that
-    /// delete from it are the dataset-delete cascades.
+    /// Run retention never prunes the timeline, so a heal never recreates a
+    /// pruned row on every observation: the only statements that delete from
+    /// it are the dataset-delete cascades and the observation's own bound on
+    /// the timeline's length (SERVE-HIST-L12).
     #[tokio::test]
     async fn nothing_prunes_the_schema_timeline() {
         let dir = tempfile::tempdir().unwrap();
@@ -4206,11 +4322,18 @@ mod catalog_timeline {
             .collect();
         assert_eq!(
             deletes.len(),
-            2,
-            "one dataset-delete cascade per dialect: {deletes:?}"
+            4,
+            "per dialect, one dataset-delete cascade and the bounded-timeline prune \
+             (SERVE-HIST-L12, run in the observation's own transaction): {deletes:?}"
         );
-        assert!(
-            deletes.iter().all(|l| l.contains("WHERE dataset_id=")),
+        // The cascades are one-line statements; the prune is built over
+        // several lines.
+        assert_eq!(
+            deletes
+                .iter()
+                .filter(|l| l.contains("WHERE dataset_id="))
+                .count(),
+            2,
             "{deletes:?}"
         );
     }
@@ -4452,4 +4575,274 @@ async fn the_default_full_lineage_read_is_the_default_report() {
     let report = Bare.catalog_lineage_full(None, 3).await.unwrap();
     assert!(report.edges.is_empty());
     assert_eq!(report.skipped, 0);
+}
+
+/// #1190 SERVE-HIST-M1: a swap is guarded by the text stored in the row, so a
+/// row written before a later `serde(default)` field existed can still be
+/// replaced. A row holding a key this release does not know is a conflict.
+#[tokio::test]
+async fn swaps_match_the_stored_text_of_legacy_rows() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "legacy.db").await;
+    let url = format!("sqlite:{}", dir.path().join("legacy.db").display());
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "old", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert!(h.schedule_insert(&rec).await.unwrap());
+
+    // Rewrite the stored body the way a release before `id` existed stored it.
+    let mut body: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    body.as_object_mut().unwrap().remove("id");
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("UPDATE faucet_serve_schedules SET body = ? WHERE name = 'old'")
+        .bind(body.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let legacy = h.schedule_get("old").await.unwrap().unwrap();
+    let mut next = legacy.clone();
+    next.id = "fresh-id".into();
+    assert!(
+        h.schedule_replace(&legacy, &next).await.unwrap(),
+        "a legacy row is replaced although its text differs from the re-encoding"
+    );
+    assert_eq!(h.schedule_get("old").await.unwrap().unwrap().id, "fresh-id");
+
+    // A newer release's key the running decode does not know: a conflict.
+    let mut body: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("from_the_future".into(), serde_json::json!(1));
+    sqlx::query("UPDATE faucet_serve_schedules SET body = ? WHERE name = 'old'")
+        .bind(body.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut again = next.clone();
+    again.id = "other".into();
+    assert!(
+        !h.schedule_replace(&next, &again).await.unwrap(),
+        "a body with an unknown key is never swapped"
+    );
+}
+
+// ── #1190 SERVE-HIST-M2: one unreadable row does not stall the rest ─────────
+
+#[tokio::test]
+async fn a_lenient_list_reports_an_undecodable_row_and_keeps_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lenient.db").await;
+    let path = dir.path().join("lenient.db");
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    // A schedule body that is not a schedule (a newer release's shape, or
+    // damage), and a feed row the same.
+    sqlx::query(
+        "INSERT INTO faucet_serve_schedules (name, tenant, updated_at, body) \
+         VALUES ('broken', NULL, '2026-01-01T00:00:00.000000Z', '{\"not\": \"a schedule\"}')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let strict = s.schedule_list().await;
+    assert!(strict.is_err(), "the strict list fails on the bad row");
+    let lenient = s.schedule_list_lenient().await.unwrap();
+    assert!(lenient.rows.is_empty());
+    assert_eq!(lenient.unreadable.len(), 1);
+    assert_eq!(lenient.unreadable[0].key, "broken");
+    assert!(
+        !lenient.unreadable[0].error.contains("a schedule"),
+        "the row's text is never in the report"
+    );
+    let feeds = s.feed_list_lenient().await.unwrap();
+    assert!(feeds.rows.is_empty() && feeds.unreadable.is_empty());
+}
+
+#[tokio::test]
+async fn lenient_token_and_tenant_lists_report_the_bad_row_and_keep_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lenient-more.db").await;
+    let path = dir.path().join("lenient-more.db");
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
+         VALUES ('tok-bad', 'f', '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO faucet_tenants (id, updated_at, body) \
+         VALUES ('t-bad', '2026-01-01T00:00:00.000000Z', '[1]')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(s.feed_token_list(None).await.is_err());
+    assert!(s.tenant_list().await.is_err());
+    let tokens = s.feed_token_list_lenient(None).await.unwrap();
+    assert!(tokens.rows.is_empty());
+    // Keyed by the row's feed (A-4): an unreadable token blinds only its own
+    // feed, so the reader needs the feed, not the token id.
+    assert_eq!(tokens.unreadable[0].key, "f");
+    let tenants = s.tenant_list_lenient().await.unwrap();
+    assert!(tenants.rows.is_empty());
+    assert_eq!(tenants.unreadable[0].key, "t-bad");
+}
+
+// ── #1190 SERVE-AUTO-L18: the tenant's feed limit holds under concurrency ────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_limited_feed_inserts_settle_to_the_limit() {
+    use faucet_cli::serve::history::feeds::{FeedInsert, FeedRecord, FeedSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store(&dir, "feeds-limit.db").await);
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            let spec: FeedSpec = serde_json::from_value(serde_json::json!({
+                "name": format!("f{i}"), "tenant": "acme",
+                "ingest": {"auth": {"tokens": "managed"}}
+            }))
+            .unwrap();
+            let rec = FeedRecord::new(spec, "x", chrono::Utc::now());
+            s.feed_insert_limited(&rec, 3, 0).await.unwrap()
+        }));
+    }
+    let mut inserted = 0;
+    let mut refused = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            FeedInsert::Inserted => inserted += 1,
+            FeedInsert::Limit(_) => refused += 1,
+            FeedInsert::Exists => panic!("names are distinct"),
+        }
+    }
+    assert_eq!((inserted, refused), (3, 7));
+    assert_eq!(s.feed_count().await.unwrap(), 3);
+}
+
+/// #1190 SERVE-CORE-L13: the request digest of a confirmed claim answers a
+/// replay before the config is loaded, only for the run that made the claim.
+#[tokio::test]
+async fn an_idempotency_claim_keeps_its_request_digest_at_the_sql_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "digest.db").await;
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("k", "fp", "run1", w).await.unwrap(),
+        Claim::Fresh
+    );
+    // A claim with no digest (a release that predates them) replays nothing
+    // by digest.
+    assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+    h.idempotency_set_digest("k", "run1", "d1").await.unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    assert_eq!(h.idempotency_by_digest("k", "d2", w).await.unwrap(), None);
+    assert_eq!(
+        h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+        None
+    );
+    // A digest written for another run than the claim's is refused.
+    h.idempotency_set_digest("k", "run9", "d9").await.unwrap();
+    assert_eq!(h.idempotency_by_digest("k", "d9", w).await.unwrap(), None);
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    // An expired claim replays nothing, and a takeover of it (another run, its
+    // own request) never matches the digest of the run it replaced.
+    assert_eq!(
+        h.idempotency_by_digest("k", "d1", Duration::ZERO)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        h.claim_idempotency("k", "fp2", "run2", Duration::ZERO)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    assert_eq!(h.idempotency_by_digest("k", "d1", w).await.unwrap(), None);
+    h.idempotency_set_digest("k", "run2", "d2").await.unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k", "d2", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run2")
+    );
+}
+
+/// A database written before request digests: its claims still read (replay,
+/// conflict), have no digest, and take one once the column is added.
+#[tokio::test]
+async fn a_claim_stored_before_request_digests_still_reads() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idem-old.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "CREATE TABLE faucet_serve_idem (key TEXT PRIMARY KEY, run_id TEXT NOT NULL, \
+             fingerprint TEXT NOT NULL, claimed_at TEXT NOT NULL, phase TEXT)",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query("INSERT INTO faucet_serve_idem VALUES ('old','run-old','fp',?, 'confirmed')")
+            .bind(Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let h = SqliteHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        "t".to_string(),
+    )
+    .await
+    .unwrap();
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("old", "fp", "run-new", w)
+            .await
+            .unwrap(),
+        Claim::Replay("run-old".into())
+    );
+    assert_eq!(h.idempotency_by_digest("old", "d", w).await.unwrap(), None);
+    h.idempotency_set_digest("old", "run-old", "d")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("old", "d", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run-old")
+    );
 }

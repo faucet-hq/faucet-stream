@@ -1826,8 +1826,14 @@ pub async fn run_topology(
     if let Some(e) = run_error {
         return Err(e.into());
     }
+    let quarantined: HashMap<String, u64> = reported
+        .nodes
+        .iter()
+        .map(|n| (n.node_id.clone(), n.quarantined))
+        .collect();
     Ok(build_summary(
         &reported.result.per_sink,
+        &quarantined,
         &failures,
         &identities,
         run.clock(),
@@ -1887,6 +1893,7 @@ fn node_outcome(
 /// the exact behaviour the breaker exists to prevent.
 fn build_summary(
     per_sink: &HashMap<String, usize>,
+    quarantined: &HashMap<String, u64>,
     failures: &[(&str, &str, Option<faucet_core::topology::NodeErrorKind>)],
     identities: &NodeIdentities,
     clock: DateTime<FixedOffset>,
@@ -1905,9 +1912,14 @@ fn build_summary(
             policy_denial: None,
             // A topology run records no usage, so the dataset a sink node
             // wrote travels beside its record (#1184).
-            dataset: identities
-                .get(node_id)
-                .and_then(|ident| sink_dataset_write(ident, clock, *records)),
+            dataset: identities.get(node_id).and_then(|ident| {
+                sink_dataset_write(
+                    ident,
+                    clock,
+                    *records,
+                    quarantined.get(node_id).copied().unwrap_or(0),
+                )
+            }),
         })
         .collect();
     invocations.sort_by(|a, b| a.row_id.cmp(&b.row_id));
@@ -1953,6 +1965,7 @@ fn sink_dataset_write(
     ident: &NodeIdentity,
     clock: DateTime<FixedOffset>,
     records: usize,
+    quarantined: u64,
 ) -> Option<crate::dataset_uri::DatasetWrite> {
     if ident.dataset_uri.is_empty() {
         return None;
@@ -1962,7 +1975,9 @@ fn sink_dataset_write(
         dataset_id: crate::serve::history::catalog::dataset_id(&canonical),
         dataset_uri: crate::serve::history::catalog::display_uri(&canonical),
         records: records as u64,
-        quarantined: 0,
+        // Rows the node's DLQ took: a `max_quarantined: 0` trigger must not
+        // fire for them (#1190, DSTRIG-L17).
+        quarantined,
     })
 }
 
@@ -1971,6 +1986,7 @@ fn sink_dataset_write(
     _ident: &NodeIdentity,
     _clock: DateTime<FixedOffset>,
     _records: usize,
+    _quarantined: u64,
 ) -> Option<crate::dataset_uri::DatasetWrite> {
     None
 }
@@ -2522,6 +2538,7 @@ mod tests {
     ) -> RunSummary {
         build_summary(
             per_sink,
+            &HashMap::new(),
             failures,
             &NodeIdentities::new(),
             DateTime::parse_from_rfc3339("2026-07-06T10:30:00Z").unwrap(),
@@ -2554,6 +2571,7 @@ mod tests {
         );
         let summary = build_summary(
             &sinks(&[("out", 4), ("blank", 1), ("unknown", 2)]),
+            &[("out".to_string(), 3u64)].into_iter().collect(),
             &[],
             &identities,
             clock,
@@ -2567,6 +2585,10 @@ mod tests {
             .clone()
             .expect("the identified node wrote a dataset");
         assert_eq!(out.records, 4);
+        assert_eq!(
+            out.quarantined, 3,
+            "the node's DLQ rows travel with the write"
+        );
         assert_eq!(out.dataset_uri, "file://./out/dt=${now.date}/x.jsonl");
         assert_eq!(
             out.dataset_id,

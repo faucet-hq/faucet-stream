@@ -141,6 +141,17 @@ fn check_fields(limits: &TenantLimits, notifications: &[Value]) -> Result<(), Se
     tenants::validate_notifications(notifications).map_err(ServeError::BadConfig)
 }
 
+/// Refuse tenant notification URLs that reach the server's private network.
+fn screen_notifications(state: &ServerState, list: &[Value]) -> Result<(), ServeError> {
+    #[cfg(feature = "notify")]
+    return tenants::screen_notifications(state, list).map_err(ServeError::BadConfig);
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (state, list);
+        Ok(())
+    }
+}
+
 pub async fn create_tenant(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
@@ -148,6 +159,7 @@ pub async fn create_tenant(
 ) -> Result<(StatusCode, Json<TenantView>), ServeError> {
     validate_tenant_id(&body.id).map_err(ServeError::BadConfig)?;
     check_fields(&body.limits, &body.notifications)?;
+    screen_notifications(&state, &body.notifications)?;
     let history = state.history();
     let now = Utc::now();
     let mut rec = TenantRecord {
@@ -229,6 +241,7 @@ pub async fn patch_tenant(
 ) -> Result<Json<TenantView>, ServeError> {
     if let Some(n) = &body.notifications {
         tenants::validate_notifications(n).map_err(ServeError::BadConfig)?;
+        screen_notifications(&state, n)?;
     }
     // Compare-and-replace on the record read: a concurrent edit is re-read
     // and this patch applied over it, and a tenant deleted meanwhile is not

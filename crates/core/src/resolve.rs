@@ -456,6 +456,89 @@ pub struct ReferencePolicy {
     pin_servers: bool,
     listen: Option<Vec<ListenRange>>,
     reserved_ports: BTreeSet<u16>,
+    /// `Some(allow)`: loopback / private-network hosts are refused except the
+    /// ones `allow` lists (a tenant's runs, #1190).
+    local_hosts: Option<Vec<LocalAllow>>,
+}
+
+/// One host or network a policy that refuses local hosts still lets through
+/// ([`ReferencePolicy::with_local_hosts_refused`]): an exact host name or
+/// address, or a CIDR network. No wildcards: a pattern would let a name a
+/// tenant controls (a subdomain) reach the internal network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAllow {
+    /// A host name or address, in its canonical form.
+    Host(String),
+    /// A network: the address and its prefix length.
+    Net(std::net::IpAddr, u8),
+}
+
+impl LocalAllow {
+    /// Parse `host` or `address/prefix`.
+    pub fn parse(entry: &str) -> Result<Self, String> {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err("an empty entry".into());
+        }
+        if entry.contains('*') {
+            return Err(format!(
+                "`{entry}`: wildcards are not accepted (list the exact host or a CIDR network)"
+            ));
+        }
+        if let Some((addr, prefix)) = entry.split_once('/') {
+            let ip: std::net::IpAddr =
+                addr.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse()
+                    .map_err(|_| format!("`{entry}`: not an address/prefix network"))?;
+            let prefix: u8 = prefix
+                .parse()
+                .map_err(|_| format!("`{entry}`: the prefix is not a number"))?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix > max {
+                return Err(format!("`{entry}`: the prefix is longer than {max} bits"));
+            }
+            return Ok(Self::Net(ip, prefix));
+        }
+        if entry.contains("://") || entry.contains(char::is_whitespace) {
+            return Err(format!("`{entry}`: give a bare host name, address or CIDR"));
+        }
+        Ok(Self::Host(canonical_host(entry)))
+    }
+
+    fn covers_host(&self, host: &str) -> bool {
+        match self {
+            Self::Host(h) => *h == canonical_host(host),
+            Self::Net(..) => {
+                let canonical = canonical_host(host);
+                let bare = canonical.trim_start_matches('[').trim_end_matches(']');
+                bare.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| self.covers_ip(ip))
+            }
+        }
+    }
+
+    fn covers_ip(&self, ip: std::net::IpAddr) -> bool {
+        let Self::Net(net, prefix) = self else {
+            return false;
+        };
+        fn bits(ip: std::net::IpAddr) -> u128 {
+            match ip {
+                std::net::IpAddr::V4(v4) => u128::from(u32::from(v4)),
+                std::net::IpAddr::V6(v6) => u128::from(v6),
+            }
+        }
+        match (net, ip) {
+            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
+            | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_)) => {
+                let width: u32 = if net.is_ipv4() { 32 } else { 128 };
+                let shift = width - u32::from(*prefix);
+                let (a, b) = (bits(*net), bits(ip));
+                shift >= 128 || (a >> shift) == (b >> shift)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Default for ReferencePolicy {
@@ -602,6 +685,7 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
         let o = v4.octets();
         v4.is_loopback()
             || v4.is_unspecified()
+            || v4.is_broadcast()
             || v4.is_private()
             || (o[0] == 100 && (o[1] & 0xc0) == 64)
             || is_metadata_ip(std::net::IpAddr::V4(v4))
@@ -617,6 +701,14 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
                 || embedded_ipv4(v6).is_some_and(v4_local)
         }
     }
+}
+
+/// How a host name becomes addresses for a resolving check
+/// ([`ReferencePolicy::check_url_resolved_with`]).
+pub type HostLookup<'a> = dyn Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> + 'a;
+
+fn system_lookup(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)).map(|a| a.collect())
 }
 
 /// The IPv4 address carried in an IPv4-compatible (`::a.b.c.d`) or NAT64
@@ -643,6 +735,24 @@ where
     I: IntoIterator<Item = std::net::SocketAddr>,
 {
     let all: Vec<std::net::SocketAddr> = addrs.into_iter().collect();
+    let refuses_local = policy.and_then(|p| p.local_hosts.as_deref());
+    if let Some(allow) = refuses_local
+        && !allow.iter().any(|a| a.covers_host(host))
+    {
+        let kept: Vec<std::net::SocketAddr> = all
+            .iter()
+            .copied()
+            .filter(|a| !is_local_ip(a.ip()) || allow.iter().any(|l| l.covers_ip(a.ip())))
+            .collect();
+        if kept.is_empty() && !all.is_empty() {
+            return Err(format!(
+                "host `{}` resolves to a loopback / private-network address, which this config \
+                 may not reach",
+                canonical_host(host)
+            ));
+        }
+        return Ok(kept);
+    }
     if policy.is_some_and(|p| p.lists_host_exactly(host)) {
         return Ok(all);
     }
@@ -1706,6 +1816,7 @@ impl ReferencePolicy {
             pin_servers: false,
             listen: None,
             reserved_ports: BTreeSet::new(),
+            local_hosts: None,
         }
     }
 
@@ -1724,6 +1835,7 @@ impl ReferencePolicy {
             pin_servers: false,
             listen: Some(Vec::new()),
             reserved_ports: BTreeSet::new(),
+            local_hosts: None,
         }
     }
 
@@ -1873,6 +1985,26 @@ impl ReferencePolicy {
     pub fn with_pinned_servers(mut self, pinned: bool) -> Self {
         self.pin_servers = pinned;
         self
+    }
+
+    /// Refuse loopback, private-network, link-local and unspecified hosts (by
+    /// literal, at every redirect hop and after DNS, [`screen_resolved`])
+    /// except the exact hosts and CIDR networks in `allow`. Used for a tenant's
+    /// runs: a tenant's config must not reach the network the server runs in
+    /// (#1190). `None`-policies (the default) refuse only metadata endpoints.
+    #[must_use]
+    pub fn with_local_hosts_refused<I>(mut self, allow: I) -> Self
+    where
+        I: IntoIterator<Item = LocalAllow>,
+    {
+        self.local_hosts = Some(allow.into_iter().collect());
+        self
+    }
+
+    /// Whether this policy refuses local hosts
+    /// ([`with_local_hosts_refused`](Self::with_local_hosts_refused)).
+    pub fn refuses_local_hosts(&self) -> bool {
+        self.local_hosts.is_some()
     }
 
     /// Whether clients must stay on the servers a value names
@@ -2139,6 +2271,16 @@ impl ReferencePolicy {
                 ));
             }
             return Ok(());
+        }
+        if let Some(allow) = &self.local_hosts
+            && is_local_host(host)
+            && !allow.iter().any(|a| a.covers_host(host))
+        {
+            return Err(refuse(format!(
+                "host `{}` is a loopback / private-network address, which this config may not \
+                 reach",
+                host.escape_debug()
+            )));
         }
         match &self.url_hosts {
             Some(list) if list.iter().any(|p| host_matches(p, host)) => Ok(()),
@@ -2632,6 +2774,19 @@ impl ReferencePolicy {
         value: &str,
         syntax: Option<UrlSyntax>,
     ) -> Result<(), Refusal> {
+        self.check_url_resolved_with(value, syntax, &system_lookup)
+    }
+
+    /// [`check_url_resolved_as`](Self::check_url_resolved_as) resolving names
+    /// with `lookup` instead of the system resolver (an error from it is a
+    /// name that does not resolve, which passes). For a caller that resolves
+    /// through its own cache, and for tests.
+    pub fn check_url_resolved_with(
+        &self,
+        value: &str,
+        syntax: Option<UrlSyntax>,
+        lookup: &HostLookup<'_>,
+    ) -> Result<(), Refusal> {
         self.check_url_as(value, syntax)?;
         if syntax.is_none()
             && scheme_of(&whatwg_preprocess(value)).is_some_and(|s| s == "file" || s == "sqlite")
@@ -2643,7 +2798,7 @@ impl ReferencePolicy {
             if host.contains("${") || bare.parse::<std::net::IpAddr>().is_ok() {
                 continue;
             }
-            let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(bare, 0)) else {
+            let Ok(addrs) = lookup(bare) else {
                 continue;
             };
             screen_resolved(&host, addrs, Some(self))
@@ -2654,10 +2809,20 @@ impl ReferencePolicy {
 
     /// [`check`](Self::check), resolving URL hosts ([`check_url_resolved`](Self::check_url_resolved)).
     pub fn check_resolved(&self, r: &ResourceRef) -> Result<(), Refusal> {
+        self.check_resolved_with(r, &system_lookup)
+    }
+
+    /// [`check_resolved`](Self::check_resolved) resolving names with `lookup`
+    /// ([`check_url_resolved_with`](Self::check_url_resolved_with)).
+    pub fn check_resolved_with(
+        &self,
+        r: &ResourceRef,
+        lookup: &HostLookup<'_>,
+    ) -> Result<(), Refusal> {
         match r.kind {
-            ResourceKind::Url => self.check_url_resolved_as(&r.value, r.syntax),
+            ResourceKind::Url => self.check_url_resolved_with(&r.value, r.syntax, lookup),
             ResourceKind::Path if matches!(locate(&r.value), Location::Remote) => {
-                self.check_url_resolved(&r.value)
+                self.check_url_resolved_with(&r.value, None, lookup)
             }
             _ => self.check(r),
         }
@@ -3295,6 +3460,11 @@ mod tests {
             "fd12::1",
             "fe80::1%eth0",
             "::ffff:10.0.0.1",
+            // The broadcast address, in every embedded form (PR #1194 R3-5).
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "::255.255.255.255",
+            "64:ff9b::ffff:ffff",
             "metadata.google.internal",
         ] {
             assert!(super::is_local_host(local), "{local}");
@@ -4266,6 +4436,108 @@ mod tests {
             Ok(vec![meta])
         );
         assert!(screen_resolved("x.wild", [meta], Some(&listed)).is_err());
+    }
+
+    /// #1190: a policy that refuses local hosts (a tenant's runs).
+    #[test]
+    fn local_hosts_are_refused_unless_listed_exactly_or_by_network() {
+        let refusing = ReferencePolicy::open().with_local_hosts_refused([]);
+        assert!(refusing.refuses_local_hosts());
+        assert!(!ReferencePolicy::open().refuses_local_hosts());
+        for url in [
+            "http://127.0.0.1:8080/x",
+            "http://localhost/x",
+            "http://10.0.0.5/",
+            "http://192.168.1.2/",
+            "http://100.64.0.1/",
+            "http://[::1]/x",
+            "http://[::ffff:10.0.0.1]/x",
+            "http://2130706433/x",
+            "http://a.localhost/x",
+            "http://0.0.0.0/x",
+        ] {
+            assert!(refusing.check_url(url).is_err(), "{url}");
+        }
+        assert!(refusing.check_url("https://api.example.com/x").is_ok());
+        assert!(
+            ReferencePolicy::open()
+                .check_url("http://10.0.0.5/")
+                .is_ok()
+        );
+
+        let allowed = ReferencePolicy::open().with_local_hosts_refused([
+            LocalAllow::parse("127.0.0.1").unwrap(),
+            LocalAllow::parse("10.1.0.0/16").unwrap(),
+            LocalAllow::parse("Billing.Internal").unwrap(),
+        ]);
+        assert!(allowed.check_url("http://127.0.0.1:9/x").is_ok());
+        assert!(allowed.check_url("http://10.1.2.3/x").is_ok());
+        assert!(allowed.check_url("http://10.2.0.1/x").is_err());
+        assert!(allowed.check_url("http://localhost/x").is_err());
+        // Interaction with an operator allow-list: listing an internal host
+        // there does not open it to a policy that refuses local hosts.
+        let listed = ReferencePolicy::open()
+            .with_url_hosts(["10.9.9.9", "api.example.com"])
+            .with_local_hosts_refused([]);
+        assert!(listed.check_url("http://10.9.9.9/x").is_err());
+        assert!(listed.check_url("https://api.example.com/x").is_ok());
+    }
+
+    #[test]
+    fn local_allow_entries_parse_strictly() {
+        assert_eq!(
+            LocalAllow::parse("10.0.0.0/8").unwrap(),
+            LocalAllow::Net("10.0.0.0".parse().unwrap(), 8)
+        );
+        assert!(LocalAllow::parse("fd00::/8").is_ok());
+        for bad in [
+            "",
+            "*.internal",
+            "10.0.0.0/33",
+            "10.0.0.0/x",
+            "x/8",
+            "http://a",
+            "a b",
+        ] {
+            assert!(LocalAllow::parse(bad).is_err(), "{bad:?}");
+        }
+        let net = LocalAllow::parse("10.0.0.0/8").unwrap();
+        assert!(net.covers_ip("10.200.1.1".parse().unwrap()));
+        assert!(!net.covers_ip("11.0.0.1".parse().unwrap()));
+        assert!(!net.covers_ip("::1".parse().unwrap()));
+        let all = LocalAllow::parse("0.0.0.0/0").unwrap();
+        assert!(all.covers_ip("8.8.8.8".parse().unwrap()));
+        assert!(!LocalAllow::Host("a".into()).covers_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_policy_that_refuses_local_hosts_drops_local_addresses_after_dns() {
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let private: std::net::SocketAddr = "10.0.0.1:0".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:10.0.0.1]:0".parse().unwrap();
+        let cgnat: std::net::SocketAddr = "100.64.1.1:0".parse().unwrap();
+        let public: std::net::SocketAddr = "93.184.216.34:0".parse().unwrap();
+        let refusing = ReferencePolicy::open().with_local_hosts_refused([]);
+        assert_eq!(
+            screen_resolved("a.test", [local, public], Some(&refusing)),
+            Ok(vec![public])
+        );
+        for only in [local, private, mapped, cgnat] {
+            assert!(screen_resolved("a.test", [only], Some(&refusing)).is_err());
+        }
+        let allow = ReferencePolicy::open()
+            .with_local_hosts_refused([LocalAllow::parse("a.test").unwrap()]);
+        assert_eq!(
+            screen_resolved("a.test", [private], Some(&allow)),
+            Ok(vec![private])
+        );
+        let net = ReferencePolicy::open()
+            .with_local_hosts_refused([LocalAllow::parse("10.0.0.0/8").unwrap()]);
+        assert_eq!(
+            screen_resolved("b.test", [private, local], Some(&net)),
+            Ok(vec![private])
+        );
+        assert_eq!(screen_resolved("a.test", [], Some(&refusing)), Ok(vec![]));
     }
 
     #[test]

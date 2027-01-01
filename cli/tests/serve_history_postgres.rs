@@ -1497,6 +1497,62 @@ async fn postgres_claim_scans_and_completion_delivery() {
 /// start, and every fenced write compares them NULL-safely (`IS NOT DISTINCT
 /// FROM`): a token never matches another claim, and an unclaimed write fails
 /// closed against a claimed row. Runs and shards.
+/// PR #1194 round 4 (R4-4): the Postgres claim leaves a busy host's rows out
+/// of the statement itself and still reaches a row stored without a host.
+#[tokio::test]
+async fn postgres_callback_claim_excludes_busy_hosts() {
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "busy-hosts".into(),
+    )
+    .await
+    .unwrap();
+    for i in 0..50 {
+        exec(
+            &url,
+            &format!("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('a{i}', 'pending', 0, 'x', 0, 'hung.test')"),
+        )
+        .await;
+    }
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('b', 'pending', 1, 'x', 0, 'other.test')").await;
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('legacy', 'pending', 2, 'x', 0, NULL)").await;
+    let busy = ["hung.test".to_string()];
+    let first = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.run_id, "b");
+    let second = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.run_id, "legacy");
+    assert!(
+        h.claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        text(
+            &url,
+            "SELECT COUNT(*)::text FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND (attempts <> 0 OR claim IS NOT NULL)"
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn postgres_claim_fence_is_null_safe_for_runs_and_shards() {
     use sqlx::Row as _;
@@ -1706,6 +1762,98 @@ async fn postgres_idempotency_confirm_vs_takeover_lock_order() {
         }
     }
     assert_eq!(confirm_wins + takeover_wins, 20);
+}
+
+/// #1190 SERVE-CORE-L13: the request digest of a confirmed claim answers a
+/// replay before the config is loaded, only for the run that made the claim,
+/// and a takeover clears it.
+#[tokio::test]
+async fn postgres_idempotency_claim_keeps_its_request_digest() {
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        unique("digest"),
+    )
+    .await
+    .unwrap();
+    let w = Duration::from_secs(3600);
+    assert_eq!(
+        h.claim_idempotency("k-digest", "fp", "run1", w)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    // A claim with no digest (a release that predates them) replays nothing
+    // by digest.
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w).await.unwrap(),
+        None
+    );
+    h.idempotency_set_digest("k-digest", "run1", "d1")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d2", w).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        h.idempotency_by_digest("other", "d1", w).await.unwrap(),
+        None
+    );
+    // A digest written for another run than the claim's is refused.
+    h.idempotency_set_digest("k-digest", "run9", "d9")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d9", w).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run1")
+    );
+    // An expired claim replays nothing, and a takeover of it (another run, its
+    // own request) never matches the digest of the run it replaced.
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", Duration::ZERO)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        h.claim_idempotency("k-digest", "fp2", "run2", Duration::ZERO)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d1", w).await.unwrap(),
+        None
+    );
+    h.idempotency_set_digest("k-digest", "run2", "d2")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.idempotency_by_digest("k-digest", "d2", w)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("run2")
+    );
 }
 
 /// #1168 R441: while another session holds a conflicting table lock, the
@@ -2171,5 +2319,308 @@ async fn postgres_dataset_events_are_numbered_in_commit_order_and_swept() {
     assert_eq!(
         a.meta_get("dataset_events_purged_through").await.unwrap(),
         Some(before.to_string())
+    );
+}
+
+/// PR #1194 review: an index left invalid (an interrupted or timed-out
+/// `CREATE INDEX CONCURRENTLY`) is dropped and rebuilt by the next migration,
+/// never accepted by `IF NOT EXISTS`.
+#[tokio::test]
+async fn migration_rebuilds_an_invalid_post_migration_index() {
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let connect = || {
+        PostgresHistory::connect(
+            &url,
+            Duration::from_secs(3600),
+            Duration::from_secs(30),
+            "pg-invalid-index".into(),
+        )
+    };
+    drop(connect().await.unwrap());
+    exec(
+        &url,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = \
+         'faucet_serve_runs_pool_idx'::regclass",
+    )
+    .await;
+    drop(connect().await.unwrap());
+    assert_eq!(
+        text(
+            &url,
+            "SELECT indisvalid::text FROM pg_index \
+             WHERE indexrelid = 'faucet_serve_runs_pool_idx'::regclass"
+        )
+        .await
+        .as_deref(),
+        Some("true")
+    );
+}
+
+/// PR #1194 review (A-10): the PostgreSQL forms of the statements added for
+/// feeds, settings listing, lenient reads and catalog retention, which the
+/// SQLite tests cannot check (`FOR UPDATE`, `LIKE ... ESCAPE`, `$n` binds).
+#[tokio::test]
+async fn postgres_feed_settings_lenient_and_retention_statements() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, SCHEMA_VERSION_RETAIN, dataset_id,
+    };
+    use faucet_cli::serve::history::feeds::{FeedInsert, FeedRecord, FeedSpec, FeedTokenRecord};
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "pg-a10".into(),
+    )
+    .await
+    .expect("connect postgres history");
+
+    // feed_insert_limited: one conditional insert under the tenant's row lock.
+    let tenant: TenantRecord = serde_json::from_value(serde_json::json!({
+        "id": "acme", "created_by": "ops",
+        "created_at": "2026-11-05T00:00:00Z", "updated_at": "2026-11-05T00:00:00Z"
+    }))
+    .unwrap();
+    h.tenant_upsert(&tenant).await.unwrap();
+    let feed = |name: &str| {
+        let spec: FeedSpec = serde_json::from_value(serde_json::json!({
+            "name": name, "tenant": "acme", "ingest": {"auth": {"tokens": "managed"}}
+        }))
+        .unwrap();
+        FeedRecord::new(spec, "x", Utc::now())
+    };
+    assert_eq!(
+        h.feed_insert_limited(&feed("a"), 2, 0).await.unwrap(),
+        FeedInsert::Inserted
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("a"), 2, 0).await.unwrap(),
+        FeedInsert::Exists
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("b"), 2, 1).await.unwrap(),
+        FeedInsert::Limit(2),
+        "a --feeds file feed counts against the same limit"
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("b"), 2, 0).await.unwrap(),
+        FeedInsert::Inserted
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("c"), 2, 0).await.unwrap(),
+        FeedInsert::Limit(2)
+    );
+
+    // meta_list: the prefix is a literal, not a LIKE pattern.
+    for key in ["trigger_dataset:a_b", "trigger_dataset:aXb", "other:a_b"] {
+        h.meta_put(key, "v").await.unwrap();
+    }
+    let listed: Vec<String> = h
+        .meta_list("trigger_dataset:a_")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(listed, vec!["trigger_dataset:a_b".to_string()]);
+    h.meta_put("pct:100%x", "v").await.unwrap();
+    h.meta_put("pct:100yx", "v").await.unwrap();
+    assert_eq!(h.meta_list("pct:100%").await.unwrap().len(), 1);
+
+    // Lenient reads return the rows that decode and name the ones that do not.
+    exec(
+        &url,
+        "UPDATE faucet_feeds SET body = 'not json' WHERE feed_key LIKE '%/b'",
+    )
+    .await;
+    let lenient = h.feed_list_lenient().await.unwrap();
+    assert_eq!(lenient.rows.len(), 1);
+    assert_eq!(lenient.unreadable.len(), 1);
+    assert!(lenient.unreadable[0].key.ends_with("/b"));
+
+    let uid = lenient.rows[0].uid.clone();
+    // One instant for every token built below: the compare-and-delete matches
+    // the stored body exactly.
+    let created = Utc::now();
+    let token = |id: &str| FeedTokenRecord {
+        id: id.into(),
+        feed: uid.clone(),
+        name: id.into(),
+        hash: format!("{id:0>64}"),
+        prefix: "fdt_".into(),
+        created_at: created,
+        created_by: "alice".into(),
+        expires_at: None,
+        revoked_at: None,
+        revoked_by: None,
+        last_used_at: None,
+    };
+    assert!(h.feed_token_insert(&token("t1")).await.unwrap());
+    assert!(h.feed_token_insert(&token("t2")).await.unwrap());
+    exec(
+        &url,
+        "UPDATE faucet_feed_tokens SET body = 'not json' WHERE id = 't2'",
+    )
+    .await;
+    let tokens = h.feed_token_list_lenient(None).await.unwrap();
+    assert_eq!(tokens.rows.len(), 1);
+    assert_eq!(tokens.unreadable.len(), 1);
+
+    // feed_token_delete is a compare-and-delete: a changed token stays.
+    let t1 = token("t1");
+    let mut changed = t1.clone();
+    changed.last_used_at = Some(Utc::now());
+    assert!(
+        !h.feed_token_delete(&changed).await.unwrap(),
+        "changed since"
+    );
+    assert!(h.feed_token_delete(&t1).await.unwrap());
+    assert!(!h.feed_token_delete(&t1).await.unwrap(), "already gone");
+
+    // The schema timeline is bounded, and the newest version is kept.
+    let sink_uri = "csv://a10/sink".to_string();
+    for i in 0..(SCHEMA_VERSION_RETAIN + 3) {
+        let mut props = serde_json::Map::new();
+        for c in 0..=i {
+            props.insert(format!("c{c}"), serde_json::json!({"type": "integer"}));
+        }
+        h.catalog_record(&CatalogUpdate {
+            run_id: format!("r{i}"),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: Vec::new(),
+            sink: DatasetObservation {
+                uri: sink_uri.clone(),
+                kind: "csv".into(),
+                role: DatasetRole::Sink,
+                schema: Some(serde_json::json!({"type": "object", "properties": props})),
+                records: 1,
+            },
+            column_lineage: None,
+        })
+        .await
+        .unwrap();
+    }
+    let detail = h
+        .catalog_get_dataset(&dataset_id(&sink_uri))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(detail.schema_timeline.len() <= SCHEMA_VERSION_RETAIN);
+    assert_eq!(
+        detail.schema_timeline.last().map(|v| v.version),
+        Some((SCHEMA_VERSION_RETAIN + 3) as u32),
+        "the newest version survives pruning"
+    );
+}
+
+/// PR #1194 round 2 (R2F2): a stored schedule's change stamp moves with every
+/// replace on PostgreSQL too (`updated_at || '~' || length(body)`), and a
+/// deleted schedule leaves the list.
+#[tokio::test]
+async fn postgres_schedule_stamps_move_with_every_replace() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "stamps".into(),
+    )
+    .await
+    .expect("connect postgres history");
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "nightly", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+    assert!(h.schedule_insert(&rec).await.unwrap());
+    let first = h.schedule_stamps().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "nightly");
+    assert_eq!(h.schedule_stamps().await.unwrap().unwrap(), first);
+
+    // Same record time, a longer body: still a different stamp.
+    let mut with_id = rec.clone();
+    with_id.id = uuid::Uuid::new_v4().to_string();
+    with_id.revision += 1;
+    assert!(h.schedule_replace(&rec, &with_id).await.unwrap());
+    let second = h.schedule_stamps().await.unwrap().unwrap();
+    assert_ne!(second, first);
+
+    assert!(h.schedule_delete("nightly").await.unwrap());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+}
+
+/// PR #1194 round 2 (R2F2): the slim edge statement itself runs on
+/// PostgreSQL. The readers fall back to the plain statement on any error, so
+/// reading through them would pass even with broken slim SQL; this executes the
+/// statement directly and checks what it returns.
+#[tokio::test]
+async fn postgres_slim_edge_statement_runs_and_strips_writer_facets() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    use sqlx::Row as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "slim".into(),
+    )
+    .await
+    .expect("connect postgres history");
+    let obs = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    for (i, pipeline) in ["pa", "pb"].into_iter().enumerate() {
+        h.catalog_record(&CatalogUpdate {
+            run_id: format!("r{i}"),
+            pipeline: pipeline.into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://slim/src", DatasetRole::Source)],
+            sink: obs("csv://slim/dst", DatasetRole::Sink),
+            column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+        })
+        .await
+        .unwrap();
+    }
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let slim = faucet_cli::serve::history::sql::slim_edge_body(&pool);
+    let rows = sqlx::query(&format!("SELECT {slim} AS body FROM faucet_catalog_edges"))
+        .fetch_all(&pool)
+        .await
+        .expect("the slim statement is valid PostgreSQL");
+    assert_eq!(rows.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_str(&rows[0].try_get::<String, _>("body").unwrap()).unwrap();
+    let writers = body["writers"].as_array().expect("writers stay an array");
+    assert_eq!(writers.len(), 2, "{body}");
+    assert!(
+        writers.iter().all(|w| w.get("column_lineage").is_none()),
+        "{body}"
+    );
+    assert!(
+        writers.iter().all(|w| w.get("pipeline").is_some()),
+        "the rest of each writer is kept: {body}"
     );
 }

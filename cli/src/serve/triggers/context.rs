@@ -294,7 +294,10 @@ fn kind_fields(kind: &str) -> std::sync::Arc<KindFields> {
         );
     }
     let fields = std::sync::Arc::new(fields);
-    if let Ok(mut c) = cache.write() {
+    // An unknown kind (a name a sender chose) is not cached (#1190, SERVE-CORE-L1).
+    if schemas.iter().any(Option::is_some)
+        && let Ok(mut c) = cache.write()
+    {
         c.insert(kind.to_string(), std::sync::Arc::clone(&fields));
     }
     fields
@@ -755,6 +758,28 @@ fn placement_refusal(
 
 /// Deterministic idempotency key for the event (see spec §9).
 pub fn idempotency_key(name: &str, event: &TriggerEvent) -> String {
+    cap_key(name, derived_key(name, event))
+}
+
+/// The longest derived key left as written; a longer one is replaced by the
+/// SHA-256 of the whole key (#1190, SERVE-CORE-L25), so it still names the
+/// same event, fits the stored key cap, and every key shorter than this stays
+/// byte-identical with the ones an older release stored.
+const MAX_DERIVED_KEY_BYTES: usize = 1800;
+
+fn cap_key(name: &str, key: String) -> String {
+    if key.len() <= MAX_DERIVED_KEY_BYTES {
+        return key;
+    }
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("trig:{name}:~{hex}")
+}
+
+fn derived_key(name: &str, event: &TriggerEvent) -> String {
     match event {
         TriggerEvent::Object {
             bucket,
@@ -799,6 +824,10 @@ pub fn idempotency_key(name: &str, event: &TriggerEvent) -> String {
 /// so a peer still deriving version-1 keys cannot fire the same event a second
 /// time (#1168, CORE-R21). `None` for events keyed the original way.
 pub fn legacy_key(name: &str, event: &TriggerEvent) -> Option<String> {
+    legacy_key_uncapped(name, event).map(|k| cap_key(name, k))
+}
+
+fn legacy_key_uncapped(name: &str, event: &TriggerEvent) -> Option<String> {
     match event {
         TriggerEvent::Object {
             bucket,
@@ -883,6 +912,37 @@ pub fn render_name(template: &str, event: &TriggerEvent, name: &str, fired_at: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_derived_key_is_hashed_and_a_short_one_is_unchanged() {
+        let long = "k".repeat(4000);
+        let e = TriggerEvent::Webhook {
+            idem: long.clone(),
+            body: String::new(),
+            headers: Default::default(),
+            query: Default::default(),
+            method: "POST".into(),
+        };
+        let key = idempotency_key("hook", &e);
+        assert!(key.len() < 100 && key.starts_with("trig:hook:~"), "{key}");
+        assert_eq!(key, idempotency_key("hook", &e), "deterministic");
+        let other = TriggerEvent::Webhook {
+            idem: format!("{long}x"),
+            body: String::new(),
+            headers: Default::default(),
+            query: Default::default(),
+            method: "POST".into(),
+        };
+        assert_ne!(key, idempotency_key("hook", &other));
+        let short = TriggerEvent::Webhook {
+            idem: "abc".into(),
+            body: String::new(),
+            headers: Default::default(),
+            query: Default::default(),
+            method: "POST".into(),
+        };
+        assert_eq!(idempotency_key("hook", &short), "trig:hook:abc");
+    }
+
     use super::*;
 
     /// An event value spliced into a longer config string may not carry text

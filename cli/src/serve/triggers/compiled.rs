@@ -131,6 +131,9 @@ impl CompiledTriggers {
             }
             crate::serve::history::labels::check_submitted(&t.run.labels, false)
                 .map_err(|e| format!("triggers: '{}' run.labels: {e}", t.name))?;
+            if let Err(e) = crate::serve::runner::check_run_timeout(t.run.timeout_secs) {
+                return Err(format!("triggers: '{}' run.{e}", t.name));
+            }
             if let Some(sel) = &t.tenants {
                 require_feature(&t.name, "tenants")?;
                 sel.validate()
@@ -500,6 +503,20 @@ mod tests {
         let err = CompiledTriggers::compile(f).unwrap_err();
         assert!(
             err.contains("threshold must be >= 1") || err.contains("triggers-redis"),
+            "{err}"
+        );
+    }
+
+    /// #1190 SERVE-AUTO-L5: a zero run timeout would cancel every run at once.
+    #[test]
+    fn rejects_a_zero_run_timeout() {
+        let err = compile_err(
+            "version: 1\ntriggers:\n  - name: w\n    type: webhook\n    config: ./x.yaml\n    run:\n      timeout_secs: 0\n",
+        );
+        // The bound moved into `check_run_timeout` (one message for every
+        // entry that takes a run timeout): zero is still refused, with it.
+        assert!(
+            err.contains("run.timeout_secs must be between 1 and"),
             "{err}"
         );
     }

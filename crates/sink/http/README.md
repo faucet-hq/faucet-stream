@@ -301,6 +301,16 @@ Redirects are followed by `faucet_core::http::Client`: a hop to another
 origin keeps only standard request headers (`faucet_core::http::CROSS_ORIGIN_SAFE_HEADERS`): `Authorization`, cookies and every other header stay behind, and a request
 body is never replayed to another origin.
 
+A write is never trusted across a redirect that changes it: a `301`, `302` or `303`
+answer to the `POST` (a redirect that turns it into a `GET` answers `200` without
+the rows, as a login page or an ingress does), and a `307` / `308` to another origin
+(including `http` to `https`, whose body is never replayed), fail the page with an
+error naming the status and the target origin, and the rows are not counted as
+delivered (nothing is resent). A same-origin `307` / `308` replays the method and
+body. Point `url` at the final address (`https` when the endpoint redirects from
+`http`). The ClickHouse and Elasticsearch sinks apply the same rule. The Databricks
+and Snowflake sinks follow no redirect at all: any `3xx` answer to a write fails it.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.

@@ -56,12 +56,28 @@ impl Default for Cursor {
 }
 
 fn identity(o: &ListedObject) -> String {
-    format!(
+    let mut out = String::new();
+    identity_into(&mut out, &o.key, o.last_modified, o.etag.as_deref());
+    out
+}
+
+/// The identity text of an object, written into `out` (cleared first) so a
+/// listing probes every object without allocating one.
+fn identity_into(
+    out: &mut String,
+    key: &str,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    etag: Option<&str>,
+) {
+    use std::fmt::Write as _;
+    out.clear();
+    let _ = write!(
+        out,
         "{}\u{0}{}\u{0}{}",
-        o.key,
-        o.last_modified.timestamp_nanos_opt().unwrap_or_default(),
-        o.etag.as_deref().unwrap_or("")
-    )
+        key,
+        last_modified.timestamp_nanos_opt().unwrap_or_default(),
+        etag.unwrap_or("")
+    );
 }
 
 impl Cursor {
@@ -108,6 +124,25 @@ impl Cursor {
         self.floor.is_none_or(|f| o.last_modified > f)
             && self.horizon().is_none_or(|h| o.last_modified >= h)
             && !self.seen.contains_key(&identity(o))
+    }
+
+    /// [`Cursor::is_new`] for an object given by its parts, probing with the
+    /// caller's scratch buffer: a listing of millions of objects allocates
+    /// nothing per object (#1190, SERVE-AUTO-L13).
+    fn is_new_parts(
+        &self,
+        key: &str,
+        last_modified: chrono::DateTime<chrono::Utc>,
+        etag: Option<&str>,
+        scratch: &mut String,
+    ) -> bool {
+        if !(self.floor.is_none_or(|f| last_modified > f)
+            && self.horizon().is_none_or(|h| last_modified >= h))
+        {
+            return false;
+        }
+        identity_into(scratch, key, last_modified, etag);
+        !self.seen.contains_key(scratch.as_str())
     }
 
     /// Whether `o` is newer than every object fired so far.
@@ -218,6 +253,11 @@ pub struct ObjectArrivalWatcher {
     resumed: bool,
     /// The last cursor write failed: every poll retries it, an empty one too.
     unsaved: bool,
+    /// The cursor holds fired objects a write has not stored yet (`per_object`
+    /// saves are coalesced, see [`SAVE_EVERY`]).
+    dirty: bool,
+    /// When the cursor was last stored.
+    saved_at: Option<std::time::Instant>,
     compiled: Arc<super::compiled::CompiledTrigger>,
     /// Limit on the whole poll (`poll_timeout_secs`); `None` = unbounded.
     poll_timeout: Option<Duration>,
@@ -231,6 +271,15 @@ pub struct ObjectArrivalWatcher {
     /// Consecutive polls every live member advertised `trigger_keys_v2`.
     v2_observations: u32,
 }
+
+/// A `per_object` cursor is stored at most this often (#1190, SERVE-AUTO-L13).
+/// A crash before the next write re-fires what fired since, under the same
+/// deterministic idempotency keys, so the claim table answers with the
+/// original runs: a replay, not a duplicate.
+const SAVE_EVERY: Duration = Duration::from_secs(20);
+
+/// A poll that fired more objects than this stores the cursor at once.
+const SAVE_BURST: usize = 1_000;
 
 /// Polls in a row every member must advertise the version-2 key capability
 /// before it is adopted (and recorded for good).
@@ -281,6 +330,8 @@ struct Candidates {
     held: std::collections::BinaryHeap<ByAge>,
     seen: usize,
     capped: bool,
+    /// The scratch text identities are probed with.
+    scratch: String,
 }
 
 impl Candidates {
@@ -291,6 +342,7 @@ impl Candidates {
             held: std::collections::BinaryHeap::new(),
             seen: 0,
             capped: false,
+            scratch: String::new(),
         }
     }
 
@@ -407,6 +459,8 @@ impl ObjectArrivalWatcher {
             cursor,
             resumed: false,
             unsaved: false,
+            dirty: false,
+            saved_at: None,
             compiled,
             poll_timeout: None,
             page_timeout: super::watcher::default_poll_timeout(poll),
@@ -536,6 +590,8 @@ impl ObjectArrivalWatcher {
         {
             Ok(()) => {
                 self.unsaved = false;
+                self.dirty = false;
+                self.saved_at = Some(std::time::Instant::now());
                 true
             }
             Err(e) => {
@@ -544,6 +600,22 @@ impl ObjectArrivalWatcher {
                 false
             }
         }
+    }
+
+    /// Whether the last write is old enough for another.
+    fn save_due(&self) -> bool {
+        self.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY)
+    }
+
+    /// Whether this poll's cursor write may wait for [`SAVE_EVERY`]: only a
+    /// `per_object` poll that fired a modest number of objects with no
+    /// problem, on a server whose idempotency claims outlive several write
+    /// intervals (so the replay after a crash is always answered).
+    fn may_defer_save(&self, fired: usize, problem: bool, state: &ServerState) -> bool {
+        matches!(self.mode, ArrivalMode::PerObject)
+            && !problem
+            && fired <= SAVE_BURST
+            && state.idempotency_retention() > SAVE_EVERY * 4
     }
 
     /// Remember fired objects for `lookback` behind the newest one, so a
@@ -592,7 +664,7 @@ impl ObjectArrivalWatcher {
         if let Some(pager) = &self.pager {
             return self.list_paged(pager.as_ref(), keep).await;
         }
-        let prefix_path = self.prefix.as_deref().map(object_store::path::Path::from);
+        let prefix_path = self.prefix.as_deref().map(faucet_core::object_path);
         let mut stream = self.store.list(prefix_path.as_ref());
         // Bound each wait for the store: a large prefix takes as long as it
         // takes while pages keep arriving (the whole listing has its own,
@@ -624,16 +696,21 @@ impl ObjectArrivalWatcher {
         meta: object_store::ObjectMeta,
         keep: &mut Candidates,
     ) -> Result<(), String> {
-        let o = ListedObject {
-            key: meta.location.to_string(),
+        let key = meta.location.as_ref();
+        if !self.cursor.is_new_parts(
+            key,
+            meta.last_modified,
+            meta.e_tag.as_deref(),
+            &mut keep.scratch,
+        ) {
+            return Ok(());
+        }
+        keep.push(ListedObject {
+            key: key.to_string(),
             last_modified: meta.last_modified,
             size: meta.size,
             etag: meta.e_tag,
-        };
-        if self.cursor.is_new(&o) {
-            keep.push(o)?;
-        }
-        Ok(())
+        })
     }
 
     /// [`Self::list_new`] page by page. A page holding a key object_store
@@ -648,7 +725,7 @@ impl ObjectArrivalWatcher {
         let prefix = self
             .prefix
             .as_deref()
-            .map(object_store::path::Path::from)
+            .map(faucet_core::object_path)
             .filter(|p| !p.as_ref().is_empty())
             .map(|p| format!("{}/", p.as_ref()));
         let mut offset: Option<String> = None;
@@ -744,9 +821,15 @@ impl Watcher for ObjectArrivalWatcher {
         self.poll_timeout
     }
 
+    async fn stopped(&mut self, state: &ServerState) {
+        if self.dirty {
+            self.save(state).await;
+        }
+    }
+
     async fn poll(&mut self, state: &ServerState) -> Result<bool, super::watcher::PollError> {
         self.resume(state).await?;
-        if self.unsaved {
+        if self.unsaved || (self.dirty && self.save_due()) {
             self.save(state).await;
         }
         let mut new = self.list_new().await?;
@@ -764,6 +847,7 @@ impl Watcher for ObjectArrivalWatcher {
         // the original one until the rollout is done (#1168, CORE-R21).
         let key_v = self.key_version(state).await;
         let mut fired = false;
+        let fired_count = new.len();
         // A fire a retry cannot fix (a config that does not load for this
         // object) is skipped past and reported, so one bad object cannot
         // stall the prefix (#789 SERVE-21); a transient one stops the poll
@@ -849,7 +933,11 @@ impl Watcher for ObjectArrivalWatcher {
         }
         if fired || problem.is_some() {
             self.cursor.prune();
-            self.save(state).await;
+            if self.may_defer_save(fired_count, problem.is_some(), state) && !self.save_due() {
+                self.dirty = true;
+            } else {
+                self.save(state).await;
+            }
         }
         match problem {
             Some(e) => Err(super::watcher::PollError::fired(e)),
@@ -1133,6 +1221,126 @@ mod listing_tests {
         )
         .unwrap();
         assert_eq!(stored.floor, Some(floor), "the floor taken at construction");
+    }
+
+    /// PR #1194 review (AUTO-L13): a `per_object` cursor write waits for
+    /// [`SAVE_EVERY`] after a modest poll, is never deferred for a batch, a
+    /// burst, a problem or short idempotency retention, and a stopping watcher
+    /// stores what it held back.
+    #[tokio::test]
+    async fn per_object_cursor_writes_are_coalesced_and_flushed_on_stop() {
+        use crate::serve::history::RunHistory as _;
+        let history = Arc::new(crate::serve::history::memory::MemoryHistory::new(
+            Duration::from_secs(60),
+        ));
+        let mut config = crate::serve::test_support::test_config();
+        config.idempotency_retention = Duration::from_secs(86_400);
+        let state = ServerState::new(
+            &config,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let mut watcher = ObjectArrivalWatcher::new(
+            compiled(),
+            Arc::new(object_store::memory::InMemory::new()),
+            "b".into(),
+            None,
+            ArrivalMode::PerObject,
+            Duration::from_secs(30),
+            StartAt::Beginning,
+            chrono::Utc::now(),
+        );
+        assert!(watcher.save_due(), "nothing stored yet");
+        assert!(watcher.may_defer_save(1, false, &state));
+        assert!(
+            !watcher.may_defer_save(SAVE_BURST + 1, false, &state),
+            "a burst"
+        );
+        assert!(!watcher.may_defer_save(1, true, &state), "a problem");
+        let mut short = config.clone();
+        short.idempotency_retention = Duration::from_secs(30);
+        let short_state = ServerState::new(
+            &short,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        assert!(
+            !watcher.may_defer_save(1, false, &short_state),
+            "claims must outlive several write intervals"
+        );
+        watcher.mode = ArrivalMode::Batch;
+        assert!(
+            !watcher.may_defer_save(1, false, &state),
+            "batch saves each fire"
+        );
+        watcher.mode = ArrivalMode::PerObject;
+
+        assert!(watcher.save(&state).await);
+        assert!(!watcher.save_due(), "just stored");
+        // A fired object that has not been stored yet is flushed on stop.
+        watcher.cursor.record(&ListedObject {
+            key: "a".into(),
+            last_modified: chrono::Utc::now(),
+            size: 1,
+            etag: None,
+        });
+        watcher.dirty = true;
+        watcher.stopped(&state).await;
+        assert!(!watcher.dirty);
+        let stored: StoredCursor = serde_json::from_str(
+            &history
+                .meta_get(&cursor_key("drop"))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.seen.len(), 1);
+    }
+
+    /// PR #1194 review (AUTO-L13): probing by parts agrees with the per-object
+    /// test for fired, unfired and rewritten objects.
+    #[test]
+    fn probing_by_parts_agrees_with_is_new() {
+        use chrono::TimeZone;
+        let mut c = Cursor::starting_beginning();
+        let at = chrono::Utc.timestamp_opt(1_000, 0).unwrap();
+        let fired = ListedObject {
+            key: "k".into(),
+            last_modified: at,
+            size: 1,
+            etag: Some("e1".into()),
+        };
+        c.commit(&fired);
+        let mut scratch = String::new();
+        for (etag, when) in [
+            (Some("e1"), at),
+            (Some("e2"), at),
+            (None, at),
+            (Some("e1"), at + chrono::Duration::seconds(1)),
+        ] {
+            let o = ListedObject {
+                key: "k".into(),
+                last_modified: when,
+                size: 1,
+                etag: etag.map(str::to_string),
+            };
+            assert_eq!(
+                c.is_new_parts("k", when, etag, &mut scratch),
+                c.is_new(&o),
+                "{etag:?} {when}"
+            );
+        }
+        assert!(!c.is_new_parts("k", at, Some("e1"), &mut scratch), "fired");
+        assert!(c.is_new_parts("other", at, Some("e1"), &mut scratch));
     }
 
     fn compiled() -> Arc<super::super::compiled::CompiledTrigger> {

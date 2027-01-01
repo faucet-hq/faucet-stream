@@ -121,6 +121,12 @@ pub struct SubmitRequest {
     /// for the template's params, held to the caller reference policy.
     #[serde(skip)]
     pub caller_fields: crate::params::CallerFields,
+    /// Set in-process by [`crate::runtime::server::submit`], never accepted
+    /// from a client: the digest of this request (`request_digest`), stored
+    /// with its idempotency claim once the run is recorded so a replay is
+    /// answered before its config is loaded (#1190, SERVE-CORE-L13).
+    #[serde(skip)]
+    pub request_digest: Option<String>,
     /// Set in-process where the server writes the whole idempotency key (a
     /// trigger fire, a schedule tick, a backfill unit, an approved change),
     /// never accepted from a client: only such a key may use a reserved
@@ -530,10 +536,53 @@ pub(crate) const RELOAD_RETRY_BASE: Duration = Duration::from_secs(5);
 /// The longest wait between reload attempts.
 pub(crate) const RELOAD_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// The longest `timeout_secs` a run may ask for: 30 days. A run that needs
+/// more is not bounded by a timeout at all; the knob is a runaway guard
+/// (#1190, SERVE-CORE-M4).
+pub const MAX_RUN_TIMEOUT_SECS: u64 = 2_592_000;
+
+/// Refuse a `timeout_secs` outside `1..=`[`MAX_RUN_TIMEOUT_SECS`]. `None` (no
+/// timeout) is valid. Every entry that accepts a run's timeout calls this, so
+/// the bound is the same over HTTP, schedules, triggers, feeds and backfill.
+pub fn check_run_timeout(timeout_secs: Option<u64>) -> Result<(), String> {
+    match timeout_secs {
+        Some(s) if !(1..=MAX_RUN_TIMEOUT_SECS).contains(&s) => Err(format!(
+            "timeout_secs must be between 1 and {MAX_RUN_TIMEOUT_SECS} (omit it for no timeout)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `now + secs`, or `None` when it does not fit: a stored record written by
+/// an older release may hold any value, and the run then has no practical
+/// deadline instead of panicking the claim task.
+fn deadline_after(secs: u64) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(Duration::from_secs(secs))
+}
+
+/// How long a shard may still run under the run's `timeout_secs` (#1190,
+/// SERVE-CORE-M3). When the coordinator stamped the parent's `started_at`
+/// (`run_started`), the timeout is one wall-clock for every wave of shards
+/// (what is left of it, zero when it has passed, so the shard ends at once);
+/// a run split by a release that does not stamp it keeps the per-shard timer.
+/// `None` is no timeout. Saturating: a stored value of any size never panics.
+/// The time a shard spent queued for a slot counts, because the run's clock
+/// started at the split.
+fn shard_timeout(
+    timeout_secs: Option<u64>,
+    run_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let secs = timeout_secs?;
+    let elapsed = run_started
+        .map(|s| u64::try_from(now.signed_duration_since(s).num_seconds()).unwrap_or(0))
+        .unwrap_or(0);
+    Some(Duration::from_secs(secs.saturating_sub(elapsed)))
+}
+
 /// The instant a claimed run's own timeout ends its retries, if it has one.
 fn retry_deadline(rec: &RunRecord) -> Option<tokio::time::Instant> {
-    rec.timeout_secs
-        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s))
+    rec.timeout_secs.and_then(deadline_after)
 }
 
 /// End a claimed run that stopped before it executed: a hand-back (the
@@ -667,10 +716,14 @@ async fn shard_with_retry(
         if cancel.is_cancelled() {
             return Err(Terminal::cancelled());
         }
-        match coordinate_sharded_run(state, rec, loaded, count, cancel).await {
+        match coordinate_sharded_run_until(state, rec, loaded, count, cancel, deadline).await {
             Ok(Coordinated::Whole) => return Ok(false),
             Ok(Coordinated::Sharded | Coordinated::Lost) => return Ok(true),
             Ok(Coordinated::Cancelled) => return Err(Terminal::cancelled()),
+            Ok(Coordinated::Shutdown) => return Err(Terminal::shutdown_failed()),
+            Ok(Coordinated::TimedOut) => {
+                return Err(Terminal::timeout(rec.timeout_secs.unwrap_or(0)));
+            }
             Err(crate::error::CliError::HistoryUnavailable(m)) => {
                 metrics::record_run_reload_retry();
                 tracing::warn!(run_id = %rec.run_id, error = %m, "sharding a claimed run waits for the run history");
@@ -699,6 +752,10 @@ enum Coordinated {
     Lost,
     /// A cancel was requested before the split.
     Cancelled,
+    /// The server began shutting down while the plan was computed.
+    Shutdown,
+    /// The run's own timeout ended while the plan was computed.
+    TimedOut,
 }
 
 /// Coordinator step (Mode B): split a sharded run into `faucet_serve_shards`
@@ -717,12 +774,32 @@ enum Coordinated {
 /// rolling upgrade.)
 ///
 /// [`RunHistory::coordinate_shards`]: crate::serve::history::RunHistory::coordinate_shards
+#[cfg(test)]
 async fn coordinate_sharded_run(
     state: &ServerState,
     rec: &RunRecord,
     loaded: &LoadedSubmission,
     count: usize,
     cancel: &CancellationToken,
+) -> crate::error::CliResult<Coordinated> {
+    coordinate_sharded_run_until(state, rec, loaded, count, cancel, None).await
+}
+
+/// [`coordinate_sharded_run`] with the run's own `deadline`. Building the
+/// source and asking it for its shard bounds may scan a large table or hang
+/// on a backend, so that step is raced against a cancel, a shutdown and the
+/// deadline; dropping it closes the source's connection. The history write
+/// that follows is one fenced transaction and is **not** raced: dropping it
+/// mid-commit could leave a `sharded` run this instance believes cancelled
+/// (#1190, SERVE-CORE-L27).
+#[allow(clippy::disallowed_methods)] // races a deadline timer, not a connector call
+async fn coordinate_sharded_run_until(
+    state: &ServerState,
+    rec: &RunRecord,
+    loaded: &LoadedSubmission,
+    count: usize,
+    cancel: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> crate::error::CliResult<Coordinated> {
     use crate::error::CliError;
     use crate::serve::history::CoordinateOutcome;
@@ -742,20 +819,40 @@ async fn coordinate_sharded_run(
     let auth = loaded
         .auth_catalog()
         .map_err(|e| CliError::Internal(format!("auth catalog: {e}")))?;
-    let source = build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
-    if !source.is_shardable() {
-        tracing::warn!(
-            run_id,
-            kind = %node.source.kind,
-            "source is not shardable; running the run whole"
-        );
+    let plan = async {
+        let source =
+            build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
+        if !source.is_shardable() {
+            tracing::warn!(
+                run_id,
+                kind = %node.source.kind,
+                "source is not shardable; running the run whole"
+            );
+            return Ok(None);
+        }
+        source
+            .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
+            .await
+            .map(Some)
+            .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))
+    };
+    let shutdown = state.shutdown_token();
+    let timed_out = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let planned = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Coordinated::Cancelled),
+        _ = shutdown.cancelled() => return Ok(Coordinated::Shutdown),
+        _ = timed_out => return Ok(Coordinated::TimedOut),
+        planned = plan => planned?,
+    };
+    let Some(shards) = planned else {
         return Ok(Coordinated::Whole);
-    }
-
-    let shards = source
-        .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
-        .await
-        .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))?;
+    };
     if cancel.is_cancelled() {
         return Ok(Coordinated::Cancelled);
     }
@@ -772,6 +869,18 @@ async fn coordinate_sharded_run(
     // owner- and claim-fenced, so nothing a peer could have changed is lost.
     let mut sharded = rec.clone();
     sharded.status = RunStatus::Sharded;
+    // The split is the run's start: its timeout and duration budget count
+    // from here, across every wave of shards (#1190, SERVE-CORE-M3). Stamped
+    // only once every live member reads it as the anchor, so a replica from
+    // before this change never takes the parent's `started_at` as a budget
+    // anchor while it still runs a per-shard timer.
+    if sharded.started_at.is_none()
+        && crate::runtime::server::members_have(state, crate::serve::history::CAP_SHARD_START)
+            .await
+            .unwrap_or(false)
+    {
+        sharded.started_at = Some(Utc::now());
+    }
     let outcome = state
         .history()
         .coordinate_shards(&sharded, &inserts)
@@ -942,6 +1051,10 @@ pub fn resume_claimed_shard(
             }
         }
 
+        // A shard claimed after an earlier shard of this run finished here
+        // (which closed the run's log buffer) logs normally again, and its
+        // writer watermark is registered before it can log.
+        state.log_hub().open_run(&run_id).await;
         let shard = faucet_core::ShardSpec {
             id: shard_id.clone(),
             descriptor,
@@ -1159,8 +1272,8 @@ async fn execute_shard(
     .instrument(span);
     tokio::pin!(work);
     let timeout_fut = async {
-        match timeout_secs {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+        match shard_timeout(timeout_secs, run_started_at, Utc::now()) {
+            Some(d) => tokio::time::sleep(d).await,
             None => std::future::pending::<()>().await,
         }
     };
@@ -1390,6 +1503,27 @@ fn warn_if_cluster_at_least_once(loaded: &LoadedSubmission, clustered: bool, sha
 /// Best-effort release of an idempotency claim whose paired run-record upsert
 /// failed (F21). No-op when the request carried no key; the release itself is
 /// scoped by `run_id` (a newer run that re-claimed the key keeps its claim).
+/// Release the claim of a request that failed after claiming, retrying the
+/// release: a claim left behind would hold the key in doubt for a minute.
+#[allow(clippy::disallowed_methods)] // a runtime backoff timer, not a connector call
+async fn release_claim_with_retry(state: &ServerState, req: &SubmitRequest, run_id: &str) {
+    if req.idempotency_key.is_none() {
+        return;
+    }
+    for attempt in 0..3u32 {
+        match state.history().release_idempotency(run_id).await {
+            Ok(_) => return,
+            Err(e) if attempt == 2 => tracing::warn!(
+                run_id,
+                error = %e,
+                "failed to release the idempotency claim of a request that failed its preflight; \
+                 the key stays in doubt until the claim ages out"
+            ),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100 << attempt)).await,
+        }
+    }
+}
+
 async fn release_orphaned_claim(state: &ServerState, req: &SubmitRequest, run_id: &str) {
     if req.idempotency_key.is_some()
         && let Err(e) = state.history().release_idempotency(run_id).await
@@ -1474,6 +1608,15 @@ pub(crate) async fn enqueue(
     // A malformed `clock` is the submission's error, not a run that fails
     // once it is queued or claimed.
     resolve_clock(req.clock.as_deref(), Utc::now())?;
+    // `0` would cancel the run the moment it starts; schedules and feeds
+    // already refuse it. This is the one place every submit passes through
+    // (#1190, SERVE-AUTO-L5).
+    if let Err(message) = check_run_timeout(req.timeout_secs) {
+        return Err(ServeError::Unprocessable {
+            message,
+            details: None,
+        });
+    }
 
     // Reserve a queue slot first, so a Fresh idempotency claim is always followed
     // by a spawned run (no orphaned claims — spec §20.2).
@@ -1490,23 +1633,19 @@ pub(crate) async fn enqueue(
     // history may have become unreachable after the admission gates.
     crate::runtime::server::refuse_while_unavailable(&state)?;
 
-    // doctor_first preflight — run BEHIND the reservation so concurrent preflight
-    // probing is bounded by `max_queued_runs` rather than running unthrottled
-    // before any limit applies (#146 R). On failure the guard releases the slot
-    // via the early `?`. The (redacted) report is stored on the run record below
-    // so `GET /v1/runs/{id}` exposes it (#146 R: doctor_report was never set).
-    let doctor_report = if req.doctor_first {
-        Some(crate::runtime::under(principal, run_doctor_first(&state, &loaded)).await?)
-    } else {
-        None
-    };
+    // doctor_first preflight: run BEHIND the reservation so concurrent preflight
+    // probing is bounded by `max_queued_runs` (#146 R), and AFTER the
+    // idempotency claim, so a replay or a conflict never probes (#1190,
+    // SERVE-CORE-L13). The (redacted) report is stored on the run record so
+    // `GET /v1/runs/{id}` exposes it.
+    let mut doctor_report = None;
 
     let run_id = uuid::Uuid::now_v7().to_string();
 
     // Config fingerprint (sha256) — the idempotency identity AND the value
     // recorded on the `run.submit` audit entry (#205).
     let fp_config = idempotency::fingerprint(
-        &submitted_document(&req, state.default_base().as_ref())?,
+        &submitted_document(&req, loaded.default_base.as_deref())?,
         loaded.cfg.name.as_deref(),
     );
 
@@ -1530,6 +1669,20 @@ pub(crate) async fn enqueue(
             &req.labels,
         );
         let fp = crate::serve::pools::fold_fingerprint(fp, req.pool.as_deref());
+        // The callback is part of the request's identity once every member
+        // can compute the fold (#1190, SERVE-CORE-L9). A claim made before
+        // the upgrade, or by an older member, holds the unfolded value and is
+        // matched below.
+        let fold_callback =
+            crate::runtime::server::members_have(&state, crate::serve::history::CAP_IDEM_CALLBACK)
+                .await
+                .map_err(ServeError::from)?;
+        let unfolded = fp.clone();
+        let fp = if fold_callback {
+            idempotency::fold_callback(&fp, req.callback.as_ref())
+        } else {
+            fp
+        };
         let key = idempotency_scope(principal.tenant(), key);
         // A claim whose run was never recorded is in doubt until it is old
         // enough that its submitter cannot still be alive, and is taken over
@@ -1562,6 +1715,9 @@ pub(crate) async fn enqueue(
             }
         };
         let mut outcome = claim(fp).await?;
+        if matches!(outcome, Claim::Conflict) && fold_callback {
+            outcome = claim(unfolded).await?;
+        }
         if matches!(outcome, Claim::Conflict) && req.sealed_params.is_none() {
             // A claim stored by an earlier release (or by an older peer during
             // a rolling upgrade) holds the fingerprint of the resolved config.
@@ -1576,6 +1732,7 @@ pub(crate) async fn enqueue(
                 return replay_response(&state, &actor, &existing).await;
             }
             Claim::Conflict => {
+                metrics::record_idempotency_conflict();
                 return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
             }
             Claim::InDoubt(_) => {
@@ -1597,11 +1754,44 @@ pub(crate) async fn enqueue(
         // the upsert fails, `release_orphaned_claim` drops the claim (F21) rather
         // than leaving a replay 404-ing until the claim self-expires.
     }
+    if req.doctor_first {
+        // The probe must end well inside the window in which the claim is in
+        // doubt, or a concurrent retry could take the claim over while this
+        // request still probes (#1190, SERVE-CORE-L13).
+        let bound = idem_in_doubt(state.lease_ttl()) / 2;
+        let probed = tokio::time::timeout(
+            bound,
+            crate::runtime::under(principal, run_doctor_first(&state, &loaded)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ServeError::Unprocessable {
+                message: format!(
+                    "the doctor_first preflight did not finish within {} s",
+                    bound.as_secs()
+                ),
+                details: None,
+            })
+        });
+        match probed {
+            Ok(report) => doctor_report = Some(report),
+            Err(e) => {
+                release_claim_with_retry(&state, &req, &run_id).await;
+                return Err(e);
+            }
+        }
+    }
 
     let submitted_at = Utc::now();
     // The pipeline a run belongs to, whatever the run is named — what
     // `faucet status` / `/v1/state` look runs up by (#732, #735).
     let mut labels = req.labels.clone();
+    // The stored label is bounded; the idempotency fingerprint above read the
+    // whole value, so keys stored before this bound still match (#1190,
+    // SERVE-CORE-L21).
+    if let Some(v) = labels.get_mut(crate::select::LABEL_SELECTION) {
+        *v = crate::serve::history::labels::bounded_value(v);
+    }
     labels.entry(LABEL_PIPELINE.to_string()).or_insert_with(|| {
         loaded
             .cfg
@@ -1622,11 +1812,12 @@ pub(crate) async fn enqueue(
     rec.selection = req.selection.clone();
     rec.dynamic_rows_digest = dynamic_rows_digest;
     if state.cluster().enabled() {
-        rec.default_base_digest = state.default_base_digest();
+        rec.default_base_digest = loaded.default_base_digest.clone();
     }
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();
+    rec.operator_hosts = principal.operator_hosts().map(<[String]>::to_vec);
     rec.caller_params = req.caller_fields.clone();
     rec.pool = req
         .pool
@@ -1690,7 +1881,9 @@ pub(crate) async fn enqueue(
             .insert_new_confirming(&rec, scoped_key.as_deref())
             .await
         {
-            Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+            Ok(crate::serve::history::AdmitOutcome::Inserted) => {
+                store_request_digest(&state, scoped_key.as_deref(), &run_id, &req).await;
+            }
             Ok(crate::serve::history::AdmitOutcome::Exists) => {
                 if req.sealed_params.is_some() {
                     crate::serve::sealed::forget(&state, &run_id).await;
@@ -1763,7 +1956,9 @@ pub(crate) async fn enqueue(
         .insert_new_confirming(&rec, scoped_key.as_deref())
         .await
     {
-        Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+        Ok(crate::serve::history::AdmitOutcome::Inserted) => {
+            store_request_digest(&state, scoped_key.as_deref(), &run_id, &req).await;
+        }
         Ok(crate::serve::history::AdmitOutcome::Exists) => {
             release_orphaned_claim(&state, &req, &run_id).await;
             return Err(ServeError::Internal(format!(
@@ -1902,7 +2097,58 @@ pub(crate) async fn run_doctor_first(
 }
 
 /// Build the replay response for an idempotency hit (the existing run's status).
-async fn replay_response(
+/// The digest of a keyed request: everything that makes the request what it is
+/// (its body and every field that changes the run it starts), the origin the
+/// body was trusted under, and the server's `--default-config`. Two requests
+/// with one digest under one key are the same request, so a replay may be
+/// answered from the run the first one made without loading the config again
+/// (#1190, SERVE-CORE-L13). `None` without a key.
+pub(crate) fn request_digest(
+    state: &ServerState,
+    principal: &crate::runtime::Principal,
+    req: &SubmitRequest,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    req.idempotency_key.as_ref()?;
+    let mut body = serde_json::to_value(req).ok()?;
+    if let Some(o) = body.as_object_mut() {
+        // Only the key's owner can replay it; the callback's headers are part
+        // of the request but never stored, only hashed with the rest.
+        o.remove("idempotency_key");
+    }
+    let tagged = serde_json::json!({
+        "v": 1,
+        "request": body,
+        "caller_body": principal.caller_body(),
+        "trusted_config": req.trusted_config,
+        "server_file": req.server_file,
+        "default_base": state.default_base_digest(),
+    });
+    let bytes = serde_json::to_vec(&tagged).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Tag the claim of a run just recorded with its request's digest. Best
+/// effort: a claim without one is simply replayed on the full path.
+async fn store_request_digest(
+    state: &ServerState,
+    scoped_key: Option<&str>,
+    run_id: &str,
+    req: &SubmitRequest,
+) {
+    let (Some(key), Some(digest)) = (scoped_key, req.request_digest.as_deref()) else {
+        return;
+    };
+    if let Err(e) = state
+        .history()
+        .idempotency_set_digest(key, run_id, digest)
+        .await
+    {
+        tracing::debug!(run_id, error = %e, "idempotency request digest not stored");
+    }
+}
+
+pub(crate) async fn replay_response(
     state: &ServerState,
     actor: &AuthContext,
     run_id: &str,
@@ -1985,6 +2231,48 @@ pub(crate) fn refuse_reserved_idempotency_key(key: Option<&str>) -> Result<(), S
 
 /// The key an idempotency claim is stored under: a tenant's keys live in
 /// their own namespace, so two tenants sending the same key never meet.
+/// The longest idempotency key (as stored, with a tenant's prefix) a submit
+/// accepts (#1190, SERVE-CORE-L25).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 2048;
+/// The longest run `name`, in characters.
+pub const MAX_RUN_NAME_CHARS: usize = 256;
+/// The longest change-request or run `reason`, in characters.
+pub const MAX_REASON_CHARS: usize = 1024;
+
+/// Refuse what a run's `idempotency_key`, `name` and `reason` may not hold:
+/// a scoped key over 2,048 bytes or with a NUL (Postgres TEXT cannot store
+/// one), a name over 256 characters, a reason over 1,024.
+pub fn check_request_text(
+    tenant: Option<&str>,
+    idempotency_key: Option<&str>,
+    name: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    if let Some(key) = idempotency_key {
+        if key.contains('\0') {
+            return Err("idempotency_key must not contain a NUL character".into());
+        }
+        let scoped = idempotency_scope(tenant, key).len();
+        if scoped > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(format!(
+                "idempotency_key is too long ({scoped} bytes including its scope; at most \
+                 {MAX_IDEMPOTENCY_KEY_BYTES})"
+            ));
+        }
+    }
+    if name.is_some_and(|n| n.chars().count() > MAX_RUN_NAME_CHARS) {
+        return Err(format!(
+            "name is longer than {MAX_RUN_NAME_CHARS} characters"
+        ));
+    }
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON_CHARS) {
+        return Err(format!(
+            "reason is longer than {MAX_REASON_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn idempotency_scope(tenant: Option<&str>, key: &str) -> String {
     match tenant {
         Some(t) => format!("tenant:{t}:{key}"),
@@ -2316,6 +2604,36 @@ async fn audit_runtime_policy_denials(
     }
 }
 
+/// A finished run with more invocations than this is warned about once and
+/// counted: the whole list is stored in the run record, and everything that
+/// reads a run (dataset events, the overview, feed checks, rollback) derives
+/// from it, so it cannot be truncated without those readers (#1190,
+/// SERVE-CORE-L14). Past it each invocation is compacted (`InvocationRecord::compact`).
+pub(crate) const LARGE_INVOCATION_LIST: usize = 50_000;
+
+/// Warn about, and compact, an oversized invocation list.
+fn compact_if_large(invs: &mut [InvocationRecord]) {
+    note_large_invocation_list(invs.len());
+    if invs.len() > LARGE_INVOCATION_LIST {
+        invs.iter_mut().for_each(InvocationRecord::compact);
+    }
+}
+
+fn note_large_invocation_list(n: usize) {
+    if n > LARGE_INVOCATION_LIST {
+        metrics::record_large_invocation_list();
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                invocations = n,
+                "a finished run has more than {LARGE_INVOCATION_LIST} invocations; its record \
+                 stores every one and the write can be large enough to strain the history \
+                 (execution.max_fan_out_records bounds a fan-out)"
+            );
+        }
+    }
+}
+
 /// Classify a finished `run_expanded` result into a `Terminal`.
 fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
     match result {
@@ -2325,11 +2643,12 @@ fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
                 .iter()
                 .map(|i| i.records_written as u64)
                 .sum();
-            let invs: Vec<InvocationRecord> = summary
+            let mut invs: Vec<InvocationRecord> = summary
                 .invocations
                 .iter()
                 .map(InvocationRecord::from)
                 .collect();
+            compact_if_large(&mut invs);
             if summary.had_failures() {
                 Terminal::Failed {
                     reason: format!("{} invocation(s) failed", summary.failure_count()),
@@ -2461,6 +2780,30 @@ fn spawn_run(
     });
 }
 
+/// Screen a tenant run's config again under its run-time reference policy:
+/// the hosts its connectors dial with their own drivers are resolved now, so a
+/// name re-pointed while the run waited (queue, approval) is refused. Not
+/// address pinning: a driver resolves the name itself when it connects, so a
+/// re-pointing in the seconds between this check and the dial remains.
+pub(crate) async fn rescreen_tenant_hosts(
+    refs: &crate::serve::references::ServeReferencePolicy,
+    principal: &crate::runtime::Principal,
+    nodes: &[crate::expand::ExpandedNode],
+) -> Result<(), String> {
+    if principal.tenant().is_none() {
+        return Ok(());
+    }
+    // The policy the submit used: the server's own configured one, for this
+    // tenant, with the hosts the operator wrote into the run's stored body.
+    let Some(policy) = principal.reference_policy_under(refs) else {
+        return Ok(());
+    };
+    if !policy.refuses_local_hosts() {
+        return Ok(());
+    }
+    crate::serve::load::refuse_dialled_hosts(nodes, &policy).await
+}
+
 /// The queued→running→finalize execution tail, shared by the submit path
 /// (`spawn_run`) and the cluster claim path (`resume_claimed_run`). Assumes the
 /// caller already holds an execution permit and has registered `run_token`.
@@ -2579,6 +2922,27 @@ async fn execute_run(
             return;
         }
     };
+    // A run admitted on this server is executed as admitted, so a host a
+    // tenant's connector dials with its own driver was last resolved when the
+    // run was submitted. Resolve it again right before the run starts, as a
+    // cluster claim does by reloading the config (#1194 round 2, R2S4).
+    if !claim_path
+        && let Err(reason) = rescreen_tenant_hosts(&state.references(), &principal, &nodes).await
+    {
+        finalize(
+            &state,
+            Some(own.clone()),
+            &run_id,
+            started,
+            Terminal::Failed {
+                reason,
+                records: 0,
+                invs: Vec::new(),
+            },
+        )
+        .await;
+        return;
+    }
 
     // Cooperative-cancel token the pipeline observes so it flushes buffered
     // output (e.g. a Parquet footer, an S3 multipart upload) at its next
@@ -3158,7 +3522,7 @@ async fn completed(state: &ServerState, rec: &RunRecord, reason: &'static str) {
     metrics::record_run_finished(rec.status, reason);
     record_tenant_run(rec);
     if !state.history().durable_completion_callbacks() {
-        crate::serve::callback::fire(rec).await;
+        crate::serve::callback::fire_detached(rec).await;
     }
 }
 
@@ -3394,7 +3758,7 @@ pub(crate) async fn sweep_sharded_parents(
 pub(crate) async fn finalized_elsewhere(state: &ServerState, rec: &RunRecord) {
     record_tenant_run(rec);
     if !state.history().durable_completion_callbacks() {
-        crate::serve::callback::fire(rec).await;
+        crate::serve::callback::fire_detached(rec).await;
     }
 }
 
@@ -3486,6 +3850,368 @@ fn recount_refusal(
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
     use super::*;
+
+    /// PR #1194 round 2 (R2S4): a tenant run's hosts are screened again right
+    /// before it starts, so a private host that appeared while it queued is
+    /// refused; an operator's run, and a tenant run whose host is public, are
+    /// not.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_tenant_run_is_screened_again_before_it_starts() {
+        // The run-start screen refuses a name it cannot resolve (R4-3), so the
+        // test names a public answer instead of reaching the real resolver.
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Ok(vec!["93.184.216.34:0".parse().unwrap()])
+        }));
+        let cfg = |base: &str| {
+            crate::config::PipelineConfig::from_value(serde_json::json!({
+                "version": 1,
+                "pipeline": {
+                    "source": {"type": "rest", "config": {"base_url": base}},
+                    "sink": {"type": "stdout", "config": {}}
+                }
+            }))
+            .unwrap()
+        };
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = |c: &str| crate::expand::expand(&cfg(c)).unwrap();
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes("http://10.1.2.3/api"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        assert!(err.contains("`10.1.2.3`"), "the host is named: {err}");
+        rescreen_tenant_hosts(&refs, &tenant, &nodes("https://api.example.com/v1"))
+            .await
+            .unwrap();
+        // Not a tenant's run: nothing to screen again.
+        rescreen_tenant_hosts(
+            &refs,
+            &crate::runtime::Principal::local(),
+            &nodes("http://10.1.2.3/api"),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// PR #1194 round 3 (R3-2): a NAME that resolved to a public address when
+    /// the run was admitted and points at a private one when it starts is
+    /// refused by the second screen (nothing is remembered between the two).
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_name_that_re_points_while_a_tenant_run_waits_is_refused_at_start() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let answer = std::rc::Rc::new(std::cell::RefCell::new("93.184.216.34:0"));
+        let current = answer.clone();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(move |_host: &str| {
+            Ok(vec![current.borrow().parse().unwrap()])
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        // Admission: the name is public.
+        rescreen_tenant_hosts(&refs, &tenant, &nodes).await.unwrap();
+        // While the run waited, the name was re-pointed at a private address.
+        *answer.borrow_mut() = "10.1.2.3:0";
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        assert!(err.contains("api.tenant.test"), "the host is named: {err}");
+    }
+
+    /// The run-start screen judges hosts only, under the server's own policy:
+    /// a tenant run writing files under a custom tenant path root is not
+    /// refused for its paths (the defect that failed the tenants tests).
+    #[cfg(all(feature = "source-rest", feature = "sink-jsonl"))]
+    #[tokio::test]
+    async fn the_run_start_screen_does_not_re_judge_paths() {
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Ok(vec!["93.184.216.34:0".parse().unwrap()])
+        }));
+        let root = tempfile::tempdir().unwrap();
+        let refs =
+            crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
+                tenant_path_root: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .unwrap();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.example.com/v1"}},
+                "sink": {"type": "jsonl", "config": {
+                    "path": root.path().join("acme/out.jsonl").display().to_string()
+                }}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        // A caller-supplied body and an operator's template body alike.
+        for origin in [
+            crate::runtime::Origin::Trusted,
+            crate::runtime::Origin::Caller {
+                allow_subprocess: false,
+            },
+        ] {
+            let tenant = crate::runtime::Principal::new(actor.clone(), origin);
+            rescreen_tenant_hosts(&refs, &tenant, &nodes).await.unwrap();
+        }
+    }
+
+    fn tenant_principal() -> crate::runtime::Principal {
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted)
+    }
+
+    /// PR #1194 round 4 (R4-1): a tenant's own state store is dialled by a
+    /// driver, so a name re-pointed at a private address is refused at start
+    /// when only the state URL changed.
+    #[cfg(all(
+        feature = "source-rest",
+        feature = "sink-stdout",
+        feature = "state-redis"
+    ))]
+    #[tokio::test]
+    async fn a_state_store_host_re_pointed_while_a_tenant_run_waits_is_refused() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.example.com/v1"}},
+                "sink": {"type": "stdout", "config": {}},
+                "state": {"type": "redis", "config": {"url": "redis://state.tenant.test:6379"}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let answer = std::rc::Rc::new(std::cell::RefCell::new("93.184.216.34:0"));
+        let current = answer.clone();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(move |host: &str| {
+            if host == "state.tenant.test" {
+                Ok(vec![current.borrow().parse().unwrap()])
+            } else {
+                Ok(vec!["93.184.216.34:0".parse().unwrap()])
+            }
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap();
+        *answer.borrow_mut() = "10.9.9.9:0";
+        let err = rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("state.tenant.test"), "{err}");
+        assert!(err.contains("tenant network policy"), "{err}");
+    }
+
+    /// R4-3: at run start a name that does not resolve is refused, not passed.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_refused_at_start() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://gone.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Err(std::io::Error::other("SERVFAIL"))
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let err = rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("could not be resolved"), "{err}");
+        assert!(err.contains("gone.tenant.test"), "{err}");
+    }
+
+    /// R4-2: a resolver that never answers is cut off by the timeout and the
+    /// run is refused, without blocking a worker; hosts resolve concurrently.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_resolver_that_never_answers_is_timed_out_and_refused() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://hung.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let started = std::time::Instant::now();
+        let err = crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            |_h| Box::pin(std::future::pending()),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("did not answer in time"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Nodes whose REST sources dial `count` distinct host names.
+    fn nodes_dialling(count: usize) -> Vec<crate::expand::ExpandedNode> {
+        let matrix: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("r{i}"),
+                    "source": {"config": {"base_url": format!("https://h{i}.tenant.test/v1")}}
+                })
+            })
+            .collect();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://h0.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            },
+            "matrix": matrix
+        }))
+        .unwrap();
+        crate::expand::expand(&cfg).unwrap()
+    }
+
+    /// PR #1194 review R6-1: a run naming many distinct hosts is screened
+    /// whole at start (no size refusal that submit does not make), each name
+    /// looked up once, and public answers pass.
+    #[tokio::test]
+    async fn a_run_naming_many_hosts_is_screened_whole_at_start() {
+        // Above the 64-host refusal an earlier build made, so this fails on it.
+        let count = 65;
+        let nodes = nodes_dialling(count);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = lookups.clone();
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(vec!["93.184.216.34:443".parse().unwrap()]) })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("public answers pass");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), count);
+    }
+
+    /// PR #1194 review R5-2: at most a bounded number of lookups run at once.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // holds each fake lookup open; not a connector call
+    async fn run_start_lookups_are_bounded_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let nodes = nodes_dialling(40);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let (f, p) = (in_flight.clone(), peak.clone());
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                let (f, p) = (f.clone(), p.clone());
+                Box::pin(async move {
+                    let now = f.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    f.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec!["93.184.216.34:443".parse().unwrap()])
+                })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("public answers pass");
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=crate::serve::load::RUN_START_LOOKUP_CONCURRENCY).contains(&peak),
+            "peak lookups in flight: {peak}"
+        );
+    }
+
+    /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is
+    /// reported; the list itself is never truncated.
+    #[test]
+    fn an_oversized_invocation_list_is_reported_not_truncated() {
+        let _log = log_everything();
+        note_large_invocation_list(0);
+        note_large_invocation_list(LARGE_INVOCATION_LIST);
+        note_large_invocation_list(LARGE_INVOCATION_LIST + 1);
+        note_large_invocation_list(LARGE_INVOCATION_LIST + 2);
+    }
+
+    /// PR #1194 review (CORE-L14): an oversized list is compacted, a normal
+    /// one is left whole.
+    #[test]
+    fn only_an_oversized_invocation_list_is_compacted() {
+        let with_batches = || InvocationRecord {
+            row_id: "a".into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: 1,
+            duration_ms: 0,
+            error: None,
+            usage: None,
+            batches: Some(faucet_core::BatchOutcomes::default()),
+            source_lag: None,
+            rows: None,
+            skipped: false,
+            status: None,
+            feed_error: None,
+            dataset: None,
+        };
+        let mut small = vec![with_batches(); 3];
+        compact_if_large(&mut small);
+        assert!(small.iter().all(|i| i.batches.is_some()));
+        let mut large = vec![with_batches(); LARGE_INVOCATION_LIST + 1];
+        compact_if_large(&mut large);
+        assert!(large.iter().all(|i| i.batches.is_none()));
+    }
+
+    /// #1190 SERVE-AUTO-L5: a zero timeout is refused at the one place every
+    /// submit passes through.
+    #[tokio::test]
+    async fn a_zero_timeout_is_a_422() {
+        let state = crate::serve::test_support::test_state();
+        let req: SubmitRequest = serde_json::from_value(serde_json::json!({
+            "config": "version: 1\npipeline:\n  source: { type: csv, config: { path: a.csv } }\n  sink: { type: jsonl, config: { path: a.jsonl } }\n",
+            "timeout_secs": 0
+        }))
+        .unwrap();
+        let err = submit(state, req, AuthContext::system("t"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unprocessable { message, .. } if message.contains("timeout_secs")),
+            "{err:?}"
+        );
+    }
 
     /// Records every event, so the fields of logged branches are evaluated.
     fn log_everything() -> tracing::subscriber::DefaultGuard {
@@ -4492,6 +5218,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4572,6 +5303,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
@@ -4623,6 +5355,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4696,6 +5433,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
@@ -4726,6 +5464,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5035,6 +5778,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5112,6 +5860,7 @@ mod tests {
             server_file: false,
             sealed_params: None,
             caller_fields: Default::default(),
+            request_digest: None,
             server_key: false,
             feed: None,
             pipeline_name_suffix: None,
@@ -5177,6 +5926,11 @@ mod tests {
                 auth: AuthMode::None,
                 max_concurrent_runs: slots,
                 max_queued_runs: 4,
+                max_run_concurrency: 1024,
+                run_log_level: None,
+                http: Default::default(),
+                callback_limits: Default::default(),
+                refuse_trigger_loops: false,
                 default_config_path: None,
                 history: HistoryBackendSpec::Memory,
                 cors_origins: vec![],
@@ -6025,6 +6779,58 @@ mod tests {
             assert!(output.exists(), "shard wrote its output");
         }
 
+        /// PR #1194 review (D-3): every claimed shard reopens its run's log
+        /// buffer, so a shard claimed after an earlier shard of the same run
+        /// finished on this instance (which closed the run's logs) logs
+        /// normally again.
+        #[tokio::test]
+        async fn every_claimed_shard_reopens_its_runs_log_buffer() {
+            use crate::serve::history::ShardInsert;
+            let dir = tempfile::tempdir().unwrap();
+            let state = sqlite_state(dir.path()).await;
+            let input = dir.path().join("in.csv");
+            std::fs::write(&input, "id,name\n1,alice\n").unwrap();
+            let yaml = format!(
+                "version: 1\npipeline:\n  \
+                 source: {{ type: csv, config: {{ path: \"{}\" }} }}\n  \
+                 sink: {{ type: jsonl, config: {{ path: \"{}\", append: true }} }}\n",
+                input.display(),
+                dir.path().join("out.jsonl").display()
+            );
+            let mut rec = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+            rec.status = RunStatus::Sharded;
+            rec.config_body = Some(yaml);
+            state.history().upsert(&rec).await.unwrap();
+            let shard = |id: &str| ShardInsert {
+                shard_id: id.into(),
+                descriptor: serde_json::Value::Null,
+                size_estimate: None,
+            };
+            state
+                .history()
+                .insert_shards("r", &[shard("0"), shard("1")])
+                .await
+                .unwrap();
+            for expected_opens in [1, 2] {
+                let claimed = state
+                    .history()
+                    .claim_shards(1, &crate::serve::pools::default_only())
+                    .await
+                    .unwrap();
+                assert_eq!(claimed.len(), 1);
+                resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if state.log_hub().opens() >= expected_opens
+                        && !state.registry().has_run_shards("r")
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(state.log_hub().opens(), expected_opens);
+            }
+        }
+
         #[cfg(feature = "source-webhook")]
         fn waiting_yaml(dir: &std::path::Path) -> String {
             format!(
@@ -6646,6 +7452,207 @@ mod tests {
                 0,
                 "already-terminal parent is not re-finalized"
             );
+        }
+
+        /// A cluster state on SQLite whose only live member advertises `caps`.
+        async fn member_with(state: &ServerState, caps: Vec<String>) {
+            state
+                .history()
+                .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                    started_at: Utc::now(),
+                    listen: None,
+                    max_concurrent: 4,
+                    in_flight: 0,
+                    state_format: faucet_core::state_version::STATE_FORMAT,
+                    pools: crate::serve::pools::default_only(),
+                    capabilities: caps,
+                    clock_offset_ms: None,
+                })
+                .await
+                .unwrap();
+            state.cluster().set_live_members(
+                state
+                    .history()
+                    .live_instances(state.cluster().member_ttl())
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        fn keyed_request(
+            key: &str,
+            callback: Option<&str>,
+            config: &str,
+            doctor_first: bool,
+        ) -> SubmitRequest {
+            let mut body = serde_json::json!({
+                "config": config,
+                "idempotency_key": key,
+                "doctor_first": doctor_first,
+            });
+            if let Some(url) = callback {
+                body["callback"] = serde_json::json!({ "url": url });
+            }
+            let mut req: SubmitRequest = serde_json::from_value(body).unwrap();
+            req.trusted_config = true;
+            req
+        }
+
+        const CSV_TO_JSONL: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: x.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n";
+
+        /// PR #1194 review (D-9, SERVE-CORE-L9 upgrade directions): while a
+        /// live member lacks `idem_callback` the callback is not folded (an
+        /// old replica could not reproduce it); a claim stored that way still
+        /// replays after every member upgraded, and claims made after the
+        /// upgrade are folded, so a changed callback is a conflict.
+        #[tokio::test]
+        async fn claims_made_before_the_callback_fold_keep_replaying_after_the_upgrade() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+
+            // A member without the capability: claims are stored unfolded.
+            member_with(&state, Vec::new()).await;
+            let a = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let other = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                other.run_id, a.run_id,
+                "unfolded: the callback is not part of the claim yet"
+            );
+
+            // Every member upgraded.
+            member_with(
+                &state,
+                crate::serve::history::INSTANCE_CAPABILITIES
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+            )
+            .await;
+            let again = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(again.run_id, a.run_id, "the unfolded claim still replays");
+
+            // A claim made now is folded: another callback is a conflict,
+            // the same one (and none at all, for a key without one) replays.
+            let fresh = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let changed = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(changed, ServeError::Conflict(_)), "{changed:?}");
+            let same = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(same.run_id, fresh.run_id);
+        }
+
+        /// PR #1194 review (D-10, SERVE-CORE-L13): a replay never probes, and a
+        /// failed probe releases the claim so the same key probes again once
+        /// the config is fixed.
+        #[cfg(feature = "source-rest")]
+        #[tokio::test]
+        async fn a_replay_does_not_probe_and_a_failed_probe_releases_its_claim() {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let yaml = format!(
+                "version: 1\npipeline:\n  source: {{ type: rest, config: {{ base_url: \"{}\", path: /rows }} }}\n  sink: {{ type: jsonl, config: {{ path: out.jsonl }} }}\n",
+                server.uri()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+            let probes = || async { server.received_requests().await.unwrap().len() };
+
+            let first = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let after_first = probes().await;
+            assert!(after_first >= 1, "the fresh request probed");
+            let replay = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay.run_id, first.run_id);
+            assert_eq!(probes().await, after_first, "a replay never probes");
+
+            // A failing probe is a 422 that gives the key back.
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            let refused = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, ServeError::Unprocessable { .. }),
+                "{refused:?}"
+            );
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let retried = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .expect("the released key probes again and is accepted");
+            assert_ne!(retried.run_id, first.run_id);
+            assert!(probes().await >= 1, "the retry probed again");
         }
 
         #[tokio::test]
@@ -7806,5 +8813,96 @@ mod tests {
         let now = state.history().get("ro").await.unwrap().unwrap();
         assert_eq!(now.status, RunStatus::Pending);
         eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_timeout_is_bounded_to_thirty_days() {
+        assert!(check_run_timeout(None).is_ok());
+        assert!(check_run_timeout(Some(1)).is_ok());
+        assert!(check_run_timeout(Some(MAX_RUN_TIMEOUT_SECS)).is_ok());
+        for bad in [0, MAX_RUN_TIMEOUT_SECS + 1, u64::MAX] {
+            let e = check_run_timeout(Some(bad)).unwrap_err();
+            assert!(e.contains("between 1 and 2592000"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_stored_timeout_of_any_size_never_panics_the_claim() {
+        let mut rec = RunRecord::queued(
+            "t".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.timeout_secs = Some(u64::MAX);
+        assert!(retry_deadline(&rec).is_none(), "no practical deadline");
+        rec.timeout_secs = Some(30);
+        assert!(retry_deadline(&rec).is_some());
+        rec.timeout_secs = None;
+        assert!(retry_deadline(&rec).is_none());
+    }
+
+    #[test]
+    fn a_shard_timeout_is_what_is_left_of_the_runs_clock() {
+        let now = Utc::now();
+        let secs = |s: i64| chrono::TimeDelta::try_seconds(s).unwrap();
+        assert_eq!(shard_timeout(None, Some(now), now), None);
+        // No stamped start: the per-shard timer of an older coordinator.
+        assert_eq!(
+            shard_timeout(Some(60), None, now),
+            Some(Duration::from_secs(60))
+        );
+        // Stamped: one wall-clock across every wave.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(45)), now),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(600)), now),
+            Some(Duration::ZERO),
+            "an elapsed deadline ends the shard at once"
+        );
+        // A start in the future (clock step) is not negative time.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now + secs(30)), now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            shard_timeout(Some(u64::MAX), Some(now), now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn request_text_is_bounded() {
+        assert!(check_request_text(None, Some("k"), Some("n"), Some("r")).is_ok());
+        let long = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        assert!(check_request_text(None, Some(&long), None, None).is_ok());
+        // A tenant's scope counts toward the cap.
+        assert!(check_request_text(Some("acme"), Some(&long), None, None).is_err());
+        assert!(
+            check_request_text(None, Some(&format!("{long}x")), None, None)
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(
+            check_request_text(None, Some("a\0b"), None, None)
+                .unwrap_err()
+                .contains("NUL")
+        );
+        assert!(check_request_text(None, None, Some(&"n".repeat(257)), None).is_err());
+        assert!(check_request_text(None, None, Some(&"n".repeat(256)), None).is_ok());
+        assert!(check_request_text(None, None, None, Some(&"r".repeat(1025))).is_err());
     }
 }

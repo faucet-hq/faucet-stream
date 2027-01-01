@@ -114,7 +114,11 @@ pub fn cached_schema(
     }
     .ok()
     .map(Arc::new);
-    if let Ok(mut c) = cache.write() {
+    // A kind this build does not know is not remembered (the name can come
+    // from a submitted config; #1190, SERVE-CORE-L1).
+    if schema.is_some()
+        && let Ok(mut c) = cache.write()
+    {
         c.insert(key, schema.clone());
     }
     schema

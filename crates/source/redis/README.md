@@ -72,6 +72,7 @@ faucet run pipeline.yaml
 | `parse_json` | `all` \| `containers` \| `none` | `all` | Which values are parsed as JSON. `all` parses any valid JSON value, so `"42"` becomes `42` and `"true"` becomes `true`; `containers` parses only objects and arrays, so `"1.10"`, `"true"` and long numeric ids stay strings (recommended when values are identifiers or decimal text whose exact spelling matters); `none` keeps every value a string. |
 | `binary` | `base64` \| `lossy` \| `error` | `base64` | A value that is not valid UTF-8 (msgpack, gzip, …): base64-encode it, replace invalid sequences with U+FFFD, or fail the run naming the key. |
 | `max_tracked_keys` | int | `1000000` | `Keys` mode: how many matched key names the scan remembers to drop a key `SCAN` returns twice. Bounds memory; `0` turns de-duplication off. |
+| `request_timeout_secs` | int or `null` | `300` | Seconds one command may wait for its response; a peer that stops answering (a blackholed route, a stopped process) then fails the run instead of holding it forever. `null` removes the bound (the run's deadline and cancellation still apply). TCP keepalive (30 s idle, 10 s interval) is always on. |
 
 The connection reconnects on its own after the server drops it (a failover), with a short bounded retry when the server is unreachable.
 

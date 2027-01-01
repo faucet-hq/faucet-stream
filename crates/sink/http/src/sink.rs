@@ -126,7 +126,9 @@ fn classify_send_error(err: FaucetError, idempotent: bool) -> FaucetError {
 impl HttpSink {
     /// Create a new HTTP sink from the given configuration.
     pub fn new(config: HttpSinkConfig) -> Self {
-        let mut builder = Client::builder();
+        // A write must not be carried through a redirect that drops its body
+        // (a 302 turning the POST into a GET answers 200 without the rows).
+        let mut builder = Client::builder().refuse_method_changing_redirects(true);
         if let Some(t) = config.timeout {
             builder = builder.timeout(t);
         }

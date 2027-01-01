@@ -4,6 +4,7 @@ pub mod backfill;
 #[cfg(feature = "catalog")]
 pub mod catalog;
 pub mod changes;
+pub mod cluster_members;
 pub mod dlq;
 pub mod doctor;
 #[cfg(feature = "feeds")]

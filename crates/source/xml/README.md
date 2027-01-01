@@ -102,7 +102,7 @@ faucet run pipeline.yaml
 
 ## Authentication
 
-`auth` accepts either an **inline** `{ type, config }` block or a `{ ref: <name> }` pointer to a shared provider declared in the CLI's top-level `auth:` catalog. Inline variants:
+`auth` accepts either an **inline** `{ type, config }` block or a `{ ref: <name> }` pointer to a shared provider declared in the CLI's top-level `auth:` catalog. When the server rejects a shared provider's token (for example one revoked mid-run), the source names the token it actually sent to the provider, which refreshes it once (rows sharing the provider share that one refresh), and the request is retried once; a second rejection is returned. Inline variants:
 
 | `type` | `config` | Description |
 |--------|----------|-------------|

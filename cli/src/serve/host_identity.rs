@@ -104,6 +104,32 @@ fn connectors(cfg: &PipelineConfig, nodes: &[ExpandedNode]) -> Vec<Connector> {
             &m.snapshot.source,
         );
     }
+    // The connectors the run builds outside its rows: a partition's bound
+    // probe, the verify read-back and the reconcile count probe. The load
+    // force-confines the same three (#1190, G-SERVE-M2).
+    for probe in cfg
+        .partition
+        .iter()
+        .chain(cfg.matrix.iter().filter_map(|r| r.partition.as_ref()))
+        .filter_map(crate::partition::PartitionSpec::probe)
+    {
+        push(
+            "partition bound probe".into(),
+            Role::Source,
+            &probe.from_source,
+        );
+    }
+    if let Some(dest) = cfg.verify.as_ref().and_then(|v| v.destination.as_ref()) {
+        push("verify destination".into(), Role::Source, dest);
+    }
+    if let Some(r) = &cfg.reconcile {
+        out.push(Connector {
+            at: "reconcile count probe".into(),
+            role: Role::Source,
+            kind: r.count.kind.clone(),
+            config: r.count.config.clone(),
+        });
+    }
     if crate::topology::is_topology(cfg) {
         let found = [
             (Role::Source, crate::topology::source_nodes(cfg)),
@@ -245,6 +271,25 @@ pub fn members_must_check(
 mod tests {
     use super::*;
 
+    /// #1190 G-SERVE-M2: the verify read-back and the partition / reconcile
+    /// probes are connectors too, so the screen sees the credential-less S3
+    /// source in each position, like the load's force-confine list does.
+    #[cfg(feature = "source-s3")]
+    #[test]
+    fn the_verify_destination_is_screened_like_a_row_source() {
+        let cfg: PipelineConfig = crate::yaml::from_str(
+            "version: 1\npipeline:\n  source: {type: csv, config: {path: in.csv}}\n  sink: {type: jsonl, config: {path: out.jsonl}}\nverify:\n  key: [id]\n  destination: {type: s3, config: {bucket: b, prefix: p/}}\n",
+        )
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let found = uses(&cfg, &nodes);
+        assert!(
+            found.iter().any(|u| u.at == "verify destination"),
+            "{found:?}"
+        );
+        assert!(refuse(&cfg, &nodes, &ReferencePolicy::deny_all()).is_err());
+    }
+
     #[test]
     fn plain_connectors_use_no_host_identity() {
         let cfg: PipelineConfig = crate::yaml::from_str(
@@ -296,5 +341,28 @@ mod tests {
         let text = u.describe();
         assert!(text.contains("register_source_described"), "{text}");
         assert!(text.contains("with_host_identity"), "{text}");
+    }
+
+    /// A partition bound probe, the mirror snapshot source, the DLQ sink and
+    /// the reconcile count probe are all listed as connectors.
+    #[test]
+    fn probes_and_side_connectors_are_listed() {
+        let mut cfg: PipelineConfig = crate::yaml::from_str(
+            "version: 1\npipeline:\n  source: {type: csv, config: {path: in.csv}}\n  sink: {type: jsonl, config: {path: out.jsonl}}\n  dlq:\n    sink: {type: jsonl, config: {path: dlq.jsonl}}\nreconcile:\n  count: {type: csv, config: {path: c.csv}}\n",
+        )
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        // The partition is attached after expansion: a discovered bound is
+        // resolved by the run, and only its probe connector matters here.
+        cfg.partition = Some(
+            crate::yaml::from_str(
+                "kind: integer\nfrom: 0\nto:\n  from_source: {type: csv, config: {path: m.csv}}\n  value_path: $.max\nchunk_size: 10\nbounds: inclusive\n",
+            )
+            .unwrap(),
+        );
+        let ats: Vec<String> = connectors(&cfg, &nodes).into_iter().map(|c| c.at).collect();
+        assert!(ats.iter().any(|a| a == "partition bound probe"), "{ats:?}");
+        assert!(ats.iter().any(|a| a == "pipeline dlq sink"), "{ats:?}");
+        assert!(ats.iter().any(|a| a == "reconcile count probe"), "{ats:?}");
     }
 }

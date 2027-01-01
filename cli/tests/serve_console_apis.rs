@@ -91,6 +91,7 @@ fn serve_args(port: u16, auth_config: std::path::PathBuf, s: Setup) -> faucet_cl
         allow_subprocess_connectors: false,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
         grafana_url: None,
     }
 }

@@ -70,6 +70,7 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// The largest body [`Client::bytes`] buffers by default: 1 GiB.
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1 << 30;
@@ -259,6 +260,7 @@ pub struct ClientBuilder {
     inner: reqwest::ClientBuilder,
     max_response_bytes: Option<u64>,
     max_redirects: usize,
+    refuse_method_changing_redirects: bool,
     sensitive: Vec<HeaderName>,
     defaults: HeaderMap,
     credential_hosts: Vec<CredentialHost>,
@@ -294,6 +296,7 @@ impl ClientBuilder {
             inner: reqwest::Client::builder(),
             max_response_bytes: Some(DEFAULT_MAX_RESPONSE_BYTES),
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            refuse_method_changing_redirects: false,
             sensitive: Vec::new(),
             defaults: HeaderMap::new(),
             credential_hosts: Vec::new(),
@@ -392,6 +395,20 @@ impl ClientBuilder {
     /// Follow at most `n` redirects (`0` returns the redirect response).
     pub fn max_redirects(mut self, n: usize) -> Self {
         self.max_redirects = n;
+        self
+    }
+
+    /// Make this client safe for **writes**: a request whose method is not
+    /// `GET` or `HEAD` is never carried through a redirect that would drop or
+    /// change it. A `301`, `302` or `303` answer to such a request (a login
+    /// page or an ingress turning a `POST` into a `GET` looks like a success
+    /// to a status check), and any redirect whose body cannot be replayed
+    /// (`307` / `308` to another origin, an unreadable `Location`), comes back
+    /// as a non-retriable [`FaucetError::HttpStatus`] naming the status and the
+    /// target origin. A same-origin `307` / `308` still replays the method and
+    /// body. Off by default, so readers are unchanged.
+    pub fn refuse_method_changing_redirects(mut self, on: bool) -> Self {
+        self.refuse_method_changing_redirects = on;
         self
     }
 
@@ -514,8 +531,13 @@ impl ClientBuilder {
         if let Some(e) = self.error {
             return Err(e);
         }
+        // The resolver runs inside the connector, which may continue a
+        // connection on a task of its own (off the run's task-locals); a
+        // client built under a scoped policy therefore carries it with the
+        // resolver (#1190).
         let resolver = GuardedResolver {
             policy: self.policy.clone(),
+            captured: current_reference_policy(),
             lookup: self.lookup.clone(),
         };
         Ok(Client {
@@ -526,12 +548,14 @@ impl ClientBuilder {
                 .build()?,
             max_response_bytes: self.max_response_bytes,
             max_redirects: self.max_redirects,
+            refuse_method_changing_redirects: self.refuse_method_changing_redirects,
             sensitive: self.sensitive.into(),
             defaults: self.defaults,
             credential_hosts: self.credential_hosts.into(),
             policy: self.policy,
             lookup: self.lookup,
             direct_only: self.direct_only,
+            precheck: Arc::new(PrecheckCache::default()),
         })
     }
 }
@@ -558,7 +582,14 @@ fn system_lookup() -> Lookup {
 /// no name may reach a metadata address.
 #[derive(Clone)]
 struct GuardedResolver {
+    /// The policy the builder was given: always wins.
     policy: Option<Arc<ReferencePolicy>>,
+    /// The scope the client was built under: used only when neither the
+    /// builder nor the resolving task has a policy (a connect continued on a
+    /// task of its own). The live scope wins over it, so a client built under
+    /// a weaker scope and reused under a stricter one is held to the
+    /// stricter.
+    captured: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
 }
 
@@ -589,7 +620,11 @@ fn metadata_refusal(e: &reqwest::Error) -> Option<String> {
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
-        let policy = self.policy.clone().or_else(current_reference_policy);
+        let policy = self
+            .policy
+            .clone()
+            .or_else(current_reference_policy)
+            .or_else(|| self.captured.clone());
         let lookup = self.lookup.clone();
         Box::pin(async move {
             let addrs = lookup(host.clone()).await?;
@@ -632,12 +667,78 @@ pub struct Client {
     inner: reqwest::Client,
     max_response_bytes: Option<u64>,
     max_redirects: usize,
+    refuse_method_changing_redirects: bool,
     sensitive: Arc<[HeaderName]>,
     defaults: HeaderMap,
     credential_hosts: Arc<[CredentialHost]>,
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
     direct_only: bool,
+    precheck: Arc<PrecheckCache>,
+}
+
+/// How long a host's allowed pre-check answer is reused.
+const PRECHECK_TTL: Duration = Duration::from_secs(5);
+/// Hosts remembered at once; past it the oldest entry goes.
+const PRECHECK_CAP: usize = 256;
+/// The longest the pre-check waits for a name to resolve under a policy that
+/// refuses private hosts; past it the request is refused. The blocking
+/// resolver thread behind a hung name is not freed by this (a dropped
+/// `getaddrinfo` keeps running), so it bounds the request, not the thread.
+const PRECHECK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Allowed answers of [`screen_through_proxy`], per (policy, host), for
+/// [`PRECHECK_TTL`]. Only a pre-check that found every address acceptable is
+/// kept, and only the pre-check: a new connection still resolves and screens
+/// through [`GuardedResolver`] on every connect. The policy is held weakly and
+/// compared by identity, so an entry never applies to a policy that merely
+/// reuses a freed one's address.
+#[derive(Default)]
+struct PrecheckCache {
+    entries: std::sync::Mutex<PrecheckEntries>,
+}
+
+/// Per host: the policies that found it allowed, and when.
+type PrecheckEntries =
+    std::collections::HashMap<String, Vec<(std::sync::Weak<ReferencePolicy>, Instant)>>;
+
+impl PrecheckCache {
+    fn allowed(&self, policy: &Arc<ReferencePolicy>, host: &str, now: Instant) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.get(host).is_some_and(|list| {
+            list.iter().any(|(weak, at)| {
+                now.saturating_duration_since(*at) < PRECHECK_TTL
+                    && weak.upgrade().is_some_and(|p| Arc::ptr_eq(&p, policy))
+            })
+        })
+    }
+
+    fn remember(&self, policy: &Arc<ReferencePolicy>, host: &str, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= PRECHECK_CAP && !entries.contains_key(host) {
+            // Drop what has expired; if that frees nothing, the oldest host.
+            entries.retain(|_, list| {
+                list.retain(|(w, at)| {
+                    now.saturating_duration_since(*at) < PRECHECK_TTL && w.strong_count() > 0
+                });
+                !list.is_empty()
+            });
+            if entries.len() >= PRECHECK_CAP
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, l)| l.iter().map(|(_, at)| *at).max())
+                    .map(|(h, _)| h.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        let list = entries.entry(host.to_string()).or_default();
+        list.retain(|(w, at)| {
+            now.saturating_duration_since(*at) < PRECHECK_TTL
+                && w.upgrade().is_some_and(|p| !Arc::ptr_eq(&p, policy))
+        });
+        list.push((Arc::downgrade(policy), now));
+    }
 }
 
 tokio::task_local! {
@@ -722,7 +823,8 @@ fn guard_target(
 /// from the one checked here (a DNS answer that changes in between).
 async fn screen_through_proxy(
     lookup: &Lookup,
-    policy: &ReferencePolicy,
+    precheck: &PrecheckCache,
+    policy: &Arc<ReferencePolicy>,
     url: &Url,
     hop: usize,
 ) -> Result<(), FaucetError> {
@@ -732,17 +834,63 @@ async fn screen_through_proxy(
     if policy.lists_host_exactly(host) {
         return Ok(());
     }
-    let Ok(addrs) = lookup(host.to_string()).await else {
+    let what = if hop == 0 { "request" } else { "redirect" };
+    let now = Instant::now();
+    if precheck.allowed(policy, host, now) {
         return Ok(());
+    }
+    let looked_up = if policy.refuses_local_hosts() {
+        // Fail closed: a resolver that does not answer must not leave a pooled
+        // connection unchecked. The request waits at most the timeout.
+        match tokio::time::timeout(PRECHECK_LOOKUP_TIMEOUT, lookup(host.to_string())).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return Err(FaucetError::Config(format!(
+                    "{what} to {} refused: resolving host `{}` took too long",
+                    crate::util::redact_uri_credentials(url.as_str()),
+                    crate::resolve::canonical_host(host)
+                )));
+            }
+        }
+    } else {
+        lookup(host.to_string()).await
+    };
+    let addrs = match looked_up {
+        Ok(addrs) => addrs,
+        // Under a private-network refusal a name that cannot be resolved here
+        // fails closed, as a timeout does: the proxy may resolve it to a
+        // private address this check never saw.
+        Err(_) if policy.refuses_local_hosts() => {
+            return Err(FaucetError::Config(format!(
+                "{what} to {} refused: host `{}` could not be resolved to check it",
+                crate::util::redact_uri_credentials(url.as_str()),
+                crate::resolve::canonical_host(host)
+            )));
+        }
+        Err(_) => return Ok(()),
     };
     if addrs.iter().any(|a| crate::resolve::is_metadata_ip(a.ip())) {
-        let what = if hop == 0 { "request" } else { "redirect" };
         return Err(FaucetError::Config(format!(
             "{what} to {} refused: host `{}` resolves to a link-local / metadata endpoint",
             crate::util::redact_uri_credentials(url.as_str()),
             crate::resolve::canonical_host(host)
         )));
     }
+    // Under a private-network refusal any address the policy would drop refuses
+    // the request: a pooled connection cannot be steered away from it.
+    if policy.refuses_local_hosts() {
+        for addr in &addrs {
+            if let Err(reason) =
+                crate::resolve::screen_resolved(host, [*addr], Some(policy.as_ref()))
+            {
+                return Err(FaucetError::Config(format!(
+                    "{what} to {} refused: {reason}",
+                    crate::util::redact_uri_credentials(url.as_str())
+                )));
+            }
+        }
+    }
+    precheck.remember(policy, host, now);
     Ok(())
 }
 
@@ -841,10 +989,14 @@ impl Client {
         let mut hops = 0usize;
         loop {
             guard_target(policy.as_deref(), current.url(), hops)?;
-            if !self.direct_only
-                && let Some(p) = policy.as_deref()
+            // A direct client's resolver screens a new connection, but a pooled
+            // keep-alive connection made under a weaker scope never consults it:
+            // under a policy that refuses private hosts every request and hop is
+            // therefore resolved and screened here too.
+            if let Some(p) = policy.as_ref()
+                && (!self.direct_only || p.refuses_local_hosts())
             {
-                screen_through_proxy(&self.lookup, p, current.url(), hops).await?;
+                screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops).await?;
             }
             let template = current.try_clone();
             let method = current.method().clone();
@@ -878,14 +1030,28 @@ impl Client {
             {
                 return Ok(resp);
             }
+            let writes = self.refuse_method_changing_redirects
+                && method != Method::GET
+                && method != Method::HEAD;
             let Some(next_url) = resp
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|loc| resp.url().join(loc).ok())
             else {
+                if writes {
+                    return Err(write_redirect_refused(status, &url, None));
+                }
                 return Ok(resp);
             };
+            if writes
+                && matches!(
+                    status,
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                )
+            {
+                return Err(write_redirect_refused(status, &url, Some(&next_url)));
+            }
             let from = resp.url().clone();
             if hops >= self.max_redirects {
                 return Err(FaucetError::HttpStatus {
@@ -894,6 +1060,7 @@ impl Client {
                     body: format!("too many redirects (more than {})", self.max_redirects),
                 });
             }
+            let next_url_seen = next_url.clone();
             let keep_headers = keeps_headers(&self.credential_hosts, &from, &next_url);
             let Some(next) = redirect_request(
                 status,
@@ -905,6 +1072,9 @@ impl Client {
                 &self.sensitive,
                 keep_headers,
             ) else {
+                if writes {
+                    return Err(write_redirect_refused(status, &url, Some(&next_url_seen)));
+                }
                 return Ok(resp);
             };
             hops += 1;
@@ -1011,6 +1181,55 @@ impl Client {
 /// credential host and the hop keeps its scheme.
 fn keeps_headers(hosts: &[CredentialHost], from: &Url, to: &Url) -> bool {
     from.scheme() == to.scheme() && hosts.iter().any(|h| h.matches(to))
+}
+
+/// For a connector that hands out a plain [`reqwest::Client`]
+/// ([`ClientBuilder::build_reqwest`]), which follows same-origin redirects
+/// itself: fail a **write** whose answer came from another URL than the one it
+/// was sent to, since a redirect may have turned it into a `GET` (`301` /
+/// `302` / `303` on a `POST`) and the `2xx` is then no proof the body landed.
+/// Call it on the response of every `POST` / `PUT` / `PATCH` / `DELETE`
+/// before reading its status.
+pub fn refuse_followed_redirect(
+    sent: &str,
+    response: &reqwest::Response,
+) -> Result<(), FaucetError> {
+    let Ok(sent_url) = Url::parse(sent) else {
+        return Ok(());
+    };
+    if *response.url() == sent_url {
+        return Ok(());
+    }
+    Err(FaucetError::HttpStatus {
+        status: 302,
+        url: crate::util::redact_uri_credentials(sent_url.as_str()),
+        body: format!(
+            "the request was redirected to {} before it was answered; a write is not trusted \
+             across a redirect that may have changed its method or dropped its body, so it \
+             was not counted as delivered. Point the connector at the final URL",
+            response.url().origin().ascii_serialization()
+        ),
+    })
+}
+
+/// The error for a write a redirect would have changed or dropped. It names
+/// the status and the origin only (never a path or credentials) and says how to
+/// fix the configuration.
+fn write_redirect_refused(status: StatusCode, sent: &Url, to: Option<&Url>) -> FaucetError {
+    let target = match to {
+        Some(u) => format!("redirecting to {}", u.origin().ascii_serialization()),
+        None => "with a redirect that has no usable Location".to_string(),
+    };
+    FaucetError::HttpStatus {
+        status: status.as_u16(),
+        url: crate::util::redact_uri_credentials(sent.as_str()),
+        body: format!(
+            "the endpoint answered {} {target}; a write is not sent again through a redirect \
+             that changes its method or leaves its origin, so it was not delivered. Point the \
+             connector at the final URL (https, when the redirect is from http to https)",
+            status.as_u16()
+        ),
+    }
 }
 
 /// The request for the next redirect hop, or `None` when the hop is not
@@ -1908,6 +2127,7 @@ mod tests {
         let listed = Arc::new(ReferencePolicy::open().with_url_hosts(["meta.test", "127.0.0.1"]));
         let resolver = GuardedResolver {
             policy: None,
+            captured: None,
             lookup: fake_lookup(),
         };
         let name = |h: &str| h.parse::<reqwest::dns::Name>().unwrap();
@@ -1920,6 +2140,7 @@ mod tests {
         assert_eq!(addrs, vec!["169.254.169.254:0".parse().unwrap()]);
         let own = GuardedResolver {
             policy: Some(Arc::new(ReferencePolicy::open().with_url_hosts(["*"]))),
+            captured: None,
             lookup: fake_lookup(),
         };
         assert!(
@@ -1934,6 +2155,7 @@ mod tests {
         assert!(none.is_empty());
         let system = GuardedResolver {
             policy: None,
+            captured: None,
             lookup: system_lookup(),
         };
         let local: Vec<_> = reqwest::dns::Resolve::resolve(&system, name("localhost"))
@@ -1941,6 +2163,187 @@ mod tests {
             .unwrap()
             .collect();
         assert!(local.iter().all(|a| a.ip().is_loopback()), "{local:?}");
+    }
+
+    /// #1190: a client built under a scoped policy that refuses local hosts
+    /// keeps refusing after the scope ends (a connection continued on another
+    /// task), and a redirect hop into a loopback host is refused too.
+    #[tokio::test]
+    async fn a_client_built_under_a_local_hosts_policy_keeps_it_off_task() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let policy = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(policy, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        // Outside any scope: the fake resolver answers 127.0.0.1.
+        let err = client
+            .send(client.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
+        // A client built with no scope and no policy still reaches it.
+        let plain = Client::builder().lookup(fake_lookup()).build().unwrap();
+        let ok = plain
+            .send(plain.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap();
+        assert!(ok.status().is_success());
+    }
+
+    /// PR #1194 review (D-7): a client built under a weaker scope and used
+    /// under a stricter one is held to the stricter; off any scope the build
+    /// scope still applies.
+    #[tokio::test]
+    async fn a_reused_client_is_held_to_the_stricter_live_scope() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let weak = Arc::new(ReferencePolicy::open());
+        let strict = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(weak, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        // Off any scope the weak build scope applies: the local host connects.
+        let ok = client
+            .send(client.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap();
+        assert!(ok.status().is_success());
+        // Reused under the stricter scope: refused.
+        let err = with_reference_policy(strict, async {
+            client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
+    }
+
+    /// A request that completed under the weaker scope leaves a pooled
+    /// connection; the stricter live scope still screens the next request
+    /// before it is sent, and a redirect hop gets the same treatment.
+    #[tokio::test]
+    async fn a_pooled_connection_does_not_skip_the_stricter_live_scope() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let weak = Arc::new(ReferencePolicy::open());
+        let strict = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(weak, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        for _ in 0..2 {
+            let ok = client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+                .unwrap();
+            assert!(ok.status().is_success());
+            assert_eq!(ok.text().await.unwrap(), "landed");
+        }
+        let err = with_reference_policy(strict, async {
+            client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
+    }
+
+    /// PR #1194 round 2 (R2P2): the pre-check of a host is reused for a few
+    /// seconds, per policy, only when it allowed the host; a refusal is looked
+    /// up again every time, a different policy never reuses another's answer,
+    /// the cache is bounded, and a resolver that never answers is refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_precheck_is_cached_per_policy_and_only_when_allowed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        let lookup: Lookup = Arc::new(move |host: String| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let public: std::net::SocketAddr = "93.184.216.34:0".parse().unwrap();
+                let meta: std::net::SocketAddr = "169.254.169.254:0".parse().unwrap();
+                match host.as_str() {
+                    "meta.test" => Ok(vec![meta]),
+                    "hang.test" => std::future::pending().await,
+                    _ => Ok(vec![public]),
+                }
+            })
+        });
+        let cache = PrecheckCache::default();
+        let policy = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let url = |h: &str| Url::parse(&format!("http://{h}/x")).unwrap();
+        for _ in 0..3 {
+            screen_through_proxy(&lookup, &cache, &policy, &url("ok.test"), 0)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "one lookup serves three checks"
+        );
+        for _ in 0..2 {
+            assert!(
+                screen_through_proxy(&lookup, &cache, &policy, &url("meta.test"), 0)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 3, "a refusal is never cached");
+        let other = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        screen_through_proxy(&lookup, &cache, &other, &url("ok.test"), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            4,
+            "another policy looks up again"
+        );
+        tokio::time::advance(PRECHECK_TTL + Duration::from_millis(1)).await;
+        screen_through_proxy(&lookup, &cache, &policy, &url("ok.test"), 0)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 5, "an answer expires");
+        for i in 0..PRECHECK_CAP + 50 {
+            screen_through_proxy(&lookup, &cache, &policy, &url(&format!("h{i}.test")), 0)
+                .await
+                .unwrap();
+        }
+        assert!(cache.entries.lock().unwrap().len() <= PRECHECK_CAP);
+        let err = screen_through_proxy(&lookup, &cache, &policy, &url("hang.test"), 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("took too long"), "{err}");
+    }
+
+    /// PR #1194 round 3 (R3-9): a resolver error fails closed under a policy
+    /// that refuses private hosts (as a timeout does) and open without one.
+    #[tokio::test]
+    async fn a_resolver_error_fails_closed_under_a_private_host_refusal() {
+        let lookup: Lookup = Arc::new(|_host: String| {
+            Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such host",
+                ))
+            })
+        });
+        let cache = PrecheckCache::default();
+        let url = Url::parse("http://gone.test/x").unwrap();
+        let refusing = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let err = screen_through_proxy(&lookup, &cache, &refusing, &url, 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("could not be resolved"), "{err}");
+        let open = Arc::new(ReferencePolicy::open());
+        screen_through_proxy(&lookup, &cache, &open, &url, 0)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2625,5 +3028,171 @@ mod tests {
         assert_eq!(text.len(), 2048);
         assert!(text.bytes().all(|b| b == b'a'));
         server.abort();
+    }
+
+    /// `POST /go` answers `status` with `Location: to`; `/final` records what
+    /// arrives (method + body).
+    fn post_redirector(status: AxStatus, to: String, hits: Arc<Mutex<Vec<String>>>) -> Router {
+        let h = hits.clone();
+        Router::new()
+            .route(
+                "/go",
+                any(move || {
+                    let to = to.clone();
+                    async move { (status, [("location", to)]).into_response() }
+                }),
+            )
+            .route(
+                "/final",
+                any(move |m: axum::http::Method, body: String| {
+                    let h = h.clone();
+                    async move {
+                        h.lock().unwrap().push(format!("{m} {body}"));
+                        "ok"
+                    }
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn a_write_client_refuses_a_redirect_that_drops_the_body() {
+        for status in [
+            AxStatus::MOVED_PERMANENTLY,
+            AxStatus::FOUND,
+            AxStatus::SEE_OTHER,
+        ] {
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let base = serve(post_redirector(status, "/final".into(), hits.clone())).await;
+            let client = Client::builder()
+                .refuse_method_changing_redirects(true)
+                .build()
+                .unwrap();
+            let err = client
+                .send(client.post(format!("{base}/go")).body("rows"))
+                .await
+                .unwrap_err();
+            match &err {
+                FaucetError::HttpStatus {
+                    status: s, body, ..
+                } => {
+                    assert_eq!(*s, status.as_u16());
+                    assert!(body.contains("was not delivered"), "{body}");
+                    assert!(body.contains("127.0.0.1"), "{body}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(!err.is_retriable(), "{err}");
+            assert!(
+                hits.lock().unwrap().is_empty(),
+                "/final must not be fetched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_client_still_replays_a_same_origin_307_and_308() {
+        for status in [AxStatus::TEMPORARY_REDIRECT, AxStatus::PERMANENT_REDIRECT] {
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let base = serve(post_redirector(status, "/final".into(), hits.clone())).await;
+            let client = Client::builder()
+                .refuse_method_changing_redirects(true)
+                .build()
+                .unwrap();
+            let resp = client
+                .send(client.post(format!("{base}/go")).body("rows"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(*hits.lock().unwrap(), vec!["POST rows".to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_client_refuses_a_307_to_another_origin_and_a_missing_location() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let other = serve(post_redirector(AxStatus::OK, String::new(), hits.clone())).await;
+        let base = serve(post_redirector(
+            AxStatus::TEMPORARY_REDIRECT,
+            format!("{other}/final"),
+            hits.clone(),
+        ))
+        .await;
+        let client = Client::builder()
+            .refuse_method_changing_redirects(true)
+            .build()
+            .unwrap();
+        let err = client
+            .send(client.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::HttpStatus { status: 307, body, .. } if body.contains("not delivered")),
+            "{err:?}"
+        );
+        assert!(hits.lock().unwrap().is_empty());
+
+        let router = Router::new().route("/go", any(|| async { AxStatus::FOUND.into_response() }));
+        let base = serve(router).await;
+        let err = client
+            .send(client.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::HttpStatus { status: 302, body, .. } if body.contains("no usable Location")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_and_default_clients_are_unchanged_by_the_write_policy() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let base = serve(post_redirector(
+            AxStatus::FOUND,
+            "/final".into(),
+            hits.clone(),
+        ))
+        .await;
+        // Off by default: a POST answered 302 is followed as a GET.
+        let plain = Client::new().unwrap();
+        let resp = plain
+            .send(plain.post(format!("{base}/go")).body("rows"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(*hits.lock().unwrap(), vec!["GET ".to_string()]);
+        // On, a GET is still followed.
+        hits.lock().unwrap().clear();
+        let writer = Client::builder()
+            .refuse_method_changing_redirects(true)
+            .build()
+            .unwrap();
+        let resp = writer.send(writer.get(format!("{base}/go"))).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(hits.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_plain_reqwest_write_answered_from_another_url_is_refused() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let base = serve(post_redirector(
+            AxStatus::FOUND,
+            "/final".into(),
+            hits.clone(),
+        ))
+        .await;
+        let raw = Client::builder().build_reqwest().unwrap();
+        let sent = format!("{base}/go");
+        let resp = raw.post(&sent).body("rows").send().await.unwrap();
+        let err = refuse_followed_redirect(&sent, &resp).unwrap_err();
+        assert!(!err.is_retriable());
+        assert!(
+            err.to_string().contains("not counted as delivered"),
+            "{err}"
+        );
+        // An answer from the URL it was sent to passes.
+        let direct = format!("{base}/final");
+        let resp = raw.post(&direct).body("rows").send().await.unwrap();
+        assert!(refuse_followed_redirect(&direct, &resp).is_ok());
+        assert!(refuse_followed_redirect("not a url", &resp).is_ok());
     }
 }

@@ -415,10 +415,7 @@ mod tests {
 
     async fn exists(store: &object_store::memory::InMemory, key: &str) -> bool {
         use object_store::ObjectStoreExt as _;
-        store
-            .head(&object_store::path::Path::from(key.to_string()))
-            .await
-            .is_ok()
+        store.head(&faucet_core::object_path(key)).await.is_ok()
     }
 
     #[tokio::test]

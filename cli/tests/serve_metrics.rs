@@ -69,6 +69,7 @@ fn args_on(port: u16, token: Option<&str>) -> ServeArgs {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -242,4 +243,44 @@ async fn submit_poll_get_completes_and_records_metrics() {
         404,
         "missing run must return 404"
     );
+
+    // #1190 SERVE-CORE-M1: the request method is chosen by the client and the
+    // middleware runs before authentication, so an invented method must not
+    // mint a series.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for method in ["BREW", "GET1", "GET2", "TRACE"] {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            sock.write_all(
+                format!(
+                    "{method} /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut sink = Vec::new();
+            let _ = sock.read_to_end(&mut sink).await;
+        }
+        let metrics = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics.contains("method=\"other\""),
+            "extension methods count as `other`:\n{metrics}"
+        );
+        for invented in ["BREW", "GET1", "GET2", "TRACE"] {
+            assert!(
+                !metrics.contains(&format!("method=\"{invented}\"")),
+                "a client-chosen method must not be a label value ({invented})"
+            );
+        }
+    }
 }

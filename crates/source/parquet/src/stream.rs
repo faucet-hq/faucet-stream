@@ -141,7 +141,7 @@ impl ParquetSource {
             )),
             (Some(key), None) => {
                 let key = substitute(key, context);
-                Ok(vec![FileTarget::S3(ObjectPath::from(key))])
+                Ok(vec![FileTarget::S3(faucet_core::object_path(&key))])
             }
             (None, Some(prefix)) => {
                 let prefix = substitute(prefix, context);
@@ -715,7 +715,7 @@ async fn list_s3_prefix(
     // leading one (`/events/`) is dropped, as `object_store` paths drop it.
     let prefix = prefix.trim_start_matches('/');
     let base = listing_base(prefix);
-    let base_path = (!base.is_empty()).then(|| ObjectPath::from(base));
+    let base_path = (!base.is_empty()).then(|| faucet_core::object_path(base));
 
     let mut listing = store.list(base_path.as_ref());
     let mut keys = Vec::new();
@@ -998,6 +998,42 @@ mod tests {
         assert!(
             matches!(&err, FaucetError::Config(m) if m.starts_with("parquet source: ")),
             "{err}"
+        );
+    }
+
+    /// FILES-M1: keys and prefixes with `%`, `#` and `[` address the object as
+    /// configured instead of a percent-encoded twin (which listed nothing and
+    /// reported success with zero rows).
+    #[tokio::test]
+    async fn special_characters_in_a_prefix_list_the_configured_directory() {
+        use super::*;
+        let store = object_store::memory::InMemory::new();
+        for key in ["d%1/a#b[1].parquet", "d%1/a#c.parquet", "other/a#b.parquet"] {
+            store
+                .put(&faucet_core::object_path(key), b"data".to_vec().into())
+                .await
+                .unwrap();
+        }
+        let names = |targets: Vec<FileTarget>| -> Vec<String> {
+            targets
+                .into_iter()
+                .map(|t| t.display().strip_prefix("s3://").unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(list_s3_prefix(&store, "d%1/a#b").await.unwrap()),
+            ["d%1/a#b[1].parquet"]
+        );
+        assert_eq!(
+            names(list_s3_prefix(&store, "d%1/").await.unwrap()).len(),
+            2
+        );
+        // A single key resolves to the same raw path the store holds.
+        assert!(
+            store
+                .head(&faucet_core::object_path("d%1/a#c.parquet"))
+                .await
+                .is_ok()
         );
     }
 

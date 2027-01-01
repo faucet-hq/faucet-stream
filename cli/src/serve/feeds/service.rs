@@ -11,7 +11,7 @@ use super::{
 };
 use crate::serve::error::ServeError;
 use crate::serve::history::feeds::{
-    DeliverySpec, FeedChange, FeedRecord, FeedSpec, FeedTokenRecord, RemovedDelivery,
+    DeliverySpec, FeedChange, FeedInsert, FeedRecord, FeedSpec, FeedTokenRecord, RemovedDelivery,
     RunFeedBinding, feed_key, spec_diff,
 };
 use crate::serve::rbac::{AuthContext, Role};
@@ -133,6 +133,10 @@ pub struct FeedView {
     pub events_24h: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_24h: Option<u64>,
+    /// When `bytes_24h` was counted: it is reused for up to 30 seconds
+    /// (and is the last good figure when a store read failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_24h_as_of: Option<DateTime<Utc>>,
     /// When the newest retained event was received.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_at: Option<DateTime<Utc>>,
@@ -370,6 +374,7 @@ pub fn view(
         undelivered_bytes: undelivered,
         events_24h: None,
         bytes_24h: None,
+        bytes_24h_as_of: None,
         last_event_at: None,
         deliveries,
     }
@@ -667,11 +672,18 @@ async fn views(state: &ServerState, feeds: &[Arc<Feed>]) -> Result<Vec<FeedView>
                 (head.now.to_chrono() - chrono::Duration::hours(24)).into();
             if let Ok(from) = store.seq_at(&calls, &feed.uid, since).await {
                 out.events_24h = Some(from.distance_to(head.end()));
-                out.bytes_24h = store
-                    .bytes_from(&calls, &feed.uid, from)
-                    .await
-                    .ok()
-                    .flatten();
+                let (bytes, as_of) = state
+                    .feeds()
+                    .bytes_24h(feed.uid.as_str(), || async {
+                        store
+                            .bytes_from(&calls, &feed.uid, from)
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                    .await;
+                out.bytes_24h = bytes;
+                out.bytes_24h_as_of = as_of;
                 for d in &mut out.deliveries {
                     d.delivered_24h = d.position.map(|p| from.distance_to(Seq(p).max(from)));
                 }
@@ -1761,11 +1773,41 @@ async fn commit_create(
             record.name()
         )));
     }
-    if !history
-        .feed_insert(&record)
-        .await
-        .map_err(ServeError::from)?
-    {
+    // Under a tenant's `max_feeds` the insert is one conditional statement
+    // serialized per tenant, so concurrent creators settle to at most the
+    // limit and no over-limit feed is ever visible (#1190, SERVE-AUTO-L18).
+    let inserted = match (
+        record.tenant().map(str::to_string),
+        limits.as_ref().and_then(|l| l.max_feeds),
+    ) {
+        (Some(t), Some(max)) => {
+            let files = state
+                .feeds()
+                .file()
+                .feeds
+                .iter()
+                .filter(|f| f.tenant.as_deref() == Some(t.as_str()))
+                .count() as u64;
+            match history
+                .feed_insert_limited(&record, u64::from(max), files)
+                .await
+                .map_err(ServeError::from)?
+            {
+                FeedInsert::Inserted => true,
+                FeedInsert::Exists => false,
+                FeedInsert::Limit(owned) => {
+                    return Err(unprocessable(format!(
+                        "tenant '{t}' already has {owned} feed(s), its limit (max_feeds: {max})"
+                    )));
+                }
+            }
+        }
+        _ => history
+            .feed_insert(&record)
+            .await
+            .map_err(ServeError::from)?,
+    };
+    if !inserted {
         return Err(ServeError::Conflict(format!(
             "a feed named '{}' already exists",
             record.name()
@@ -2920,7 +2962,7 @@ impl Target {
         state: &ServerState,
         change: impl Fn(&mut DeliveryStatus) -> bool,
     ) -> Result<DeliveryStatus, ServeError> {
-        let s = status::update(
+        let s = status::update_repairing(
             &*state.history(),
             self.feed.uid.as_str(),
             self.dref.uid.id(),
@@ -3548,6 +3590,22 @@ pub async fn token_create(
     if expires_at.is_some_and(|t| t <= now) {
         return Err(unprocessable("expires_at is in the past"));
     }
+    // A feed keeps a bounded number of usable tokens, so the snapshot every
+    // replica refreshes stays small (#1190, SERVE-AUTO-L25).
+    let usable = state
+        .history()
+        .feed_token_list(Some(found.feed.uid.as_str()))
+        .await
+        .map_err(ServeError::from)?
+        .iter()
+        .filter(|t| t.usable(now))
+        .count();
+    if usable >= MAX_ACTIVE_TOKENS_PER_FEED {
+        return Err(unprocessable(format!(
+            "feed '{name}' already has {usable} usable tokens (at most \
+             {MAX_ACTIVE_TOKENS_PER_FEED}); revoke one first"
+        )));
+    }
     let text = new_token();
     crate::secrets::registry::register_server(&text);
     let record = FeedTokenRecord {
@@ -3574,6 +3632,9 @@ pub async fn token_create(
     after_change(state).await;
     Ok((TokenView::from(&record), text))
 }
+
+/// The most usable (neither revoked nor expired) tokens one feed may hold.
+pub const MAX_ACTIVE_TOKENS_PER_FEED: usize = 50;
 
 /// A feed's tokens.
 pub async fn token_list(

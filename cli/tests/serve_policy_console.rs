@@ -73,6 +73,8 @@ fn serve_args(
     policy_store: PolicyStore,
     history: Option<String>,
 ) -> faucet_cli::cli::ServeArgs {
+    // A tenant is confined to `<root>/<tenant id>` (next to the auth file).
+    let tenant_root = auth_config.parent().map(|p| p.join("tenants"));
     faucet_cli::cli::ServeArgs {
         listen: format!("127.0.0.1:{port}"),
         auth_token: None,
@@ -129,9 +131,11 @@ fn serve_args(
         grafana_url: None,
         references: faucet_cli::cli::ReferenceArgs {
             policy_trust_caller_attributes: true,
+            tenant_path_root: tenant_root,
             ..Default::default()
         },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -634,7 +638,9 @@ async fn tenant_policies_only_add_and_apply_to_that_tenants_runs() {
     assert_eq!(tp["versions"].as_array().unwrap().len(), 1);
 
     // The tenant layer applies to acme's runs only.
-    let cfg = config(dir.path(), "partner", "eu");
+    let acme_dir = dir.path().join("tenants").join("acme");
+    std::fs::create_dir_all(&acme_dir).unwrap();
+    let cfg = config(&acme_dir, "partner", "eu");
     let (s, b) = api
         .post(
             "alice-tok",
@@ -854,6 +860,40 @@ async fn the_policy_dry_run_checks_one_row_samples_and_no_policy() {
         .await;
     assert_eq!(s, 200, "{none}");
     assert_eq!(none["loaded"], false, "{none}");
+}
+
+/// A template that declares a rule the server's policy also declares cannot be
+/// checked under both: the dry run is refused as a policy conflict (422), not
+/// answered with one of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn checking_a_template_whose_policy_clashes_with_the_servers_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    spawn_server(
+        port,
+        dir.path(),
+        Store {
+            file: Some(POLICY_V1),
+            ..IN_MEMORY
+        },
+    )
+    .await;
+    let api = Api::new(port);
+    let body = format!(
+        "{}policy:\n  version: 1\n  rules:\n    - name: pii-to-eu-only\n      \
+         when: {{ label: pii.email }}\n      deny: true\n",
+        config(dir.path(), "clash", "eu")
+    );
+    let (s, reg) = api
+        .post("alice-tok", "/v1/templates", json!({ "config": body }))
+        .await;
+    assert_eq!(s, 201, "{reg}");
+    let id = reg["id"].as_str().unwrap().to_string();
+    let (s, e) = api
+        .post("oscar-tok", "/v1/policy/check", json!({ "template": id }))
+        .await;
+    assert_eq!(s, 422, "{e}");
+    assert!(e.to_string().contains("pii-to-eu-only"), "{e}");
 }
 
 /// The audit entries of `action`, whichever shape the listing takes.

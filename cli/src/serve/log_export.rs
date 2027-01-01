@@ -66,11 +66,78 @@ pub struct LogExport {
     /// claim, so a pass cut between claim and release (an abort, a dropped
     /// future at shutdown) still has its lease released at exit (#1168 R303).
     held: std::sync::Mutex<HashMap<String, usize>>,
+    /// Run id -> the attributes its lines ship with (pipeline, tenant): set at
+    /// submit and never changed, so one run-record read serves every pass
+    /// (#1190, SERVE-AUTO-L8). Bounded by [`ATTRS_CACHE_CAP`].
+    attrs: std::sync::Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// Runs whose stored lines the retention pass has looked at once since
+    /// they went idle: an idle row is skipped only after that, because the
+    /// delivery row's sequences cannot show a line whose own sequence is
+    /// unreadable (#1190, AUTO-L9).
+    damage_checked: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "notify")]
-    notifiers: dashmap::DashMap<String, Arc<crate::notify::Notifier>>,
+    notifiers: dashmap::DashMap<String, NotifierEntry>,
     #[cfg(all(feature = "encryption", feature = "notify"))]
     vault: std::sync::RwLock<Option<Arc<crate::serve::vault::Vault>>>,
 }
+
+/// A run's notifier and when it was last used, so an entry whose run ended
+/// without a final delivery pass (an early return before the run started, a
+/// run that ended after its last pass) is swept instead of kept for the life
+/// of the process (#1190, SERVE-CORE-L15 / SERVE-AUTO-L2).
+#[cfg(feature = "notify")]
+struct NotifierEntry {
+    notifier: Arc<crate::notify::Notifier>,
+    used: std::sync::Mutex<std::time::Instant>,
+}
+
+#[cfg(feature = "notify")]
+impl NotifierEntry {
+    fn new(notifier: Arc<crate::notify::Notifier>) -> Self {
+        Self {
+            notifier,
+            used: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    fn touch(&self) -> Arc<crate::notify::Notifier> {
+        if let Ok(mut used) = self.used.lock() {
+            *used = std::time::Instant::now();
+        }
+        self.notifier.clone()
+    }
+
+    fn idle(&self) -> Duration {
+        self.used.lock().map(|u| u.elapsed()).unwrap_or_default()
+    }
+}
+
+/// How long a notifier may sit unused before the sweep drops it. A dropped
+/// entry is rebuilt from the run's stored config when it is needed again.
+#[cfg(feature = "notify")]
+pub const NOTIFIER_LINGER: Duration = Duration::from_secs(3600);
+
+/// Whether a delivery row needs nothing from the retention pass: its stored
+/// positions read, every captured line is delivered, and the delivery is still
+/// inside the retention window (so no delivered line is due to be purged).
+/// Every other condition the pass acts on (a damaged row, lines past the age
+/// or size bound, a run record that is gone) needs undelivered lines or an
+/// expired window.
+pub(crate) fn is_idle(row: &LogShipRow, now: DateTime<Utc>, retention: Duration) -> bool {
+    !row.damaged
+        && row.delivered_seq.is_some_and(|d| d >= row.total_seq)
+        && row
+            .delivered_at
+            .is_some_and(|at| now - at < chrono::Duration::from_std(retention).unwrap_or_default())
+}
+
+/// Runs whose shipping attributes are cached.
+const ATTRS_CACHE_CAP: usize = 1_024;
+/// Idle runs remembered as already looked at.
+const DAMAGE_CHECKED_CAP: usize = ATTRS_CACHE_CAP * 8;
+
+/// Runs shipped concurrently in one pass (each under its own lease).
+const SHIP_CONCURRENCY: usize = 4;
 
 /// What one shipping pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +180,8 @@ impl LogExport {
             notify_after: cfg.log_buffer.notify_after,
             lease_ttl: cfg.lease_ttl,
             held: std::sync::Mutex::new(HashMap::new()),
+            attrs: std::sync::Mutex::new(HashMap::new()),
+            damage_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "notify")]
             notifiers: dashmap::DashMap::new(),
             #[cfg(all(feature = "encryption", feature = "notify"))]
@@ -165,8 +234,25 @@ impl LogExport {
     #[cfg(feature = "notify")]
     pub fn register_notifier(&self, run_id: &str, notifier: Arc<crate::notify::Notifier>) {
         if self.configured {
-            self.notifiers.insert(run_id.to_string(), notifier);
+            self.notifiers
+                .insert(run_id.to_string(), NotifierEntry::new(notifier));
+            crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
         }
+    }
+
+    /// Drop the notifiers unused for `linger`; how many were dropped.
+    #[cfg(feature = "notify")]
+    pub fn sweep_notifiers(&self, linger: Duration) -> usize {
+        let before = self.notifiers.len();
+        self.notifiers.retain(|_, e| e.idle() < linger);
+        crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
+        before.saturating_sub(self.notifiers.len())
+    }
+
+    /// Notifiers held now (tests, the gauge).
+    #[cfg(feature = "notify")]
+    pub fn notifier_count(&self) -> usize {
+        self.notifiers.len()
     }
 
     #[cfg(feature = "notify")]
@@ -176,8 +262,8 @@ impl LogExport {
         rec: Option<&RunRecord>,
         run_id: &str,
     ) -> Option<Arc<crate::notify::Notifier>> {
-        if let Some(n) = self.notifiers.get(run_id) {
-            return Some(n.clone());
+        if let Some(entry) = self.notifiers.get(run_id) {
+            return Some(entry.touch());
         }
         let body = rec?.config_body.as_deref()?;
         #[cfg(feature = "encryption")]
@@ -217,8 +303,10 @@ impl LogExport {
                 return None;
             }
         };
-        let n = notifier_from_body(&body)?;
-        self.notifiers.insert(run_id.to_string(), n.clone());
+        let n = notifier_from_body(&body, rec.and_then(crate::runtime::record_reference_policy))?;
+        self.notifiers
+            .insert(run_id.to_string(), NotifierEntry::new(n.clone()));
+        crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
         Some(n)
     }
 
@@ -305,47 +393,108 @@ impl LogExport {
         if !self.configured || !self.exporter_ready().await {
             return Ok(summary);
         }
-        for row in history.log_ship_rows(true).await? {
-            // Counted before the claim: a cancel between a successful claim
-            // and the insert would leak the lease.
-            self.hold(&row.run_id);
-            let claimed = match history.log_ship_claim(&row.run_id, self.lease_ttl).await {
-                Ok(c) => c,
-                Err(e) => {
-                    self.unhold(&row.run_id);
-                    return Err(e);
+        use futures::StreamExt as _;
+        let rows = history.log_ship_rows(true).await?;
+        let mut first_error = None;
+        let mut results = futures::stream::iter(rows)
+            .map(|row| self.ship_row(history, row, settle))
+            .buffer_unordered(SHIP_CONCURRENCY);
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(one) => {
+                    summary.shipped += one.shipped;
+                    summary.failed |= one.failed;
+                    summary.skipped += one.skipped;
                 }
-            };
-            if !claimed {
-                self.unhold(&row.run_id);
-                summary.skipped += 1;
-                continue;
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
-            // The listing may predate another instance's ack: ship from the
-            // row as it is now that the lease is ours.
-            // A failed read is an exit like any other: it must still release.
-            let run_id = row.run_id.clone();
-            let res = match history.log_ship_row(&run_id).await {
-                Ok(fresh) => match self.repaired(history, fresh.unwrap_or(row)).await {
-                    Ok((Some(row), _)) if !row.damaged => {
-                        self.ship_run(history, &row, settle, &mut summary).await
-                    }
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-            // A claim is re-entrant for its owner, so another pass (the
-            // shutdown flush beside the shipper) may hold the same lease:
-            // release only when this was the last.
-            if self.unhold(&run_id)
-                && let Err(e) = history.log_ship_release(&run_id).await
-            {
-                tracing::warn!(run_id = %run_id, error = %e, "releasing the log-delivery lease failed");
-            }
-            res?;
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         Ok(summary)
+    }
+
+    /// One run of a pass: claim its lease, ship what is pending, release.
+    async fn ship_row(
+        &self,
+        history: &dyn RunHistory,
+        row: LogShipRow,
+        settle: Duration,
+    ) -> Result<ShipSummary, HistoryError> {
+        let mut summary = ShipSummary::default();
+        // Counted before the claim: a cancel between a successful claim
+        // and the insert would leak the lease.
+        self.hold(&row.run_id);
+        let claimed = match history.log_ship_claim(&row.run_id, self.lease_ttl).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.unhold(&row.run_id);
+                return Err(e);
+            }
+        };
+        if !claimed {
+            self.unhold(&row.run_id);
+            summary.skipped += 1;
+            return Ok(summary);
+        }
+        // The listing may predate another instance's ack: ship from the
+        // row as it is now that the lease is ours.
+        // A failed read is an exit like any other: it must still release.
+        let run_id = row.run_id.clone();
+        let res = match history.log_ship_row(&run_id).await {
+            Ok(fresh) => match self.repaired(history, fresh.unwrap_or(row)).await {
+                Ok((Some(row), _)) if !row.damaged => {
+                    self.ship_run(history, &row, settle, &mut summary).await
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        // A claim is re-entrant for its owner, so another pass (the
+        // shutdown flush beside the shipper) may hold the same lease:
+        // release only when this was the last.
+        if self.unhold(&run_id)
+            && let Err(e) = history.log_ship_release(&run_id).await
+        {
+            tracing::warn!(run_id = %run_id, error = %e, "releasing the log-delivery lease failed");
+        }
+        res.map(|()| summary)
+    }
+
+    fn was_damage_checked(&self, run_id: &str) -> bool {
+        self.damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(run_id)
+    }
+
+    fn note_damage_checked(&self, run_id: &str) {
+        let mut set = self
+            .damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() >= DAMAGE_CHECKED_CAP
+            && !set.contains(run_id)
+            && let Some(victim) = set.iter().next().cloned()
+        {
+            // One entry goes, never the whole set: a wholesale clear would
+            // send every idle row back through a claim and a read.
+            set.remove(&victim);
+        }
+        set.insert(run_id.to_string());
+    }
+
+    /// A row that is not idle again may have gained lines since it was
+    /// looked at: the next time it is idle it is looked at once more.
+    fn forget_damage_checked(&self, run_id: &str) {
+        self.damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
     }
 
     fn hold(&self, run_id: &str) {
@@ -506,8 +655,7 @@ impl LogExport {
         settle: Duration,
         summary: &mut ShipSummary,
     ) -> Result<(), HistoryError> {
-        let rec = history.get(&row.run_id).await?;
-        let run_attrs = run_attrs(&row.run_id, rec.as_ref());
+        let (rec, run_attrs) = self.attrs_of(history, &row.run_id).await?;
         let mut cap = seq_at(Utc::now() - chrono::Duration::from_std(settle).unwrap_or_default());
         if let Some(floor) = history
             .log_ship_writer_floor(&row.run_id, WRITER_STALE)
@@ -571,6 +719,39 @@ impl LogExport {
         self.after_pass(history, rec.as_ref(), &row.run_id).await
     }
 
+    /// The attributes a run's lines ship with, from the cache after the first
+    /// pass; the run record is returned only when it was read to build them.
+    async fn attrs_of(
+        &self,
+        history: &dyn RunHistory,
+        run_id: &str,
+    ) -> Result<(Option<RunRecord>, BTreeMap<String, String>), HistoryError> {
+        if let Some(cached) = self
+            .attrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .cloned()
+        {
+            return Ok((None, cached));
+        }
+        let rec = history.get(run_id).await?;
+        let attrs = run_attrs(run_id, rec.as_ref());
+        // A run with no record yet is not cached: its attributes are still
+        // unknown.
+        if rec.is_some() {
+            let mut cache = self.attrs.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= ATTRS_CACHE_CAP
+                && !cache.contains_key(run_id)
+                && let Some(victim) = cache.keys().next().cloned()
+            {
+                cache.remove(&victim);
+            }
+            cache.insert(run_id.to_string(), attrs.clone());
+        }
+        Ok((rec, attrs))
+    }
+
     /// Notify a run whose export has been failing past `notify_after`, and
     /// forget its notifier once everything is delivered.
     async fn after_pass(
@@ -583,7 +764,16 @@ impl LogExport {
         let Some(row) = row else {
             return Ok(());
         };
-        if !row.notified_failure && failing_past(&st, self.notify_after, Utc::now()) {
+        let failing = !row.notified_failure && failing_past(&st, self.notify_after, Utc::now());
+        // The record is read only when this needs it (a notification, or the
+        // terminal check once nothing is pending).
+        let fetched = if rec.is_none() && (failing || st.pending_lines == 0) {
+            history.get(run_id).await?
+        } else {
+            None
+        };
+        let rec = rec.or(fetched.as_ref());
+        if failing {
             self.notify(history, rec, run_id, &st, "OTLP log export keeps failing")
                 .await;
             history
@@ -593,6 +783,13 @@ impl LogExport {
         #[cfg(feature = "notify")]
         if st.pending_lines == 0 && rec.is_some_and(|r| r.status.is_terminal()) {
             self.notifiers.remove(run_id);
+            crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
+        }
+        if st.pending_lines == 0 && rec.is_some_and(|r| r.status.is_terminal()) {
+            self.attrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(run_id);
         }
         Ok(())
     }
@@ -631,6 +828,8 @@ impl LogExport {
     ) -> Result<MaintainSummary, HistoryError> {
         let mut s = MaintainSummary::default();
         let now = Utc::now();
+        #[cfg(feature = "notify")]
+        self.sweep_notifiers(NOTIFIER_LINGER);
         if !self.configured {
             if !self.retention.is_zero() {
                 s.purged += history.purge_run_logs(self.retention).await?;
@@ -665,6 +864,16 @@ impl LogExport {
         let mut pending: Vec<(LogShipRow, u64, u64)> = Vec::new();
         let mut dropped_runs: Vec<String> = Vec::new();
         for listed in history.log_ship_rows(false).await? {
+            // A fully delivered row inside its retention window has nothing to
+            // purge, bound, repair or count: skip it without a lease write
+            // (#1190, SERVE-AUTO-L9).
+            let idle = is_idle(&listed, now, self.retention);
+            if idle && self.was_damage_checked(&listed.run_id) {
+                continue;
+            }
+            if !idle {
+                self.forget_damage_checked(&listed.run_id);
+            }
             if !history
                 .log_ship_claim(&listed.run_id, self.lease_ttl)
                 .await?
@@ -672,6 +881,9 @@ impl LogExport {
                 continue;
             }
             held.push(listed.run_id.clone());
+            if idle {
+                self.note_damage_checked(&listed.run_id);
+            }
             let row = history
                 .log_ship_row(&listed.run_id)
                 .await?
@@ -815,12 +1027,17 @@ pub fn run_attrs(run_id: &str, rec: Option<&RunRecord>) -> BTreeMap<String, Stri
 /// A notifier from a stored cluster run's config body (`notifications:`),
 /// for a run shipped by an instance that did not execute it.
 #[cfg(feature = "notify")]
-pub fn notifier_from_body(body: &str) -> Option<Arc<crate::notify::Notifier>> {
+pub fn notifier_from_body(
+    body: &str,
+    policy: Option<Arc<faucet_core::resolve::ReferencePolicy>>,
+) -> Option<Arc<crate::notify::Notifier>> {
     let mut v: serde_json::Value = crate::yaml::from_str(body).ok()?;
     let mut n = v.get_mut("notifications")?.take();
     crate::interpolate::interpolate_value(&mut n).ok()?;
     let specs: Vec<crate::notify::NotificationSpec> = serde_json::from_value(n).ok()?;
-    crate::notify::Notifier::from_specs(&specs).ok().flatten()
+    crate::notify::Notifier::from_specs_under(&specs, policy)
+        .ok()
+        .flatten()
 }
 
 /// The shipper task: a pass every couple of seconds (backing off while the
@@ -875,4 +1092,149 @@ pub async fn final_flush(export: &LogExport, history: &dyn RunHistory, grace: Du
     }
     // The timeout may have dropped the pass between claim and release.
     export.release_held(history, RELEASE_GRACE).await;
+}
+
+#[cfg(all(test, feature = "notify"))]
+mod notifier_sweep_tests {
+    use super::*;
+
+    fn notifier() -> Arc<crate::notify::Notifier> {
+        let spec: crate::notify::NotificationSpec = serde_json::from_value(serde_json::json!({
+            "name": "hook",
+            "on": ["run_failure"],
+            "channel": {"type": "webhook", "config": {"url": "https://hooks.example/x"}}
+        }))
+        .unwrap();
+        crate::notify::Notifier::from_specs(&[spec])
+            .unwrap()
+            .unwrap()
+    }
+
+    /// #1190 SERVE-CORE-L15 / SERVE-AUTO-L2: a notifier nobody used for the
+    /// linger is dropped; a recently used one stays.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // real elapsed time is what the sweep measures
+    fn unused_notifiers_are_swept() {
+        let mut export = LogExport::from_config(&crate::serve::test_support::test_config());
+        export.configured = true;
+        export.register_notifier("old", notifier());
+        export.register_notifier("fresh", notifier());
+        assert_eq!(export.notifier_count(), 2);
+        std::thread::sleep(Duration::from_millis(30));
+        // Using one refreshes it.
+        let _ = export.notifiers.get("fresh").map(|e| e.touch());
+        assert_eq!(export.sweep_notifiers(Duration::from_secs(3600)), 0);
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = export.notifiers.get("fresh").map(|e| e.touch());
+        assert_eq!(export.sweep_notifiers(Duration::from_millis(40)), 1);
+        assert!(export.notifiers.contains_key("fresh"));
+        assert!(!export.notifiers.contains_key("old"));
+        assert_eq!(export.sweep_notifiers(Duration::ZERO), 1);
+        assert_eq!(export.notifier_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn row(total: u64, delivered: Option<u64>, ago_secs: i64, damaged: bool) -> LogShipRow {
+        LogShipRow {
+            run_id: "r".into(),
+            total_seq: total,
+            delivered_seq: delivered,
+            delivered_at: delivered.map(|_| Utc::now() - chrono::Duration::seconds(ago_secs)),
+            dropped: 0,
+            last_error: None,
+            last_attempt_at: None,
+            failing_since: None,
+            owner: None,
+            lease_expires_at: None,
+            notified_failure: false,
+            notified_drop: false,
+            damaged,
+        }
+    }
+
+    /// #1190 SERVE-AUTO-L9: only a fully delivered, undamaged row inside the
+    /// retention window is skipped.
+    #[test]
+    fn only_a_delivered_row_inside_retention_is_idle() {
+        let now = Utc::now();
+        let keep = Duration::from_secs(3600);
+        assert!(is_idle(&row(10, Some(10), 5, false), now, keep));
+        assert!(
+            !is_idle(&row(10, Some(9), 5, false), now, keep),
+            "undelivered lines"
+        );
+        assert!(
+            !is_idle(&row(10, None, 0, false), now, keep),
+            "never delivered"
+        );
+        assert!(!is_idle(&row(10, Some(10), 5, true), now, keep), "damaged");
+        assert!(
+            !is_idle(&row(10, Some(10), 7200, false), now, keep),
+            "past retention"
+        );
+        assert!(
+            !is_idle(&row(10, Some(10), 5, false), now, Duration::ZERO),
+            "no retention"
+        );
+    }
+
+    /// PR #1194 round 2 (R2C6, R2P5): the "looked at" set evicts one entry at
+    /// its cap, never everything, and a run that is active again is forgotten
+    /// so its next idle pass looks once more.
+    #[test]
+    fn the_damage_checked_set_evicts_singly_and_rearms() {
+        let export = LogExport::from_config(&crate::serve::test_support::test_config());
+        for i in 0..DAMAGE_CHECKED_CAP + 10 {
+            export.note_damage_checked(&format!("run-{i}"));
+        }
+        let kept = (0..DAMAGE_CHECKED_CAP + 10)
+            .filter(|i| export.was_damage_checked(&format!("run-{i}")))
+            .count();
+        assert_eq!(
+            kept, DAMAGE_CHECKED_CAP,
+            "one in, one out, never a wholesale clear"
+        );
+        export.note_damage_checked("again");
+        assert!(export.was_damage_checked("again"));
+        export.forget_damage_checked("again");
+        assert!(!export.was_damage_checked("again"));
+    }
+
+    /// PR #1194 review (AUTO-L8): the run record is read once for a run's
+    /// shipping attributes; later passes take them from the cache.
+    #[tokio::test]
+    async fn a_runs_shipping_attributes_are_read_once() {
+        use crate::serve::history::memory::MemoryHistory;
+        let export = LogExport::from_config(&crate::serve::test_support::test_config());
+        let history = MemoryHistory::new(Duration::from_secs(60));
+        let mut rec = RunRecord::queued(
+            "run-1".into(),
+            Some("orders".into()),
+            BTreeMap::new(),
+            None,
+            Utc::now(),
+        );
+        rec.tenant = Some("acme".into());
+        history.upsert(&rec).await.unwrap();
+
+        let (read, attrs) = export.attrs_of(&history, "run-1").await.unwrap();
+        assert!(read.is_some(), "the first pass reads the record");
+        assert_eq!(attrs.get("pipeline").map(String::as_str), Some("orders"));
+        assert_eq!(attrs.get("tenant").map(String::as_str), Some("acme"));
+
+        history.delete("run-1").await.unwrap();
+        let (again, cached) = export.attrs_of(&history, "run-1").await.unwrap();
+        assert!(again.is_none(), "the second pass reads nothing");
+        assert_eq!(cached, attrs);
+
+        // A run with no record is not cached.
+        let (none, bare) = export.attrs_of(&history, "ghost").await.unwrap();
+        assert!(none.is_none());
+        assert_eq!(bare.len(), 1);
+        assert!(export.attrs.lock().unwrap().get("ghost").is_none());
+    }
 }

@@ -144,7 +144,7 @@ impl CallbackSpec {
             .ok_or_else(|| "callback.url has no host".to_string())?;
 
         if !allow_hosts.is_empty() {
-            if !allow_hosts.iter().any(|h| h == host) {
+            if !host_is_allowed(allow_hosts, host) {
                 return Err(format!(
                     "callback.url host `{host}` is not in the server's callback allowlist \
                      ({}) — set --callback-allow-host to permit it",
@@ -217,6 +217,65 @@ fn is_loopback_literal(url: &reqwest::Url) -> bool {
     }
 }
 
+/// Canonical form of one `--callback-allow-host` entry (#1190, SERVE-CORE-L7):
+/// trimmed, brackets of an IPv6 literal removed and the address written in its
+/// shortest form, a name lower-cased (IDNA) with one trailing dot removed.
+/// A scheme, a path or a port is refused, so an entry that can never match a
+/// URL host fails at start instead of silently allowing nothing.
+pub fn canonical_allow_host(raw: &str) -> Result<String, String> {
+    let entry = raw.trim();
+    let bad = |why: &str| {
+        Err(format!(
+            "--callback-allow-host `{raw}` {why}: give a bare host name or address"
+        ))
+    };
+    if entry.is_empty() {
+        return bad("is empty");
+    }
+    let inner = entry
+        .strip_prefix('[')
+        .and_then(|e| e.strip_suffix(']'))
+        .unwrap_or(entry);
+    if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+        return Ok(v6.to_string());
+    }
+    if entry.contains('/')
+        || entry.contains(':')
+        || entry.contains('@')
+        || entry.contains(char::is_whitespace)
+    {
+        return bad("carries a scheme, path, port or credentials");
+    }
+    let name = entry.strip_suffix('.').unwrap_or(entry);
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(d)) if !d.is_empty() => Ok(d),
+        Ok(url::Host::Ipv4(v4)) => Ok(v4.to_string()),
+        _ => bad("is not a valid host"),
+    }
+}
+
+/// The canonical spelling of a URL's host, comparable with
+/// [`canonical_allow_host`] output.
+fn canonical_url_host(host: &str) -> String {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+        return v6.to_string();
+    }
+    inner
+        .strip_suffix('.')
+        .unwrap_or(inner)
+        .to_ascii_lowercase()
+}
+
+/// Whether a URL host is on the (canonical) allowlist.
+fn host_is_allowed(allow_hosts: &[String], host: &str) -> bool {
+    let host = canonical_url_host(host);
+    allow_hosts.contains(&host)
+}
+
 /// The server's `--callback-allow-host` list, consulted again at delivery.
 static ALLOW_HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -225,54 +284,18 @@ pub fn set_allow_hosts(hosts: Vec<String>) {
     let _ = ALLOW_HOSTS.set(hosts);
 }
 
-/// Cloud instance-metadata addresses outside the link-local ranges: AWS's
-/// IPv6 IMDS endpoint and Alibaba Cloud's.
-const METADATA_IPS: &[std::net::IpAddr] = &[
-    std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
-    std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 100, 200)),
-];
-
-/// Whether an address is link-local (IPv4 `169.254.0.0/16`, IPv6
-/// `fe80::/10`) — the range cloud instance-metadata services live on — or
-/// another known metadata address, including an IPv4-mapped IPv6 form.
+/// Whether an address is link-local or another known metadata address, in any
+/// of its IPv6-embedded forms (IPv4-mapped, IPv4-compatible, NAT64). The
+/// classifier is core's, the one the tenant runtime uses.
 fn is_link_local_ip(ip: std::net::IpAddr) -> bool {
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        v4 => v4,
-    };
-    if METADATA_IPS.contains(&ip) {
-        return true;
-    }
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
-        // `Ipv6Addr::is_unicast_link_local` is unstable; check fe80::/10.
-        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
+    faucet_core::resolve::is_metadata_ip(ip)
 }
 
-/// Whether an address belongs to the server's own host or network: loopback,
-/// private (RFC 1918), shared (100.64/10), unique-local (fc00::/7) or
-/// unspecified — or link-local / metadata.
+/// Whether an address belongs to the server's own host or network: core's
+/// local-address rule (loopback, private, shared, unique-local, unspecified,
+/// broadcast, link-local, metadata, in every embedded IPv6 form).
 fn is_internal_ip(ip: std::net::IpAddr) -> bool {
-    if is_link_local_ip(ip) {
-        return true;
-    }
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        v4 => v4,
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
+    faucet_core::resolve::is_local_ip(ip)
 }
 
 /// Whether `host` names the server's own host or network.
@@ -280,11 +303,7 @@ fn is_internal(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     match bare.parse::<std::net::IpAddr>() {
         Ok(ip) => is_internal_ip(ip),
-        Err(_) => {
-            is_link_local(host)
-                || bare.eq_ignore_ascii_case("localhost")
-                || bare.to_ascii_lowercase().ends_with(".localhost")
-        }
+        Err(_) => faucet_core::resolve::is_local_host(host) || is_link_local(host),
     }
 }
 
@@ -297,10 +316,13 @@ fn is_link_local(host: &str) -> bool {
         // Not an IP literal. The well-known metadata hostnames resolve into the
         // link-local range, so refuse them by name too rather than relying on
         // resolution at request time.
-        Err(_) => matches!(
-            bare,
-            "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data"
-        ),
+        Err(_) => {
+            faucet_core::resolve::is_metadata_host(host)
+                || matches!(
+                    bare.to_ascii_lowercase().as_str(),
+                    "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data"
+                )
+        }
     }
 }
 
@@ -359,6 +381,68 @@ pub async fn fire(rec: &RunRecord) {
     }
 }
 
+/// Deliveries running detached from the run that finished (#1190,
+/// SERVE-CORE-L16): an in-process count the shutdown waits on.
+static DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DETACHED_IDLE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+/// At most this many deliveries run detached at once; past it a caller
+/// delivers inline, which is the back-pressure a flood of dead receivers needs.
+const MAX_DETACHED: usize = 256;
+
+fn detached_idle() -> &'static tokio::sync::Notify {
+    DETACHED_IDLE.get_or_init(tokio::sync::Notify::new)
+}
+
+/// How many non-durable completion callbacks are being delivered now.
+pub fn detached_in_flight() -> usize {
+    DETACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`fire`] off the caller's task: a run's execution slot and in-flight guard
+/// are released when the run finishes, not after up to three 10 s attempts
+/// against a receiver that hangs. Tracked, so shutdown can wait for pending
+/// deliveries ([`drain_detached`]). Past `MAX_DETACHED` it delivers inline.
+pub async fn fire_detached(rec: &RunRecord) {
+    use std::sync::atomic::Ordering;
+    if rec
+        .callback
+        .as_ref()
+        .is_none_or(|s| !s.fires_on(rec.status))
+    {
+        return;
+    }
+    if DETACHED.fetch_add(1, Ordering::SeqCst) >= MAX_DETACHED {
+        DETACHED.fetch_sub(1, Ordering::SeqCst);
+        fire(rec).await;
+        return;
+    }
+    crate::serve::metrics::set_callbacks_in_flight(detached_in_flight());
+    let rec = rec.clone();
+    tokio::spawn(async move {
+        fire(&rec).await;
+        if DETACHED.fetch_sub(1, Ordering::SeqCst) == 1 {
+            detached_idle().notify_waiters();
+        }
+        crate::serve::metrics::set_callbacks_in_flight(detached_in_flight());
+    });
+}
+
+/// Wait up to `wait` for detached deliveries to end (shutdown).
+pub async fn drain_detached(wait: std::time::Duration) {
+    let drained = async {
+        loop {
+            let idle = detached_idle().notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if detached_in_flight() == 0 {
+                return;
+            }
+            idle.await;
+        }
+    };
+    let _ = tokio::time::timeout(wait, drained).await;
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CompletionDelivery {
     pub(crate) spec: CallbackSpec,
@@ -396,6 +480,12 @@ pub struct CompletionStatus {
 
 pub enum CompletionOutcome {
     Delivered,
+    /// The worker could not start the delivery (its receiver already has as
+    /// many in flight as the limit allows): the row goes back, its attempt is
+    /// given back, and it is due again after `delay`.
+    Defer {
+        delay: Duration,
+    },
     Retry {
         delay: Duration,
         reason: &'static str,
@@ -407,9 +497,17 @@ impl CompletionOutcome {
     pub(crate) fn fields(&self) -> (&'static str, Duration, Option<&'static str>) {
         match self {
             Self::Delivered => ("delivered", Duration::ZERO, None),
+            Self::Defer { delay } => ("pending", *delay, None),
             Self::Retry { delay, reason } => ("pending", *delay, Some(reason)),
             Self::Failed(reason) => ("failed", Duration::ZERO, Some(reason)),
         }
+    }
+}
+
+impl CompletionOutcome {
+    /// Attempts to hand back with this outcome (a deferral uses none).
+    pub(crate) fn attempts_returned(&self) -> i32 {
+        i32::from(matches!(self, Self::Defer { .. }))
     }
 }
 
@@ -419,13 +517,166 @@ const DELIVERY_DEADLINE: Duration = Duration::from_secs(20);
 const DELIVERY_POLL: Duration = Duration::from_secs(2);
 pub(crate) const DELIVERY_ATTEMPTS: i32 = 8;
 
+/// How many completion callbacks one replica delivers at once, and how many
+/// of those may go to one receiver (`--callback-concurrency`,
+/// `--callback-host-concurrency`).
+#[derive(Debug, Clone, Copy)]
+pub struct CallbackLimits {
+    /// Deliveries in flight on this replica.
+    pub overall: usize,
+    /// Deliveries in flight to one receiver host, per replica; 1 serializes
+    /// them (best effort order: a retry or a deferral can reorder).
+    pub per_host: usize,
+}
+
+impl Default for CallbackLimits {
+    fn default() -> Self {
+        Self {
+            overall: 8,
+            per_host: 1,
+        }
+    }
+}
+
+static LIMITS: std::sync::OnceLock<CallbackLimits> = std::sync::OnceLock::new();
+
+/// Record the server's delivery limits (once, at startup).
+pub fn set_limits(limits: CallbackLimits) {
+    let _ = LIMITS.set(limits);
+}
+
+/// Deliveries in flight per receiver host, on this replica.
+#[derive(Default)]
+pub(crate) struct HostLimiter {
+    in_flight: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+pub(crate) struct HostPermit {
+    limiter: std::sync::Arc<HostLimiter>,
+    host: String,
+}
+
+impl HostLimiter {
+    pub(crate) fn try_enter(
+        self: &std::sync::Arc<Self>,
+        host: &str,
+        limit: usize,
+    ) -> Option<HostPermit> {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(host.to_string()).or_insert(0);
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(HostPermit {
+            limiter: self.clone(),
+            host: host.to_string(),
+        })
+    }
+
+    /// The hosts already at `limit` deliveries in flight.
+    pub(crate) fn saturated(&self, limit: usize) -> Vec<String> {
+        let map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, n)| **n >= limit)
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn hosts(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let mut map = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.host);
+            }
+        }
+    }
+}
+
+/// The receiver host a stored delivery goes to, canonical as the allow-list
+/// compares it.
+pub(crate) fn delivery_host(delivery: &CompletionDelivery) -> String {
+    delivery
+        .spec
+        .parse_url()
+        .ok()
+        .and_then(|u| u.host_str().map(canonical_url_host))
+        .unwrap_or_default()
+}
+
+/// The host as stored beside the row (`None` for an unparseable URL).
+pub(crate) fn delivery_host_column(delivery: &CompletionDelivery) -> Option<String> {
+    Some(delivery_host(delivery)).filter(|h| !h.is_empty())
+}
+
+const DEFER_DELAY: Duration = Duration::from_secs(2);
+
+/// How many claims one pass hands back because their receiver is at the host
+/// limit before the worker stops claiming until the next poll.
+const MAX_BUSY_SKIPS_PER_PASS: usize = 64;
+
 pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     let shutdown = state.shutdown_token();
     let history = state.history();
+    let limits = LIMITS.get().copied().unwrap_or_default();
+    let limiter = std::sync::Arc::new(HostLimiter::default());
     let worker = async {
+        let mut set = tokio::task::JoinSet::new();
         loop {
-            if !deliver_next(&state, history.as_ref()).await {
+            let mut idle = false;
+            // A claim that finds its receiver at the host limit is handed back
+            // (deferred, attempt returned) and the loop goes on, so one hung
+            // receiver's backlog never stops another receiver's rows being
+            // reached: the deferral moves the busy row behind the others. The
+            // number of such hand-backs per pass is bounded; past it the
+            // worker waits (polling) instead of churning the backlog.
+            let mut skips = 0usize;
+            let mut saturated = false;
+            while set.len() < limits.overall.max(1) && !saturated {
+                // A host already at its limit is left out of the claim itself,
+                // so its backlog is not claimed and handed back row by row.
+                let busy = limiter.saturated(limits.per_host.max(1));
+                let Some(claim) = claim_next(history.as_ref(), &busy).await else {
+                    idle = true;
+                    break;
+                };
+                match gate(&claim, &limiter, limits.per_host) {
+                    Gate::Open(permit) => {
+                        let (state, history) = (state.clone(), history.clone());
+                        set.spawn(async move {
+                            deliver_gated(&state, history.as_ref(), claim, permit).await;
+                        });
+                    }
+                    Gate::Busy => {
+                        skips += 1;
+                        saturated = skips >= MAX_BUSY_SKIPS_PER_PASS;
+                        let _ = deliver_busy(history.as_ref(), claim).await;
+                    }
+                }
+            }
+            metrics::gauge!("faucet_serve_callbacks_in_flight").set(set.len() as f64);
+            if set.is_empty() {
                 let _ = faucet_core::CallContext::new().wait(DELIVERY_POLL).await;
+            } else if idle || saturated {
+                let ctx = faucet_core::CallContext::new();
+                tokio::select! {
+                    _ = set.join_next() => {}
+                    _ = ctx.wait(DELIVERY_POLL) => {}
+                }
+            } else {
+                let _ = set.join_next().await;
             }
         }
     };
@@ -436,18 +687,90 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     };
 }
 
+/// Claim the next due completion callback, if any.
+async fn claim_next(
+    history: &dyn crate::serve::history::RunHistory,
+    busy_hosts: &[String],
+) -> Option<ClaimedCompletion> {
+    match callback_history(history.claim_completion_callback_excluding(busy_hosts)).await {
+        Ok(claim) => claim,
+        Err(error) => {
+            tracing::warn!(%error, "could not claim a completion callback");
+            None
+        }
+    }
+}
+
+/// Claim one callback and deliver it with no per-host limit; `false` when
+/// nothing was delivered (nothing due, or the history failed).
+#[cfg(test)]
 pub(crate) async fn deliver_next(
     state: &crate::serve::state::ServerState,
     history: &dyn crate::serve::history::RunHistory,
 ) -> bool {
-    let claim = match callback_history(history.claim_completion_callback()).await {
-        Ok(Some(claim)) => claim,
-        Ok(None) => return false,
-        Err(error) => {
-            tracing::warn!(%error, "could not claim a completion callback");
-            return false;
-        }
+    let Some(claim) = claim_next(history, &[]).await else {
+        return false;
     };
+    let limiter = std::sync::Arc::new(HostLimiter::default());
+    deliver_claimed(state, history, claim, &limiter, usize::MAX).await
+}
+
+/// Whether a claimed delivery may start: it holds its receiver's slot, or
+/// needs none (an unreadable or exhausted row), or its receiver is at the
+/// limit.
+enum Gate {
+    Open(Option<HostPermit>),
+    Busy,
+}
+
+fn gate(claim: &ClaimedCompletion, limiter: &std::sync::Arc<HostLimiter>, per_host: usize) -> Gate {
+    match &claim.delivery {
+        Ok(delivery) if (1..=DELIVERY_ATTEMPTS).contains(&claim.attempts) => {
+            match limiter.try_enter(&delivery_host(delivery), per_host.max(1)) {
+                Some(permit) => Gate::Open(Some(permit)),
+                None => Gate::Busy,
+            }
+        }
+        _ => Gate::Open(None),
+    }
+}
+
+/// Hand a claim whose receiver is at the limit back (its attempt returned,
+/// due again shortly).
+async fn deliver_busy(
+    history: &dyn crate::serve::history::RunHistory,
+    claim: ClaimedCompletion,
+) -> bool {
+    settle(
+        history,
+        &claim,
+        CompletionOutcome::Defer { delay: DEFER_DELAY },
+    )
+    .await
+}
+
+/// Deliver a claimed callback and settle it. Returns `false` when the history
+/// failed to settle it.
+#[cfg(test)]
+async fn deliver_claimed(
+    state: &crate::serve::state::ServerState,
+    history: &dyn crate::serve::history::RunHistory,
+    claim: ClaimedCompletion,
+    limiter: &std::sync::Arc<HostLimiter>,
+    per_host: usize,
+) -> bool {
+    match gate(&claim, limiter, per_host) {
+        Gate::Open(permit) => deliver_gated(state, history, claim, permit).await,
+        Gate::Busy => deliver_busy(history, claim).await,
+    }
+}
+
+async fn deliver_gated(
+    state: &crate::serve::state::ServerState,
+    history: &dyn crate::serve::history::RunHistory,
+    claim: ClaimedCompletion,
+    _host_permit: Option<HostPermit>,
+) -> bool {
     let outcome = match claim.delivery {
         Err(_) => CompletionOutcome::Failed("stored delivery is unreadable"),
         Ok(ref delivery) if (1..=DELIVERY_ATTEMPTS).contains(&claim.attempts) => {
@@ -473,6 +796,14 @@ pub(crate) async fn deliver_next(
         }
         Ok(_) => CompletionOutcome::Failed("delivery attempts exhausted"),
     };
+    settle(history, &claim, outcome).await
+}
+
+async fn settle(
+    history: &dyn crate::serve::history::RunHistory,
+    claim: &ClaimedCompletion,
+    outcome: CompletionOutcome,
+) -> bool {
     match callback_history(history.settle_completion_callback(
         &claim.run_id,
         &claim.claim,
@@ -490,6 +821,7 @@ pub(crate) async fn deliver_next(
     let label = match &outcome {
         CompletionOutcome::Delivered => "delivered",
         CompletionOutcome::Retry { .. } => "retry",
+        CompletionOutcome::Defer { .. } => "deferred",
         CompletionOutcome::Failed(reason) => {
             tracing::warn!(run_id = %claim.run_id, %reason, "completion callback delivery failed");
             "failed"
@@ -581,7 +913,7 @@ async fn checked_addrs(
         .host_str()
         .ok_or_else(|| ClientFailure::Setup("callback.url has no host".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let allowlisted = allow_hosts.iter().any(|allowed| allowed == host);
+    let allowlisted = host_is_allowed(allow_hosts, host);
     if !allowlisted {
         if is_link_local(host) {
             return Err(ClientFailure::Setup(format!(
@@ -725,6 +1057,48 @@ async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<
 mod tests {
     use super::*;
 
+    /// An allow-list entry is written in its canonical form, or refused with a
+    /// reason that names the entry.
+    #[test]
+    fn allow_host_entries_are_canonicalised_or_refused() {
+        assert_eq!(
+            canonical_allow_host(" Example.COM. ").unwrap(),
+            "example.com"
+        );
+        assert_eq!(canonical_allow_host("10.0.0.1").unwrap(), "10.0.0.1");
+        assert_eq!(canonical_allow_host("[::1]").unwrap(), "::1");
+        for bad in [
+            "",
+            "https://a.example",
+            "a.example:8080",
+            "u@a.example",
+            "a b",
+            "a/b",
+        ] {
+            let err = canonical_allow_host(bad).unwrap_err();
+            assert!(err.contains("--callback-allow-host"), "{bad}: {err}");
+        }
+        // A name that is no host at all is refused as such.
+        let err = canonical_allow_host("a<b").unwrap_err();
+        assert!(err.contains("is not a valid host"), "{err}");
+    }
+
+    /// The well-known metadata names are internal by name, without a lookup.
+    #[test]
+    fn metadata_host_names_are_internal() {
+        for host in [
+            "metadata",
+            "METADATA.google.internal",
+            "metadata.goog",
+            "instance-data",
+        ] {
+            assert!(is_link_local(host), "{host}");
+            assert!(is_internal(host), "{host}");
+        }
+        assert!(is_internal("169.254.169.254"));
+        assert!(!is_internal("hooks.example.com"));
+    }
+
     fn spec(url: &str) -> CallbackSpec {
         CallbackSpec {
             url: url.into(),
@@ -842,6 +1216,353 @@ mod tests {
         }
         assert!(!deliver_next(&state, history.as_ref()).await);
         receiver.verify().await;
+    }
+
+    #[test]
+    fn the_host_limiter_counts_per_host_and_forgets_idle_hosts() {
+        let limiter = std::sync::Arc::new(HostLimiter::default());
+        let a = limiter.try_enter("a.example", 1).expect("first");
+        assert!(limiter.try_enter("a.example", 1).is_none());
+        let b = limiter
+            .try_enter("b.example", 1)
+            .expect("another host is free");
+        let a2 = limiter
+            .try_enter("a.example", 2)
+            .expect("a higher limit admits");
+        assert_eq!(limiter.hosts(), 2);
+        drop((a, a2, b));
+        assert_eq!(limiter.hosts(), 0);
+    }
+
+    /// PR #1194 review (CORE-L10): a delivery whose receiver is at its limit is
+    /// handed back with its attempt, not burned, and the next receiver is
+    /// served.
+    #[tokio::test]
+    async fn a_delivery_to_a_busy_receiver_is_deferred_and_keeps_its_attempt() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: None,
+        };
+        sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('r', 'pending', 0, ?, 0)")
+            .bind(serde_json::to_string(&delivery).unwrap())
+            .execute(history.pool())
+            .await
+            .unwrap();
+        let limiter = std::sync::Arc::new(HostLimiter::default());
+        let _in_flight = limiter
+            .try_enter(&delivery_host(&delivery), 1)
+            .expect("the receiver is busy");
+        let claim = claim_next(history.as_ref(), &[]).await.expect("due");
+        assert_eq!(claim.attempts, 1);
+        assert!(deliver_claimed(&state, history.as_ref(), claim, &limiter, 1).await);
+        let status = history
+            .completion_callback_status("r")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "pending");
+        assert_eq!(status.attempts, 0, "the deferral gave its attempt back");
+        assert!(receiver.received_requests().await.unwrap().is_empty());
+    }
+
+    /// PR #1194 round 2 (R2P1): with one receiver busy the worker stops
+    /// claiming until a delivery finishes, instead of claiming and handing
+    /// back every due row of that receiver.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
+    async fn a_busy_receiver_gives_its_backlog_back_without_using_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&receiver)
+            .await;
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: None,
+        };
+        let body = serde_json::to_string(&delivery).unwrap();
+        for i in 0..6 {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES (?, 'pending', 0, ?, 0)")
+                .bind(format!("r{i}"))
+                .bind(&body)
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE state = 'pending' AND attempts > 0",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+        assert_eq!(
+            used, 1,
+            "only the delivery in flight holds an attempt; the rest were handed back"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
+    async fn a_hung_receivers_backlog_does_not_delay_another_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) =
+            sqlite_worker(dir.path(), vec!["127.0.0.1".into(), "localhost".into()]).await;
+        let slow = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .mount(&slow)
+            .await;
+        let fast = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&fast)
+            .await;
+        // The same mock reached under another host name: another receiver.
+        let fast_url = fast.uri().replace("127.0.0.1", "localhost");
+        for (id, url, due) in [
+            ("a0", slow.uri(), 0),
+            ("a1", slow.uri(), 0),
+            ("a2", slow.uri(), 0),
+            ("b0", fast_url, 1),
+        ] {
+            let delivery = CompletionDelivery {
+                spec: spec(&url),
+                body: Value::Null,
+                tenant: None,
+            };
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES (?, 'pending', ?, ?, 0)")
+                .bind(id)
+                .bind(due)
+                .bind(serde_json::to_string(&delivery).unwrap())
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        let mut delivered = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let of_b: String = sqlx::query_scalar(
+                "SELECT state FROM faucet_serve_completion_callbacks WHERE run_id = 'b0'",
+            )
+            .fetch_one(history.pool())
+            .await
+            .unwrap();
+            if of_b == "delivered" {
+                delivered = true;
+                break;
+            }
+        }
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+        assert!(
+            delivered,
+            "the other receiver's row is delivered while the hung receiver's first delivery is still in flight"
+        );
+    }
+
+    /// PR #1194 round 4 (R4-4): a host at its limit is excluded by the claim
+    /// statement itself, so its backlog is neither claimed nor deferred row by
+    /// row; another receiver's row and a row stored without a host are still
+    /// reached, and the excluded rows burn no attempt.
+    #[tokio::test]
+    async fn a_busy_hosts_backlog_is_excluded_by_the_claim_itself() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        for i in 0..200 {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', 0, 'x', 0, 'hung.test')")
+                .bind(format!("a{i}"))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        for (id, due, host) in [("b", 1, Some("other.test")), ("legacy", 2, None)] {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', ?, 'x', 0, ?)")
+                .bind(id)
+                .bind(due)
+                .bind(host)
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let busy = ["hung.test".to_string()];
+        let first = history
+            .claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .expect("the other receiver is reached at once");
+        assert_eq!(first.run_id, "b");
+        let second = history
+            .claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .expect("a row without a host is never excluded");
+        assert_eq!(second.run_id, "legacy");
+        assert!(
+            history
+                .claim_completion_callback_excluding(&busy)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the busy host's rows are left"
+        );
+        let touched: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND (attempts <> 0 OR claim IS NOT NULL)",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        assert_eq!(touched, 0, "the busy host's backlog was never claimed");
+        assert_eq!(
+            history
+                .claim_completion_callback()
+                .await
+                .unwrap()
+                .expect("unfiltered, the backlog is claimable")
+                .run_id[..1],
+            *"a"
+        );
+    }
+
+    /// PR #1194 review R5-3: a database already stamped at the current schema
+    /// whose callback table has no `host` column (written by an earlier build
+    /// of this schema version) gains the column and its claim index on
+    /// connect, and a row stored without a host is still claimed.
+    #[tokio::test]
+    async fn a_callback_table_without_host_gains_it_on_connect() {
+        use crate::serve::history::RunHistory as _;
+        use crate::serve::history::sqlite::SqliteHistory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("history.db").display());
+        let connect = || {
+            SqliteHistory::connect(
+                &url,
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                "callback-upgrade".into(),
+            )
+        };
+        let first = connect().await.unwrap();
+        for stmt in [
+            "DROP INDEX faucet_serve_completion_callbacks_claim_idx",
+            "ALTER TABLE faucet_serve_completion_callbacks DROP COLUMN host",
+            "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('old', 'pending', 0, 'x', 0)",
+        ] {
+            sqlx::query(stmt).execute(first.pool()).await.unwrap();
+        }
+        async fn has_host(pool: &sqlx::SqlitePool) -> i64 {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM pragma_table_info('faucet_serve_completion_callbacks') WHERE name = 'host'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+        assert_eq!(has_host(first.pool()).await, 0, "the column is gone");
+        drop(first);
+
+        let second = connect().await.unwrap();
+        assert_eq!(
+            has_host(second.pool()).await,
+            1,
+            "connect adds the column back"
+        );
+        let indexed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'faucet_serve_completion_callbacks_claim_idx'",
+        )
+        .fetch_one(second.pool())
+        .await
+        .unwrap();
+        assert_eq!(indexed, 1, "and the claim index");
+        let claimed = second
+            .claim_completion_callback_excluding(&["busy.test".to_string()])
+            .await
+            .unwrap()
+            .expect("a row stored without a host is claimed");
+        assert_eq!(claimed.run_id, "old");
+    }
+
+    /// R4-4 through the worker: with a hung receiver's large backlog stored
+    /// with its host, another receiver is delivered promptly and only the one
+    /// delivery in flight holds an attempt.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test pause while the real worker runs
+    async fn a_large_hung_backlog_does_not_delay_another_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) =
+            sqlite_worker(dir.path(), vec!["127.0.0.1".into(), "localhost".into()]).await;
+        let slow = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .mount(&slow)
+            .await;
+        let fast = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&fast)
+            .await;
+        let fast_url = fast.uri().replace("127.0.0.1", "localhost");
+        let rows = (0..300).map(|i| (format!("a{i}"), slow.uri(), 0)).chain([(
+            "b0".to_string(),
+            fast_url,
+            1,
+        )]);
+        for (id, url, due) in rows {
+            let delivery = CompletionDelivery {
+                spec: spec(&url),
+                body: Value::Null,
+                tenant: None,
+            };
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES (?, 'pending', ?, ?, 0, ?)")
+                .bind(id)
+                .bind(due)
+                .bind(serde_json::to_string(&delivery).unwrap())
+                .bind(delivery_host_column(&delivery))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        let mut delivered = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let of_b: String = sqlx::query_scalar(
+                "SELECT state FROM faucet_serve_completion_callbacks WHERE run_id = 'b0'",
+            )
+            .fetch_one(history.pool())
+            .await
+            .unwrap();
+            if of_b == "delivered" {
+                delivered = true;
+                break;
+            }
+        }
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND attempts > 0",
+        )
+        .fetch_one(history.pool())
+        .await
+        .unwrap();
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+        assert!(delivered, "the other receiver is reached within 2 s");
+        assert_eq!(used, 1, "no deferral churn: one delivery holds an attempt");
     }
 
     #[tokio::test]
@@ -1085,6 +1806,40 @@ mod tests {
             assert!(err.contains("link-local"), "{err}");
         }
         assert!(spec("https://[fd00:ec2::253]/x").validate(&[]).is_ok());
+    }
+
+    /// PR #1194 round 2 (R2S1): NAT64 and IPv4-compatible IPv6 forms name
+    /// the IPv4 address they embed and are classified as it is.
+    #[tokio::test]
+    async fn ipv4_embedded_ipv6_forms_are_classified_as_their_ipv4_address() {
+        for u in [
+            "https://[64:ff9b::a9fe:a9fe]/latest",
+            "https://[::a9fe:a9fe]/latest",
+        ] {
+            let err = spec(u).validate(&[]).expect_err(u);
+            assert!(err.contains("link-local"), "{u}: {err}");
+            let err = checked_addrs(&reqwest::Url::parse(u).unwrap(), false, &[])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("link-local"), "{u}: {err}");
+        }
+        for u in ["https://[64:ff9b::a00:5]/x", "https://[::a00:1]/x"] {
+            let err = spec(u).validate_for(&[], true).expect_err(u);
+            assert!(err.contains("loopback / private"), "{u}: {err}");
+            assert!(spec(u).validate(&[]).is_ok(), "{u} stays allowed");
+            let err = checked_addrs(&reqwest::Url::parse(u).unwrap(), true, &[])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("loopback / private"), "{u}: {err}");
+        }
+        assert!(
+            spec("https://[64:ff9b::808:808]/x")
+                .validate_for(&[], true)
+                .is_ok(),
+            "a NAT64 form of a public address stays allowed"
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+serve:
+  history:
+    backend: sqlite
+  persistence:
+    enabled: true
+  tenants:
+    allowInternalHosts:
+      - billing.internal
+      - 10.1.0.0/16

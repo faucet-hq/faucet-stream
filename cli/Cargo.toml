@@ -530,7 +530,7 @@ schedule = ["dep:croner"]
 # it in; the feature-isolation CI matrix builds `serve` alone.
 # `sqlx/sqlite`: the run history is a SQLite file by default (#1049), so every
 # server build can persist it.
-serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:subtle", "dep:dashmap", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
+serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:subtle", "dep:dashmap", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
 serve-history-postgres = ["serve", "dep:sqlx", "sqlx/postgres", "faucet-common-feed?/postgres"]
 # Kept for builds that name it: `serve` now includes the SQLite history.
 serve-history-sqlite = ["serve"]
@@ -549,7 +549,7 @@ mcp = ["serve", "tokio/io-std", "tokio/io-util"]
 # webhook trigger (reuses serve's axum). Per-backend sub-features add the polling
 # watchers + their client deps. Implies `serve`. CLI-only.
 triggers = ["serve"]
-triggers-object-store = ["triggers", "dep:object_store"]
+triggers-object-store = ["triggers", "dep:object_store", "faucet-core/object-path"]
 triggers-redis = ["triggers", "dep:redis"]
 triggers-kafka = ["triggers", "dep:rdkafka"]
 
@@ -579,7 +579,7 @@ feeds = ["serve", "templates", "schedule", "source-feed", "faucet-common-feed/sq
 # need `object_store`, so they sit behind the second feature like the
 # `triggers-object-store` watcher does.
 templates-sync = ["templates", "dep:base64"]
-templates-sync-object-store = ["templates-sync", "dep:object_store"]
+templates-sync-object-store = ["templates-sync", "dep:object_store", "faucet-core/object-path"]
 
 [dependencies]
 regex = { workspace = true, optional = true }
@@ -728,6 +728,9 @@ chrono = { workspace = true }
 croner = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
+hyper = { version = "1", optional = true }
+hyper-util = { workspace = true, optional = true, features = ["server-auto", "server-graceful", "service", "tokio", "http1"] }
+tower = { version = "0.5", optional = true }
 # `CancellationToken` for cooperative run cancellation in the executor + serve
 # runner (flush-on-cancel, #146 H16). Non-optional: the executor is used by
 # `faucet run`/`schedule`, not just `serve`.
@@ -789,7 +792,7 @@ tower = { version = "0.5", features = ["util"] }
 # faucet replicate snapshot→CDC integration tests (#189): real Postgres via
 # testcontainers; versions match crates/source/postgres-cdc/Cargo.toml.
 testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["postgres", "redis", "mysql", "mongo"] }
+testcontainers-modules = { version = "0.15", features = ["postgres", "redis", "mysql", "mongo", "kafka"] }
 # faucet backfill end-to-end tests (#282): seed/inspect the SQLite source and
 # destination DBs directly (offline — no Docker).
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "postgres", "mysql"] }

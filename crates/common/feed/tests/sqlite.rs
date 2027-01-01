@@ -68,6 +68,7 @@ impl Backend for SqliteBackend {
 
 const COVERED: &[&str] = &[
     "append_is_durable_ordered_and_gap_free",
+    "append_by_reference_stores_what_append_stores",
     "concurrent_appends_never_expose_a_gap",
     "dedupe_within_the_window",
     "dedupe_replaces_an_expired_row",
@@ -98,6 +99,7 @@ macro_rules! conformance {
 
 conformance!(
     append_is_durable_ordered_and_gap_free,
+    append_by_reference_stores_what_append_stores,
     concurrent_appends_never_expose_a_gap,
     dedupe_within_the_window,
     dedupe_replaces_an_expired_row,

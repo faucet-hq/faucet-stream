@@ -51,6 +51,80 @@ pub const UNAUTHENTICATED_CONCURRENCY: usize = 32;
 /// How long a feed's append task waits for work before it ends.
 /// A sealed request at least this large is sealed off the async workers.
 pub const SEAL_OFF_THREAD_BYTES: usize = 64 * 1024;
+
+/// Whether a body of `len` bytes is verified, split and built off the async
+/// worker: a large body costs more CPU (HMAC, a parse per event, sealing) than
+/// a thread hop, a small one does not (#1190, SERVE-AUTO-M1).
+pub fn runs_off_thread(len: usize) -> bool {
+    len >= SEAL_OFF_THREAD_BYTES
+}
+
+/// CPU-bound ingest work runs on the blocking pool, at most this many jobs at
+/// once, so a flood of large posts cannot take the whole pool the sealing,
+/// gunzip and SQLite history also use.
+fn blocking_permits() -> &'static Arc<Semaphore> {
+    static PERMITS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .max(2);
+        Arc::new(Semaphore::new(n))
+    })
+}
+
+/// Run `work` on the blocking pool under a permit. The wait for a permit is
+/// bounded by the request's own timeout and then answers 503 with a retry
+/// hint; a panic in `work` answers 503 too, with nothing stored.
+async fn off_thread<T: Send + 'static>(
+    ingest: &Ingest,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    let permit = match tokio::time::timeout(
+        ingest.request_timeout,
+        blocking_permits().clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            metrics::ingest_busy();
+            return Err(Refusal::unavailable(
+                "busy",
+                "the server is verifying and parsing as many requests as it can; retry shortly",
+                RETRY_SOON_SECS,
+            ));
+        }
+    };
+    metrics::blocking_in_flight(1.0);
+    // The gauge follows the blocking work, not the request: a request that is
+    // dropped while it waits leaves the closure running, and the guard
+    // decrements when that ends (or when it is dropped unrun).
+    let in_flight = InFlight;
+    let result = tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
+        let out = work();
+        drop(permit);
+        out
+    })
+    .await;
+    result.map_err(|_| {
+        Refusal::unavailable(
+            "seal",
+            "the request could not be processed; retry shortly",
+            RETRY_STORE_SECS,
+        )
+    })
+}
+/// Decrements `faucet_feed_ingest_blocking_in_flight` when dropped.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::blocking_in_flight(-1.0);
+    }
+}
+
 const BATCHER_IDLE: Duration = Duration::from_secs(30);
 /// The shortest gap between two writes of one token's `last_used_at`.
 pub const TOKEN_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -487,16 +561,67 @@ pub fn dedupe_key(
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&piece.payload).ok()?;
-    let mut at = &value;
-    for part in path.split('.') {
-        at = at.get(part)?;
-    }
+    let at = body_path_value(&value, path)?;
     match at {
         serde_json::Value::String(s) if !s.is_empty() => Some(fit_key(s.clone())),
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
+}
+
+/// A dedupe `body_path`, parsed once for both the validator and the lookup so
+/// they cannot disagree about what names a field.
+enum BodyPath<'a> {
+    /// A JSON pointer (`/event/id`); empty tokens are legal keys.
+    Pointer(&'a str),
+    /// Dotted keys (`event.id`, `$.event.id`); `/` is an ordinary key character.
+    Keys(Vec<&'a str>),
+}
+
+/// Parse a `body_path`; `None` when it names no field (empty, a lone `$` or
+/// `/`, or a dotted path with an empty key).
+fn parse_body_path(path: &str) -> Option<BodyPath<'_>> {
+    let path = path.trim();
+    if path.starts_with('/') {
+        return path
+            .split('/')
+            .skip(1)
+            .any(|token| !token.is_empty())
+            .then_some(BodyPath::Pointer(path));
+    }
+    let bare = path
+        .strip_prefix("$.")
+        .or_else(|| path.strip_prefix('$'))
+        .unwrap_or(path);
+    let keys: Vec<&str> = bare.split('.').collect();
+    (!bare.is_empty() && keys.iter().all(|k| !k.is_empty())).then_some(BodyPath::Keys(keys))
+}
+
+/// The value a dedupe `body_path` names: dotted (`event.id`), the same with a
+/// JSONPath root (`$.event.id`), or a JSON pointer (`/event/id`). The console
+/// writes the `$.` form, so it is read as the plain one rather than never
+/// matching anything.
+pub fn body_path_value<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    match parse_body_path(path)? {
+        BodyPath::Pointer(pointer) => value.pointer(pointer),
+        BodyPath::Keys(keys) => {
+            let mut at = value;
+            for key in keys {
+                at = at.get(key)?;
+            }
+            Some(at)
+        }
+    }
+}
+
+/// Whether a dedupe `body_path` names at least one field (see
+/// [`body_path_value`]).
+pub fn body_path_is_usable(path: &str) -> bool {
+    parse_body_path(path).is_some()
 }
 
 /// The key that stands for a request signed with a timestamp, so the store
@@ -644,19 +769,40 @@ fn group_failed(e: &FeedError) -> FeedError {
 /// fails the requests still waiting without trying them.
 async fn commit(store: &dyn FeedStore, uid: &FeedUid, label: &str, jobs: Vec<Job>) {
     let calls = store_calls();
-    commit_with(label, jobs, |events| store.append(&calls, uid, events)).await;
+    commit_with(label, jobs, &StoreAppender { store, calls, uid }).await;
 }
 
-async fn commit_with<F, Fut>(label: &str, jobs: Vec<Job>, append: F)
-where
-    F: Fn(Vec<NewEvent>) -> Fut,
-    Fut: Future<Output = Result<AppendAck, FeedError>>,
-{
+/// Where a group's events go.
+trait Appender {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a>;
+}
+
+struct StoreAppender<'s> {
+    store: &'s dyn FeedStore,
+    calls: faucet_core::io::CallContext,
+    uid: &'s FeedUid,
+}
+
+impl Appender for StoreAppender<'_> {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+        Box::pin(self.store.append_refs(&self.calls, self.uid, events))
+    }
+}
+
+/// One append of events the group keeps (by reference: no payload is copied
+/// for the group, and the requests' events are still there to try again
+/// alone; #1190, SERVE-AUTO-L24).
+type AppendFuture<'a> = futures::future::BoxFuture<'a, Result<AppendAck, FeedError>>;
+
+async fn commit_with<A: Appender>(label: &str, jobs: Vec<Job>, append: &A) {
     metrics::append_group(label, jobs.len());
     if jobs.len() > 1 {
-        let all: Vec<NewEvent> = jobs.iter().flat_map(|j| j.events.iter().cloned()).collect();
         let started = Instant::now();
-        match append(all).await {
+        let outcome = {
+            let all: Vec<&NewEvent> = jobs.iter().flat_map(|j| j.events.iter()).collect();
+            append.append(&all).await
+        };
+        match outcome {
             Ok(ack) => {
                 metrics::append_duration(label, started.elapsed());
                 let mut events = ack.events.into_iter();
@@ -683,7 +829,10 @@ where
             continue;
         }
         let started = Instant::now();
-        let result = append(job.events).await;
+        let result = {
+            let own: Vec<&NewEvent> = job.events.iter().collect();
+            append.append(&own).await
+        };
         metrics::append_duration(label, started.elapsed());
         match &result {
             Ok(_) | Err(FeedError::Full { .. }) => refused_before = false,
@@ -1208,7 +1357,15 @@ async fn handle(
         },
     };
     let Some(Admitted { feed, token }) = admitted else {
-        // The sender is told the same whether the feed exists or not.
+        // A feed that exists but cannot be prepared right now answers 503:
+        // a 401 would make the sender drop events it should retry (#1190,
+        // SERVE-AUTO-M2). Any other name is told the same whether the feed
+        // exists or not.
+        if snapshot.has_unreadable_tokens(tenant.as_deref(), &name)
+            || snapshot.is_unprepared(tenant.as_deref(), &name)
+        {
+            return Err(before(stale()));
+        }
         return Err((
             snapshot.feed(tenant.as_deref(), &name),
             Refusal::unauthorized(),
@@ -1300,8 +1457,22 @@ async fn handle(
     let mut replay = None;
     if let Some(sig) = &spec.auth.signature {
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-        let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
-        if sig.secret.is_empty() || !sig.check().verify(lookup, &body, now) {
+        let verified = if runs_off_thread(body.len()) {
+            let (feed, headers, body) = (feed.clone(), headers.clone(), body.clone());
+            off_thread(ingest, move || {
+                let Some(sig) = &feed.spec.ingest.auth.signature else {
+                    return false;
+                };
+                let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
+                !sig.secret.is_empty() && sig.check().verify(lookup, &body, now)
+            })
+            .await
+            .map_err(refuse)?
+        } else {
+            let lookup = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
+            !sig.secret.is_empty() && sig.check().verify(lookup, &body, now)
+        };
+        if !verified {
             return Err(refuse(Refusal::unauthorized()));
         }
         replay = replay_key(sig, &headers, now);
@@ -1343,7 +1514,20 @@ async fn handle(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let pieces = split(content_type, &body, spec.max_event_bytes.bytes()).map_err(refuse)?;
+    let big = runs_off_thread(body.len());
+    let pieces = if big {
+        let (content_type, body, max) = (
+            content_type.to_string(),
+            body.clone(),
+            spec.max_event_bytes.bytes(),
+        );
+        off_thread(ingest, move || split(&content_type, &body, max))
+            .await
+            .map_err(refuse)?
+            .map_err(refuse)?
+    } else {
+        split(content_type, &body, spec.max_event_bytes.bytes()).map_err(refuse)?
+    };
     let count = pieces.len();
     let uid = feed.uid.as_str();
     if let Some(limit) = &spec.rate_limit {
@@ -1380,20 +1564,14 @@ async fn handle(
             .retry(wait),
         ));
     }
-    let built = if feed.spec.sealed() && body.len() >= SEAL_OFF_THREAD_BYTES {
+    let built = if big {
         let (state, feed, headers, replay) =
             (state.clone(), feed.clone(), headers.clone(), replay.clone());
-        tokio::task::spawn_blocking(move || {
+        off_thread(ingest, move || {
             build_events(&state, &feed, &headers, pieces, replay.as_deref())
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(Refusal::unavailable(
-                "seal",
-                "the request could not be sealed; retry shortly",
-                RETRY_STORE_SECS,
-            ))
-        })
+        .map_err(refuse)?
     } else {
         build_events(&state, &feed, &headers, pieces, replay.as_deref())
     };
@@ -1425,6 +1603,11 @@ async fn handle(
         .map(|(_, n)| n)
         .sum();
     metrics::ingested(&label, ack.stored(), bytes);
+    // The cached 24-hour figure predates what was just stored: count again
+    // at the next view rather than after the TTL (SERVE-AUTO-L7).
+    if bytes > 0 {
+        rt.forget_bytes_24h(uid);
+    }
     if ack.duplicates > 0 {
         metrics::dedupe_hits(&label, ack.duplicates);
     }
@@ -1603,6 +1786,64 @@ pub fn listener_router(state: ServerState, settings: &FeedSettings, listen: Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #1194 review: the in-flight gauge is given back by the guard the
+    /// blocking closure owns, so a dropped request cannot leave it raised.
+    #[test]
+    fn the_blocking_in_flight_gauge_is_returned_by_its_guard() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            metrics::blocking_in_flight(1.0);
+            let guard = InFlight;
+            drop(guard);
+        });
+        let value = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| k.key().name() == "faucet_feed_ingest_blocking_in_flight")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => g.into_inner(),
+                _ => f64::NAN,
+            });
+        assert_eq!(value, Some(0.0));
+    }
+
+    /// #1190 SERVE-AUTO-M1: only a body of the threshold size leaves the
+    /// async worker; a panic or a taken permit answers 503, nothing stored.
+    #[tokio::test]
+    async fn large_bodies_run_off_thread_and_failures_answer_503() {
+        assert!(!runs_off_thread(SEAL_OFF_THREAD_BYTES - 1));
+        assert!(runs_off_thread(SEAL_OFF_THREAD_BYTES));
+        let ingest = Ingest::new(&FeedSettings::default());
+        let here = std::thread::current().id();
+        let there = off_thread(&ingest, move || std::thread::current().id())
+            .await
+            .unwrap();
+        assert_ne!(here, there, "the work ran on the blocking pool");
+        let panicked = off_thread(&ingest, || -> u8 { panic!("boom") }).await;
+        assert_eq!(
+            panicked.unwrap_err().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Every permit taken: the wait ends at the request timeout with 503 busy.
+        let mut ingest = Ingest::new(&FeedSettings::default());
+        ingest.request_timeout = Duration::from_millis(50);
+        let n = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .max(2);
+        let held = blocking_permits()
+            .clone()
+            .acquire_many_owned(n as u32)
+            .await
+            .unwrap();
+        let busy = off_thread(&ingest, || 1u8).await.unwrap_err();
+        assert_eq!(busy.reason, "busy");
+        drop(held);
+        assert_eq!(off_thread(&ingest, || 1u8).await.unwrap(), 1);
+    }
 
     #[test]
     fn the_reserved_key_is_found_only_at_the_top_of_an_event() {
@@ -1927,6 +2168,57 @@ mod tests {
         assert!(key.starts_with("sha256:") && key.len() == 71, "{key}");
     }
 
+    /// PR #1194 round 2 (R2F5): the console writes `$.id`; it names the same
+    /// field as `id` instead of silently never deduplicating.
+    #[test]
+    fn a_dedupe_body_path_may_carry_a_jsonpath_root_or_be_a_pointer() {
+        let headers = HeaderMap::new();
+        let piece = Piece {
+            content_type: "application/json".into(),
+            payload: br#"{"id": "a1", "event": {"id": 7}}"#.to_vec(),
+        };
+        for (path, want) in [
+            ("id", "a1"),
+            ("$.id", "a1"),
+            ("$.event.id", "7"),
+            ("/event/id", "7"),
+        ] {
+            assert_eq!(
+                dedupe_key(&dedupe(None, Some(path)), &headers, &piece, 0, 1).as_deref(),
+                Some(want),
+                "{path}"
+            );
+        }
+        for path in ["$", "$.", "", "a..b", "/"] {
+            assert!(!body_path_is_usable(path), "{path:?}");
+        }
+        assert!(body_path_is_usable("$.id") && body_path_is_usable("/a/b"));
+    }
+
+    /// PR #1194 round 3 (R3-7): the validator and the lookup share one parser,
+    /// so a path the validator accepts can match and one it refuses cannot.
+    #[test]
+    fn the_body_path_validator_and_lookup_agree() {
+        let doc: serde_json::Value =
+            serde_json::from_str(r#"{"a/b": 1, "$.k": 2, "a": {"b": 3, "": {"c": 4}}}"#).unwrap();
+        // `/` is an ordinary key character in a dotted path.
+        assert_eq!(body_path_value(&doc, "a/b"), Some(&serde_json::json!(1)));
+        assert_eq!(body_path_value(&doc, "$.a/b"), Some(&serde_json::json!(1)));
+        assert!(body_path_is_usable("a/b") && body_path_is_usable("$.a/b"));
+        // A pointer splits on `/` only, and an empty token is a legal key.
+        assert_eq!(body_path_value(&doc, "/a/b"), Some(&serde_json::json!(3)));
+        assert_eq!(body_path_value(&doc, "/a//c"), Some(&serde_json::json!(4)));
+        assert!(body_path_is_usable("/a//c"));
+        // A pointer takes `$.` and `.` literally; a dotted path strips the root.
+        assert_eq!(body_path_value(&doc, "/$.k"), Some(&serde_json::json!(2)));
+        assert_eq!(body_path_value(&doc, "$.$.k"), None);
+        // Whatever the validator refuses names nothing.
+        for path in ["", "$", "$.", "a..b", "/", "//"] {
+            assert!(!body_path_is_usable(path), "{path:?}");
+            assert_eq!(body_path_value(&doc, path), None, "{path:?}");
+        }
+    }
+
     #[test]
     fn an_allow_list_matches_addresses_and_ranges() {
         let list: Vec<String> = ["10.0.0.0/8", "192.0.2.7", "2001:db8::/32", "0.0.0.0/0x"]
@@ -2075,14 +2367,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async {
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
                 Err(FeedError::Unavailable(
                     "connection reset during commit".into(),
                 ))
-            }
-        })
+            }),
+        )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing is appended again");
         for answer in answers {
@@ -2098,28 +2392,32 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(4);
-        commit_with("f", group, |events| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                match n {
-                    0 | 2 => Err(full()),
-                    1 => Ok(AppendAck {
-                        first_seq: None,
-                        last_seq: None,
-                        duplicates: 0,
-                        events: events
-                            .iter()
-                            .map(|_| Appended {
-                                id: "a".into(),
-                                seq: faucet_common_feed::Seq(1),
-                                duplicate: false,
-                            })
-                            .collect(),
-                    }),
-                    _ => Err(FeedError::Unavailable("timeout".into())),
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let count = events.len();
+                {
+                    match n {
+                        0 | 2 => Err(full()),
+                        1 => Ok(AppendAck {
+                            first_seq: None,
+                            last_seq: None,
+                            duplicates: 0,
+                            events: (0..count)
+                                .map(|_| Appended {
+                                    id: "a".into(),
+                                    seq: faucet_common_feed::Seq(1),
+                                    duplicate: false,
+                                })
+                                .collect(),
+                        }),
+                        _ => Err(FeedError::Unavailable("timeout".into())),
+                    }
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2136,7 +2434,20 @@ mod tests {
         );
     }
 
-    fn stored(events: &[NewEvent]) -> AppendAck {
+    /// An appender that answers from a closure, at once.
+    struct Scripted<F>(F);
+
+    impl<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>> Appender for Scripted<F> {
+        fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+            Box::pin(std::future::ready((self.0)(events)))
+        }
+    }
+
+    fn scripted<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>>(f: F) -> Scripted<F> {
+        Scripted(f)
+    }
+
+    fn stored(events: &[&NewEvent]) -> AppendAck {
         AppendAck {
             first_seq: None,
             last_seq: None,
@@ -2157,17 +2468,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |events| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let bad = events.iter().any(|e| e.payload == b"e1");
-            async move {
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let bad = events.iter().any(|e| e.payload == b"e1");
                 if bad {
                     Err(FeedError::Backend("invalid byte sequence".into()))
                 } else {
-                    Ok(stored(&events))
+                    Ok(stored(events))
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2192,10 +2505,14 @@ mod tests {
         ] {
             let calls = AtomicUsize::new(0);
             let (group, answers) = jobs(3);
-            commit_with("f", group, |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async move { Err(failure()) }
-            })
+            commit_with(
+                "f",
+                group,
+                &scripted(|_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(failure())
+                }),
+            )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             for answer in answers {
@@ -2212,10 +2529,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(5);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err(FeedError::Backend("permission denied".into())) }
-        })
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(FeedError::Backend("permission denied".into()))
+            }),
+        )
         .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),

@@ -446,10 +446,49 @@ pub async fn read(
         .meta_get(&status_key(feed_uid, delivery_uid))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(stored
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default())
+    decode(stored.as_deref(), feed_uid, delivery_uid, false)
+}
+
+/// The stored document: absent or empty (a cleared status) is a fresh
+/// default; text that does not parse is damage, which holds the caller
+/// (`Err`) instead of reading as a fresh default that the next compare-and-set
+/// would write over an operator's pause and a live claim (#1190,
+/// SERVE-AUTO-L1). `repair` (an operator's own reset) reads damage as a fresh
+/// default so the new document replaces it.
+fn decode(
+    stored: Option<&str>,
+    feed_uid: &str,
+    delivery_uid: &str,
+    repair: bool,
+) -> Result<DeliveryStatus, String> {
+    let Some(text) = stored.filter(|s| !s.trim().is_empty()) else {
+        return Ok(DeliveryStatus::default());
+    };
+    match serde_json::from_str(text) {
+        Ok(doc) => Ok(doc),
+        Err(e) => {
+            crate::serve::history::sql::note_unparseable_value(
+                crate::serve::history::sql::StoredRow::FeedStatus,
+                "body",
+                &format!("{feed_uid}/{delivery_uid}"),
+                text,
+            );
+            if repair {
+                tracing::warn!(
+                    feed = feed_uid,
+                    delivery = delivery_uid,
+                    "an operator's action replaces a delivery status that could not be read"
+                );
+                Ok(DeliveryStatus::default())
+            } else {
+                Err(format!(
+                    "the delivery's stored status is unreadable ({}); an operator's resume, \
+                     deliver-now or cursor move replaces it",
+                    crate::serve::history::sql::shown_stored(&e.to_string())
+                ))
+            }
+        }
+    }
 }
 
 /// Apply `change` with a compare-and-set loop and return the stored result.
@@ -460,13 +499,31 @@ pub async fn update(
     delivery_uid: &str,
     change: impl Fn(&mut DeliveryStatus) -> bool,
 ) -> Result<DeliveryStatus, String> {
+    update_inner(history, feed_uid, delivery_uid, false, change).await
+}
+
+/// [`update`] for an operator's own action (resume, deliver now, a cursor
+/// move, a pause): a status that cannot be read is replaced by the result.
+pub async fn update_repairing(
+    history: &dyn RunHistory,
+    feed_uid: &str,
+    delivery_uid: &str,
+    change: impl Fn(&mut DeliveryStatus) -> bool,
+) -> Result<DeliveryStatus, String> {
+    update_inner(history, feed_uid, delivery_uid, true, change).await
+}
+
+async fn update_inner(
+    history: &dyn RunHistory,
+    feed_uid: &str,
+    delivery_uid: &str,
+    repair: bool,
+    change: impl Fn(&mut DeliveryStatus) -> bool,
+) -> Result<DeliveryStatus, String> {
     let key = status_key(feed_uid, delivery_uid);
     for _ in 0..ATTEMPTS {
         let current = history.meta_get(&key).await.map_err(|e| e.to_string())?;
-        let mut doc: DeliveryStatus = current
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        let mut doc = decode(current.as_deref(), feed_uid, delivery_uid, repair)?;
         if !change(&mut doc) {
             return Ok(doc);
         }
@@ -758,6 +815,37 @@ mod tests {
         ));
         assert!(again.claim.is_none());
         assert_eq!(again.consecutive_failures, 0);
+    }
+
+    /// #1190 SERVE-AUTO-L1: a status that cannot be read holds the delivery
+    /// and is never overwritten by a default, except by an operator's action.
+    #[tokio::test]
+    async fn a_damaged_status_holds_instead_of_resetting() {
+        let h = MemoryHistory::new(std::time::Duration::from_secs(60));
+        // Absent and cleared both read as a fresh default.
+        assert_eq!(read(&h, "f", "d").await.unwrap(), DeliveryStatus::default());
+        clear(&h, "f", "d").await.unwrap();
+        assert_eq!(read(&h, "f", "d").await.unwrap(), DeliveryStatus::default());
+
+        h.meta_put(&status_key("f", "d"), r#"{"health":"bogus"}"#)
+            .await
+            .unwrap();
+        let err = read(&h, "f", "d").await.unwrap_err();
+        assert!(err.contains("unreadable"), "{err}");
+        assert!(update(&h, "f", "d", |_| true).await.is_err());
+        assert_eq!(
+            h.meta_get(&status_key("f", "d")).await.unwrap().as_deref(),
+            Some(r#"{"health":"bogus"}"#),
+            "the damaged text is left as it was"
+        );
+        let healed = update_repairing(&h, "f", "d", |s| {
+            s.reset();
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(healed, DeliveryStatus::default());
+        assert!(read(&h, "f", "d").await.is_ok());
     }
 
     #[tokio::test]

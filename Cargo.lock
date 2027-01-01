@@ -4797,6 +4797,8 @@ dependencies = [
  "glob",
  "google-cloud-auth",
  "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
  "indicatif",
  "inquire",
  "jsonschema",
@@ -4868,6 +4870,8 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "wiremock",
 ]

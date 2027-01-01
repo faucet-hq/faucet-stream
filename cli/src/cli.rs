@@ -2500,6 +2500,88 @@ pub struct RequestOriginArgs {
     pub allowed_origin: Vec<String>,
 }
 
+/// Bounds and switches of `faucet serve` that guard against runaway
+/// requests, log volume and trigger loops (#1190).
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct LimitArgs {
+    /// The most concurrent connections or fetches a single run may ask for
+    /// (`concurrency` on a submit). A larger request is refused (422); a
+    /// stored run above it is clamped when it executes. Default: 1024.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_RUN_CONCURRENCY")]
+    pub max_run_concurrency: Option<usize>,
+    /// The level per-run logs (the live tail, the durable store and OTLP
+    /// shipping) are captured at: `error`, `warn`, `info`, `debug`, `trace`
+    /// or `off`. Default: the server's own `--log-level`.
+    #[arg(long, value_name = "LEVEL", env = "FAUCET_SERVE_RUN_LOG_LEVEL")]
+    pub run_log_level: Option<String>,
+    /// Refuse to start when the catalog suggests a `dataset_updated` trigger
+    /// loop (a loop the triggers file declares outright is always refused).
+    /// Default: warn and let the runtime chain-depth and fire-rate guards
+    /// enforce.
+    #[arg(long, env = "FAUCET_SERVE_REFUSE_TRIGGER_LOOPS")]
+    pub refuse_trigger_loops: bool,
+    /// A client has this long, from the first byte of a request head, to send
+    /// all of it; a slower one is disconnected. Must be > 0. Default: 15.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS"
+    )]
+    pub header_read_timeout_secs: Option<u64>,
+    /// A request body may stall this long between reads before the request is
+    /// cut (responses such as the log tail are not affected). Must be > 0.
+    /// Default: 30.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS"
+    )]
+    pub request_body_idle_timeout_secs: Option<u64>,
+    /// A request body must be complete this long after the request reached its
+    /// handler, however steadily it trickles in (the idle timeout above only
+    /// bounds the gaps). A large upload over a slow link needs more. Must be
+    /// > 0. Default: 300.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS"
+    )]
+    pub request_body_total_timeout_secs: Option<u64>,
+    /// A response write may make no progress this long (the client stopped
+    /// reading) before the connection is dropped. Must be > 0. Default: 30.
+    #[arg(long, value_name = "SECS", env = "FAUCET_SERVE_WRITE_TIMEOUT_SECS")]
+    pub write_timeout_secs: Option<u64>,
+    /// Connections served at once; further ones are answered 503 and closed.
+    /// Must be >= 1. Default: 4096.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS")]
+    pub max_connections: Option<usize>,
+    /// Connections one client address may hold at once; further ones are
+    /// answered 503 and closed. 0 disables the cap. Behind a proxy every
+    /// client shares the proxy's address, so leave this high or 0 there.
+    /// Default: half of --max-connections.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER")]
+    pub max_connections_per_peer: Option<usize>,
+    /// After a shutdown signal, connections still open this long after the
+    /// runs drained are dropped. Default: 10.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS"
+    )]
+    pub shutdown_connection_grace_secs: Option<u64>,
+    /// Completion callbacks this replica delivers at once. Must be >= 1.
+    /// Default: 8.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_CONCURRENCY")]
+    pub callback_concurrency: Option<usize>,
+    /// Completion callbacks delivered at once to one receiver host, counted
+    /// per replica. 1 serializes deliveries to a receiver from one replica
+    /// (the order is best effort: a retry or a deferral can reorder, and
+    /// replicas do not coordinate). Must be >= 1. Default: 1.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY")]
+    pub callback_host_concurrency: Option<usize>,
+}
+
 /// Execution pools (#957): which runs this replica executes.
 #[cfg(feature = "serve")]
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -2564,9 +2646,23 @@ pub struct ReferenceArgs {
     )]
     pub allow_secret_scheme: Vec<String>,
     /// Confine the local paths of a config submitted for a tenant to
-    /// `<DIR>/<tenant id>`.
+    /// `<DIR>/<tenant id>`. Default: `<data dir>/tenants` (`$FAUCET_DATA_DIR`,
+    /// else `~/.faucet`), so a tenant never shares a directory with another
+    /// tenant or with the server's working and temp directories.
     #[arg(long = "tenant-path-root", value_name = "DIR")]
     pub tenant_path_root: Option<PathBuf>,
+    /// Host or CIDR network (`10.1.0.0/16`) that a tenant's runs may reach
+    /// although it is loopback or private. Repeatable or comma-separated;
+    /// exact hosts and CIDR networks only, no wildcards. Default: none — a
+    /// tenant's config cannot reach the network the server runs in. Separate
+    /// from `--allow-url-host`, which lists hosts for every submitted config.
+    #[arg(
+        long = "tenant-allow-internal-host",
+        value_name = "HOST|CIDR",
+        value_delimiter = ',',
+        env = "FAUCET_SERVE_TENANT_ALLOW_INTERNAL_HOST"
+    )]
+    pub tenant_allow_internal_host: Vec<String>,
     /// Let a submitted config turn off certificate or host-key verification
     /// (`insecure_skip_verify`, `trust_server_certificate`, an SFTP
     /// `known_hosts: {mode: insecure}`, …). Default: refused. Never for a
@@ -2924,6 +3020,9 @@ pub struct ServeArgs {
     /// Execution pools (`--pool`, `--pool-wait-timeout-secs`, #957).
     #[command(flatten)]
     pub pools: PoolArgs,
+    /// Request bounds, per-run log level and trigger-loop switch (#1190).
+    #[command(flatten)]
+    pub limits: LimitArgs,
     /// Restrict per-run completion callbacks (`callback` on a submit) to these
     /// hosts. Repeatable. When unset, any host is permitted **except**
     /// link-local / cloud-metadata addresses, which are always refused unless

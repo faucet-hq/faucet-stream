@@ -21,6 +21,11 @@ pub fn test_config() -> ServeConfig {
         auth: AuthMode::None,
         max_concurrent_runs: 4,
         max_queued_runs: 8,
+        max_run_concurrency: 1024,
+        run_log_level: None,
+        http: Default::default(),
+        callback_limits: Default::default(),
+        refuse_trigger_loops: false,
         default_config_path: None,
         history: HistoryBackendSpec::Memory,
         cors_origins: vec![],
@@ -74,6 +79,26 @@ pub fn state_from(config: &ServeConfig) -> ServerState {
         None,
         #[cfg(feature = "triggers")]
         crate::serve::triggers::health::TriggersHandle::empty(),
+    )
+}
+
+/// A clustered server whose trigger handle is `triggers` (the webhook route
+/// looks its trigger up there).
+#[cfg(feature = "triggers")]
+pub fn clustered_state_with_triggers(
+    triggers: crate::serve::triggers::health::TriggersHandle,
+) -> ServerState {
+    let mut config = test_config();
+    config.cluster.enabled = true;
+    let history = Arc::new(MemoryHistory::new(config.idempotency_retention)) as Arc<dyn RunHistory>;
+    ServerState::new(
+        &config,
+        None,
+        CancellationToken::new(),
+        history,
+        crate::serve::logs::LogHub::new(),
+        None,
+        triggers,
     )
 }
 
@@ -216,6 +241,9 @@ impl RunHistory for Flaky {
         value: &str,
     ) -> Result<bool, HErr> {
         self.check()?;
+        if self.writes_down.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(HErr::Unreachable("connection refused".into()));
+        }
         self.inner.meta_compare_and_set(key, expected, value).await
     }
     async fn policy_version_insert(&self, record: &PolicyRecord) -> Result<bool, HErr> {
@@ -239,18 +267,40 @@ impl RunHistory for Flaky {
 /// A server over a [`Flaky`] history behind the degraded fallback; set the
 /// returned flag to take the "database" down.
 pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
-    let config = test_config();
+    let (state, down, _) = flaky_state_with_flags(false);
+    (state, down)
+}
+
+/// [`flaky_state`] with the settings-write flag returned too: while it is set
+/// `meta_put` and `meta_compare_and_set` fail.
+pub fn flaky_state_with_writes() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
+    let (state, _, writes_down) = flaky_state_with_flags(true);
+    (state, writes_down)
+}
+
+type Flag = Arc<std::sync::atomic::AtomicBool>;
+
+fn flaky_state_with_flags(clustered: bool) -> (ServerState, Flag, Flag) {
+    let mut config = test_config();
+    config.cluster.enabled = clustered;
     let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flaky = Flaky {
         inner: Arc::new(MemoryHistory::new(config.idempotency_retention)),
         down: down.clone(),
-        writes_down: Default::default(),
+        writes_down: writes_down.clone(),
     };
-    let history = Arc::new(crate::serve::history::fallback::FallbackHistory::healthy(
-        Box::new(flaky),
-        config.idempotency_retention,
-        "postgres",
-    )) as Arc<dyn RunHistory>;
+    // The settings-write variant goes straight to the double: behind the
+    // fallback one refused write would trip the whole store to degraded.
+    let history = if clustered {
+        Arc::new(flaky) as Arc<dyn RunHistory>
+    } else {
+        Arc::new(crate::serve::history::fallback::FallbackHistory::healthy(
+            Box::new(flaky),
+            config.idempotency_retention,
+            "postgres",
+        )) as Arc<dyn RunHistory>
+    };
     let state = ServerState::new(
         &config,
         None,
@@ -261,7 +311,7 @@ pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
         #[cfg(feature = "triggers")]
         crate::serve::triggers::health::TriggersHandle::empty(),
     );
-    (state, down)
+    (state, down, writes_down)
 }
 
 /// The flaky double passes settings writes through while up and refuses

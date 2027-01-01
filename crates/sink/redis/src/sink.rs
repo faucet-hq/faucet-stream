@@ -92,12 +92,7 @@ impl RedisSink {
     pub async fn new(config: RedisSinkConfig) -> Result<Self, FaucetError> {
         config.validate()?;
         let client = faucet_common_redis::build_client(&config.url, &config.tls)?;
-        let manager = redis::aio::ConnectionManagerConfig::new()
-            .set_number_of_retries(3)
-            .set_min_delay(std::time::Duration::from_millis(2))
-            .set_max_delay(std::time::Duration::from_secs(1))
-            .set_connection_timeout(Some(std::time::Duration::from_secs(10)))
-            .set_response_timeout(None);
+        let manager = faucet_common_redis::manager_config(config.request_timeout_secs);
         let conn = ConnectionManager::new_with_config(client, manager)
             .await
             .map_err(|e| FaucetError::Sink(format!("Redis connection failed: {e}")))?;
@@ -141,9 +136,9 @@ impl RedisDriver {
             }
             calls
                 .call_once("pipeline", async {
-                    pipe.query_async::<()>(&mut conn).await.map_err(|e| {
-                        FaucetError::Sink(format!("Redis pipeline execution failed: {e}"))
-                    })
+                    pipe.query_async::<()>(&mut conn)
+                        .await
+                        .map_err(|e| write_failure("Redis pipeline execution failed", e))
                 })
                 .await?;
         }
@@ -180,9 +175,7 @@ impl RedisDriver {
                 .call_once("pipeline", async {
                     pipe.query_async::<Vec<redis::RedisResult<redis::Value>>>(&mut conn)
                         .await
-                        .map_err(|e| {
-                            FaucetError::Sink(format!("Redis pipeline execution failed: {e}"))
-                        })
+                        .map_err(|e| write_failure("Redis pipeline execution failed", e))
                 })
                 .await;
             match results {
@@ -191,6 +184,12 @@ impl RedisDriver {
                         .map(|e| FaucetError::Sink(format!("Redis command failed: {e}")))
                 })),
                 Err(e) if n == 0 => return Err(e),
+                // A lost answer after the commands were sent: the page fails
+                // whole and typed, so nothing is dead-lettered or resent here.
+                // Earlier chunks' confirmed commands are not kept as per-row
+                // outcomes: the pipeline dead-letters per-row errors of any
+                // type, which would put commands of unknown fate in the DLQ.
+                Err(e @ FaucetError::OutcomeUnknown { .. }) => return Err(e),
                 Err(e) => {
                     fail_from_chunk(&mut out, n, chunk, commands.len(), &e.to_string());
                     return Ok(out);
@@ -198,6 +197,20 @@ impl RedisDriver {
             }
         }
         Ok(out)
+    }
+}
+
+/// A failed write: a response timeout or a lost connection after the commands
+/// were sent may have been applied, so it is an unknown outcome (never
+/// dead-lettered, never resent by this layer); any other error is a refusal.
+fn write_failure(what: &str, e: redis::RedisError) -> FaucetError {
+    if e.is_timeout() || e.is_connection_dropped() {
+        FaucetError::OutcomeUnknown {
+            operation: "redis write".into(),
+            message: format!("{what}: {e}"),
+        }
+    } else {
+        FaucetError::Sink(format!("{what}: {e}"))
     }
 }
 
@@ -375,11 +388,12 @@ impl CommitTokenDriver for RedisDriver {
         calls
             .call_once("script", async {
                 script.invoke_async::<i64>(&mut conn).await.map_err(|e| {
-                    FaucetError::Sink(format!(
+                    write_failure(
                         "Redis exactly-once write failed (the watermark was not advanced; \
                          commands before the failure may have been applied and are re-sent \
-                         on retry): {e}"
-                    ))
+                         on retry)",
+                        e,
+                    )
                 })
             })
             .await?;

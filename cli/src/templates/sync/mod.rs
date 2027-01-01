@@ -200,20 +200,16 @@ pub async fn load_sync_file(path: &Path) -> CliResult<SyncFile> {
     Ok(file)
 }
 
-/// Resolve directives inside each string. A string that is exactly one
-/// directive may resolve to a number or boolean (`interval_secs:
-/// ${env:SYNC_EVERY}`); anything else stays a string.
+/// Resolve directives inside each string. A resolved directive always stays a
+/// string (a bucket or account name of digits, or `true`, must not turn into
+/// a number); the two numeric fields, `version` and `interval_secs`, read a
+/// string of digits themselves (#1190, GAP5-L2).
 fn interpolate_scalars(v: &mut serde_json::Value) -> CliResult<()> {
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let t = s.trim();
-            let whole = t.starts_with("${") && t.ends_with('}') && t.matches("${").count() == 1;
             let out = crate::interpolate::interpolate(s)?;
-            *v = match crate::yaml::from_str::<Value>(&out) {
-                Ok(typed @ (Value::Number(_) | Value::Bool(_))) if whole => typed,
-                _ => Value::String(crate::interpolate::unescape(&out)),
-            };
+            *v = Value::String(crate::interpolate::unescape(&out));
         }
         Value::Array(items) => {
             for i in items {
@@ -258,58 +254,92 @@ fn parse_sync_file(text: &str, path: &Path) -> CliResult<SyncFile> {
 
 /// Snapshot the registry's view of every template under `prefix`.
 pub async fn local_snapshot(store: &TemplateStore, prefix: &str) -> CliResult<Vec<LocalTemplate>> {
-    let summaries = crate::templates::list_with_state(store).await?;
+    use futures::StreamExt as _;
+    let all = store
+        .template_list()
+        .await
+        .map_err(|e| crate::templates::store::registry_err("template registry read", e))?;
+    // Templates of other origins are left out before any per-template read; the
+    // reads of the rest overlap (in order) instead of queueing one by one
+    // (#1190, GAP5-L4).
+    let mut snapshots = futures::stream::iter(
+        all.into_iter()
+            .filter(|s| s.id.starts_with(prefix))
+            .map(|s| local_template(store, s)),
+    )
+    .buffered(8);
     let mut out = Vec::new();
-    for s in summaries {
-        if !s.id.starts_with(prefix) {
-            continue;
-        }
-        let state = match s.state {
-            Some(st) => st,
-            None => crate::templates::template_state(store, &s.id).await?,
-        };
-        // Sync reasons about the newest *registered* body, so a version this
-        // registry retired still counts as the one the origin last delivered.
-        let newest = state.versions.first().copied();
-        let newest_hash = match newest {
-            Some(v) => match store.template_get(&s.id, Some(v)).await {
-                Ok(Some(rec)) => plan::stored_body_hash(&rec.body).ok(),
-                Ok(None) => None,
-                Err(e) => {
-                    return Err(crate::templates::store::registry_err(
-                        "template registry read",
-                        e,
-                    ));
-                }
-            },
-            None => None,
-        };
-        let launched = store
-            .template_launches(&s.id)
-            .await
-            .map_err(|e| crate::templates::store::registry_err("template registry read", e))?
-            .into_iter()
-            .map(|l| l.version)
-            .collect();
-        let newest_retirement = newest.and_then(|v| state.version_deprecation(v));
-        out.push(LocalTemplate {
-            newest_deprecated: newest_retirement.is_some(),
-            newest_deprecated_by: newest_retirement.and_then(|d| d.record.deprecated_by.clone()),
-            tags: state.tags.clone(),
-            deprecated_by: state
-                .deprecation
-                .as_ref()
-                .and_then(|d| d.deprecated_by.clone()),
-            deprecation_reason: state.deprecation.as_ref().and_then(|d| d.reason.clone()),
-            id: s.id,
-            status: state.status,
-            newest,
-            newest_hash,
-            stable: state.stable,
-            launched,
-        });
+    while let Some(one) = snapshots.next().await {
+        out.extend(one?);
     }
     Ok(out)
+}
+
+/// One template's registry view for the sync plan.
+async fn local_template(
+    store: &TemplateStore,
+    s: crate::serve::history::templates::TemplateSummary,
+) -> CliResult<Option<LocalTemplate>> {
+    let mut state = match store.template_state(&s.id).await {
+        Ok(state) => state,
+        // A template whose stored numbers are damaged is left out of the plan,
+        // as `list_with_state` leaves it out.
+        Err(e) if crate::serve::history::sql::stored_number_damaged(&e) => return Ok(None),
+        Err(e) => {
+            return Err(crate::templates::store::registry_err(
+                "template registry read",
+                e,
+            ));
+        }
+    };
+    crate::templates::bundle::annotate(store, &s.id, &mut state).await?;
+    // Sync reasons about the newest *registered* body, so a version this
+    // registry retired still counts as the one the origin last delivered.
+    let newest = state.versions.first().copied();
+    let newest_hash = match newest {
+        Some(v) => match store.template_get(&s.id, Some(v)).await {
+            Ok(Some(rec)) => {
+                // Parsing and re-serializing the body is CPU work: off the
+                // async workers.
+                tokio::task::spawn_blocking(move || plan::stored_body_hash(&rec.body).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            Ok(None) => None,
+            Err(e) => {
+                return Err(crate::templates::store::registry_err(
+                    "template registry read",
+                    e,
+                ));
+            }
+        },
+        None => None,
+    };
+    let launched = store
+        .template_launches(&s.id)
+        .await
+        .map_err(|e| crate::templates::store::registry_err("template registry read", e))?
+        .into_iter()
+        .map(|l| l.version)
+        .collect();
+    let newest_retirement = newest.and_then(|v| state.version_deprecation(v));
+    Ok(Some(LocalTemplate {
+        newest_deprecated: newest_retirement.is_some(),
+        newest_deprecated_by: newest_retirement.and_then(|d| d.record.deprecated_by.clone()),
+        tags: state.tags.clone(),
+        deprecated_by: state
+            .deprecation
+            .as_ref()
+            .and_then(|d| d.deprecated_by.clone()),
+        deprecation_reason: state.deprecation.as_ref().and_then(|d| d.reason.clone()),
+        id: s.id,
+        status: state.status,
+        newest,
+        newest_hash,
+        stable: state.stable,
+        launched,
+    }))
 }
 
 fn origin_lock(origin: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -694,6 +724,15 @@ async fn sync_origin_inner(
     }
     hold_namespaced_templates(origin, &mut paired.templates);
     let local = local_snapshot(store, &origin.prefix).await?;
+    // Hash the origin's bodies off the async workers; the plan then finds
+    // every hash in the memo.
+    let bodies: Vec<String> = paired.templates.iter().map(|r| r.body.clone()).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for body in &bodies {
+            let _ = plan::body_hash(body);
+        }
+    })
+    .await;
     let plan = plan::plan(origin, &paired.templates, &local);
     tracing::info!(
         origin = %origin.name,
@@ -1573,6 +1612,48 @@ mod tests {
             OriginSource::Github(g) => assert!(g.token.as_deref().unwrap().contains("evil-")),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #1190 GAP5-L2: a resolved directive is always a string, so a name made
+    /// of digits (or `true`) loads as text; the numeric fields read digits.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_digit_only_setting_stays_a_string_and_numeric_fields_read_digits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sync.yaml");
+        // SAFETY (test): unique variable names, read only by this test.
+        unsafe {
+            std::env::set_var("FAUCET_TEST_SYNC_BUCKET", "12345");
+            std::env::set_var("FAUCET_TEST_SYNC_PREFIX", "true");
+            std::env::set_var("FAUCET_TEST_SYNC_N", "300");
+            std::env::set_var("FAUCET_TEST_SYNC_BAD", "abc");
+        }
+        let file = |n: &str, version: &str| {
+            format!(
+                "version: {version}\norigins:\n  - name: gh\n    source:\n      type: github\n      config: {{repo: a/b, path: \"${{env:FAUCET_TEST_SYNC_BUCKET}}\"}}\n    prefix: ${{env:FAUCET_TEST_SYNC_PREFIX}}\n    interval_secs: {n}\n"
+            )
+        };
+        std::fs::write(
+            &p,
+            file("${env:FAUCET_TEST_SYNC_N}", "${env:FAUCET_TEST_SYNC_N}"),
+        )
+        .unwrap();
+        let err = load_sync_file(&p).await.unwrap_err().to_string();
+        assert!(err.contains("version") || err.contains("must be"), "{err}");
+        std::fs::write(&p, file("${env:FAUCET_TEST_SYNC_N}", "1")).unwrap();
+        let f = load_sync_file(&p).await.unwrap();
+        assert_eq!(f.origins[0].prefix, "true");
+        assert_eq!(f.origins[0].interval_secs, Some(300));
+        match &f.origins[0].source {
+            OriginSource::Github(g) => assert_eq!(g.path, "12345"),
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(&p, file("${env:FAUCET_TEST_SYNC_BAD}", "1")).unwrap();
+        let err = load_sync_file(&p).await.unwrap_err().to_string();
+        assert!(
+            err.contains("interval_secs") && !err.contains("abc"),
+            "{err}"
+        );
     }
 
     /// A file that cannot be read this pull is skipped, never deprecated as

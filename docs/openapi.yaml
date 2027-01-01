@@ -1060,7 +1060,7 @@ paths:
         Every feed this principal may see (#1034): feeds made through the API
         (kept in the run history) and those of the `--feeds` file (read-only),
         each with its store position, its deliveries and their status, and what
-        the last 24 hours brought (`events_24h`, `bytes_24h`, `last_event_at`).
+        the last 24 hours brought (`events_24h`, `bytes_24h`, `last_event_at`); `bytes_24h` is counted at most every 30 seconds and `bytes_24h_as_of` says when (it is the last good figure when a store read failed).
         With a tenant, the tenant's quotas too, counted over all of its feeds
         whatever the page: `feeds`, and `stored_bytes` (the bytes its feeds
         hold in the store where they hold the most, delivered events kept for
@@ -2013,7 +2013,7 @@ paths:
                 timezone: { type: string, description: "IANA timezone for date boundaries" }
                 name: { type: string }
                 labels: { type: object, additionalProperties: { type: string } }
-                timeout_secs: { type: integer, description: "Per-unit run timeout" }
+                timeout_secs: { type: integer, minimum: 1, description: "Per-unit run timeout" }
                 pool: { type: string, description: "Execution pool every unit run goes to (#957); wins over the config's `pool:`. A pool no replica serves is a 422." }
                 resume: { type: boolean, default: false, description: "Continue a range submitted before (stateful configs)" }
                 restart: { type: boolean, default: false, description: "Clear each unit's scoped state and run a range submitted before again" }
@@ -2456,6 +2456,45 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: The request is not pending }
+  /v1/cluster:
+    get:
+      summary: Cluster members
+      description: >
+        The server's live cluster members for the console's Settings page
+        (#1190): each member's instance id, listen address, execution pools,
+        advertised capabilities, clock offset, and running / maximum
+        concurrent runs. `/readyz` is unauthenticated and lists only the
+        aggregates (`cluster.instances`, `cluster.pools`, `cluster.in_flight`,
+        `cluster.max_concurrent`). Requires `RunRead` (viewer); not offered to
+        a tenant-scoped principal. Not audited when allowed; a 403 denial is
+        audited as `cluster.get`.
+      operationId: getCluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: The cluster and its live members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  instances: { type: integer }
+                  pools: { type: array, items: { type: string } }
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        instance_id: { type: string }
+                        listen: { type: string, nullable: true }
+                        pools: { type: array, nullable: true, items: { type: string } }
+                        capabilities: { type: array, nullable: true, items: { type: string } }
+                        clock_offset_ms: { type: integer, nullable: true }
+                        in_flight: { type: integer }
+                        max_concurrent: { type: integer }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /v1/overview:
     get:
       summary: Fleet overview
@@ -4033,8 +4072,11 @@ paths:
         `--policy` file is not in the policy store yet — new work waits for
         it — null otherwise), `draining`, and
         a `cluster` object (`enabled` bool, `instances` live-member count,
-        this replica's `pools`, and the live `members` with the pools each
-        serves). With `--triggers`, a `triggers` array of `{name, type,
+        this replica's `pools`, and the `in_flight` / `max_concurrent` totals
+        of the live members). The members themselves (instance id, address,
+        pools, capabilities) are read through `GET /v1/cluster`, behind the
+        token. `rollbacks_pending` is the count of the last lease tick, not a
+        history read. With `--triggers`, a `triggers` array of `{name, type,
         healthy, consecutive_failures, last_fire?}`; a `dataset_updated`
         trigger's row also carries `dataset` (cursor, backlog, held,
         mixed_cluster, never_seen; see `DatasetTriggerStatus`).
@@ -4488,9 +4530,10 @@ components:
       properties:
         config: { type: string, description: "YAML or JSON pipeline body." }
         config_format: { type: string, enum: [yaml, json], default: yaml }
-        name: { type: string, description: "Metadata + state-key/metric identity. Reused name = shared bookmarks." }
+        name: { type: string, maxLength: 256, description: "Metadata + state-key/metric identity. Reused name = shared bookmarks." }
         labels:
           type: object
+          maxProperties: 64
           additionalProperties: { type: string, maxLength: 256 }
           description: >-
             Free-form run labels, filterable with `GET /v1/runs?label=` (#958).
@@ -4501,14 +4544,14 @@ components:
             `allow_untested`, `sink_template`, `sink_template_version`,
             `overlay`, `overlay_version`, `selection`, `depends_on`) are
             refused with 422.
-        timeout_secs: { type: integer, nullable: true }
+        timeout_secs: { type: integer, minimum: 1, maximum: 2592000, nullable: true, description: "Wall-clock cap in seconds, 1 to 30 days (422 outside). Counted from when the run starts executing; for a sharded run, from when it was split, across every wave of shards, so time spent waiting for a shard slot counts." }
         doctor_first: { type: boolean, default: false, description: "Run doctor probes first; 422 with report on failure." }
-        idempotency_key: { type: string, nullable: true }
+        idempotency_key: { type: string, nullable: true, maxLength: 2048, description: "At most 2,048 bytes including a tenant's scope; no NUL character (422)." }
         clock: { type: string, format: date-time, description: "Override the ${now.*} clock (backfills)." }
-        concurrency: { type: integer, minimum: 1, nullable: true, description: "Override this run's connector concurrency (source + sink connections/fetches), whatever the config says. Maps onto whichever knob the connector declares (max_connections / request_concurrency / partition_concurrency / shard_concurrency / concurrency); a connector with none ignores it. Does not change matrix parallelism or the server's --max-concurrent slots. Per-shard for a sharded run. 0 is rejected." }
+        concurrency: { type: integer, minimum: 1, maximum: 1024, nullable: true, description: "Above the server's `--max-run-concurrency` (default 1024) is refused (422). Override this run's connector concurrency (source + sink connections/fetches), whatever the config says. Maps onto whichever knob the connector declares (max_connections / request_concurrency / partition_concurrency / shard_concurrency / concurrency); a connector with none ignores it. Does not change matrix parallelism or the server's --max-concurrent slots. Per-shard for a sharded run. 0 is rejected." }
         callback: { $ref: "#/components/schemas/CallbackSpec" }
         require_approval: { type: boolean, default: false, description: "Ask for an approved change request (#703) instead of a run; implied by `--require-approval run`. The 202 body is then `{ status: pending_approval, change_id, change }`." }
-        reason: { type: string, description: "Why, for the approvers (with require_approval)." }
+        reason: { type: string, maxLength: 1024, description: "Why, for the approvers (with require_approval)." }
         budget: { $ref: "#/components/schemas/BudgetSpec" }
         selection: { $ref: "#/components/schemas/RowSelection" }
         depends_on: { $ref: "#/components/schemas/RunDependencies" }
@@ -4664,6 +4707,10 @@ components:
         confirmed: { type: integer }
     InvocationRecord:
       type: object
+      description: >
+        One matrix-row invocation of a run. A run with more than 50,000
+        invocations stores each one compacted: `batches`, `source_lag` and the
+        priced cost lines of `usage` are absent; the list itself stays whole.
       properties:
         row_id: { type: string }
         parent_record_key: { type: string, nullable: true }
@@ -4851,6 +4898,7 @@ components:
         wait_for: { type: string, enum: [all, any], description: "Dataset updated: whether every dataset must be updated (`all`) or each fires alone (`any`)." }
         dataset:
           $ref: "#/components/schemas/DatasetTriggerStatus"
+        problem: { type: string, description: "A `dataset_updated` trigger's standing problem (the last fire refused for good, a reference never seen), redacted; present while it reads unhealthy for that reason. It is this server's view: another replica may not share it." }
     DatasetTriggerStatus:
       type: object
       description: "Where a `dataset_updated` trigger stands (#1184); also on each `/readyz` trigger row."
@@ -6438,11 +6486,11 @@ components:
         labels:
           type: object
           additionalProperties: { type: string }
-        timeout_secs: { type: integer }
+        timeout_secs: { type: integer, minimum: 1, maximum: 2592000 }
         doctor_first: { type: boolean, default: false }
-        idempotency_key: { type: string }
+        idempotency_key: { type: string, maxLength: 2048 }
         clock: { type: string, description: "RFC3339 or YYYY-MM-DD override for `${now.*}`." }
-        concurrency: { type: integer, minimum: 1, nullable: true, description: "Override this run's connector concurrency (source + sink connections/fetches), whatever the config says. Maps onto whichever knob the connector declares (max_connections / request_concurrency / partition_concurrency / shard_concurrency / concurrency); a connector with none ignores it. Does not change matrix parallelism or the server's --max-concurrent slots. Per-shard for a sharded run. 0 is rejected." }
+        concurrency: { type: integer, minimum: 1, maximum: 1024, nullable: true, description: "Above the server's `--max-run-concurrency` (default 1024) is refused (422). Override this run's connector concurrency (source + sink connections/fetches), whatever the config says. Maps onto whichever knob the connector declares (max_connections / request_concurrency / partition_concurrency / shard_concurrency / concurrency); a connector with none ignores it. Does not change matrix parallelism or the server's --max-concurrent slots. Per-shard for a sharded run. 0 is rejected." }
         budget: { $ref: "#/components/schemas/BudgetSpec" }
         selection: { $ref: "#/components/schemas/RowSelection" }
         depends_on: { $ref: "#/components/schemas/RunDependencies" }

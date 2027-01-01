@@ -102,6 +102,11 @@ fn check_delivery(d: &DeliverySpec, source: Source, problems: &mut Vec<String>) 
             bad(format!("{field} must be greater than 0"));
         }
     }
+    if d.timeout_secs != 0
+        && let Err(e) = crate::serve::runner::check_run_timeout(Some(d.timeout_secs))
+    {
+        bad(e);
+    }
     if let Some(k) = d.labels.keys().find(|k| FEED_LABELS.contains(&k.as_str())) {
         bad(format!(
             "label '{k}' is set by the server; choose another key"
@@ -168,6 +173,11 @@ pub fn problems(spec: &FeedSpec, source: Source) -> Vec<String> {
             }
             (Some(k), None) | (None, Some(k)) if k.trim().is_empty() => {
                 out.push("ingest.dedupe: the key must not be empty".into())
+            }
+            (None, Some(path)) if !crate::serve::feeds::ingest::body_path_is_usable(path) => {
+                out.push(format!(
+                    "ingest.dedupe.body_path: '{path}' names no field (use `id`, `event.id`, `$.event.id` or `/event/id`)"
+                ))
             }
             _ => {}
         }
@@ -514,6 +524,15 @@ mod tests {
         let all = validate(&feed(v), Source::File).unwrap_err();
         assert!(all.contains("the key must not be empty"), "{all}");
         assert!(all.contains("`pipeline` must not be empty"), "{all}");
+        // A body path that names no field is refused; the console's `$.id`
+        // is accepted.
+        let mut v = good();
+        v["ingest"]["dedupe"] = json!({"body_path": "$."});
+        let all = validate(&feed(v), Source::Console).unwrap_err();
+        assert!(all.contains("names no field"), "{all}");
+        let mut v = good();
+        v["ingest"]["dedupe"] = json!({"body_path": "$.id", "window": "1h"});
+        assert!(validate(&feed(v), Source::Console).is_ok());
     }
 
     #[tokio::test]
@@ -618,5 +637,19 @@ mod tests {
     fn the_file_schema_is_derivable() {
         let schema = serde_json::to_value(schemars::schema_for!(FeedsFile)).unwrap();
         assert!(schema.to_string().contains("deliveries"));
+    }
+
+    /// A delivery's run timeout must be one the runner accepts.
+    #[test]
+    fn a_delivery_timeout_outside_the_runner_limit_is_a_problem() {
+        let mut v = good();
+        v["deliveries"][0]["timeout_secs"] = json!(crate::serve::runner::MAX_RUN_TIMEOUT_SECS + 1);
+        let found = problems(&feed(v), Source::Console);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("delivery 'lake'") && p.contains("timeout_secs")),
+            "{found:?}"
+        );
     }
 }

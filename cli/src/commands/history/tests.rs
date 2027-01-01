@@ -77,6 +77,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         host_access: false,
         caller_config: false,
         caller_params: Default::default(),
+        operator_hosts: None,
         pool: "default".into(),
         submitted_by: None,
         dlq_location: None,

@@ -143,7 +143,7 @@ someone does.
 | Route | viewer | operator | admin |
 |---|:--:|:--:|:--:|
 | `GET /v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/logs`, `/v1/runs/{id}/config`³ | ✓ | ✓ | ✓ |
-| `GET /v1/overview` | ✓ | ✓ | ✓ |
+| `GET /v1/overview`, `GET /v1/cluster` | ✓ | ✓ | ✓ |
 | `POST /v1/runs`, `DELETE /v1/runs/{id}`, `POST /v1/runs/{id}/cancel` | — | ✓ | ✓ |
 | `POST /v1/backfill` | — | ✓ | ✓ |
 | `POST /v1/verify` | — | ✓ | ✓ |
@@ -746,7 +746,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator) |
 | `GET` | `/v1/audit` | `200` | Read the audit log — **admin only** (RBAC). Filters: `principal`, `action`, `result`, `tenant`, `since`, `until`, `limit`; page with `before=<next_before>`. Each entry's `target` names what was touched (`template:<id>@<version>`, `connection:<tenant>/<name>`, `origin:<name>`, `mcp:<tool>`); an MCP tool call is one entry per call, under the calling principal, `result: error` when the tool failed |
 | `GET` | `/v1/audit/{id}` | `200` | One audit entry; `404` once purged — **admin only** |
-| `POST` | `/v1/reload` | `200` / `422` | Hot-reload the `--default-config` merge base — **admin only** (RBAC). No-op (`reloaded:false`) if no default-config; `422` (old config kept) if the new one is invalid. A reload answers `{reloaded, path, loaded_at}` |
+| `POST` | `/v1/reload` | `200` / `422` | Hot-reload the `--default-config` merge base — **admin only** (RBAC). No-op (`reloaded:false`) if no default-config; `422` (old config kept) if the new one is invalid. A reload answers `{reloaded, path, loaded_at}`. Like startup it protects the environment variables, files and state directory the new file names from caller-submitted configs |
 | `GET` | `/v1/catalog/datasets` | `200` | List catalogued datasets (`kind`, `q`, `limit`, `cursor`) — requires the `catalog` build feature |
 | `GET` | `/v1/catalog/datasets/{id}` | `200` | One dataset's detail: schema timeline, volume, edges |
 | `GET` | `/v1/catalog/lineage` | `200` | The lineage edge graph (`root`, `depth`) |
@@ -795,7 +795,8 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `POST` | `/v1/templates/{id}/fanout` | `200` | Trigger a template once per tenant (`tenants: "all" \| [ids]`, `fanout_concurrency`) — operator / `RunWrite` |
 | `GET` | `/v1/triggers` | `200` | The `--triggers` file's triggers with live health, `last_fire`, `fired_total` / `errors_total` since start, and for a webhook its `methods`, `debounce_secs`, `dedupe_header` and accepted `content_types` (viewer / `StatusRead`; `triggers` feature) |
 | `GET` | `/healthz` | `200` | Liveness (unauthenticated) |
-| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
+| `GET` | `/v1/cluster` | `200` | The live cluster members (instance id, listen address, pools, capabilities, clock offset, running and maximum runs) for the console's Settings page — viewer / `RunRead`, not for a tenant-scoped principal |
+| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated, aggregates only: the members are read through `GET /v1/cluster`); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
 | `GET` | `/metrics` | `200` | Prometheus exposition (unauthenticated) |
 
 ### `POST /v1/runs`
@@ -835,7 +836,8 @@ Request body:
   keys the server stamps (`template`, `template_version`, `allow_untested`,
   `sink_template`, `sink_template_version`, `overlay`, `overlay_version`,
   `selection`, `depends_on`) are refused with a `422`; they stay filterable.
-- **`timeout_secs`** — wall-clock cap; on expiry the run is marked failed.
+- **`timeout_secs`** — wall-clock cap; on expiry the run is marked failed. Between 1 and 2,592,000 (30 days); anything else is a `422` (omit the field for no timeout). It counts from when the run starts executing; for a sharded run, from when it was split, across every wave of shards (time spent waiting for a shard slot counts).
+- **Request bounds** — `concurrency` above `--max-run-concurrency` (default 1024), an `idempotency_key` over 2,048 bytes (scope included) or holding a NUL character, a `name` over 256 characters, a `reason` over 1,024, more than 64 caller `labels`, and a DLQ replay `id` that is not `[A-Za-z0-9._-]{1,128}` are each a `422` before anything is recorded. A long `selection` label is stored as its first 230 characters, `~` and a 16-hex digest.
 - **`doctor_first`** — run preflight probes before executing; on any failure the
   submit returns `422` with the doctor report in `error.details`.
 - **`idempotency_key`** — replay protection (see cookbook). Keys are scoped to
@@ -847,6 +849,20 @@ Request body:
   The request is identified by the config as submitted (before references
   resolve, merged with `--default-config`); a key claimed by the previous
   release, which identified it by the resolved config, still replays.
+  The completion `callback` is part of the identity (its URL, method, `on`,
+  `extra_fields` and a hash of each header value): a retry of the same key with
+  another callback is a `409`, not a silent replay that drops the new
+  destination. A claim made before the upgrade, or by an older member, has no
+  callback in its identity and still replays while any cluster member lacks
+  the `idem_callback` capability. A retry that repeats a request exactly (its
+  body and every field that changes the run, under the same key) is answered
+  with the run the first one made before the config is loaded: it does not
+  fetch secrets, count the tenant's concurrent runs or re-check policy, so a
+  client retrying while its tenant is at its limit gets its run back, not a
+  `429`. The answer is used only while every cluster member records the request
+  digest (`idem_request_digest`); any other retry takes the full path above. A `doctor_first` preflight runs only after
+  the key is claimed, so a replay or a conflict never probes; a retry that
+  arrives while the first request still probes answers `503` (`idempotency_in_doubt`).
   The key is confirmed in the same transaction that records the run. A retry
   that finds the key claimed but its run never recorded (the first submitter
   died between the two) answers `503` with `Retry-After` (code
@@ -1037,6 +1053,12 @@ topology runs do not report it); `transform_in` / `transform_out` count the
 transform chain's input and output, the same view `faucet run --output json`
 prints — and, for a source with a head, `source_lag` at the end of the
 invocation (`bytes` / `events` / `seconds`, #733).
+
+A run with more than 50,000 invocations stores each one compacted: `batches`,
+`source_lag` and the priced `usage.cost` lines (`lines`, `not_reported`) are
+absent from its invocations in `GET /v1/runs/{id}`. The invocation list itself
+stays whole, and every other field (`records_written`, `rows`, `error`, `status`,
+`usage` totals) is kept; the priced estimate stays in `GET /v1/usage`.
 
 A DLQ replay that writes (`POST /v1/dlq/replay` without `dry_run`) is recorded
 as a run under its `id` while it runs, with the label `dlq_replay: "true"` and
@@ -2107,13 +2129,13 @@ after it stopped renewing.
 ## Metrics
 
 `/metrics` serves the standard `faucet_*` pipeline metrics plus serve-specific
-series: `faucet_serve_requests_total{method,path,status}`,
+series: `faucet_serve_requests_total{method,path,status}` (`method` is one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, else `other`),
 `faucet_serve_request_duration_seconds{method,path}`, `faucet_serve_runs_queued`,
 `faucet_serve_runs_in_flight`, `faucet_serve_runs_total{status,reason}`
 (`reason="pool_unavailable"` for a run `--pool-wait-timeout-secs` failed),
 `faucet_serve_runs_pending{pool}` (cluster mode: unclaimed runs per execution
 pool),
-`faucet_serve_idempotency_hits_total`, `faucet_serve_history_degraded` (the
+`faucet_serve_idempotency_hits_total`, `faucet_serve_idempotency_conflicts_total` (same-key submits refused with 409), `faucet_serve_history_degraded` (the
 backend is unreachable and the server admits no new work),
 `faucet_serve_pending_finalize` (finished runs' terminal records waiting for
 the history to take them), `faucet_serve_pending_finalize_dropped_total`

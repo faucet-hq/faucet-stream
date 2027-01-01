@@ -37,6 +37,9 @@ pub fn build_client(
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .tls(&loaded)
+        // Bulk writes and delete-by-query are POSTs: a redirect must not turn
+        // one into a GET that answers 200 without the writes.
+        .refuse_method_changing_redirects(true)
         .build()
         .map_err(|e| match e {
             FaucetError::Config(m) => FaucetError::Config(format!("{connector}: {m}")),
