@@ -47,6 +47,7 @@ fn sink_err(context: &str, e: impl std::fmt::Display) -> FaucetError {
 }
 
 /// A column as the journal sees it: name, lowercase `DATA_TYPE`, `EXTRA`.
+#[derive(Clone)]
 pub(crate) struct JournalColumn {
     pub(crate) name: String,
     pub(crate) data_type: String,
@@ -183,6 +184,39 @@ impl MysqlDriver {
             .collect())
     }
 
+    /// The target's columns for the before-image, described once and reused
+    /// while every field of the page's records is among them. A record with a
+    /// field the cached set lacks (a column added since) describes the table
+    /// again, so a before-image never silently leaves a column out.
+    async fn cached_journal_columns(
+        &self,
+        conn: &mut MySqlConnection,
+        plan: &faucet_core::WritePlan,
+    ) -> Result<Vec<JournalColumn>, FaucetError> {
+        let lock = |m: &std::sync::Mutex<Option<Vec<JournalColumn>>>| {
+            m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        };
+        if let Some(cached) = lock(&self.journal_columns_cache) {
+            let known: std::collections::HashSet<String> =
+                cached.iter().map(|c| c.name.to_ascii_lowercase()).collect();
+            let covered = plan
+                .upserts
+                .iter()
+                .filter_map(serde_json::Value::as_object)
+                .flat_map(|o| o.keys())
+                .all(|k| known.contains(&k.to_ascii_lowercase()));
+            if covered {
+                return Ok(cached);
+            }
+        }
+        let fresh = self.journal_columns(conn).await?;
+        *self
+            .journal_columns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+        Ok(fresh)
+    }
+
     /// The target's columns with their types, for the before-image.
     async fn journal_columns(
         &self,
@@ -242,7 +276,7 @@ impl MysqlDriver {
             return Ok(());
         }
         let table_ref = quote_ident_mysql(&self.config.table_name);
-        let columns = self.journal_columns(&mut *conn).await?;
+        let columns = self.cached_journal_columns(&mut *conn, plan).await?;
         let binary: Vec<bool> = key
             .iter()
             .map(|k| {

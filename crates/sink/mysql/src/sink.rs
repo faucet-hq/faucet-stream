@@ -50,6 +50,9 @@ pub(crate) struct MysqlDriver {
     pub(crate) pool: MySqlPool,
     /// Whether the rollback journal table is known to exist.
     pub(crate) journal_ready: std::sync::atomic::AtomicBool,
+    /// The target's columns as the journal last described them.
+    pub(crate) journal_columns_cache:
+        std::sync::Mutex<Option<Vec<crate::rollback::JournalColumn>>>,
     /// The shared SQL planning engine (#884).
     pub(crate) engine: SqlSinkEngine<Mysql>,
     layout: SqlLayout,
@@ -1173,6 +1176,7 @@ impl MysqlSink {
             config,
             pool,
             journal_ready: std::sync::atomic::AtomicBool::new(false),
+            journal_columns_cache: std::sync::Mutex::new(None),
             engine,
             layout,
         };
