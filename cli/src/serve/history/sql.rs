@@ -238,6 +238,13 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_terminal_finished_idx \
         ON faucet_serve_runs (finished_at) \
         WHERE status IN ('completed', 'failed', 'cancelled')",
+    // The completion-callback claim skips rows of receivers at their limit by
+    // `host` and of leased rows by `lease_until`: both sit in the index so a
+    // hung receiver's backlog is rejected from the index, not the table
+    // (#1190, PR #1194 review R5-1). Plain trailing columns, because SQLite
+    // has no INCLUDE.
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_claim_idx \
+        ON faucet_serve_completion_callbacks (state, due_at, run_id, lease_until, host)",
     // The catalog dataset listing orders by `last_seen DESC, id DESC`, alone
     // or within a kind (#1190, SERVE-HIST-L2).
     "CREATE INDEX IF NOT EXISTS faucet_catalog_datasets_seen_idx \
@@ -13652,6 +13659,7 @@ mod tests {
         assert!(names.contains(&"faucet_serve_audit_principal_idx"));
         assert!(names.contains(&"faucet_serve_runs_terminal_finished_idx"));
         assert!(names.contains(&"faucet_serve_dataset_events_finished_idx"));
+        assert!(names.contains(&"faucet_serve_completion_callbacks_claim_idx"));
         assert_eq!(names.len(), pg.len());
     }
 

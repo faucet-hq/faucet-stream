@@ -2574,6 +2574,11 @@ pub async fn refuse_dialled_hosts(
     refuse_dialled_hosts_with(nodes, policy, resolve_host_async, RUN_START_LOOKUP_TIMEOUT).await
 }
 
+/// The most distinct host names a tenant run's start-time screen resolves.
+pub(crate) const RUN_START_MAX_HOSTS: usize = 64;
+/// Lookups the start-time screen runs at once.
+pub(crate) const RUN_START_LOOKUP_CONCURRENCY: usize = 16;
+
 pub(crate) async fn refuse_dialled_hosts_with(
     nodes: &[ExpandedNode],
     policy: &ReferencePolicy,
@@ -2621,8 +2626,19 @@ pub(crate) async fn refuse_dialled_hosts_with(
             }
         }
     }
-    let answers: std::collections::HashMap<String, std::io::Result<Vec<std::net::SocketAddr>>> =
-        futures::future::join_all(hosts.into_iter().map(|h| {
+    // A timed-out lookup keeps its blocking resolver thread until the system
+    // resolver gives up, so both the number of names and the lookups in
+    // flight are bounded (#1190, PR #1194 review R5-2).
+    if hosts.len() > RUN_START_MAX_HOSTS {
+        return Err(format!(
+            "the run connects to {} distinct host names; a tenant run is screened at start for \
+             at most {RUN_START_MAX_HOSTS}",
+            hosts.len()
+        ));
+    }
+    let answers: std::collections::HashMap<String, std::io::Result<Vec<std::net::SocketAddr>>> = {
+        use futures::StreamExt as _;
+        futures::stream::iter(hosts.into_iter().map(|h| {
             let fut = resolver(h.clone());
             async move {
                 let answer = match tokio::time::timeout(timeout, fut).await {
@@ -2635,9 +2651,10 @@ pub(crate) async fn refuse_dialled_hosts_with(
                 (h, answer)
             }
         }))
+        .buffer_unordered(RUN_START_LOOKUP_CONCURRENCY)
+        .collect()
         .await
-        .into_iter()
-        .collect();
+    };
     for (kind, r) in &dialled {
         let unresolved = std::cell::RefCell::new(None::<String>);
         let lookup = |host: &str| match answers.get(host) {
@@ -2648,7 +2665,14 @@ pub(crate) async fn refuse_dialled_hosts_with(
                     .get_or_insert_with(|| format!("{host}: {e}"));
                 Err(std::io::Error::new(e.kind(), e.to_string()))
             }
-            None => Err(std::io::Error::other("not resolved")),
+            // Every name the policy asks about was resolved above; one that
+            // was not is refused like a failed lookup, never let through.
+            None => {
+                unresolved
+                    .borrow_mut()
+                    .get_or_insert_with(|| format!("{host}: not resolved"));
+                Err(std::io::Error::other("not resolved"))
+            }
         };
         let hosts_text = || {
             faucet_core::resolve::url_hosts_as(&r.value, r.syntax)

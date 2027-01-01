@@ -4072,6 +4072,97 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    /// Nodes whose REST sources dial `count` distinct host names.
+    fn nodes_dialling(count: usize) -> Vec<crate::expand::ExpandedNode> {
+        let matrix: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("r{i}"),
+                    "source": {"config": {"base_url": format!("https://h{i}.tenant.test/v1")}}
+                })
+            })
+            .collect();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://h0.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            },
+            "matrix": matrix
+        }))
+        .unwrap();
+        crate::expand::expand(&cfg).unwrap()
+    }
+
+    /// PR #1194 review R5-2: a run naming more distinct hosts than the
+    /// start-time screen resolves is refused before any lookup.
+    #[tokio::test]
+    async fn a_run_naming_too_many_hosts_is_refused_before_any_lookup() {
+        let nodes = nodes_dialling(crate::serve::load::RUN_START_MAX_HOSTS + 1);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = lookups.clone();
+        let err = crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(vec!["93.184.216.34:443".parse().unwrap()]) })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("distinct host names"), "{err}");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // At the limit every host is looked up and a public answer passes.
+        let nodes = nodes_dialling(crate::serve::load::RUN_START_MAX_HOSTS);
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            |_h| Box::pin(async { Ok(vec!["93.184.216.34:443".parse().unwrap()]) }),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("a run at the host limit with public answers passes");
+    }
+
+    /// PR #1194 review R5-2: at most a bounded number of lookups run at once.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // holds each fake lookup open; not a connector call
+    async fn run_start_lookups_are_bounded_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let nodes = nodes_dialling(40);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let (f, p) = (in_flight.clone(), peak.clone());
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                let (f, p) = (f.clone(), p.clone());
+                Box::pin(async move {
+                    let now = f.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    f.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec!["93.184.216.34:443".parse().unwrap()])
+                })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("public answers pass");
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=crate::serve::load::RUN_START_LOOKUP_CONCURRENCY).contains(&peak),
+            "peak lookups in flight: {peak}"
+        );
+    }
+
     /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is
     /// reported; the list itself is never truncated.
     #[test]

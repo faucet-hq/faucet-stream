@@ -1397,6 +1397,65 @@ mod tests {
         );
     }
 
+    /// PR #1194 review R5-3: a database already stamped at the current schema
+    /// whose callback table has no `host` column (written by an earlier build
+    /// of this schema version) gains the column and its claim index on
+    /// connect, and a row stored without a host is still claimed.
+    #[tokio::test]
+    async fn a_callback_table_without_host_gains_it_on_connect() {
+        use crate::serve::history::RunHistory as _;
+        use crate::serve::history::sqlite::SqliteHistory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("history.db").display());
+        let connect = || {
+            SqliteHistory::connect(
+                &url,
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                "callback-upgrade".into(),
+            )
+        };
+        let first = connect().await.unwrap();
+        for stmt in [
+            "DROP INDEX faucet_serve_completion_callbacks_claim_idx",
+            "ALTER TABLE faucet_serve_completion_callbacks DROP COLUMN host",
+            "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('old', 'pending', 0, 'x', 0)",
+        ] {
+            sqlx::query(stmt).execute(first.pool()).await.unwrap();
+        }
+        async fn has_host(pool: &sqlx::SqlitePool) -> i64 {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM pragma_table_info('faucet_serve_completion_callbacks') WHERE name = 'host'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+        assert_eq!(has_host(first.pool()).await, 0, "the column is gone");
+        drop(first);
+
+        let second = connect().await.unwrap();
+        assert_eq!(
+            has_host(second.pool()).await,
+            1,
+            "connect adds the column back"
+        );
+        let indexed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'faucet_serve_completion_callbacks_claim_idx'",
+        )
+        .fetch_one(second.pool())
+        .await
+        .unwrap();
+        assert_eq!(indexed, 1, "and the claim index");
+        let claimed = second
+            .claim_completion_callback_excluding(&["busy.test".to_string()])
+            .await
+            .unwrap()
+            .expect("a row stored without a host is claimed");
+        assert_eq!(claimed.run_id, "old");
+    }
+
     /// R4-4 through the worker: with a hung receiver's large backlog stored
     /// with its host, another receiver is delivered promptly and only the one
     /// delivery in flight holds an attempt.
