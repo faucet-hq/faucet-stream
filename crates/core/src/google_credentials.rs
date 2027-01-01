@@ -130,14 +130,19 @@ pub(crate) fn check_object_store_credentials(
     }
 }
 
-/// [`check_object_store_credentials`] for a key file at `path`.
+/// [`read_google_credentials_file`] for a key an `object_store` GCS client
+/// reads: the text returned is additionally checked the way
+/// [`check_object_store_credentials`] checks it, and the client is built from
+/// that text, never from the path.
 #[cfg_attr(not(feature = "staging"), allow(dead_code))]
-pub(crate) fn check_object_store_credentials_file(
+pub(crate) fn read_object_store_credentials_file(
     connector: &str,
     field: &str,
     path: &std::path::Path,
-) -> Result<(), FaucetError> {
-    check_file(connector, field, path, true)
+) -> Result<String, FaucetError> {
+    let text = read_google_credentials_file(connector, field, path)?;
+    check_object_store_credentials(connector, field, &text)?;
+    Ok(text)
 }
 
 /// Read the Google key file at `path` once, for a client built from the text
@@ -431,7 +436,7 @@ mod tests {
         let file = dir.join("sa.json");
         std::fs::write(&file, no_oauth).unwrap();
         crate::http::with_reference_policy(caller(), async {
-            assert!(check_object_store_credentials_file("staging", "credentials", &file).is_err());
+            assert!(read_object_store_credentials_file("staging", "credentials", &file).is_err());
         })
         .await;
         std::fs::remove_dir_all(&dir).unwrap();

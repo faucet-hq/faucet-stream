@@ -493,7 +493,7 @@ fn to_json(
             };
             let bytes = <Vec<u8>>::try_from(d)
                 .map_err(|e| FaucetError::Source(format!("avro decimal: {e}")))?;
-            Value::String(decimal_to_string(&bytes, scale))
+            Value::String(decimal_to_string(&bytes, scale)?)
         }
         (Av::BigDecimal(d), _) => Value::String(d.to_string()),
         (Av::TimeMillis(ms), _) => Value::String(time_string(i64::from(*ms) * 1_000_000, 3)?),
@@ -587,8 +587,31 @@ fn local_string(t: i64, nanos_per_unit: i64, digits: usize) -> Result<String, Fa
     ))
 }
 
-/// Render a big-endian two's-complement unscaled integer at `scale`.
-pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
+/// The most significant bytes a decoded Avro decimal may carry (2^1024, 308
+/// digits; every real decimal is 38 to 76 digits). Rendering repeats a division
+/// over all the bytes per output digit, so the cap bounds the work per value.
+const MAX_DECIMAL_BYTES: usize = 128;
+
+/// Render a big-endian two's-complement unscaled integer at `scale`. Refuses a
+/// value of more than [`MAX_DECIMAL_BYTES`] significant bytes (redundant sign
+/// bytes do not count); the error names the size, never the value.
+pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> Result<String, FaucetError> {
+    let mut start = 0;
+    while start + 1 < bytes.len() {
+        let redundant = (bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0);
+        if !redundant {
+            break;
+        }
+        start += 1;
+    }
+    let bytes = &bytes[start..];
+    if bytes.len() > MAX_DECIMAL_BYTES {
+        return Err(FaucetError::Source(format!(
+            "avro decimal: value of {} bytes exceeds the {MAX_DECIMAL_BYTES}-byte limit",
+            bytes.len()
+        )));
+    }
     let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
     let mut mag: Vec<u8> = if negative {
         negate(bytes)
@@ -619,7 +642,7 @@ pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
         s.push('.');
         s.push_str(std::str::from_utf8(frac).expect("ascii digits"));
     }
-    s
+    Ok(s)
 }
 
 fn negate(bytes: &[u8]) -> Vec<u8> {
@@ -1873,24 +1896,34 @@ mod tests {
         ];
         for (text, scale) in cases {
             let bytes = decimal_from_str(text, scale, 60).expect(text);
-            assert_eq!(decimal_to_string(&bytes, scale), text, "{text}");
+            assert_eq!(decimal_to_string(&bytes, scale).unwrap(), text, "{text}");
         }
         assert_eq!(
-            decimal_to_string(&decimal_from_str("1.5e1", 1, 5).expect("exp"), 1),
+            decimal_to_string(&decimal_from_str("1.5e1", 1, 5).expect("exp"), 1).unwrap(),
             "15.0"
         );
         assert_eq!(
-            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2),
+            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2)
+                .unwrap(),
             "1.23"
         );
         assert!(decimal_from_str("1.234", 2, 5).is_err());
+        // An oversize value is refused; redundant sign bytes do not count.
+        assert!(decimal_to_string(&[0x01; 129], 0).is_err());
+        let mut padded = vec![0x00; 200];
+        padded.push(0x05);
+        assert_eq!(decimal_to_string(&padded, 0).unwrap(), "5");
+        let mut negative = vec![0xff; 200];
+        negative.push(0xfb);
+        assert_eq!(decimal_to_string(&negative, 0).unwrap(), "-5");
         // A huge exponent is refused before any padding (CORE-35).
         for huge in ["1e18", "1e9223372036854775807", "-5e400000000000"] {
             let err = decimal_from_str(huge, 2, 10).unwrap_err();
             assert!(err.contains("precision"), "{huge}: {err}");
         }
         assert_eq!(
-            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2),
+            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2)
+                .unwrap(),
             "0.00"
         );
         assert!(decimal_from_str("1e-9223372036854775807", 2, 5).is_err());

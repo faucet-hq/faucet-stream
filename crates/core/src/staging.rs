@@ -392,22 +392,25 @@ impl StagingLocation {
                 let account = host.split('.').next().unwrap_or_default();
                 if account.is_empty() {
                     return Err(FaucetError::Config(format!(
-                        "staging: location `{uri}` names no storage account after `@`"
+                        "staging: location `{}` names no storage account after `@`",
+                        crate::util::redact_uri_credentials(uri)
                     )));
                 }
                 (container, Some(account.to_string()))
             }
             (_, Some(_)) => {
                 return Err(FaucetError::Config(format!(
-                    "staging: location `{uri}`: `@` is only valid in an Azure \
-                     `container@account.host` location"
+                    "staging: location `{}`: `@` is only valid in an Azure \
+                     `container@account.host` location",
+                    crate::util::redact_uri_credentials(uri)
                 )));
             }
             (_, None) => (bucket, None),
         };
         if bucket.trim().is_empty() {
             return Err(FaucetError::Config(format!(
-                "staging: location `{uri}` has no bucket/container"
+                "staging: location `{}` has no bucket/container",
+                crate::util::redact_uri_credentials(uri)
             )));
         }
         Ok(StagingLocation {
@@ -654,13 +657,15 @@ mod upload {
             StagingScheme::Gcs => {
                 let builder = match credentials {
                     StagingCredentials::ServiceAccountJsonFile { path } => {
-                        crate::google_credentials::check_object_store_credentials_file(
+                        // Read once: the client is built from the text that was
+                        // checked, not from a path that may change afterwards.
+                        let key = crate::google_credentials::read_object_store_credentials_file(
                             "staging",
                             "credentials",
                             std::path::Path::new(path),
                         )?;
                         object_store::gcp::GoogleCloudStorageBuilder::new()
-                            .with_service_account_path(path)
+                            .with_service_account_key(key)
                     }
                     StagingCredentials::ServiceAccountJsonInline { json } => {
                         crate::google_credentials::check_object_store_credentials(
