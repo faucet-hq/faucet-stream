@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use faucet_common_databricks::{
     ErrorSide, StatementClient, StatementOptions, resolve_authorization, value_to_param_string,
 };
@@ -494,6 +495,17 @@ impl DatabricksSource {
     /// stream. The link is a pre-signed cloud-storage URL, so it is fetched
     /// **without** an `Authorization` header (adding one breaks the signature).
     #[cfg(feature = "arrow")]
+    async fn fetch_arrow_link_owned(
+        &self,
+        url: Option<String>,
+    ) -> Result<Vec<arrow::array::RecordBatch>, FaucetError> {
+        match url {
+            Some(url) => self.fetch_arrow_link(&url).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    #[cfg(feature = "arrow")]
     async fn fetch_arrow_link(
         &self,
         url: &str,
@@ -591,11 +603,27 @@ impl DatabricksSource {
             walk.chunk(chunk.chunk_index, chunk.row_count, rows.len())?;
             return Ok(rows);
         }
-        for link in chunk.external_links.iter().flatten() {
-            let mut got = Vec::new();
-            if let Some(url) = link.external_link.as_deref() {
-                got = self.fetch_json_link(url).await?;
+        let links: Vec<&ExternalLink> = chunk.external_links.iter().flatten().collect();
+        // Downloads overlap `chunk_concurrency` at a time; the links are still
+        // consumed, checked and attributed in order.
+        let mut fetched = futures::stream::iter(
+            links
+                .iter()
+                .map(|l| l.external_link.clone())
+                .collect::<Vec<_>>(),
+        )
+        .map(|url| async move {
+            match url {
+                Some(url) => self.fetch_json_link(&url).await,
+                None => Ok(Vec::new()),
             }
+        })
+        .buffered(self.config.chunk_concurrency.max(1));
+        for link in links {
+            let Some(got) = fetched.next().await else {
+                break;
+            };
+            let got = got?;
             walk.chunk(link.chunk_index, link.row_count, got.len())?;
             rows.extend(got);
         }
@@ -740,9 +768,15 @@ impl Source for DatabricksSource {
             let mut total_pages = 0usize;
             while let Some(c) = chunk {
                 if let Some(links) = c.external_links.as_ref() {
+                    let mut downloads = futures::stream::iter(
+                        links.iter().map(|l| l.external_link.clone()).collect::<Vec<_>>(),
+                    )
+                    .map(|url| self.fetch_arrow_link_owned(url))
+                    .buffered(self.config.chunk_concurrency.max(1));
                     for link in links {
-                        if let Some(url) = link.external_link.as_deref() {
-                            let batches = self.fetch_arrow_link(url).await?;
+                        let Some(got) = downloads.next().await else { break };
+                        let batches = got?;
+                        if link.external_link.is_some() {
                             let mut link_rows = 0usize;
                             for batch in batches {
                                 link_rows += batch.num_rows();
@@ -793,9 +827,15 @@ impl Source for DatabricksSource {
                 let mut chunk = resp.result;
                 while let Some(c) = chunk {
                     if let Some(links) = c.external_links.as_ref() {
+                        let mut downloads = futures::stream::iter(
+                            links.iter().map(|l| l.external_link.clone()).collect::<Vec<_>>(),
+                        )
+                        .map(|url| self.fetch_arrow_link_owned(url))
+                        .buffered(self.config.chunk_concurrency.max(1));
                         for link in links {
-                            if let Some(url) = link.external_link.as_deref() {
-                                let batches = self.fetch_arrow_link(url).await?;
+                            let Some(got) = downloads.next().await else { break };
+                            let batches = got?;
+                            if link.external_link.is_some() {
                                 let link_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                                 walk.chunk(link.chunk_index, link.row_count, link_rows)?;
                                 for batch in &batches {
@@ -996,6 +1036,7 @@ mod tests {
             statement_timeout_secs: 3600,
             batch_size: 1000,
             arrow_native: false,
+            chunk_concurrency: 1,
             result_disposition: ResultDisposition::default(),
             replication: DatabricksReplication::Incremental {
                 column: "ts".into(),

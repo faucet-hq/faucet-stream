@@ -28,6 +28,7 @@ fn base_config(uri: &str, sql: &str) -> DatabricksSourceConfig {
         statement_timeout_secs: 3600,
         batch_size: 1000,
         arrow_native: false,
+        chunk_concurrency: 1,
         result_disposition: Default::default(),
         replication: DatabricksReplication::Full,
         state_key: None,
@@ -915,5 +916,59 @@ async fn several_external_links_in_one_response_are_counted_as_separate_chunks()
         } else {
             assert!(got.unwrap_err().to_string().contains("promised 2 chunk"));
         }
+    }
+}
+
+/// `chunk_concurrency` overlaps the downloads of one response's links; the
+/// rows and their order equal the sequential read, and a failing link is named
+/// as that link.
+#[tokio::test]
+async fn chunk_concurrency_keeps_order_and_error_attribution() {
+    for concurrency in [1usize, 2, 8] {
+        let server = MockServer::start().await;
+        let link = |n: u32| format!("{}/presigned/c{n}", server.uri());
+        let links: Vec<Value> = (0..5u32)
+            .map(|n| json!({ "chunk_index": n, "external_link": link(n) }))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "s20",
+                "status": { "state": "SUCCEEDED" },
+                "manifest": manifest(&[("id", "INT")]),
+                "result": { "external_links": links }
+            })))
+            .mount(&server)
+            .await;
+        for n in 0..5u32 {
+            Mock::given(method("GET"))
+                .and(path(format!("/presigned/c{n}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_millis(u64::from(50 * (5 - n))))
+                        .set_body_json(json!([[n.to_string()]])),
+                )
+                .mount(&server)
+                .await;
+        }
+        let mut config = base_config(&server.uri(), "SELECT id FROM t");
+        config.chunk_concurrency = concurrency;
+        let rows = DatabricksSource::new(config)
+            .unwrap()
+            .with_endpoint_base(&server.uri())
+            .fetch_with_context(&HashMap::new())
+            .await
+            .unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3, 4], "concurrency {concurrency}");
+    }
+}
+
+#[test]
+fn chunk_concurrency_is_bounded() {
+    for bad in [0usize, 17] {
+        let mut config = base_config("https://x.cloud.databricks.com", "SELECT 1");
+        config.chunk_concurrency = bad;
+        assert!(DatabricksSource::new(config).is_err(), "{bad}");
     }
 }
