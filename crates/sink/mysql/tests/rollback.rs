@@ -41,7 +41,8 @@ async fn start_mysql() -> (ContainerAsync<Mysql>, String) {
 
 async fn exec(url: &str, sql: &str) {
     let pool = sqlx::MySqlPool::connect(url).await.expect("pool");
-    sqlx::query(sql).execute(&pool).await.expect("exec");
+    // The text protocol: MySQL refuses CREATE TRIGGER as a prepared statement.
+    sqlx::raw_sql(sql).execute(&pool).await.expect("exec");
     pool.close().await;
 }
 
