@@ -122,7 +122,7 @@ pub struct SubmitRequest {
     #[serde(skip)]
     pub caller_fields: crate::params::CallerFields,
     /// Set in-process by [`crate::runtime::server::submit`], never accepted
-    /// from a client: the digest of this request ([`request_digest`]), stored
+    /// from a client: the digest of this request (`request_digest`), stored
     /// with its idempotency claim once the run is recorded so a replay is
     /// answered before its config is loaded (#1190, SERVE-CORE-L13).
     #[serde(skip)]
