@@ -18,13 +18,12 @@ use tiberius::{ColumnData, Row};
 /// Decode every column of `row` into a JSON object keyed by column name.
 pub fn row_to_json(row: &Row) -> Result<Value, FaucetError> {
     let mut map = Map::with_capacity(row.columns().len());
-    let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
     for (i, (col, data)) in row.cells().enumerate() {
         let value = match cell_to_json(is_money(&col.column_type()), data) {
             Some(v) => v,
             None => decode_temporal(row, i, data)?,
         };
-        map.insert(names[i].clone(), value);
+        map.insert(col.name().to_string(), value);
     }
     Ok(Value::Object(map))
 }

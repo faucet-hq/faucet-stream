@@ -179,14 +179,14 @@ pub fn check_gap(
 /// Split a decoded change row's columns into the business columns (the table's
 /// own columns) and drop every CDC metadata / helper column (`__$*` and the
 /// `__faucet_lsn` alias). Pure.
-pub fn business_columns(decoded: &Value) -> Map<String, Value> {
+pub fn business_columns(decoded: Value) -> Map<String, Value> {
     let mut out = Map::new();
     if let Value::Object(map) = decoded {
         for (k, v) in map {
             if k == LSN_ALIAS || k == SEQVAL_ALIAS || k.starts_with("__$") {
                 continue;
             }
-            out.insert(k.clone(), v.clone());
+            out.insert(k, v);
         }
     }
     out
@@ -438,7 +438,7 @@ mod tests {
             "id": 1,
             "name": "alice"
         });
-        let cols = business_columns(&decoded);
+        let cols = business_columns(decoded);
         assert_eq!(cols.len(), 2);
         assert_eq!(cols["id"], json!(1));
         assert_eq!(cols["name"], json!("alice"));

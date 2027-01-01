@@ -1045,7 +1045,7 @@ impl TxAssembler {
                 &q.table,
                 &change.lsn_hex,
                 change.seqval_hex.as_deref(),
-                business_columns(&change.decoded),
+                business_columns(change.decoded),
             ));
             self.emitted = true;
         }

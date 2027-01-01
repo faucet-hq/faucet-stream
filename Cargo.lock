@@ -5903,6 +5903,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-catalog-sql",
  "iceberg-storage-opendal",
+ "metrics",
  "parquet 58.4.2",
  "schemars 1.2.3",
  "serde",

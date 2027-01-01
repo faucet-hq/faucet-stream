@@ -291,6 +291,17 @@ pub struct IcebergSinkConfig {
     #[serde(default = "default_target_file_size_mb")]
     pub target_file_size_mb: u64,
 
+    /// Bound on the Arrow bytes a partitioned table's open writers may hold
+    /// (MiB, default `512`, `1` to `65536`). A wide partition fan-out keeps one
+    /// Parquet encoder per partition; past this bound the largest writer is
+    /// closed into a finished data file (committed with the rest at the next
+    /// flush) and a later row of its partition opens a new file, so memory stays
+    /// bounded at the cost of more, smaller files (a WARN and a counter say
+    /// when that happens). An unpartitioned table has one writer and ignores it.
+    #[serde(default = "default_max_buffered_write_mb")]
+    #[schemars(extend("x-faucet-caller-max" = 1024))]
+    pub max_buffered_write_mb: u64,
+
     /// Parquet codec settings.
     #[serde(default)]
     pub parquet: ParquetOpts,
@@ -315,6 +326,10 @@ fn default_create_if_missing() -> bool {
 
 fn default_target_file_size_mb() -> u64 {
     256
+}
+
+fn default_max_buffered_write_mb() -> u64 {
+    512
 }
 
 fn default_batch_size() -> usize {
@@ -421,6 +436,13 @@ impl IcebergSinkConfig {
             return Err(FaucetError::Config(
                 "iceberg: `target_file_size_mb` must be > 0".to_string(),
             ));
+        }
+
+        if !(1..=65_536).contains(&self.max_buffered_write_mb) {
+            return Err(FaucetError::Config(format!(
+                "iceberg: `max_buffered_write_mb` must be between 1 and 65536, got {}",
+                self.max_buffered_write_mb
+            )));
         }
 
         // Batch size

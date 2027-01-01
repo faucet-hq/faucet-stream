@@ -1151,3 +1151,38 @@ async fn base64_binary_lands_in_a_pre_created_table() {
     assert_eq!(rows[1]["b"], "AAAA", "all-hex base64 is not read as hex");
     assert_eq!(rows[1]["u"], "AAECAwQFBgcICQoLDA0ODw==");
 }
+
+/// A wide partition fan-out stays bounded: with a 1 MiB bound the largest
+/// writers are closed early, every row still lands once, and the table commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wide_partition_fanout_is_bounded_and_lossless() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = serde_json::to_value(sink_config(&dir, "wide")).unwrap();
+    cfg["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    cfg["max_buffered_write_mb"] = json!(1);
+    let sink = IcebergSink::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .expect("IcebergSink::new");
+    let filler = "x".repeat(2048);
+    let records: Vec<_> = (0i64..1_000)
+        .map(|i| json!({"id": i, "region": format!("r{}", i % 200), "pad": filler}))
+        .collect();
+    sink.write_batch(&records).await.expect("write_batch");
+    sink.flush().await.expect("flush commits");
+    let rows = read_rows(&dir, "wide").await;
+    assert_eq!(rows.len(), 1_000, "no row is lost or repeated by early closes");
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r["id"], i as i64);
+    }
+}
+
+#[test]
+fn max_buffered_write_mb_is_validated() {
+    let dir = TempDir::new().expect("tempdir");
+    for bad in [0u64, 65_537] {
+        let mut cfg = serde_json::to_value(sink_config(&dir, "t")).unwrap();
+        cfg["max_buffered_write_mb"] = json!(bad);
+        let parsed: IcebergSinkConfig = serde_json::from_value(cfg).unwrap();
+        assert!(parsed.validate().is_err(), "{bad}");
+    }
+}

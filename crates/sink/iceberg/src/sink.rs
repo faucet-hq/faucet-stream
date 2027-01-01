@@ -658,7 +658,14 @@ impl IcebergDriver {
             let writer = calls
                 .call_once(
                     "write",
-                    TableWriter::new(table, compression, self.config.target_file_size_mb),
+                    TableWriter::new(
+                        table,
+                        compression,
+                        self.config.target_file_size_mb,
+                        self.config
+                            .max_buffered_write_mb
+                            .saturating_mul(1024 * 1024),
+                    ),
                 )
                 .await?;
             state.writer = Some(writer);
