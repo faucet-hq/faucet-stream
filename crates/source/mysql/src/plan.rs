@@ -120,6 +120,26 @@ fn typed<'r, T: Decode<'r, MySql>>(raw: MySqlValueRef<'r>) -> Option<T> {
     T::decode(raw).ok()
 }
 
+/// `-?digits[.digits]` with no negative zero: text the decimal type would render
+/// unchanged.
+fn plain_decimal(t: &str) -> bool {
+    let (neg, body) = t.strip_prefix('-').map_or((false, t), |b| (true, b));
+    let (int, frac) = body.split_once('.').map_or((body, ""), |(i, f)| (i, f));
+    let digits_only = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    if int.is_empty()
+        || !digits_only(int)
+        || !digits_only(frac)
+        || (body.contains('.') && frac.is_empty())
+    {
+        return false;
+    }
+    // Leading zeros other than a lone `0` before the point are not MySQL's rendering.
+    if int.len() > 1 && int.starts_with('0') {
+        return false;
+    }
+    !(neg && int.bytes().chain(frac.bytes()).all(|b| b == b'0'))
+}
+
 #[derive(Debug)]
 pub(crate) struct PlannedColumn {
     pub(crate) name: String,
@@ -174,8 +194,16 @@ impl PlannedColumn {
                 DecodeKind::Date => typed::<NaiveDate>(raw).map(|v| Value::String(v.to_string())),
                 DecodeKind::Time => typed::<sqlx::mysql::types::MySqlTime>(raw)
                     .map(|v| Value::String(time_text(&v))),
-                DecodeKind::Decimal => typed::<sqlx::types::BigDecimal>(raw)
-                    .map(|v| Value::String(v.to_plain_string())),
+                // MySQL sends a DECIMAL as its exact text at the declared scale; a plain
+                // digit string is that value already. Anything else (and a negative zero,
+                // which the decimal type renders without its sign) takes the typed decode.
+                DecodeKind::Decimal => {
+                    match typed::<String>(raw.clone()).filter(|t| plain_decimal(t)) {
+                        Some(text) => Some(Value::String(text)),
+                        None => typed::<sqlx::types::BigDecimal>(raw)
+                            .map(|v| Value::String(v.to_plain_string())),
+                    }
+                }
                 DecodeKind::Bytes { text } => typed::<Vec<u8>>(raw).map(|v| bytes_to_json(v, text)),
             };
         match planned {
@@ -259,3 +287,18 @@ pub(crate) fn decode_row(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod decimal_text_tests {
+    use super::plain_decimal;
+
+    #[test]
+    fn only_plain_decimal_text_skips_the_typed_decode() {
+        for ok in ["0", "0.00", "12", "-12.50", "123456789012345678901234567890.123456789012345678901234567890"] {
+            assert!(plain_decimal(ok), "{ok}");
+        }
+        for not in ["", "-", "-0", "-0.00", "1.", ".5", "+1", "007", "1e5", "1.2.3", "NaN", " 1"] {
+            assert!(!plain_decimal(not), "{not}");
+        }
+    }
+}
