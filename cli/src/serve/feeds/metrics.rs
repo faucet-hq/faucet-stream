@@ -282,6 +282,10 @@ pub fn forget_feed(feed: &str, deliveries: &[String]) {
     depth(feed, 0);
     undelivered_ratio(feed, 0.0);
     held(feed, 0);
+    // The flags too, or a deleted feed keeps a standing alert (#1190,
+    // SERVE-AUTO-L16).
+    store_moved(feed, false);
+    maintenance_behind(feed, false);
     for d in deliveries {
         forget_delivery(feed, d);
     }

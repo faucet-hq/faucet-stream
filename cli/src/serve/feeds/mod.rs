@@ -235,6 +235,11 @@ pub struct Snapshot {
     /// Stored feeds with a removal to finish: deleted ones, and ones that
     /// dropped a delivery.
     pub unfinished: Vec<FeedRecord>,
+    /// The keys of feeds that are defined but could not be prepared just now
+    /// (a `--feeds` file feed whose set-up failed, a stored feed that cannot
+    /// be built): a sender addressing one is told to retry (503), never that
+    /// it is unauthorized (#1190, SERVE-AUTO-M2).
+    pub unprepared: HashSet<String>,
     pub loaded_at: Instant,
     loaded: bool,
 }
@@ -263,6 +268,7 @@ impl Snapshot {
             feeds,
             tenant_limits,
             unfinished: Vec::new(),
+            unprepared: HashSet::new(),
             loaded_at: Instant::now(),
             loaded: true,
         }
@@ -279,6 +285,11 @@ impl Snapshot {
         self.by_key.get(&feed_key(tenant, name)).cloned()
     }
 
+    /// Whether the feed `name` of `tenant` is defined but not prepared.
+    pub fn is_unprepared(&self, tenant: Option<&str>, name: &str) -> bool {
+        self.unprepared.contains(&feed_key(tenant, name))
+    }
+
     pub fn by_uid(&self, uid: &str) -> Option<Arc<Feed>> {
         self.by_uid.get(uid).cloned()
     }
@@ -286,6 +297,25 @@ impl Snapshot {
     /// The token whose SHA-256 (lowercase hex) is `hash`.
     pub fn token(&self, hash: &str) -> Option<&FeedTokenRecord> {
         self.tokens.get(hash)
+    }
+
+    /// The tokens of `feed_uid` that stopped being usable (revoked or
+    /// expired) before `before`: nothing accepts them, and they only widen
+    /// every refresh (#1190, SERVE-AUTO-L25).
+    pub fn retired_tokens(
+        &self,
+        feed_uid: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<FeedTokenRecord> {
+        self.tokens
+            .values()
+            .filter(|t| t.feed == feed_uid)
+            .filter(|t| {
+                let ended = t.revoked_at.into_iter().chain(t.expires_at).min();
+                ended.is_some_and(|e| e < before) && !t.usable(chrono::Utc::now())
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn age(&self) -> Duration {
@@ -990,6 +1020,7 @@ impl FeedsRuntime {
             }
         }
         let mut feeds: Vec<Arc<Feed>> = Vec::new();
+        let mut unprepared: HashSet<String> = HashSet::new();
         let mut taken: HashSet<String> = HashSet::new();
         for spec in &self.file.feeds {
             let key = feed_key(spec.tenant.as_deref(), &spec.name);
@@ -1000,6 +1031,7 @@ impl FeedsRuntime {
                     feeds.push(Arc::new(feed));
                 }
                 Err(e) => {
+                    unprepared.insert(key.clone());
                     tracing::warn!(feed = %spec.name, error = %e, "could not prepare a --feeds file feed; retrying")
                 }
             }
@@ -1021,6 +1053,7 @@ impl FeedsRuntime {
             match feed_of_record(state, &record) {
                 Ok(feed) => feeds.push(Arc::new(feed)),
                 Err(e) => {
+                    unprepared.insert(record.key());
                     tracing::warn!(feed = %record.name(), error = %e, "skipping a stored feed that cannot be read")
                 }
             }
@@ -1055,6 +1088,7 @@ impl FeedsRuntime {
         }
         let mut snapshot = Snapshot::new(feeds, tokens, tenant_limits);
         snapshot.unfinished = unfinished;
+        snapshot.unprepared = unprepared;
         let snapshot = Arc::new(snapshot);
         *self
             .snapshot

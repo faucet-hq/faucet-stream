@@ -3560,6 +3560,22 @@ pub async fn token_create(
     if expires_at.is_some_and(|t| t <= now) {
         return Err(unprocessable("expires_at is in the past"));
     }
+    // A feed keeps a bounded number of usable tokens, so the snapshot every
+    // replica refreshes stays small (#1190, SERVE-AUTO-L25).
+    let usable = state
+        .history()
+        .feed_token_list(Some(found.feed.uid.as_str()))
+        .await
+        .map_err(ServeError::from)?
+        .iter()
+        .filter(|t| t.usable(now))
+        .count();
+    if usable >= MAX_ACTIVE_TOKENS_PER_FEED {
+        return Err(unprocessable(format!(
+            "feed '{name}' already has {usable} usable tokens (at most \
+             {MAX_ACTIVE_TOKENS_PER_FEED}); revoke one first"
+        )));
+    }
     let text = new_token();
     crate::secrets::registry::register_server(&text);
     let record = FeedTokenRecord {
@@ -3586,6 +3602,9 @@ pub async fn token_create(
     after_change(state).await;
     Ok((TokenView::from(&record), text))
 }
+
+/// The most usable (neither revoked nor expired) tokens one feed may hold.
+pub const MAX_ACTIVE_TOKENS_PER_FEED: usize = 50;
 
 /// A feed's tokens.
 pub async fn token_list(

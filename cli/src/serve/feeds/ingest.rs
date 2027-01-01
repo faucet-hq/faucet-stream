@@ -1269,7 +1269,13 @@ async fn handle(
         },
     };
     let Some(Admitted { feed, token }) = admitted else {
-        // The sender is told the same whether the feed exists or not.
+        // A feed that exists but cannot be prepared right now answers 503:
+        // a 401 would make the sender drop events it should retry (#1190,
+        // SERVE-AUTO-M2). Any other name is told the same whether the feed
+        // exists or not.
+        if snapshot.is_unprepared(tenant.as_deref(), &name) {
+            return Err(before(stale()));
+        }
         return Err((
             snapshot.feed(tenant.as_deref(), &name),
             Refusal::unauthorized(),

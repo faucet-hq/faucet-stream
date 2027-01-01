@@ -102,6 +102,8 @@ struct RunBuffer {
     /// Bytes of line text in the ring; changed only under the ring lock.
     ring_bytes: AtomicUsize,
     seq: AtomicU64,
+    /// The last durable key this buffer issued (see [`Self::persist_key`]).
+    last_key: AtomicU64,
     tx: broadcast::Sender<LogMsg>,
     ended: AtomicBool,
 }
@@ -113,8 +115,33 @@ impl RunBuffer {
             ring: Mutex::new(VecDeque::with_capacity(64)),
             ring_bytes: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
+            last_key: AtomicU64::new(0),
             tx,
             ended: AtomicBool::new(false),
+        }
+    }
+
+    /// The durable ordering key of a line of this run: the time-based
+    /// [`persist_seq`], never at or below the key this buffer issued before,
+    /// so a backward clock step cannot place a line under the delivered
+    /// position of an earlier one (#1190, SERVE-AUTO-L19).
+    fn persist_key(&self, local: u64) -> u64 {
+        self.persist_key_at(persist_seq(local))
+    }
+
+    fn persist_key_at(&self, time_key: u64) -> u64 {
+        let mut prev = self.last_key.load(Ordering::Relaxed);
+        loop {
+            let next = time_key.max(prev.saturating_add(1));
+            match self.last_key.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(seen) => prev = seen,
+            }
         }
     }
 
@@ -310,8 +337,17 @@ impl LogHub {
         level: &str,
         ts: String,
         line: String,
-        attrs: std::collections::BTreeMap<String, String>,
+        mut attrs: std::collections::BTreeMap<String, String>,
     ) {
+        // Postgres TEXT cannot hold a NUL: one such line would fail the whole
+        // batch insert. It is replaced where every line enters (#1190,
+        // SERVE-AUTO-L20).
+        let line = crate::logship::no_nul(line);
+        if attrs.values().any(|v| v.contains('\0')) {
+            for v in attrs.values_mut() {
+                *v = crate::logship::no_nul(std::mem::take(v));
+            }
+        }
         if self.closed.contains_key(run_id) {
             // A late line of a finished run (a detached task warning after the
             // end): the live tail may still show it while its buffer exists,
@@ -340,7 +376,7 @@ impl LogHub {
             && tx
                 .try_send(PersistMsg::Line {
                     run_id: run_id.to_string(),
-                    seq: persist_seq(seq),
+                    seq: buffer.persist_key(seq),
                     ts,
                     level: level.to_string(),
                     line,
@@ -801,6 +837,21 @@ where
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    /// #1190 SERVE-AUTO-L19: a clock that steps back never lowers a run's keys.
+    #[test]
+    fn durable_keys_of_one_run_never_go_backwards() {
+        let b = RunBuffer::new();
+        let a = b.persist_key_at(1_000_000);
+        let c = b.persist_key_at(500_000); // the clock stepped back
+        let d = b.persist_key_at(500_000);
+        assert!(c > a && d > c, "{a} {c} {d}");
+        assert_eq!(
+            b.persist_key_at(9_000_000),
+            9_000_000,
+            "time wins when ahead"
+        );
+    }
+
     use super::*;
     use futures::StreamExt;
 

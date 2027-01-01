@@ -218,20 +218,34 @@ fn a_refusal_that_passes_with_time_is_not_counted() {
         assert!(matches!(runner::classify(e), Refusal::Transient(_)));
     }
     for e in [
-        ServeError::NotFound,
         ServeError::Forbidden("params screen".into()),
+        ServeError::BadConfig("bad".into()),
+        ServeError::Unprocessable {
+            message: "the config does not validate".into(),
+            details: None,
+        },
+    ] {
+        assert!(matches!(runner::classify(e), Refusal::Permanent(_)));
+    }
+    // A cause someone fixes elsewhere holds the delivery (recorded, backed
+    // off, not counted): a suspended tenant or a connection needing
+    // re-authorization (409), a missing template, a policy refusal (#1190,
+    // SERVE-AUTO-L17; these asserted Permanent, which counted them against
+    // the events and stalled the delivery).
+    for e in [
+        ServeError::NotFound,
         ServeError::Conflict("the connection needs re-authorization".into()),
+        ServeError::Conflict("tenant 'acme' is suspended".into()),
         ServeError::Unprocessable {
             message: "policy refusal".into(),
             details: None,
         },
-        ServeError::BadConfig("bad".into()),
     ] {
-        assert!(matches!(runner::classify(e), Refusal::Permanent(_)));
+        assert!(matches!(runner::classify(e), Refusal::Blocked(_)));
     }
     assert_eq!(
         runner::classify(ServeError::NotFound),
-        Refusal::Permanent("the template was not found".into())
+        Refusal::Blocked("the template was not found".into())
     );
 }
 
