@@ -2950,7 +2950,7 @@ async fn a_large_signed_body_is_handled_off_the_async_worker() {
                 "header": "X-Signature", "secret": "hmac-secret-bulk", "prefix": "sha256=",
                 "timestamp_header": "X-Timestamp", "tolerance_secs": 300
             }},
-            "dedupe": {"body_path": "$.id"}
+            "dedupe": {"body_path": "id"}
         }
     }))
     .await;
@@ -3003,16 +3003,20 @@ async fn a_large_signed_body_is_handled_off_the_async_worker() {
     assert_eq!(bad.status, 401, "{}", bad.body);
 }
 
-/// A stored token row this server cannot decode (a newer release's shape)
-/// cannot be tied to a feed, so a sender whose credential finds no match is
-/// told to retry (503), never that it is unauthorized (401); the readable
-/// tokens keep working (#1190, SERVE-HIST-M2).
+/// A stored token row this server cannot decode (a newer release's shape) is
+/// tied to its feed by the row's feed column: a sender to THAT feed whose
+/// credential finds no match is told to retry (503), never that it is
+/// unauthorized (401); the readable tokens keep working, and a token row
+/// naming no defined feed blinds nobody (#1190, SERVE-HIST-M2, A-4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_token_row_answers_503_not_401_and_the_rest_keep_working() {
     let dir = tempfile::tempdir().unwrap();
     let srv = Srv::start(dir.path(), &[]).await;
-    let (_uid, token) = srv
+    let (uid, token) = srv
         .feed(json!({"name": "orders", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (_, other_token) = srv
+        .feed(json!({"name": "other", "ingest": {"auth": {"tokens": "managed"}}}))
         .await;
     let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect(&format!(
         "sqlite:{}",
@@ -3020,15 +3024,30 @@ async fn an_unreadable_token_row_answers_503_not_401_and_the_rest_keep_working()
     ))
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
-         VALUES ('tok-bad', 'x', '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
+    // A row for a feed nobody defined blinds no feed; a row of `orders` may be
+    // a sender's own token, so `orders` answers 503 to a credential it cannot
+    // match.
+    for (id, feed) in [
+        ("tok-stray", "x".to_string()),
+        ("tok-bad", uid.as_str().to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) \
+             VALUES (?, ?, '2026-01-01T00:00:00.000000Z', '{\"nope\": 1}')",
+        )
+        .bind(id)
+        .bind(feed)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
     srv.state.feeds().refresh_now(&srv.state).await.unwrap();
     assert_eq!(srv.push("orders", &token, r#"{"n": 1}"#).await.status, 202);
+    assert_eq!(
+        srv.push("other", &other_token, r#"{"n": 1}"#).await.status,
+        202
+    );
+    assert_eq!(srv.push("other", "fdt_wrong", "{}").await.status, 401);
     let wrong = srv.push("orders", "fdt_wrong", "{}").await;
     assert_eq!(wrong.status, 503, "{}", wrong.body);
     assert!(wrong.retry_after.is_some());

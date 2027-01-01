@@ -449,7 +449,7 @@ pub fn start_of(start: crate::serve::history::feeds::StartSpec) -> Start {
 
 /// A stored feed's runnable form with the revision and update time it was
 /// built from.
-type BuiltFeed = (u64, chrono::DateTime<chrono::Utc>, Arc<Feed>);
+type BuiltFeed = (u64, chrono::DateTime<chrono::Utc>, usize, Arc<Feed>);
 
 /// The feeds runtime a server carries.
 pub struct FeedsRuntime {
@@ -548,6 +548,14 @@ impl FeedsRuntime {
             }
             None => (*held).map_or((None, None), |h| (h.value, Some(h.as_of))),
         }
+    }
+
+    /// Forget the cached 24-hour figure of a feed that just stored events.
+    pub fn forget_bytes_24h(&self, uid: &str) {
+        self.bytes_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(uid);
     }
 
     pub fn new(settings: FeedSettings, file: spec::LoadedFile, stores: stores::Stores) -> Self {
@@ -1191,16 +1199,20 @@ impl FeedsRuntime {
             .built
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((revision, updated, feed)) = built.get(&record.uid)
+        // The signature secret is opened with the vault: a different vault
+        // (a rotated key) must not reuse a build made with another.
+        let vault = state.vault().map_or(0, |v| Arc::as_ptr(&v) as usize);
+        if let Some((revision, updated, built_with, feed)) = built.get(&record.uid)
             && *revision == record.revision
             && *updated == record.updated_at
+            && *built_with == vault
         {
             return Ok(feed.clone());
         }
         let feed = Arc::new(feed_of_record(state, record)?);
         built.insert(
             record.uid.clone(),
-            (record.revision, record.updated_at, feed.clone()),
+            (record.revision, record.updated_at, vault, feed.clone()),
         );
         Ok(feed)
     }

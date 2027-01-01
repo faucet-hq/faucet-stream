@@ -1552,6 +1552,11 @@ async fn handle(
         .map(|(_, n)| n)
         .sum();
     metrics::ingested(&label, ack.stored(), bytes);
+    // The cached 24-hour figure predates what was just stored: count again
+    // at the next view rather than after the TTL (SERVE-AUTO-L7).
+    if bytes > 0 {
+        rt.forget_bytes_24h(uid);
+    }
     if ack.duplicates > 0 {
         metrics::dedupe_hits(&label, ack.duplicates);
     }

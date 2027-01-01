@@ -997,7 +997,9 @@ async fn a_feed_source_runs_only_as_a_delivery() {
         .contains("under the tenant")
     );
 
-    // A template that disappears is a refusal a retry cannot fix: it counts.
+    // A template that disappears is a refusal someone fixes elsewhere (they
+    // register it again): it is held and reported, not counted toward a stall
+    // (SERVE-AUTO-L17).
     service::create(
         &srv.state,
         &admin(),
@@ -1013,13 +1015,21 @@ async fn a_feed_source_runs_only_as_a_delivery() {
         .unwrap();
     srv.append("orders", 1..=2).await;
     let refused = srv
-        .until("orders", "lake", true, "a counted refusal", |p| {
-            p.status.consecutive_failures >= 1
+        .until("orders", "lake", true, "a held refusal", |p| {
+            p.status.last_error.is_some()
         })
         .await;
     assert_eq!(refused.cursor, 1);
     assert!(!refused.claimed, "the claimer released its own claim");
-    assert_eq!(refused.status.last_run.as_ref().unwrap().outcome, "failed");
+    assert_eq!(
+        refused.status.consecutive_failures, 0,
+        "a held refusal is not counted"
+    );
+    assert_eq!(
+        refused.status.last_error.as_deref(),
+        Some("the template was not found")
+    );
+    assert_eq!(refused.status.last_run.as_ref().unwrap().outcome, "refused");
     assert!(refused.status.last_run.as_ref().unwrap().run_id.is_none());
 
     // An update may not rename the feed or move it to another store.
