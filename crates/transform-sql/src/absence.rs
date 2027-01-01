@@ -151,7 +151,7 @@ const NOT_ALIAS: &[&str] = &[
     "sample",
 ];
 
-fn word<'a>(t: Option<&'a Tok>) -> Option<&'a str> {
+fn word(t: Option<&Tok>) -> Option<&str> {
     match t {
         Some(Tok::Word(w)) => Some(w.as_str()),
         _ => None,

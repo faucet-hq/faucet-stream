@@ -189,10 +189,9 @@ impl GoogleServiceAccountProvider {
             })
             .await?;
         if !reply.is_success() {
-            let status = reply.status;
-            let body = reply.text();
+            let failure = reply.failure_text("google_service_account token request failed");
             return Err(FaucetError::Auth(format!(
-                "google_service_account token request failed (HTTP {status}): {body} \
+                "{failure} \
                  (service account {}, subject {}, scopes {})",
                 self.client_email,
                 self.subject.as_deref().unwrap_or("none"),

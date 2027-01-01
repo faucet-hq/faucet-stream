@@ -45,12 +45,34 @@ pub(crate) struct TokenReply {
 }
 
 impl TokenReply {
-    pub fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
-    }
-
+    #[cfg(test)]
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// `"{what} (HTTP {status}) [{code}]: {excerpt}"` for a failed reply. The
+    /// OAuth `error` code leads (so a rejected grant is recognised whatever the
+    /// body length) and the excerpt is cut at 2 KiB on a character boundary.
+    pub fn failure_text(&self, what: &str) -> String {
+        let text = String::from_utf8_lossy(&self.body);
+        let max = faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN;
+        let excerpt = if text.len() > max {
+            let mut end = max;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...(truncated)", &text[..end])
+        } else {
+            text.into_owned()
+        };
+        match oauth_error(&self.body) {
+            Some(code) => format!("{what} (HTTP {}) [{code}]: {excerpt}", self.status),
+            None => format!("{what} (HTTP {}): {excerpt}", self.status),
+        }
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
     }
 }
 
@@ -96,15 +118,11 @@ pub(crate) fn may_have_reached(e: &FaucetError) -> bool {
 
 /// A `Retry-After: <seconds>` delay, capped at [`MAX_RETRY_AFTER`].
 pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let secs: u64 = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+    faucet_core::util::retry_after(headers).map(|d| d.min(MAX_RETRY_AFTER))
 }
+
+/// The most of a non-2xx body that is read (the OAuth `error` object leads it).
+const ERROR_BODY_READ: usize = 16 * 1024;
 
 /// Send the request `make` builds, retrying transient failures, and return
 /// the final reply (success, a permanent failure, or the last transient one).
@@ -138,7 +156,15 @@ pub(crate) async fn send_token_request(
             let resp = http.send(make()?).await?;
             let status = resp.status().as_u16();
             let wait = retry_after(resp.headers());
-            let body = http.bytes(resp).await?;
+            let body = if (200..300).contains(&status) {
+                http.bytes(resp).await?
+            } else {
+                // Lossy and never an error: an oversize error body must not turn
+                // a retriable 5xx into a hard failure.
+                faucet_core::http::bounded_error_text(resp, ERROR_BODY_READ)
+                    .await
+                    .into_bytes()
+            };
             let retry = match grant {
                 Grant::Idempotent => is_transient(status, &body),
                 Grant::Rotating => is_decline(status, &body, wait),
@@ -367,5 +393,53 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(err, FaucetError::Http(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod failure_text_tests {
+    use super::*;
+
+    fn reply(status: u16, body: &str) -> TokenReply {
+        TokenReply {
+            status,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_excerpt_is_cut_on_a_char_boundary_and_the_error_code_leads() {
+        let body = format!(
+            "{{\"error\":\"invalid_grant\",\"pad\":\"{}\"}}",
+            "\u{e9}".repeat(3000)
+        );
+        let text = reply(400, &body).failure_text("x failed");
+        assert!(
+            text.starts_with("x failed (HTTP 400) [invalid_grant]: "),
+            "{text}"
+        );
+        assert!(text.ends_with("...(truncated)"));
+        assert!(text.len() < 2200);
+        assert!(crate::is_rejected_grant(&FaucetError::Auth(text)));
+    }
+
+    #[test]
+    fn a_short_body_is_kept_whole() {
+        assert_eq!(
+            reply(403, "forbidden-body").failure_text("t"),
+            "t (HTTP 403): forbidden-body"
+        );
+    }
+
+    #[test]
+    fn a_date_form_retry_after_makes_a_503_a_decline() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2099 07:28:00 GMT".parse().unwrap(),
+        );
+        let wait = retry_after(&h);
+        assert!(wait.is_some());
+        assert!(is_decline(503, b"", wait));
     }
 }

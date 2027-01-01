@@ -94,12 +94,16 @@ impl OAuth2ClientCredentialsProvider {
         let scope = self.scopes.join(" ");
         let reply =
             crate::retry::send_token_request(&self.http, crate::retry::Grant::Idempotent, || {
-                Ok(self.http.post(&self.token_url).form(&[
+                let mut form = vec![
                     ("grant_type", "client_credentials"),
                     ("client_id", self.client_id.as_str()),
                     ("client_secret", self.client_secret.as_str()),
-                    ("scope", scope.as_str()),
-                ]))
+                ];
+                // Some IdPs reject an empty `scope=`: send it only when set.
+                if !scope.is_empty() {
+                    form.push(("scope", scope.as_str()));
+                }
+                Ok(self.http.post(&self.token_url).form(&form))
             })
             .await?;
         parse_token_response(&reply)
@@ -762,11 +766,9 @@ fn string_array(config: &Value, key: &str) -> Vec<String> {
 
 fn parse_token_response(reply: &crate::retry::TokenReply) -> Result<TokenResponse, FaucetError> {
     if !reply.is_success() {
-        return Err(FaucetError::Auth(format!(
-            "OAuth2 token request failed (HTTP {}): {}",
-            reply.status,
-            reply.text()
-        )));
+        return Err(FaucetError::Auth(
+            reply.failure_text("OAuth2 token request failed"),
+        ));
     }
     serde_json::from_slice(&reply.body).map_err(Into::into)
 }

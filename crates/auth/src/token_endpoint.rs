@@ -155,11 +155,9 @@ impl TokenEndpointProvider {
             })
             .await?;
         if !reply.is_success() {
-            return Err(FaucetError::Auth(format!(
-                "token endpoint request failed (HTTP {}): {}",
-                reply.status,
-                reply.text()
-            )));
+            return Err(FaucetError::Auth(
+                reply.failure_text("token endpoint request failed"),
+            ));
         }
         let body: Value = serde_json::from_slice(&reply.body)?;
         let token = extract_string(&body, &self.token_path).ok_or_else(|| {

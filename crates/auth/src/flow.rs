@@ -508,7 +508,9 @@ fn xml_tokenize(input: &str) -> Vec<XmlToken> {
     out
 }
 
-fn xml_build_tree(tokens: Vec<XmlToken>) -> XmlNode {
+/// `None` when the document nests deeper than
+/// [`faucet_core::util::MAX_XML_DEPTH`] (a deep tree would recurse on drop).
+fn xml_build_tree(tokens: Vec<XmlToken>) -> Option<XmlNode> {
     let mut stack: Vec<XmlNode> = vec![XmlNode {
         tag: String::new(),
         text: String::new(),
@@ -516,11 +518,16 @@ fn xml_build_tree(tokens: Vec<XmlToken>) -> XmlNode {
     }];
     for tok in tokens {
         match tok {
-            XmlToken::Start(tag) => stack.push(XmlNode {
-                tag,
-                text: String::new(),
-                children: Vec::new(),
-            }),
+            XmlToken::Start(tag) => {
+                if stack.len() > faucet_core::util::MAX_XML_DEPTH {
+                    return None;
+                }
+                stack.push(XmlNode {
+                    tag,
+                    text: String::new(),
+                    children: Vec::new(),
+                });
+            }
             XmlToken::SelfClose(tag) => {
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(XmlNode {
@@ -548,13 +555,13 @@ fn xml_build_tree(tokens: Vec<XmlToken>) -> XmlNode {
         let node = stack.pop().unwrap();
         stack.last_mut().unwrap().children.push(node);
     }
-    stack.pop().unwrap()
+    stack.pop()
 }
 
 /// Walk a dot-path of element local names, returning the trimmed text of the
 /// first matching element. `path` = `a.b.c`; namespace prefixes are ignored.
 fn xml_dot_path(xml: &str, path: &str) -> Option<String> {
-    let root = xml_build_tree(xml_tokenize(xml));
+    let root = xml_build_tree(xml_tokenize(xml))?;
     let mut current = &root;
     for seg in path.split('.') {
         let seg = xml_local_name(seg.trim());
@@ -632,6 +639,7 @@ pub struct FlowProvider {
     logins: std::sync::atomic::AtomicU64,
     /// Recent `credential()` header values and the session that issued them.
     issued: std::sync::Mutex<std::collections::VecDeque<(String, u64)>>,
+    flight: crate::flight::Flight,
 }
 
 /// How many issued header credentials are remembered for `invalidate`.
@@ -663,6 +671,7 @@ impl FlowProvider {
             config,
             state: Mutex::new(None),
             logins: std::sync::atomic::AtomicU64::new(0),
+            flight: crate::flight::Flight::default(),
             issued: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
@@ -799,14 +808,21 @@ impl FlowProvider {
 
     /// Ensure a valid session, returning its captured context (single-flight:
     /// the lock is held across the login network calls).
-    async fn ensure_ctx(&self) -> Result<HashMap<String, String>, FaucetError> {
+    async fn ensure_ctx(
+        &self,
+        ticket: &crate::flight::Ticket,
+    ) -> Result<HashMap<String, String>, FaucetError> {
         let mut guard = self.state.lock().await;
         if let Some(s) = guard.as_ref()
             && s.valid()
         {
             return Ok(s.ctx.clone());
         }
-        let mut ctx = self.run_login().await?;
+        // A login that failed while this caller waited covers its need.
+        if let Some(e) = self.flight.failed_since(ticket, "flow") {
+            return Err(e);
+        }
+        let mut ctx = self.flight.run(self.run_login()).await?;
         let session = self
             .logins
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -850,7 +866,41 @@ impl FlowProvider {
 #[async_trait]
 impl AuthProvider for FlowProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
-        let ctx = self.ensure_ctx().await?;
+        let ticket = self.flight.ticket();
+        self.credential_with(&ticket).await
+    }
+
+    async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
+        self.invalidate_with(stale, &ticket).await
+    }
+
+    async fn request_auth(
+        &self,
+        _method: &str,
+        _url: &str,
+        _query: &std::collections::BTreeMap<String, String>,
+    ) -> Result<RequestAuth, FaucetError> {
+        let ticket = self.flight.ticket();
+        let ctx = self.ensure_ctx(&ticket).await?;
+        Ok(self.request_auth_from_ctx(&ctx))
+    }
+
+    fn reauth_statuses(&self) -> &[u16] {
+        &self.config.reauth_on
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "flow"
+    }
+}
+
+impl FlowProvider {
+    async fn credential_with(
+        &self,
+        ticket: &crate::flight::Ticket,
+    ) -> Result<Credential, FaucetError> {
+        let ctx = self.ensure_ctx(ticket).await?;
         let auth = self.request_auth_from_ctx(&ctx);
         // Header/bearer fallback for connectors that only consume `credential()`
         // (xml, graphql): return the first header placement as a header
@@ -873,8 +923,11 @@ impl AuthProvider for FlowProvider {
                 .to_owned(),
         ))
     }
-
-    async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+    async fn invalidate_with(
+        &self,
+        stale: &Credential,
+        ticket: &crate::flight::Ticket,
+    ) -> Result<Credential, FaucetError> {
         {
             let mut state = self.state.lock().await;
             // A caller naming an older session than the live one hit a 401
@@ -900,25 +953,7 @@ impl AuthProvider for FlowProvider {
                 *state = None;
             }
         }
-        self.credential().await
-    }
-
-    async fn request_auth(
-        &self,
-        _method: &str,
-        _url: &str,
-        _query: &std::collections::BTreeMap<String, String>,
-    ) -> Result<RequestAuth, FaucetError> {
-        let ctx = self.ensure_ctx().await?;
-        Ok(self.request_auth_from_ctx(&ctx))
-    }
-
-    fn reauth_statuses(&self) -> &[u16] {
-        &self.config.reauth_on
-    }
-
-    fn provider_name(&self) -> &'static str {
-        "flow"
+        self.credential_with(ticket).await
     }
 }
 
@@ -1828,5 +1863,18 @@ mod tests {
         });
         let p = FlowProvider::from_config(&cfg).unwrap();
         assert!(p.credential().await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod xml_depth_tests {
+    use super::*;
+
+    #[test]
+    fn a_document_nested_past_the_limit_yields_no_capture() {
+        let deep = |n: usize| format!("{}x{}", "<a>".repeat(n), "</a>".repeat(n));
+        let path = ["a"; 3].join(".");
+        assert_eq!(xml_dot_path(&deep(200), &path).as_deref(), Some(""));
+        assert!(xml_dot_path(&deep(300), &path).is_none());
     }
 }
