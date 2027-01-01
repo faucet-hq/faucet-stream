@@ -1201,7 +1201,7 @@ impl FeedsRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The signature secret is opened with the vault: a different vault
         // (a rotated key) must not reuse a build made with another.
-        let vault = state.vault().map_or(0, |v| Arc::as_ptr(&v) as usize);
+        let vault = state.vault_generation();
         if let Some((revision, updated, built_with, feed)) = built.get(&record.uid)
             && *revision == record.revision
             && *updated == record.updated_at

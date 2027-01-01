@@ -319,6 +319,20 @@ impl ServerState {
             .clone()
     }
 
+    /// An identity of the vault key in force (its address; `0` with no vault
+    /// or in a build without `encryption`): it changes when the key is
+    /// replaced, so a cache keyed by it is not reused across a rotation.
+    pub fn vault_generation(&self) -> usize {
+        #[cfg(feature = "encryption")]
+        {
+            self.vault().map_or(0, |v| Arc::as_ptr(&v) as usize)
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            0
+        }
+    }
+
     /// The tenant runtime.
     #[cfg(feature = "tenants")]
     pub fn tenants(&self) -> Arc<crate::serve::tenants::TenantsRuntime> {
