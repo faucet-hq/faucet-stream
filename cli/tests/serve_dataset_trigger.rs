@@ -1342,15 +1342,25 @@ async fn a_full_queue_keeps_the_pending_fire() {
     assert!(fired_runs(&state).await.is_empty());
 }
 
+/// A trigger whose config file cannot be read when it fires: the submission
+/// errors without being a refusal (a retry may read it), which is what counts
+/// as an attempt. A draining server is not an error any more (DSTRIG-M2), so
+/// these tests no longer use it to make one.
+fn with_unreadable_config(mut compiled: CompiledTriggers) -> CompiledTriggers {
+    compiled.triggers[0].spec.config = Some(faucet_cli::serve::triggers::spec::PipelineRef::Path(
+        "/nonexistent-dir/faucet-trigger.yaml".into(),
+    ));
+    compiled
+}
+
 /// An erroring submission is attempted again, and dropped on the last
 /// attempt, naming the error each time.
 #[tokio::test]
 async fn a_fire_that_keeps_erroring_is_retried_then_dropped() {
     let _log = logs();
     let down = Downstream::new();
-    let compiled = compile(&down, &[A], "wait_for: any");
+    let compiled = with_unreadable_config(compile(&down, &[A], "wait_for: any"));
     let state = state_over(memory(), &compiled);
-    state.set_draining();
     let mut w = watcher(&compiled);
     emit(&*state.history(), update("u1", A)).await;
     for attempt in 1..=4u32 {
@@ -1470,12 +1480,21 @@ async fn a_refused_tenant_fire_is_reported_for_the_tenant_and_skipped() {
 async fn the_supervised_watcher_fires_and_reports_an_unseen_dataset() {
     let down = Downstream::new();
     let compiled = compile(&down, &[A, B], "wait_for: any\npoll_interval_secs: 1");
-    let state = state_over(memory(), &compiled);
+    // Retention longer than the trigger's default join window, or the window
+    // itself is the first standing problem (DSTRIG-L7).
+    let mut cfg = test_config();
+    cfg.retain_terminal_runs = Duration::from_secs(30 * 86_400);
+    let state = state_over_config(&cfg, memory(), &compiled);
     emit(&*state.history(), update("u1", A)).await;
     let shutdown = CancellationToken::new();
     let handles =
         faucet_cli::serve::triggers::spawn_watchers(state.clone(), &compiled, shutdown.clone());
-    assert_eq!(handles.len(), 1, "one supervised dataset_updated watcher");
+    // The watcher, and with the catalog the loop re-check that runs beside it.
+    assert_eq!(
+        handles.len(),
+        1 + usize::from(cfg!(feature = "catalog")),
+        "one supervised dataset_updated watcher (+ the loop re-check)"
+    );
     wait_terminal(&state, 1).await;
     assert_eq!(
         fired_runs(&state).await[0].labels["trigger_upstream_run"],
@@ -1628,14 +1647,20 @@ async fn a_trigger_whose_pipeline_writes_what_it_watches_is_refused_at_load() {
     let looping = compile_file(
         "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///loop/out']\n    config: { version: 1, name: looper }\n",
     );
-    let err = cycles::check(&h, &looping).await.unwrap_err();
-    assert!(err.contains("form a loop: again -> again"), "{err}");
+    let cycle = cycles::check(&h, &looping)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("form a loop: again -> again"),
+        "{cycle:?}"
+    );
 
     // The same trigger over a dataset its pipeline does not write is fine.
     let fine = compile_file(
         "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///elsewhere']\n    config: { version: 1, name: looper }\n",
     );
-    cycles::check(&h, &fine).await.unwrap();
+    assert_eq!(cycles::check(&h, &fine).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -1651,8 +1676,14 @@ async fn a_loop_through_two_triggers_names_both() {
     let compiled = compile_file(
         "version: 1\ntriggers:\n  - name: a\n    type: dataset_updated\n    datasets: ['file:///c/x']\n    config: { version: 1, name: pa }\n  - name: b\n    type: dataset_updated\n    datasets: ['file:///c/y']\n    config: { version: 1, name: pb }\n",
     );
-    let err = cycles::check(&h, &compiled).await.unwrap_err();
-    assert!(err.contains("a -> b -> a"), "{err}");
+    let cycle = cycles::check(&h, &compiled)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("a -> b -> a"),
+        "{cycle:?}"
+    );
 }
 
 /// The pipeline's name is read from a config file as well as an inline
@@ -1688,8 +1719,14 @@ async fn the_loop_check_reads_a_config_files_pipeline_name() {
     h.catalog_record(&observe("fromfile", "file:///f/in", "file:///f/out"))
         .await
         .unwrap();
-    let err = cycles::check(&h, &compiled).await.unwrap_err();
-    assert!(err.contains("filed -> filed"), "{err}");
+    let cycle = cycles::check(&h, &compiled)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("filed -> filed"),
+        "{cycle:?}"
+    );
 }
 
 /// Nothing is read from the catalog when no trigger names its pipeline.
@@ -1720,11 +1757,13 @@ async fn the_backlog_is_recounted_after_a_fire() {
     assert!(poll(&mut w, &state).await);
     let status = state.triggers().dataset_status("roll").unwrap();
     assert_eq!(status.backlog, 0, "the fired updates are not a backlog");
-    // Whatever one poll left is fired by the next one without a new event.
-    poll(&mut w, &state).await;
-    wait_terminal(&state, 2).await;
+    // An `any` fire consumes every ready dataset's update: one run, and
+    // nothing is left for the next poll to fire without a new event.
+    let st = stored(&state, None).await;
+    assert_eq!((st.used[A], st.used[B]), (1, 2));
+    wait_terminal(&state, 1).await;
     assert!(!poll(&mut w, &state).await);
-    assert_eq!(fired_runs(&state).await.len(), 2);
+    assert_eq!(fired_runs(&state).await.len(), 1);
 }
 
 /// #1190 DSTRIG-L14 / L15: a reference is looked for on every poll until it
@@ -1944,6 +1983,9 @@ async fn deleting_a_tenant_deletes_its_dataset_trigger_state() {
 fn clustered_config() -> ServeConfig {
     let mut cfg = test_config();
     cfg.cluster.enabled = true;
+    // Retention longer than the default join window: the window is not the
+    // standing problem these tests look at (DSTRIG-L7).
+    cfg.retain_terminal_runs = Duration::from_secs(30 * 86_400);
     cfg
 }
 
@@ -1983,15 +2025,34 @@ fn member(id: &str, caps: Option<&[&str]>) -> faucet_cli::serve::history::Instan
 /// does not keep it is live, each poll counts, as before.
 #[tokio::test]
 async fn errors_count_once_per_interval_while_every_member_keeps_the_timestamp() {
-    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    use faucet_cli::serve::history::{CAP_DATASET_EVENTS, CAP_TRIGGER_STATE_V2, InstanceHeartbeat};
     let _log = logs();
     let down = Downstream::new();
-    let compiled = compile(&down, &[A], "wait_for: any");
-    let state = state_over_config(&clustered_config(), memory(), &compiled);
-    state
-        .cluster()
-        .set_live_members(vec![member("me", Some(&[CAP_TRIGGER_STATE_V2]))]);
-    state.set_draining();
+    let compiled = with_unreadable_config(compile(&down, &[A], "wait_for: any"));
+    // A shared SQL history: the membership a poll re-reads is the database's,
+    // so an older member is one that really heartbeated without the field.
+    let dir = tempfile::tempdir().unwrap();
+    let mine = sqlite(&dir, "me").await;
+    let old = sqlite(&dir, "old").await;
+    let beat = |caps: &[&str]| InstanceHeartbeat {
+        started_at: Utc::now(),
+        listen: None,
+        max_concurrent: 1,
+        in_flight: 0,
+        state_format: faucet_core::state_version::STATE_FORMAT,
+        pools: faucet_cli::serve::pools::default_only(),
+        capabilities: caps.iter().map(|c| (*c).to_string()).collect(),
+        clock_offset_ms: None,
+    };
+    mine.heartbeat_instance(&beat(&[CAP_TRIGGER_STATE_V2, CAP_DATASET_EVENTS]))
+        .await
+        .unwrap();
+    let state = state_over_config(&clustered_config(), mine.clone(), &compiled);
+    let live = |h: &Arc<SqliteHistory>| {
+        let h = h.clone();
+        async move { h.live_instances(Duration::from_secs(60)).await.unwrap() }
+    };
+    state.cluster().set_live_members(live(&mine).await);
     let mut w = watcher(&compiled);
     emit(&*state.history(), update("u1", A)).await;
     for _ in 0..4 {
@@ -2003,10 +2064,8 @@ async fn errors_count_once_per_interval_while_every_member_keeps_the_timestamp()
     assert!(pending.last_attempt_at.is_some());
 
     // A member that predates the field is live: back to one attempt a poll.
-    state.cluster().set_live_members(vec![
-        member("me", Some(&[CAP_TRIGGER_STATE_V2])),
-        member("old", None),
-    ]);
+    old.heartbeat_instance(&beat(&[])).await.unwrap();
+    state.cluster().set_live_members(live(&mine).await);
     let _ = w.poll(&state).await;
     let st = stored(&state, None).await;
     assert_eq!(st.pending.expect("pending").attempts, 2);
@@ -2060,8 +2119,13 @@ async fn a_live_peer_with_another_definition_keeps_the_state() {
     let ours = compile(&down, &[A, B], "wait_for: any");
     let me = state_over_config(&clustered_config(), history.clone(), &ours);
     me.set_instance_id("me");
-    me.cluster()
-        .set_live_members(vec![member("peer", Some(&[CAP_TRIGGER_STATE_V2]))]);
+    me.cluster().set_live_members(vec![member(
+        "peer",
+        Some(&[
+            CAP_TRIGGER_STATE_V2,
+            faucet_cli::serve::history::CAP_DATASET_EVENTS,
+        ]),
+    )]);
     let mut w_me = watcher(&ours);
     w_me.poll(&me).await.unwrap();
     let held = stored(&me, None).await;
@@ -2077,7 +2141,14 @@ async fn a_live_peer_with_another_definition_keeps_the_state() {
     assert_ne!(taken.epoch, before.epoch);
     assert_ne!(taken.spec, before.spec);
     assert_eq!(taken.writer.as_deref(), Some("me"));
-    assert!(w_me.standing_problem().is_none());
+    // Only the held-by-a-peer problem is gone: B was never seen, which is its
+    // own standing problem (DSTRIG-L14).
+    assert!(
+        w_me.standing_problem()
+            .is_none_or(|p| !p.contains("another server")),
+        "{:?}",
+        w_me.standing_problem()
+    );
     w_me.poll(&me).await.unwrap();
     assert_eq!(stored(&me, None).await.epoch, taken.epoch, "one reset only");
 }

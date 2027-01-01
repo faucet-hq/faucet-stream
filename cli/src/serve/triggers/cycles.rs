@@ -361,22 +361,25 @@ mod tests {
             .unwrap();
     }
 
-    fn loop_gauge(snapshot: &metrics_util::debugging::Snapshotter, trigger: &str) -> Option<f64> {
+    /// Every loop gauge the recorder holds, by trigger. One snapshot: reading
+    /// drains the recorder, so a second read would see zeroes.
+    fn loop_gauges(
+        snapshot: &metrics_util::debugging::Snapshotter,
+    ) -> std::collections::BTreeMap<String, f64> {
         use metrics_util::debugging::DebugValue;
         snapshot
             .snapshot()
             .into_vec()
             .into_iter()
-            .find(|(k, ..)| {
-                k.key().name() == "faucet_serve_dataset_trigger_loop_suspected"
-                    && k.key()
-                        .labels()
-                        .any(|l| l.key() == "trigger" && l.value() == trigger)
+            .filter(|(k, ..)| k.key().name() == "faucet_serve_dataset_trigger_loop_suspected")
+            .filter_map(|(k, _, _, v)| {
+                let t = k.key().labels().find(|l| l.key() == "trigger")?;
+                match v {
+                    DebugValue::Gauge(g) => Some((t.value().to_string(), g.into_inner())),
+                    _ => None,
+                }
             })
-            .and_then(|(_, _, _, v)| match v {
-                DebugValue::Gauge(g) => Some(g.into_inner()),
-                _ => None,
-            })
+            .collect()
     }
 
     /// PR #1194 review (A-2, DSTRIG-M1): the loop check runs again while the
@@ -399,18 +402,32 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(recheck_loop(history.clone(), nodes, shutdown.clone()));
 
-        // Nothing is known yet: no loop.
+        // Let the loop register its first timer, then tick it: nothing is
+        // known yet, so no loop.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
         tokio::time::advance(RECHECK_EVERY + std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(loop_gauge(&snapshotter, "a"), None);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(loop_gauges(&snapshotter).is_empty());
 
         // The pipelines run and the catalog learns the edges.
         record_write(&*history, "p_a", "csv://x", "csv://y").await;
         record_write(&*history, "p_b", "csv://y", "csv://x").await;
         tokio::time::advance(RECHECK_EVERY + std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(loop_gauge(&snapshotter, "a"), Some(1.0));
-        assert_eq!(loop_gauge(&snapshotter, "b"), Some(1.0));
+        // The recorder's snapshot drains what it reads, so take one and keep it.
+        let mut seen = std::collections::BTreeMap::new();
+        for _ in 0..500 {
+            seen.extend(loop_gauges(&snapshotter));
+            if seen.len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(seen.get("a").copied(), Some(1.0));
+        assert_eq!(seen.get("b").copied(), Some(1.0));
 
         shutdown.cancel();
         task.await.unwrap();

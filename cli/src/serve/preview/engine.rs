@@ -880,7 +880,12 @@ mod tests {
         assert!(page.truncated());
         // One page's worth, not zero rows and not the file: the deadline is
         // checked *after* a page, so the caller always gets something back.
-        assert_eq!(page.rows.len(), PREVIEW_UNLIMITED_PAGE_ROWS);
+        // A page is the plan's page size, which follows the byte budget
+        // (G-SERVE-M3), not the old fixed 1,000 rows.
+        assert_eq!(
+            page.rows.len(),
+            PagePlan::for_budget(bounds.max_bytes).page_rows
+        );
     }
 
     #[tokio::test]

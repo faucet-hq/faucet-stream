@@ -284,17 +284,20 @@ async fn newest_qualifying(h: &dyn RunHistory) {
 /// A join's wait counts from its oldest unused update inside the window: an
 /// older leftover is not that update (#1190, DSTRIG-L8).
 async fn oldest_unused_inside_the_window(h: &dyn RunHistory) {
+    // An event is stamped when it is recorded (the store's clock, not the
+    // run's own finish time), so two events are given a real gap between them
+    // and the window floor is put in it.
     let mut old = rec("old", RunStatus::Completed);
     let mut new = rec("new", RunStatus::Completed);
-    let now = Utc::now();
-    old.finished_at = Some(now - ChronoDuration::hours(2));
-    new.finished_at = Some(now);
     old.invocations = vec![inv("r", write("d", 10))];
     new.invocations = vec![inv("r", write("d", 10))];
-    for r in [&old, &new] {
-        h.upsert(&rec(&r.run_id, RunStatus::Running)).await.unwrap();
-        h.finalize_owned(r).await.unwrap();
-    }
+    h.upsert(&rec("old", RunStatus::Running)).await.unwrap();
+    h.finalize_owned(&old).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let between = Utc::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    h.upsert(&rec("new", RunStatus::Running)).await.unwrap();
+    h.finalize_owned(&new).await.unwrap();
     let q = |floor| NewestEvents {
         datasets: vec![("d".into(), 0)],
         scope: SERVER,
@@ -306,20 +309,20 @@ async fn oldest_unused_inside_the_window(h: &dyn RunHistory) {
     };
     let unfloored = h.dataset_events_unused(&q(None)).await.unwrap();
     assert_eq!(unfloored[0].newest.run_id, "new");
-    assert!(unfloored[0].oldest_at < now - ChronoDuration::hours(1));
-    let floored = h
-        .dataset_events_unused(&q(Some(now - ChronoDuration::hours(1))))
-        .await
-        .unwrap();
     assert!(
-        floored[0].oldest_at > now - ChronoDuration::minutes(1),
-        "the two-hour-old leftover is not the oldest update of the window"
+        unfloored[0].oldest_at < between,
+        "the oldest update is the old one"
+    );
+    let floored = h.dataset_events_unused(&q(Some(between))).await.unwrap();
+    assert!(
+        floored[0].oldest_at > between,
+        "the update before the floor is not the oldest update of the window"
     );
     assert_eq!(floored[0].waiting, 2, "the backlog still counts both");
     // Nothing inside the window: the newest stands in, as without a floor
     // when only one update waits.
     let none = h
-        .dataset_events_unused(&q(Some(now + ChronoDuration::hours(1))))
+        .dataset_events_unused(&q(Some(Utc::now() + ChronoDuration::hours(1))))
         .await
         .unwrap();
     assert_eq!(none[0].oldest_at, none[0].newest.finished_at);

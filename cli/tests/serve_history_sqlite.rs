@@ -99,6 +99,15 @@ async fn run_budget_grants_never_pass_the_ceiling() {
     a.budget_grant("orphan", (1, 0), (Some(5), None))
         .await
         .unwrap();
+    // The orphan sweep runs when a purge removed runs (or on its cadence, not
+    // on every call any more: SERVE-HIST-L4), so give this purge one to remove.
+    a.upsert(&rec(
+        "expired",
+        RunStatus::Completed,
+        Utc::now() - chrono::Duration::hours(3),
+    ))
+    .await
+    .unwrap();
     a.purge_expired(Duration::from_secs(3600)).await.unwrap();
     assert_eq!(a.budget_spent("orphan").await.unwrap(), None);
 }
@@ -4290,9 +4299,10 @@ mod catalog_timeline {
         assert_eq!(timeline(&s).await.len(), 1);
     }
 
-    /// Nothing prunes the timeline (run retention included), so a heal never
-    /// recreates a pruned row on every observation: the only statements that
-    /// delete from it are the dataset-delete cascades.
+    /// Run retention never prunes the timeline, so a heal never recreates a
+    /// pruned row on every observation: the only statements that delete from
+    /// it are the dataset-delete cascades and the observation's own bound on
+    /// the timeline's length (SERVE-HIST-L12).
     #[tokio::test]
     async fn nothing_prunes_the_schema_timeline() {
         let dir = tempfile::tempdir().unwrap();
@@ -4312,11 +4322,18 @@ mod catalog_timeline {
             .collect();
         assert_eq!(
             deletes.len(),
-            2,
-            "one dataset-delete cascade per dialect: {deletes:?}"
+            4,
+            "per dialect, one dataset-delete cascade and the bounded-timeline prune \
+             (SERVE-HIST-L12, run in the observation's own transaction): {deletes:?}"
         );
-        assert!(
-            deletes.iter().all(|l| l.contains("WHERE dataset_id=")),
+        // The cascades are one-line statements; the prune is built over
+        // several lines.
+        assert_eq!(
+            deletes
+                .iter()
+                .filter(|l| l.contains("WHERE dataset_id="))
+                .count(),
+            2,
             "{deletes:?}"
         );
     }
@@ -4677,7 +4694,9 @@ async fn lenient_token_and_tenant_lists_report_the_bad_row_and_keep_the_rest() {
     assert!(s.tenant_list().await.is_err());
     let tokens = s.feed_token_list_lenient(None).await.unwrap();
     assert!(tokens.rows.is_empty());
-    assert_eq!(tokens.unreadable[0].key, "tok-bad");
+    // Keyed by the row's feed (A-4): an unreadable token blinds only its own
+    // feed, so the reader needs the feed, not the token id.
+    assert_eq!(tokens.unreadable[0].key, "f");
     let tenants = s.tenant_list_lenient().await.unwrap();
     assert!(tenants.rows.is_empty());
     assert_eq!(tenants.unreadable[0].key, "t-bad");

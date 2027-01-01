@@ -1322,7 +1322,9 @@ mod tests {
     /// A server on a shared (SQL) history, backed in memory for the test.
     async fn shared_state() -> ServerState {
         let mut config = crate::serve::test_support::test_config();
-        config.history = crate::serve::config::HistoryBackendSpec::Sqlite("sqlite::memory:".into());
+        config.history = crate::serve::config::HistoryBackendSpec::Sqlite(
+            "sqlite:/faucet-test-never-opened/history.db".into(),
+        );
         let state = crate::serve::test_support::state_from(&config);
         assert!(state.persistent_history());
         crate::templates::register(
@@ -1503,7 +1505,9 @@ mod tests {
         assert_eq!(e.noted_tzdata_hold, Some(tick));
         // The step hangs inside the tzdata check, before anything else clears the hold.
         let mut config = crate::serve::test_support::test_config();
-        config.history = crate::serve::config::HistoryBackendSpec::Sqlite("sqlite::memory:".into());
+        config.history = crate::serve::config::HistoryBackendSpec::Sqlite(
+            "sqlite:/faucet-test-never-opened/history.db".into(),
+        );
         let hung = ServerState::new(
             &config,
             None,
