@@ -97,13 +97,17 @@ async fn off_thread<T: Send + 'static>(
         }
     };
     metrics::blocking_in_flight(1.0);
+    // The gauge follows the blocking work, not the request: a request that is
+    // dropped while it waits leaves the closure running, and the guard
+    // decrements when that ends (or when it is dropped unrun).
+    let in_flight = InFlight;
     let result = tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
         let out = work();
         drop(permit);
         out
     })
     .await;
-    metrics::blocking_in_flight(-1.0);
     result.map_err(|_| {
         Refusal::unavailable(
             "seal",
@@ -112,6 +116,15 @@ async fn off_thread<T: Send + 'static>(
         )
     })
 }
+/// Decrements `faucet_feed_ingest_blocking_in_flight` when dropped.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::blocking_in_flight(-1.0);
+    }
+}
+
 const BATCHER_IDLE: Duration = Duration::from_secs(30);
 /// The shortest gap between two writes of one token's `last_used_at`.
 pub const TOKEN_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -1297,7 +1310,9 @@ async fn handle(
         // a 401 would make the sender drop events it should retry (#1190,
         // SERVE-AUTO-M2). Any other name is told the same whether the feed
         // exists or not.
-        if snapshot.blind || snapshot.is_unprepared(tenant.as_deref(), &name) {
+        if snapshot.has_unreadable_tokens(tenant.as_deref(), &name)
+            || snapshot.is_unprepared(tenant.as_deref(), &name)
+        {
             return Err(before(stale()));
         }
         return Err((
@@ -1715,6 +1730,30 @@ pub fn listener_router(state: ServerState, settings: &FeedSettings, listen: Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #1194 review: the in-flight gauge is given back by the guard the
+    /// blocking closure owns, so a dropped request cannot leave it raised.
+    #[test]
+    fn the_blocking_in_flight_gauge_is_returned_by_its_guard() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            metrics::blocking_in_flight(1.0);
+            let guard = InFlight;
+            drop(guard);
+        });
+        let value = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| k.key().name() == "faucet_feed_ingest_blocking_in_flight")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => g.into_inner(),
+                _ => f64::NAN,
+            });
+        assert_eq!(value, Some(0.0));
+    }
 
     /// #1190 SERVE-AUTO-M1: only a body of the threshold size leaves the
     /// async worker; a panic or a taken permit answers 503, nothing stored.

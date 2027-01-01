@@ -10875,7 +10875,7 @@ macro_rules! impl_sql_history {
                 match feed {
                     Some(f) => Ok($crate::serve::history::Lenient::all(self.feed_token_list(Some(f)).await?)),
                     None => self
-                        .select_bodies_lenient(&self.stmts.feed_token_list_all, "id", "feed token")
+                        .select_bodies_lenient(&self.stmts.feed_token_list_all, "feed", "feed token")
                         .await,
                 }
             }

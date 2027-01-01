@@ -240,9 +240,10 @@ pub struct Snapshot {
     /// be built): a sender addressing one is told to retry (503), never that
     /// it is unauthorized (#1190, SERVE-AUTO-M2).
     pub unprepared: HashSet<String>,
-    /// Whether a stored token row could not be read: a request that finds no
-    /// token then answers 503, since the unreadable row may be its own.
-    pub blind: bool,
+    /// The uids of feeds with a stored token row that could not be read: a
+    /// request for one of them that finds no token answers 503, since the
+    /// unreadable row may be its own. Any other name keeps answering 401.
+    pub token_unreadable: HashSet<String>,
     pub loaded_at: Instant,
     loaded: bool,
 }
@@ -272,7 +273,7 @@ impl Snapshot {
             tenant_limits,
             unfinished: Vec::new(),
             unprepared: HashSet::new(),
-            blind: false,
+            token_unreadable: HashSet::new(),
             loaded_at: Instant::now(),
             loaded: true,
         }
@@ -287,6 +288,13 @@ impl Snapshot {
     /// The feed named `name` of `tenant`.
     pub fn feed(&self, tenant: Option<&str>, name: &str) -> Option<Arc<Feed>> {
         self.by_key.get(&feed_key(tenant, name)).cloned()
+    }
+
+    /// Whether the feed `name` of `tenant` exists and has a stored token row
+    /// that could not be read.
+    pub fn has_unreadable_tokens(&self, tenant: Option<&str>, name: &str) -> bool {
+        self.feed(tenant, name)
+            .is_some_and(|f| self.token_unreadable.contains(f.uid.as_str()))
     }
 
     /// Whether the feed `name` of `tenant` is defined but not prepared.
@@ -1019,18 +1027,22 @@ impl FeedsRuntime {
             tracing::warn!(feed = %bad.key, error = %bad.error, "a stored feed cannot be read on this server");
         }
         let stored = listed.rows;
-        // An unreadable token row cannot be tied to a feed, so while one
-        // exists a request that finds no feed or token answers 503, not 401
-        // (#1190, SERVE-HIST-M2).
+        // An unreadable token row is tied to its feed (the lenient read keys
+        // it by the row's feed column): a request for that feed that finds
+        // no token answers 503, not 401 (#1190, SERVE-HIST-M2).
         let token_list = history
             .feed_token_list_lenient(None)
             .await
             .map_err(|e| e.to_string())?;
         metrics::unreadable_rows("feed_token", token_list.unreadable.len());
         for bad in &token_list.unreadable {
-            tracing::warn!(token = %bad.key, error = %bad.error, "a stored feed token cannot be read on this server");
+            tracing::warn!(feed_uid = %bad.key, error = %bad.error, "a stored feed token cannot be read on this server");
         }
-        let blind = !token_list.unreadable.is_empty();
+        let token_unreadable: HashSet<String> = token_list
+            .unreadable
+            .iter()
+            .map(|bad| bad.key.clone())
+            .collect();
         let tokens = token_list.rows;
         let mut tenants: HashSet<String> = HashSet::new();
         tenants.extend(stored.iter().filter_map(|r| r.tenant().map(String::from)));
@@ -1141,7 +1153,7 @@ impl FeedsRuntime {
         let mut snapshot = Snapshot::new(feeds, tokens, tenant_limits);
         snapshot.unfinished = unfinished;
         snapshot.unprepared = unprepared;
-        snapshot.blind = blind;
+        snapshot.token_unreadable = token_unreadable;
         let snapshot = Arc::new(snapshot);
         *self
             .snapshot

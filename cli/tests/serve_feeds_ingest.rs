@@ -2971,3 +2971,43 @@ async fn an_unreadable_token_row_answers_503_not_401_and_the_rest_keep_working()
     assert_eq!(wrong.status, 503, "{}", wrong.body);
     assert!(wrong.retry_after.is_some());
 }
+
+/// PR #1194 review (A-4): an unreadable stored token row makes only ITS feed
+/// answer 503 (the row may be the sender's own token); every other feed, and
+/// an unknown name, keep answering 401 to a bad token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_token_row_blinds_only_its_own_feed() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Srv::start(dir.path(), &[]).await;
+    let (_, good_token) = srv
+        .feed(json!({"name": "good", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let (bad_uid, _) = srv
+        .feed(json!({"name": "damaged", "ingest": {"auth": {"tokens": "managed"}}}))
+        .await;
+    let url = format!("sqlite:{}", dir.path().join("history.db").display());
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let hit = sqlx::query("UPDATE faucet_feed_tokens SET body = 'not json' WHERE feed = ?")
+        .bind(bad_uid.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(hit.rows_affected(), 1);
+    srv.state.feeds().refresh_now(&srv.state).await.unwrap();
+
+    let wrong = "f".repeat(40);
+    let damaged = srv.push("damaged", &wrong, r#"{"id": 1}"#).await;
+    assert_eq!(damaged.status, 503, "{}", damaged.body);
+    assert_eq!(
+        srv.push("good", &wrong, r#"{"id": 1}"#).await.status,
+        401,
+        "another feed's bad token is still unauthorized"
+    );
+    assert_eq!(
+        srv.push("no-such-feed", &wrong, r#"{"id": 1}"#).await.status,
+        401,
+        "an unknown name is not told apart"
+    );
+    assert_eq!(srv.push("good", &good_token, r#"{"id": 1}"#).await.status, 202);
+}
