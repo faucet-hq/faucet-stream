@@ -2756,45 +2756,76 @@ async fn caller_hosts_are_judged_as_the_client_dials_them() {
 }
 
 /// A caller's ClickHouse password may not cross plain HTTP to a non-private
-/// host; TLS, loopback and private hosts, and operator-authored (open) configs pass.
+/// host; TLS, loopback and private addresses pass. The screen runs on the
+/// expanded nodes (S2): variables, matrix-row overrides, and a password in the
+/// URL's userinfo are judged as they will run, and a host it cannot read is
+/// refused. (Replaces the raw-document test: the raw document is no longer the
+/// judged form.)
 #[test]
 fn a_caller_clickhouse_password_is_not_sent_over_plain_http_to_a_public_host() {
-    let cfg = |config: serde_json::Value| serde_json::json!({ "pipeline": { "source": { "type": "clickhouse", "config": config } } });
-    let public = cfg(serde_json::json!({ "url": "http://ch.example.com:8123", "password": "p" }));
-    assert_eq!(
-        plaintext_clickhouse_hosts(&public),
-        vec!["ch.example.com".to_string()]
-    );
-    let by_host = cfg(serde_json::json!({ "host": "ch.example.com", "password": "p" }));
-    assert_eq!(plaintext_clickhouse_hosts(&by_host).len(), 1);
-    for safe in [
-        cfg(serde_json::json!({ "url": "https://ch.example.com", "password": "p" })),
-        cfg(serde_json::json!({ "host": "ch.example.com", "tls": true, "password": "p" })),
-        cfg(serde_json::json!({ "url": "http://127.0.0.1:8123", "password": "p" })),
-        cfg(serde_json::json!({ "url": "http://10.0.0.5:8123", "password": "p" })),
-        cfg(serde_json::json!({ "url": "http://ch.example.com:8123" })),
-    ] {
-        assert!(plaintext_clickhouse_hosts(&safe).is_empty(), "{safe}");
-    }
-    let root = tempfile::tempdir().unwrap();
-    let args = crate::cli::ReferenceArgs {
-        allow_path_root: vec![root.path().to_path_buf()],
-        ..Default::default()
+    let screen = |doc: serde_json::Value| {
+        let cfg = crate::config::PipelineConfig::from_value(doc).unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        screen_plaintext_credentials(&cfg, &nodes)
     };
-    let refs = crate::serve::references::ServeReferencePolicy::from_args(&args).unwrap();
-    let caller = refs.for_origin(
-        BodyOrigin::Caller {
-            allow_subprocess: false,
+    let cfg = |config: serde_json::Value| {
+        serde_json::json!({
+            "pipeline": {
+                "source": { "type": "clickhouse", "config": config },
+                "sink": { "type": "stdout", "config": {} }
+            }
+        })
+    };
+    for bad in [
+        serde_json::json!({ "url": "http://ch.example.com:8123", "password": "p" }),
+        serde_json::json!({ "host": "ch.example.com", "password": "p" }),
+        // userinfo is a password too
+        serde_json::json!({ "url": "http://u:pw@ch.example.com:8123" }),
+        // private DNS names are not recognised as private
+        serde_json::json!({ "url": "http://clickhouse:8123", "password": "p" }),
+        // a host that cannot be read
+        serde_json::json!({ "url": "not a url", "password": "p" }),
+    ] {
+        assert!(
+            matches!(screen(cfg(bad.clone())), Err(ServeError::Forbidden(_))),
+            "{bad}"
+        );
+    }
+    for safe in [
+        serde_json::json!({ "url": "https://ch.example.com", "password": "p" }),
+        serde_json::json!({ "host": "ch.example.com", "tls": true, "password": "p" }),
+        serde_json::json!({ "url": "http://127.0.0.1:8123", "password": "p" }),
+        serde_json::json!({ "url": "http://10.0.0.5:8123", "password": "p" }),
+        serde_json::json!({ "url": "http://ch.example.com:8123" }),
+    ] {
+        screen(cfg(safe.clone())).unwrap_or_else(|e| panic!("{safe}: {e:?}"));
+    }
+    // A variable that resolves to a public plain-HTTP url is judged resolved.
+    let via_var = serde_json::json!({
+        "vars": { "u": "http://public.example.com:8123" },
+        "pipeline": {
+            "source": { "type": "clickhouse",
+                        "config": { "url": "${vars.u}", "password": "p" } },
+            "sink": { "type": "stdout", "config": {} }
+        }
+    });
+    assert!(matches!(screen(via_var), Err(ServeError::Forbidden(_))));
+    // A matrix row that swaps the url under a template that was https.
+    let via_row = serde_json::json!({
+        "pipeline": {
+            "sources": { "ch": { "type": "clickhouse",
+                "config": { "url": "https://ch.example.com", "password": "p" } } },
+            "sinks": { "out": { "type": "stdout", "config": {} } }
         },
-        None,
-    );
-    assert!(matches!(
-        screen_plaintext_credentials(&public, &caller),
-        Err(ServeError::Forbidden(_))
-    ));
-    let trusted = refs.for_origin(BodyOrigin::Trusted, None);
-    screen_plaintext_credentials(&public, &trusted)
-        .expect("an operator's config is only warned about");
+        "matrix": [{ "id": "r", "source": { "ref": "ch",
+                       "config": { "url": "http://public.example.com:8123" } },
+                     "sink": { "ref": "out" } }]
+    });
+    assert!(matches!(screen(via_row), Err(ServeError::Forbidden(_))));
+    // `#` in a bare host is refused by validate, and the screen derives the host
+    // from the parsed URL, so it is not fooled into treating it as `.localhost`.
+    let sneaky = cfg(serde_json::json!({ "host": "evil.example#.localhost", "password": "p" }));
+    assert!(matches!(screen(sneaky), Err(ServeError::Forbidden(_))));
 }
 
 // ── #1190 SERVE-CORE-L28: a glob screen is bounded, memoized and off-worker ──
@@ -2955,4 +2986,54 @@ fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
     assert!(check_resolving(&tenant, &r("http://faucet-no-such-host.invalid/x")).is_ok());
     assert!(check_url_resolving(&tenant, "http://192.168.0.5/x").is_err());
     assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
+}
+
+/// PR #1194 round 3 (R3-2): with the memo active, the same text under two
+/// grammars is resolved under each (a counting resolver sees both), and an
+/// answer the memo holds for one grammar is not reused for the other.
+#[test]
+fn the_dns_memo_is_not_shared_between_grammars_in_one_pass() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef, UrlSyntax};
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _lookup = set_test_lookup(std::rc::Rc::new(move |host: &str| {
+        log.borrow_mut().push(host.to_string());
+        Ok(vec!["93.184.216.34:0".parse().unwrap()])
+    }));
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let value = "http://pub.test:9092";
+    with_screen_memo(|| {
+        let plain = ResourceRef::new("/u", ResourceKind::Url, value);
+        let list =
+            ResourceRef::new("/u", ResourceKind::Url, value).with_syntax(Some(UrlSyntax::UrlList));
+        check_resolving(&tenant, &plain).unwrap();
+        check_resolving(&tenant, &plain).unwrap();
+        assert_eq!(seen.borrow().len(), 1, "the same grammar reuses its answer");
+        check_resolving(&tenant, &list).unwrap();
+        assert_eq!(
+            seen.borrow().len(),
+            2,
+            "another grammar is resolved again: {:?}",
+            seen.borrow()
+        );
+    });
+}
+
+/// PR #1194 round 2 (R2S5): one value screened under two grammars is resolved
+/// under each: the memo key carries the kind and the syntax.
+#[test]
+fn the_dns_memo_keeps_the_grammar_apart() {
+    use faucet_core::resolve::{ResourceKind, UrlSyntax};
+    let v = "db.example.com:5432";
+    let plain = dns_memo_key(ResourceKind::Url, None, v);
+    assert_ne!(
+        plain,
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
+    assert_ne!(
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::Ado), v),
+        dns_memo_key(ResourceKind::Url, Some(UrlSyntax::UrlList), v)
+    );
+    assert_ne!(plain, dns_memo_key(ResourceKind::Path, None, v));
+    assert_eq!(plain, dns_memo_key(ResourceKind::Url, None, v));
 }

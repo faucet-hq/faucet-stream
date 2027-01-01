@@ -58,66 +58,113 @@ pub fn decode_temporal(
     Ok(value.unwrap_or(Value::Null))
 }
 
-/// The fraction of a second with exactly `scale` digits (`0` to `7`), with its
-/// leading dot; empty for scale `0`. Digits past the scale are zero already
-/// (SQL Server stores no finer than its scale).
-fn fraction(nanos: u32, scale: u8) -> String {
-    let scale = usize::from(scale.min(7));
+/// Append the fraction of a second with exactly `scale` digits (`0` to `7`),
+/// with its leading dot; nothing for scale `0`. Digits past the scale are zero
+/// already (SQL Server stores no finer than its scale).
+fn push_fraction(out: &mut String, nanos: u32, scale: u8) {
+    use std::fmt::Write;
+    let scale = u32::from(scale.min(7));
     if scale == 0 {
-        return String::new();
+        return;
     }
-    format!(".{}", &format!("{nanos:09}")[..scale])
+    let digits = nanos / 10u32.pow(9 - scale);
+    // Writing to a `String` cannot fail.
+    let _ = write!(out, ".{digits:0w$}", w = scale as usize);
+}
+
+/// Append `HH:MM:SS`.
+fn push_time(out: &mut String, t: NaiveTime) {
+    use chrono::Timelike;
+    use std::fmt::Write;
+    let _ = write!(out, "{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second());
+}
+
+/// Append `YYYY-MM-DDTHH:MM:SS`.
+fn push_datetime(out: &mut String, dt: NaiveDateTime) {
+    use chrono::Datelike;
+    use std::fmt::Write;
+    let _ = write!(out, "{:04}-{:02}-{:02}T", dt.year(), dt.month(), dt.day());
+    push_time(out, dt.time());
 }
 
 /// `TIME(scale)` as `HH:MM:SS[.f…]`.
 pub fn format_time(t: NaiveTime, scale: u8) -> String {
     use chrono::Timelike;
-    format!(
-        "{}{}",
-        t.format("%H:%M:%S"),
-        fraction(t.nanosecond().min(999_999_999), scale)
-    )
+    let mut out = String::with_capacity(16);
+    push_time(&mut out, t);
+    push_fraction(&mut out, t.nanosecond().min(999_999_999), scale);
+    out
 }
 
 /// `DATETIME2(scale)` as `YYYY-MM-DDTHH:MM:SS[.f…]` (no zone: it has none).
 pub fn format_datetime2(dt: NaiveDateTime, scale: u8) -> String {
     use chrono::Timelike;
-    format!(
-        "{}{}",
-        dt.format("%Y-%m-%dT%H:%M:%S"),
-        fraction(dt.nanosecond().min(999_999_999), scale)
-    )
+    let mut out = String::with_capacity(28);
+    push_datetime(&mut out, dt);
+    push_fraction(&mut out, dt.nanosecond().min(999_999_999), scale);
+    out
 }
 
 /// `DATETIMEOFFSET(scale)` as RFC 3339: `Z` for a zero offset, else `±HH:MM`.
 pub fn format_offset_datetime(dt: chrono::DateTime<FixedOffset>, scale: u8) -> String {
     use chrono::Timelike;
+    use std::fmt::Write;
+    let mut out = String::with_capacity(34);
+    push_datetime(&mut out, dt.naive_local());
+    push_fraction(&mut out, dt.nanosecond().min(999_999_999), scale);
     let offset = dt.offset().local_minus_utc();
-    let zone = if offset == 0 {
-        "Z".to_string()
+    if offset == 0 {
+        out.push('Z');
     } else {
         let sign = if offset < 0 { '-' } else { '+' };
         let abs = offset.abs();
-        format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+        let _ = write!(out, "{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60);
+    }
+    out
+}
+
+/// Whether `s` reads as the start of a temporal value an older release wrote:
+/// `YYYY-MM-DD[T ]HH:MM:SS.` or `HH:MM:SS.` followed by digits. Anything else
+/// (a varchar, a decimal rendered as text) is not ours to rewrite.
+fn is_temporal_text(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|x| x.iter().all(u8::is_ascii_digit));
+    let time_at = |i: usize| {
+        digits(i..i + 2)
+            && b.get(i + 2) == Some(&b':')
+            && digits(i + 3..i + 5)
+            && b.get(i + 5) == Some(&b':')
+            && digits(i + 6..i + 8)
+            && b.get(i + 8) == Some(&b'.')
     };
-    format!(
-        "{}{}{zone}",
-        dt.format("%Y-%m-%dT%H:%M:%S"),
-        fraction(dt.nanosecond().min(999_999_999), scale)
-    )
+    if time_at(0) {
+        return true;
+    }
+    digits(0..4)
+        && b.get(4) == Some(&b'-')
+        && digits(5..7)
+        && b.get(7) == Some(&b'-')
+        && digits(8..10)
+        && matches!(b.get(10), Some(b'T' | b' '))
+        && time_at(11)
 }
 
 /// A stored cursor bookmark in the spelling an older release wrote (a chrono
 /// fraction of 9 digits: `2024-02-22T02:00:00.123456700`) made acceptable to
 /// SQL Server, which takes at most 7 fractional digits: digits past the seventh
 /// are dropped when they are all zero (they always were), otherwise the text is
-/// left as it is. Any other value is returned unchanged. The boundary
+/// left as it is. Only text that reads as a date-time or time is touched; any
+/// other value (a varchar, a decimal rendered as text) is returned unchanged. The boundary
 /// fingerprints of the old spelling do not match the new one once, so rows at
 /// the boundary are read again (duplicates, never loss).
 pub fn accept_old_bookmark_spelling(v: &Value) -> Value {
     let Value::String(s) = v else {
         return v.clone();
     };
+    if !is_temporal_text(s) {
+        return v.clone();
+    }
     let Some(dot) = s.find('.') else {
         return v.clone();
     };
@@ -265,7 +312,6 @@ mod tests {
             json!("2024-02-22"),
             json!("2024-02-22T02:00:00"),
             json!("2024-02-22T02:00:00.5"),
-            json!("x.0000000000"),
         ] {
             let expect = if unchanged == json!("x.0000000000") {
                 json!("x.0000000")
@@ -273,6 +319,62 @@ mod tests {
                 unchanged.clone()
             };
             assert_eq!(accept_old_bookmark_spelling(&unchanged), expect);
+        }
+    }
+
+    /// P11: the single-buffer renderers equal the chrono-based ones they replaced.
+    #[test]
+    fn the_formatters_match_the_chrono_rendering_for_every_scale() {
+        use chrono::Timelike;
+        let old_fraction = |nanos: u32, scale: u8| -> String {
+            let scale = usize::from(scale.min(7));
+            if scale == 0 {
+                String::new()
+            } else {
+                format!(".{}", &format!("{nanos:09}")[..scale])
+            }
+        };
+        for (y, mo, d, h, mi, sec, ns) in [
+            (2026, 3, 4, 10, 11, 12, 123_456_700u32),
+            (1, 1, 1, 0, 0, 0, 0),
+            (9999, 12, 31, 23, 59, 59, 999_999_900),
+        ] {
+            let dt = NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_nano_opt(h, mi, sec, ns)
+                .unwrap();
+            for scale in 0..=7u8 {
+                let frac = old_fraction(dt.nanosecond().min(999_999_999), scale);
+                assert_eq!(
+                    format_datetime2(dt, scale),
+                    format!("{}{frac}", dt.format("%Y-%m-%dT%H:%M:%S"))
+                );
+                assert_eq!(
+                    format_time(dt.time(), scale),
+                    format!("{}{frac}", dt.time().format("%H:%M:%S"))
+                );
+                for off in [0, 19_800, -28_800] {
+                    let z = FixedOffset::east_opt(off)
+                        .unwrap()
+                        .from_local_datetime(&dt)
+                        .unwrap();
+                    let zone = if off == 0 {
+                        "Z".to_string()
+                    } else {
+                        let a: i32 = off.abs();
+                        format!(
+                            "{}{:02}:{:02}",
+                            if off < 0 { '-' } else { '+' },
+                            a / 3600,
+                            (a % 3600) / 60
+                        )
+                    };
+                    assert_eq!(
+                        format_offset_datetime(z, scale),
+                        format!("{}{frac}{zone}", dt.format("%Y-%m-%dT%H:%M:%S"))
+                    );
+                }
+            }
         }
     }
 }

@@ -292,3 +292,26 @@ async fn lower_case_fields_land_in_upper_case_columns_without_adding_any() {
         "{insert}"
     );
 }
+
+/// A column added by an `ALTER` is known to the case-folding index at once: a
+/// later page spelling the field in another case finds it instead of adding a
+/// second, case-variant column.
+#[tokio::test]
+async fn a_column_added_by_alter_is_found_by_a_case_variant_field() {
+    let server = server_with_columns(json!([["id", "TEXT"]])).await;
+    let s = sink(config(), &server);
+    s.write_batch(&[json!({"id": "1", "extra": "x"})])
+        .await
+        .unwrap();
+    s.write_batch(&[json!({"id": "2", "EXTRA": "y"})])
+        .await
+        .unwrap();
+    s.flush().await.unwrap();
+    let alters = bodies(&server)
+        .await
+        .iter()
+        .filter_map(|b| b["statement"].as_str().map(str::to_string))
+        .filter(|s| s.contains("ADD COLUMN"))
+        .collect::<Vec<_>>();
+    assert_eq!(alters.len(), 1, "{alters:?}");
+}

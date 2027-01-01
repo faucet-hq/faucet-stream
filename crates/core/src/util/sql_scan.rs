@@ -56,7 +56,7 @@ impl Lex {
 
     /// `"…"` is a string literal (otherwise a quoted identifier).
     const fn dq_is_literal(self) -> bool {
-        matches!(self, Lex::Mysql | Lex::GoogleSql)
+        matches!(self, Lex::Mysql | Lex::GoogleSql | Lex::Databricks)
     }
 
     /// `\` escapes the next byte inside `"…"`.

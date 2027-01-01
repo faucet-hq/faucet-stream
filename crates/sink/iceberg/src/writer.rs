@@ -18,6 +18,7 @@ use faucet_core::FaucetError;
 use iceberg::arrow::RecordBatchPartitionSplitter;
 use iceberg::spec::{DataFile, DataFileFormat, PartitionKey, Struct};
 use iceberg::table::Table;
+use iceberg::writer::CurrentFileStatus;
 use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -74,14 +75,15 @@ enum Inner {
 
 type DataWriter = <DataBuilder as IcebergWriterBuilder>::R;
 
-/// One open partition writer and the Arrow bytes handed to it.
+/// One open partition writer and the bytes it currently holds for its open file.
 struct OpenWriter {
     writer: DataWriter,
     bytes: u64,
 }
 
-/// A partitioned table's writers: one per partition, bounded by the Arrow bytes
-/// they hold. Past `max_bytes` the largest writer is closed into `finished`
+/// A partitioned table's writers: one per partition, bounded by the bytes their
+/// open files hold (the encoded row groups in progress plus what was handed to
+/// the object writer; it falls when a file rolls and when a writer is closed). Past `max_bytes` the largest writer is closed into `finished`
 /// (its files wait for the commit like any rolled file) and a later row of its
 /// partition opens a new file.
 struct Partitioned {
@@ -96,7 +98,6 @@ struct Partitioned {
 
 impl Partitioned {
     async fn write(&mut self, key: PartitionKey, part: RecordBatch) -> Result<(), iceberg::Error> {
-        let bytes = part.get_array_memory_size() as u64;
         if !self.open.contains_key(key.data()) {
             let writer = self.builder.build(Some(key.clone())).await?;
             self.open
@@ -107,8 +108,11 @@ impl Partitioned {
             .get_mut(key.data())
             .expect("the writer was opened above");
         slot.writer.write(part).await?;
-        slot.bytes += bytes;
-        self.open_bytes += bytes;
+        // What the writer holds now, not what was ever handed in: the rolling
+        // writer resets it to the new file's size when it rolls.
+        let now = slot.writer.current_written_size() as u64;
+        self.open_bytes = self.open_bytes.saturating_sub(slot.bytes) + now;
+        slot.bytes = now;
         self.enforce_bound().await
     }
 

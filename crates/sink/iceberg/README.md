@@ -84,7 +84,7 @@ faucet run pipeline.yaml
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_buffered_write_mb` | int | `512` | Bound (MiB, `1` to `65536`) on the Arrow bytes a **partitioned** table's open writers hold. Past it the largest writer is closed into a finished data file (committed with the rest at flush), so memory stays bounded at the cost of more, smaller files; a WARN and `faucet_sink_iceberg_writer_evictions_total` say when that happens. |
+| `max_buffered_write_mb` | int | `512` | Bound (MiB, `1` to `65536`) on the bytes a **partitioned** table's open writers hold for their open files (encoded row groups in progress plus bytes already handed to the object writer; it falls when a file rolls or a writer closes). A load whose resident total stays below it never produces early-closed files. Past it the largest writer is closed into a finished data file (committed with the rest at flush), so memory stays bounded at the cost of more, smaller files; a WARN and `faucet_sink_iceberg_writer_evictions_total` say when that happens. |
 | `target_file_size_mb` | int | `256` | Soft target for Parquet data-file size (MB). The rolling writer rolls a new file when the estimated in-memory size (uncompressed Arrow bytes × 0.4) exceeds this. Must be `> 0`. |
 | `parquet.compression` | string | `"snappy"` | Parquet codec: `snappy`, `zstd`, `gzip`, `lz4`, or `none`. |
 | `snapshot_properties` | map | `{}` | Key-value pairs written into the Iceberg snapshot summary on every commit. |

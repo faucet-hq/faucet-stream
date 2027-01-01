@@ -4707,6 +4707,10 @@ components:
         confirmed: { type: integer }
     InvocationRecord:
       type: object
+      description: >
+        One matrix-row invocation of a run. A run with more than 50,000
+        invocations stores each one compacted: `batches`, `source_lag` and the
+        priced cost lines of `usage` are absent; the list itself stays whole.
       properties:
         row_id: { type: string }
         parent_record_key: { type: string, nullable: true }

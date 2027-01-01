@@ -207,17 +207,20 @@ impl MssqlDriver {
         Ok(())
     }
 
-    /// Open a transaction whose `BEGIN TRAN` goes out with its first statement
-    /// (SQL-SINK-L3): the connection is checked for desync and marked dirty as
-    /// `BEGIN TRAN` would have, and the next statement run through
-    /// [`with_begin`] carries the `BEGIN`.
+    /// Open a transaction with its own `BEGIN TRAN` round trip.
+    ///
+    /// SQL-SINK-L3 tried to send `BEGIN TRAN` in the same batch as the first
+    /// statement, but that statement runs through `sp_executesql`, and SQL Server
+    /// fails such a call with error 266 ("Transaction count after EXECUTE
+    /// indicates a mismatching number of BEGIN and COMMIT statements") when the
+    /// batch leaves a transaction open. So the `BEGIN` is a round trip of its
+    /// own, as before; [`with_begin`] finds nothing owed.
     async fn begin_deferred(
         &self,
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<(), FaucetError> {
         self.ensure_usable(conn).await?;
-        conn.defer_begin();
-        Ok(())
+        self.control(conn, "BEGIN TRAN").await
     }
 
     /// Run a transaction-control or DDL statement and drain its (empty) result.
@@ -2618,7 +2621,11 @@ mod tests {
             staging_object(&format!("db.dbo.{}u", "t".repeat(119)), Some(token))
         );
         // The sweep query matches the bounded base, not the table name.
-        assert!(staging_sweep_query(Some("dbo"), &base).contains(&base));
+        // (the pattern is LIKE-escaped, so `_` in the base reads `\_`).
+        assert!(
+            staging_sweep_query(Some("dbo"), &base)
+                .contains(&faucet_core::idempotency::like_literal(&base, '\\'))
+        );
     }
 
     #[test]

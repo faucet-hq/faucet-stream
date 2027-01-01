@@ -597,6 +597,12 @@ impl Source for SpannerSource {
         }))
     }
 
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
+    }
+
     #[cfg(feature = "arrow")]
     fn stream_scalar_pages<'a>(
         &'a self,

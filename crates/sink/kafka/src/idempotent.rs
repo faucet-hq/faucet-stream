@@ -40,15 +40,21 @@ fn base_config(config: &KafkaSinkConfig, warn: bool) -> Result<ClientConfig, Fau
     cfg.set("bootstrap.servers", &config.brokers);
     config.auth.apply(&mut cfg)?;
     let mut judged = cfg.clone();
+    let mut not_layered = Vec::new();
     for (k, v) in &config.extra_client_config {
         judged.set(k, v);
         if faucet_common_kafka::is_connection_key(k) {
             cfg.set(k, v);
         } else if warn {
-            warn_not_layered(&config.brokers, k);
+            not_layered.push(k);
         }
     }
     faucet_common_kafka::check_client_config(&judged)?;
+    // Reported only once the whole config validated: a key a tenant made up
+    // in a config that is then refused is never remembered.
+    for k in not_layered {
+        warn_not_layered(&config.brokers, k);
+    }
     Ok(cfg)
 }
 
@@ -63,6 +69,19 @@ fn was_warned_not_layered(brokers: &str, key: &str) -> bool {
         })
 }
 
+/// Most distinct (brokers, key) pairs remembered for the warn-once.
+const NOT_LAYERED_CAP: usize = 1_024;
+
+/// Record an entry; `true` only when it is new and within the cap. Bounded:
+/// past the cap nothing more is remembered or reported, so caller-chosen keys
+/// cannot grow the set without limit.
+fn remember_not_layered(seen: &mut std::collections::HashSet<String>, entry: String) -> bool {
+    if seen.len() >= NOT_LAYERED_CAP && !seen.contains(&entry) {
+        return false;
+    }
+    seen.insert(entry)
+}
+
 fn not_layered_seen() -> &'static std::sync::Mutex<Option<std::collections::HashSet<String>>> {
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
         std::sync::Mutex::new(None);
@@ -72,11 +91,14 @@ fn not_layered_seen() -> &'static std::sync::Mutex<Option<std::collections::Hash
 /// Say once per (brokers, key) that an `extra_client_config` entry is applied
 /// to the producer only and not to the commit-token side-topic clients.
 fn warn_not_layered(brokers: &str, key: &str) {
-    let first = not_layered_seen()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(format!("{brokers}|{}", key.trim().to_ascii_lowercase()));
+    let first = {
+        let mut guard = not_layered_seen().lock().unwrap_or_else(|p| p.into_inner());
+        let seen = guard.get_or_insert_with(Default::default);
+        remember_not_layered(
+            seen,
+            format!("{brokers}|{}", key.trim().to_ascii_lowercase()),
+        )
+    };
     if first {
         tracing::warn!(
             key = key.trim(),
@@ -782,6 +804,27 @@ mod tests {
             "warn-test-host:9092",
             "security.protocol"
         ));
+    }
+
+    /// PR #1194 round 2 (R2P10): the warn-once set is bounded, and a key in a
+    /// config that is then refused is never remembered.
+    #[test]
+    fn the_warn_once_set_is_bounded_and_skips_refused_configs() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..NOT_LAYERED_CAP {
+            assert!(remember_not_layered(&mut seen, format!("h|k{i}")));
+        }
+        assert!(!remember_not_layered(&mut seen, "h|one-more".into()));
+        assert_eq!(seen.len(), NOT_LAYERED_CAP);
+
+        let config = config_with_extras(serde_json::json!({
+            "made.up.round2.key": "1",
+            "security.protocol": "SASL_PLAINTEXT",
+            "sasl.kerberos.principal": "x; id #",
+            "sasl.kerberos.keytab": "/dev/null",
+        }));
+        assert!(client_config_base(&config).is_err());
+        assert!(!was_warned_not_layered("h:9092", "made.up.round2.key"));
     }
 
     /// GAP9-M1: connection keys given only through `extra_client_config` reach

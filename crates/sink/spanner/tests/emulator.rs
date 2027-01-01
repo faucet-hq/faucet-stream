@@ -879,9 +879,10 @@ async fn large_rows_are_split_into_commits_by_bytes() {
     .with_batch_size(0);
     cfg.connection.emulator_host = conn.emulator_host.clone();
     let sink = SpannerSink::new(cfg).await.expect("sink");
-    // 3 x ~30 MiB: one commit could not carry them (over the 50 MiB budget).
-    let big = "x".repeat(30 * 1024 * 1024);
-    let rows: Vec<_> = (1..=3).map(|id| json!({"id": id, "v": big})).collect();
-    assert_eq!(sink.write_batch(&rows).await.expect("write"), 3);
-    assert_eq!(support::count_rows(&conn, "t").await, 3);
+    // 30 x 2,000,000 characters (a STRING(MAX) cell holds at most 2,621,440):
+    // about 60 MB, so one commit could not carry them (over the 50 MiB budget).
+    let big = "x".repeat(2_000_000);
+    let rows: Vec<_> = (1..=30).map(|id| json!({"id": id, "v": big})).collect();
+    assert_eq!(sink.write_batch(&rows).await.expect("write"), 30);
+    assert_eq!(support::count_rows(&conn, "t").await, 30);
 }

@@ -4183,10 +4183,12 @@ async fn run_one_invocation(
     }
     let state = if let (Some(held), Some(store)) = (held_bookmark, state.as_ref()) {
         if source.state_key().is_some() {
-            faucet_core::migrate_state_key(
+            // The same rule as the pipeline's: a source whose earlier keys
+            // could belong to another source is refused, not adopted.
+            faucet_core::state_key::adopt_legacy_keys(
                 store.as_ref(),
                 &effective_state_key,
-                &source.legacy_state_keys(),
+                source.as_ref(),
             )
             .await?;
         }

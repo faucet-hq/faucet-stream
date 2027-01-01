@@ -1,6 +1,7 @@
 //! `http_compression: true` asks for a gzip body and decodes it; a truncated
-//! or padded compressed stream fails the read instead of yielding a short
-//! result.
+//! compressed stream fails the read instead of yielding a short result. (Bytes
+//! after the last gzip frame are not detected: the client's transparent decoder
+//! ignores them; see the parked item in #1104.)
 
 use std::io::Write;
 

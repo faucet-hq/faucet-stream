@@ -1180,6 +1180,53 @@ async fn a_wide_partition_fanout_is_bounded_and_lossless() {
     }
 }
 
+fn count_parquet_files(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_parquet_files(&p);
+        } else if p.extension().is_some_and(|e| e == "parquet") {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The bound counts what the open files hold, not everything ever written: a
+/// long multi-partition load whose resident total stays below the bound never
+/// closes a writer early, so each partition ends in exactly one file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_multi_partition_load_below_the_bound_never_evicts() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = serde_json::to_value(sink_config(&dir, "steady")).unwrap();
+    cfg["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    // 64 MiB: far below the default, but well above the few MiB held open here,
+    // while the Arrow bytes handed in over the run exceed it several times.
+    cfg["max_buffered_write_mb"] = json!(64);
+    let sink = IcebergSink::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .expect("IcebergSink::new");
+    let filler = "x".repeat(4096);
+    let mut id = 0i64;
+    for _ in 0..40 {
+        let records: Vec<_> = (0..500)
+            .map(|_| {
+                id += 1;
+                json!({"id": id, "region": format!("r{}", id % 4), "pad": filler})
+            })
+            .collect();
+        sink.write_batch(&records).await.expect("write_batch");
+    }
+    sink.flush().await.expect("flush commits");
+    assert_eq!(read_rows(&dir, "steady").await.len(), 20_000);
+    assert_eq!(
+        count_parquet_files(dir.path()),
+        4,
+        "one file per partition: nothing was closed early"
+    );
+}
+
 #[test]
 fn max_buffered_write_mb_is_validated() {
     let dir = TempDir::new().expect("tempdir");

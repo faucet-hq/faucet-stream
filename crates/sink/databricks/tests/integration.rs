@@ -1147,3 +1147,39 @@ async fn generated_always_columns_are_not_offered_to_an_insert() {
         .to_string();
     assert!(err.contains("only GENERATED ALWAYS"), "{err}");
 }
+
+/// C5: through the per-row path a record with only generated columns fails its
+/// own row (DLQ-routable) and the rest of the page is written.
+#[tokio::test]
+async fn a_generated_only_record_fails_its_own_row() {
+    let wh = Warehouse::start().await;
+    wh.on(
+        DESCRIBE,
+        rows(&[
+            &[Some("id"), Some("bigint"), Some("NO"), None, Some("YES")],
+            &[
+                Some("amount"),
+                Some("double"),
+                Some("YES"),
+                None,
+                Some("NO"),
+            ],
+        ]),
+    );
+    let s = sink(&wh, |_| {});
+    let out = s
+        .write_batch_partial(&[
+            json!({"amount": 1.5}),
+            json!({"id": 5}),
+            json!({"amount": 2.5}),
+        ])
+        .await
+        .unwrap();
+    assert!(out[0].is_ok() && out[2].is_ok());
+    assert!(
+        out[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("only GENERATED ALWAYS"))
+    );
+    assert!(wh.writes().iter().any(|w| w.starts_with("INSERT INTO")));
+}

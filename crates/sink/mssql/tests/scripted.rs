@@ -545,11 +545,11 @@ async fn a_staged_page_loads_whole_on_the_per_row_path() {
     assert!(!server.saw("INSERT INTO"));
 }
 
-/// SQL-SINK-L3: `BEGIN TRAN` travels in the same batch as the transaction's
-/// first statement, on the append path and on the keyed path, and is never sent
-/// on its own; the commit stays a request of its own.
+/// `BEGIN TRAN` is a request of its own before the first statement (on a real
+/// server a `BEGIN TRAN` batched into an `sp_executesql` call fails with error
+/// 266), on the append path and on the keyed path; the commit is one too.
 #[tokio::test]
-async fn begin_tran_goes_out_with_the_first_statement() {
+async fn begin_tran_is_its_own_request_before_the_first_statement() {
     let server = TdsServer::start().await.unwrap();
     script_table(&server);
     let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
@@ -561,11 +561,10 @@ async fn begin_tran_goes_out_with_the_first_statement() {
         .iter()
         .find(|r| r.contains("INSERT INTO"))
         .expect("the insert");
-    assert!(insert.trim_start().starts_with("BEGIN TRAN"), "{insert}");
-    assert!(
-        !requests.iter().any(|r| r.trim() == "BEGIN TRAN"),
-        "no request of its own: {requests:?}"
-    );
+    assert!(!insert.contains("BEGIN TRAN"), "{insert}");
+    let begin = requests.iter().position(|r| r.trim() == "BEGIN TRAN");
+    let at = requests.iter().position(|r| r.contains("INSERT INTO"));
+    assert!(begin.is_some() && begin < at, "{requests:?}");
     assert!(requests.iter().any(|r| r.trim() == "COMMIT TRAN"));
 
     let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
@@ -577,15 +576,15 @@ async fn begin_tran_goes_out_with_the_first_statement() {
         .iter()
         .find(|r| r.contains("MERGE"))
         .expect("the merge");
-    assert!(merge.trim_start().starts_with("BEGIN TRAN"), "{merge}");
-    assert!(!requests.iter().any(|r| r.trim() == "BEGIN TRAN"));
+    assert!(!merge.contains("BEGIN TRAN"), "{merge}");
+    assert!(requests.iter().any(|r| r.trim() == "BEGIN TRAN"));
 }
 
-/// SQL-SINK-L3: a page with nothing to write (every key unreadable) opens no
-/// transaction at all, so there is nothing to commit; and a failing first
-/// statement is rolled back with a guard, because its `BEGIN` may not have run.
+/// A page with nothing to write (every key unreadable) commits its empty
+/// transaction, leaving none open; and a failing first statement is rolled
+/// back with a guard.
 #[tokio::test]
-async fn an_empty_keyed_page_opens_no_transaction_and_a_failed_first_statement_is_rolled_back() {
+async fn an_empty_keyed_page_leaves_no_transaction_and_a_failed_first_statement_is_rolled_back() {
     let server = TdsServer::start().await.unwrap();
     script_table(&server);
     let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
@@ -596,8 +595,7 @@ async fn an_empty_keyed_page_opens_no_transaction_and_a_failed_first_statement_i
         .await
         .unwrap();
     assert!(outcomes[0].is_err());
-    assert!(!server.saw("COMMIT TRAN"), "{:?}", server.requests());
-    assert!(!server.saw("BEGIN TRAN"));
+    assert!(server.saw("COMMIT TRAN"), "{:?}", server.requests());
 
     let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
         .await

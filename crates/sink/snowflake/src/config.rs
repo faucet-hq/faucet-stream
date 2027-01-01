@@ -84,6 +84,8 @@ pub struct SnowflakeSinkConfig {
     /// (#617). Rows are a poor proxy for how much work a warehouse commit is;
     /// this bounds the buffered size. `0` means no byte limit; see
     /// [`commit_rows`](Self::commit_rows) for the default when both are unset.
+    /// Committing a columnar group concatenates its batches before encoding, so
+    /// the peak is about two to three times the group size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_bytes: Option<usize>,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`

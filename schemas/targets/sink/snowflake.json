@@ -60,7 +60,7 @@
       "minimum": 0
     },
     "commit_bytes": {
-      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.\nCommitting a columnar group concatenates its batches before encoding, so\nthe peak is about two to three times the group size.",
       "type": [
         "integer",
         "null"

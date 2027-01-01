@@ -141,6 +141,61 @@ async fn each_transaction_is_its_own_page() {
     assert_eq!(source.fetch_all().await.unwrap().len(), 2);
 }
 
+/// CDC-M1: small transactions are held and emitted as one page (under
+/// `batch_size`) whose bookmark is the position after the LAST transaction;
+/// the buffer is cut before the poll ends, so nothing is held across a wait.
+#[tokio::test]
+async fn small_transactions_coalesce_into_one_page_with_the_last_bookmark() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({"batch_size": 100})))
+        .await
+        .unwrap();
+    let got = pages(&source).await.unwrap();
+    let with_records: Vec<_> = got.iter().filter(|p| !p.records.is_empty()).collect();
+    assert_eq!(with_records.len(), 1, "{got:?}");
+    let page = with_records[0];
+    let ids: Vec<i64> = page
+        .records
+        .iter()
+        .map(|r| r["after"]["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 2], "commit order is preserved");
+    let mark = page.bookmark.as_ref().expect("a bookmark").to_string();
+    assert!(
+        mark.contains(LSN2),
+        "the bookmark is the last transaction's: {mark}"
+    );
+    // Nothing is left behind the last page: every later page only carries a bookmark.
+    let after = got.iter().skip_while(|p| p.records.is_empty()).skip(1);
+    assert!(after.into_iter().all(|p| p.records.is_empty()));
+}
+
+/// With `batch_size: 1` each transaction is due at once: two pages, each with
+/// its own transaction's bookmark, in commit order.
+#[tokio::test]
+async fn a_batch_size_of_one_keeps_a_page_per_transaction() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({"batch_size": 1})))
+        .await
+        .unwrap();
+    let got = pages(&source).await.unwrap();
+    let with_records: Vec<_> = got.iter().filter(|p| !p.records.is_empty()).collect();
+    assert_eq!(with_records.len(), 2, "{got:?}");
+    let marks: Vec<String> = with_records
+        .iter()
+        .map(|p| p.bookmark.as_ref().unwrap().to_string())
+        .collect();
+    assert!(
+        marks[0].contains(LSN1) && !marks[0].contains(LSN2),
+        "{marks:?}"
+    );
+    assert!(marks[1].contains(LSN2), "{marks:?}");
+}
+
 /// REAL, FLOAT and DECIMAL change cells keep their values exactly: a REAL
 /// renders its shortest decimal, a DECIMAL its digits at the column's scale.
 #[tokio::test]

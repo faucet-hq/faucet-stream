@@ -247,7 +247,20 @@ async fn oracle_logminer_cdc_end_to_end() {
             .map(|r| format!("{} {} {}", r["op"], r["table"], r["after"]["ID"]))
             .collect::<Vec<_>>()
     );
-    assert_eq!(pages, 5, "one page per committed transaction");
+    // CDC-M3: the five small transactions were committed before the read, so
+    // they are coalesced (default `batch_size`) into one page, cut at the end
+    // of the mined window, whose bookmark is the last transaction's.
+    assert_eq!(pages, 1, "small transactions coalesce into one page");
+    // With `batch_size: 1` every transaction is due at once: a page per
+    // transaction, the same records in the same order.
+    let mut per_txn_cfg = cfg(&conn);
+    per_txn_cfg.batch_size = 1;
+    let per_txn = OracleCdcSource::new(per_txn_cfg).await.expect("source");
+    per_txn.apply_start_bookmark(anchor.clone()).await.unwrap();
+    let (records_1, bookmark_1, pages_1) = drain(&per_txn).await;
+    assert_eq!(pages_1, 5, "one page per committed transaction");
+    assert_eq!(dml_ops(&records_1), dml_ops(&records));
+    assert!(bookmark_1.is_some());
     let first = &records[0];
     assert_eq!(first["schema"], "FAUCET");
     assert_eq!(

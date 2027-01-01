@@ -868,6 +868,12 @@ impl faucet_core::Source for DuckdbSource {
     /// [`stream_pages`](faucet_core::Source::stream_pages) emits (values, key order, page
     /// boundaries, non-finite count); a statement or chunk that cannot be held
     /// exactly is read on rows.
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
+    }
+
     #[cfg(feature = "arrow")]
     fn stream_scalar_pages<'a>(
         &'a self,

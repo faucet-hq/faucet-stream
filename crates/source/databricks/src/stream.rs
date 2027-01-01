@@ -1050,6 +1050,34 @@ mod tests {
         DatabricksSource::new(c).unwrap()
     }
 
+    /// F15: the bookmark token is replaced only where it is code (not inside a
+    /// string literal or a comment), and a trailing `;` and line comment are
+    /// trimmed before the query is wrapped.
+    #[test]
+    fn the_lexer_decides_where_the_bookmark_token_and_trailing_text_are() {
+        let mut c = cfg();
+        c.sql = "SELECT '${bookmark}' AS lit, 1 AS ts -- ${bookmark}\nFROM t WHERE ts >= ${bookmark}; -- done"
+            .into();
+        let s = source(c);
+        let incr = s.incremental_ctx();
+        let body = s.build_body_for(&HashMap::new(), incr.as_ref(), Body::Describe);
+        let stmt = body["statement"].as_str().unwrap();
+        assert!(
+            stmt.contains("'${bookmark}' AS lit"),
+            "a string literal is data: {stmt}"
+        );
+        assert!(
+            stmt.contains("-- ${bookmark}"),
+            "a comment is not code: {stmt}"
+        );
+        assert!(stmt.contains("ts >= :_faucet_bookmark"), "{stmt}");
+        assert!(
+            !stmt.contains("; -- done") && !stmt.contains("done"),
+            "{stmt}"
+        );
+        assert!(stmt.ends_with("\n) AS q LIMIT 0"), "{stmt}");
+    }
+
     #[test]
     fn the_describe_body_probes_the_query_with_its_parameters() {
         let s = source(cfg());

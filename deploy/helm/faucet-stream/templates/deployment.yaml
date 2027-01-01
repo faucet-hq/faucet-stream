@@ -214,6 +214,7 @@ spec:
             - name: FAUCET_SERVE_MAX_RUN_CONCURRENCY
               value: {{ . | quote }}
             {{- end }}
+            {{- /* A numeric 0 is a value (also through --set, which types integers int64); nil and "" are unset. */}}
             {{- with .Values.serve.limits }}
             {{- with .callbackConcurrency }}
             - name: FAUCET_SERVE_CALLBACK_CONCURRENCY
@@ -231,9 +232,21 @@ spec:
             - name: FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS
               value: {{ . | quote }}
             {{- end }}
+            {{- if not (or (kindIs "invalid" .requestBodyTotalTimeoutSecs) (eq (toString .requestBodyTotalTimeoutSecs) "")) }}
+            - name: FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS
+              value: {{ .requestBodyTotalTimeoutSecs | int64 | quote }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" .writeTimeoutSecs) (eq (toString .writeTimeoutSecs) "")) }}
+            - name: FAUCET_SERVE_WRITE_TIMEOUT_SECS
+              value: {{ .writeTimeoutSecs | int64 | quote }}
+            {{- end }}
             {{- with .maxConnections }}
             - name: FAUCET_SERVE_MAX_CONNECTIONS
               value: {{ . | quote }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" .maxConnectionsPerPeer) (eq (toString .maxConnectionsPerPeer) "")) }}
+            - name: FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER
+              value: {{ .maxConnectionsPerPeer | int64 | quote }}
             {{- end }}
             {{- with .shutdownConnectionGraceSecs }}
             - name: FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS

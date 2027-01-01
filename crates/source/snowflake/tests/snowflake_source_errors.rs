@@ -559,3 +559,56 @@ async fn a_partition_body_that_is_not_json_names_the_partition() {
     );
     assert_eq!(partition_requests(&server).await, 1);
 }
+
+/// F16: a 401 drops the cached key-pair JWT, so the next request signs a fresh
+/// one instead of resending the rejected token for the rest of its lifetime.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // a real wait: JWT timestamps have second resolution
+async fn a_401_makes_the_next_request_sign_a_fresh_jwt() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "090001",
+            "statementHandle": "h",
+            "resultSetMetaData": metadata(1),
+            "data": [["1"]],
+        })))
+        .mount(&server)
+        .await;
+    // A distinct user, so this test's cache entry is its own.
+    let cfg = SnowflakeSourceConfig::new(
+        "acct-401",
+        "WH",
+        "DB",
+        "PUBLIC",
+        SnowflakeAuth::KeyPair {
+            user: "u401".into(),
+            private_key_pem: TEST_RSA_PKCS8_PEM.into(),
+        },
+        "SELECT 1",
+    );
+    let src = build_source(cfg, &server);
+    let err = src.fetch_all().await.unwrap_err().to_string();
+    assert!(err.contains("401"), "{err}");
+    // A JWT carries second-resolution timestamps: wait so a fresh one differs.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(src.fetch_all().await.unwrap().len(), 1);
+    let reqs = server.received_requests().await.unwrap();
+    let token = |i: usize| {
+        reqs[i]
+            .headers
+            .get("Authorization")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(token(0), token(1), "the rejected JWT was not reused");
+}

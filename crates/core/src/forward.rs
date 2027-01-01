@@ -341,6 +341,14 @@ macro_rules! forward_source {
                 self.$inner.legacy_state_keys_need_validation()
             }
         });
+        $crate::__faucet_forward_filter!(scalar_batches_requested [$($skip)*] {
+            fn scalar_batches_requested(&self) -> bool
+            {
+                #[allow(unused_imports)]
+                use $crate::Source as _;
+                self.$inner.scalar_batches_requested()
+            }
+        });
         $crate::__faucet_forward_filter!(consumes_destructively [$($skip)*] {
             fn consumes_destructively(&self) -> bool
             {
@@ -1275,6 +1283,7 @@ macro_rules! __faucet_forward_filter {
     (migrate_state [migrate_state $($rest:ident)*] $item:tt) => {};
     (supports_exactly_once [supports_exactly_once $($rest:ident)*] $item:tt) => {};
     (consumes_destructively [consumes_destructively $($rest:ident)*] $item:tt) => {};
+    (scalar_batches_requested [scalar_batches_requested $($rest:ident)*] $item:tt) => {};
     (legacy_state_keys_need_validation [legacy_state_keys_need_validation $($rest:ident)*] $item:tt) => {};
     (legacy_state_keys_need_validation [state_key $($rest:ident)*] $item:tt) => {};
     (replay_guarantee [replay_guarantee $($rest:ident)*] $item:tt) => {};
@@ -1376,6 +1385,7 @@ macro_rules! __faucet_forward_known {
     (@source [migrate_state $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [supports_exactly_once $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [consumes_destructively $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
+    (@source [scalar_batches_requested $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [legacy_state_keys_need_validation $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [replay_guarantee $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [capabilities $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };

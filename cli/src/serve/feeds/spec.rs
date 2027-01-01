@@ -174,6 +174,11 @@ pub fn problems(spec: &FeedSpec, source: Source) -> Vec<String> {
             (Some(k), None) | (None, Some(k)) if k.trim().is_empty() => {
                 out.push("ingest.dedupe: the key must not be empty".into())
             }
+            (None, Some(path)) if !crate::serve::feeds::ingest::body_path_is_usable(path) => {
+                out.push(format!(
+                    "ingest.dedupe.body_path: '{path}' names no field (use `id`, `event.id`, `$.event.id` or `/event/id`)"
+                ))
+            }
             _ => {}
         }
         if d.window.secs() == 0 {
@@ -519,6 +524,15 @@ mod tests {
         let all = validate(&feed(v), Source::File).unwrap_err();
         assert!(all.contains("the key must not be empty"), "{all}");
         assert!(all.contains("`pipeline` must not be empty"), "{all}");
+        // A body path that names no field is refused; the console's `$.id`
+        // is accepted.
+        let mut v = good();
+        v["ingest"]["dedupe"] = json!({"body_path": "$."});
+        let all = validate(&feed(v), Source::Console).unwrap_err();
+        assert!(all.contains("names no field"), "{all}");
+        let mut v = good();
+        v["ingest"]["dedupe"] = json!({"body_path": "$.id", "window": "1h"});
+        assert!(validate(&feed(v), Source::Console).is_ok());
     }
 
     #[tokio::test]

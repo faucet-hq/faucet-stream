@@ -454,6 +454,15 @@ fn warn_dropped_generated(table: &str, records: &[Value], generated: &HashSet<St
     }
     static WARNED: std::sync::LazyLock<Mutex<HashSet<String>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+    // Once every generated column of this table has been warned about, the pass
+    // over the records' keys has nothing left to do.
+    if WARNED.lock().is_ok_and(|w| {
+        generated
+            .iter()
+            .all(|g| w.contains(&format!("{table}\u{1}{g}")))
+    }) {
+        return;
+    }
     let mut seen_here = HashSet::new();
     for key in records
         .iter()
@@ -2198,7 +2207,7 @@ mod tests {
                 .unwrap(),
                 2
             );
-            let rows: Vec<(i64, i64, String)> = {
+            let rows: Vec<(i64, i64, Option<String>)> = {
                 let guard = sink.conn.lock().unwrap();
                 let mut stmt = guard
                     .prepare("SELECT id, total, d FROM g ORDER BY id")
@@ -2208,7 +2217,9 @@ mod tests {
                     .map(Result::unwrap)
                     .collect()
             };
-            assert_eq!(rows, vec![(1, 10, "given".into()), (2, 12, "x".into())]);
+            // A union-column append writes NULL for a field a record omits (the
+            // shared engine's rule), so the second row's `d` is NULL, not its DEFAULT.
+            assert_eq!(rows, vec![(1, 10, Some("given".into())), (2, 12, None)]);
             let page = [json!({"id": 3, "a": 1}), json!({"total": 5})];
             let outcomes = sink.write_batch_partial(&page).await.unwrap();
             assert!(outcomes[0].is_ok());

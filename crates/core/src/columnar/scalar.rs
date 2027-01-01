@@ -87,6 +87,19 @@ pub enum Reason {
     CellSurprise,
     /// A text cell would overflow an Arrow string column.
     TextTooLarge,
+    /// The pipeline has a transform chain on the source, which needs `Value`s.
+    PipelineTransforms,
+    /// The pipeline has a DLQ, which needs per-row outcomes.
+    PipelineDlq,
+    /// The pipeline runs a governance pass (masking, quality, contract, drift,
+    /// policy, budget, profiling, metadata columns) or a resilience / adaptive
+    /// policy.
+    PipelineGovernance,
+    /// The write mode (upsert, delete, overwrite, cleanup, exactly-once) takes
+    /// a path that needs rows.
+    WriteMode,
+    /// The sink does not accept scalar batches.
+    SinkNotColumnar,
 }
 
 impl Reason {
@@ -102,8 +115,35 @@ impl Reason {
             Reason::Backend => "backend",
             Reason::CellSurprise => "cell_surprise",
             Reason::TextTooLarge => "text_too_large",
+            Reason::PipelineTransforms => "pipeline_transforms",
+            Reason::PipelineDlq => "pipeline_dlq",
+            Reason::PipelineGovernance => "pipeline_governance",
+            Reason::WriteMode => "write_mode",
+            Reason::SinkNotColumnar => "sink_not_columnar",
         }
     }
+}
+
+/// Why the pipeline itself (not the source) serves a read that asked for
+/// `columnar: true` on rows: the first pipeline feature that rules scalar
+/// batches out, else the sink that does not accept them. `None` when the
+/// pipeline lets the read go columnar.
+pub(crate) fn pipeline_fallback_reason(
+    features: &[crate::compat::Feature],
+    sink_accepts_scalar_batches: bool,
+) -> Option<Reason> {
+    use crate::compat::Feature as F;
+    if let Some(f) = features.first() {
+        return Some(match f {
+            F::Transforms => Reason::PipelineTransforms,
+            F::DlqPropagate | F::DlqAll | F::DlqPerRowSink => Reason::PipelineDlq,
+            F::KeyedWrites | F::Overwrite | F::GroupedOverwrite | F::Cleanup | F::ExactlyOnce => {
+                Reason::WriteMode
+            }
+            _ => Reason::PipelineGovernance,
+        });
+    }
+    (!sink_accepts_scalar_batches).then_some(Reason::SinkNotColumnar)
 }
 
 /// The config-only part of the scalar decision.

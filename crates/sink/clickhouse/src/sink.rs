@@ -229,6 +229,27 @@ fn without_computed<'a>(
     Ok(std::borrow::Cow::Owned(out))
 }
 
+/// Positions of the records that carry only columns the table computes: such a
+/// record has nothing to insert, so the per-row path fails exactly that row
+/// (DLQ-routable) instead of the whole page.
+fn generated_only_rows(
+    records: &[Value],
+    computed: &std::collections::HashSet<String>,
+) -> Vec<usize> {
+    if computed.is_empty() {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.as_object()
+                .is_some_and(|o| !o.is_empty() && o.keys().all(|k| computed.contains(k.as_str())))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Whether a ClickHouse column type stores text (`String` / `FixedString`,
 /// possibly under `Nullable` / `LowCardinality`).
 fn is_text_type(ty: &str) -> bool {
@@ -767,6 +788,52 @@ impl ClickHouseDriver {
         self.flush_pending(calls).await?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
+        let computed = self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let bad = generated_only_rows(records, &computed);
+        if bad.is_empty() {
+            return self.partial_encoded(calls, records).await;
+        }
+        // A record carrying only computed columns fails its own row; the rest
+        // of the page is written.
+        let kept: Vec<Value> = records
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !bad.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let mut inner = if kept.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.partial_encoded(calls, &kept).await?.into_iter()
+        };
+        Ok((0..records.len())
+            .map(|i| {
+                if bad.contains(&i) {
+                    Err(FaucetError::Sink(format!(
+                        "clickhouse: record {i} carries only columns the table computes \
+                         (MATERIALIZED / ALIAS), so nothing of it can be inserted"
+                    )))
+                } else {
+                    inner.next().unwrap_or_else(|| {
+                        Err(FaucetError::Sink(
+                            "clickhouse: a row had no outcome".to_string(),
+                        ))
+                    })
+                }
+            })
+            .collect())
+    }
+
+    /// The per-row write of `records` with no generated-only record in them.
+    async fn partial_encoded(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+    ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
         let encoded = self.encode_nested(records).await?;
         let records: &[Value] = &encoded;
         if self.config.staging.is_some() {
@@ -1164,6 +1231,21 @@ mod tests {
         assert_eq!(out[2], recs[2]);
         assert!(nested_as_text(&recs[2..], &cols).is_none());
         assert!(nested_as_text(&[json!({"a": [1]})], &cols).is_none());
+    }
+
+    /// C5: a record with only computed columns is found by position, so the
+    /// per-row path can fail that row alone.
+    #[test]
+    fn generated_only_rows_are_found_by_position() {
+        let computed: std::collections::HashSet<String> = ["total".to_string()].into();
+        let records = vec![
+            json!({"id": 1, "total": 2}),
+            json!({"total": 5}),
+            json!({"id": 3}),
+            json!({}),
+        ];
+        assert_eq!(generated_only_rows(&records, &computed), vec![1]);
+        assert!(generated_only_rows(&records, &Default::default()).is_empty());
     }
 
     /// Decision 22: computed (`MATERIALIZED` / `ALIAS`) columns are found from

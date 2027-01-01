@@ -2530,6 +2530,170 @@ fn refuse_server_paths_inner(
     findings_error(found)
 }
 
+/// How long the run-start screen waits for one name to resolve before it
+/// refuses the run (fail closed).
+const RUN_START_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One asynchronous name resolution.
+pub(crate) type ResolveFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>,
+>;
+
+/// The resolver the run-start screen uses: tokio's (on its blocking pool,
+/// never on a runtime worker), or in a test the one the test installed
+/// ([`set_test_lookup`]).
+fn resolve_host_async(host: String) -> ResolveFuture {
+    #[cfg(test)]
+    if let Some(lookup) = TEST_LOOKUP.with(|l| l.borrow().clone()) {
+        let answer = lookup(&host);
+        return Box::pin(std::future::ready(answer));
+    }
+    Box::pin(async move {
+        tokio::net::lookup_host((host.as_str(), 0))
+            .await
+            .map(|a| a.collect())
+    })
+}
+
+/// Screen only the HOSTS the connectors (and a non-default state store) of
+/// `nodes` dial (the literal host and the addresses a name resolves to)
+/// against `policy`'s private-network refusal. No path, listener or other
+/// resource is looked at: this is the run-start half of the tenant network
+/// policy, which must not re-judge what the submit already admitted. The
+/// error names the connector field and the host.
+///
+/// Names are resolved concurrently, off the runtime workers, each under a
+/// timeout. Unlike the submit, a name that does not resolve (or does not
+/// answer in time) is refused here: the driver is about to resolve it itself
+/// and an answer withheld from this check must not pass (#1194 round 4,
+/// R4-2, R4-3).
+pub async fn refuse_dialled_hosts(
+    nodes: &[ExpandedNode],
+    policy: &ReferencePolicy,
+) -> Result<(), String> {
+    refuse_dialled_hosts_with(nodes, policy, resolve_host_async, RUN_START_LOOKUP_TIMEOUT).await
+}
+
+/// Lookups the start-time screen runs at once.
+pub(crate) const RUN_START_LOOKUP_CONCURRENCY: usize = 16;
+
+pub(crate) async fn refuse_dialled_hosts_with(
+    nodes: &[ExpandedNode],
+    policy: &ReferencePolicy,
+    resolver: impl Fn(String) -> ResolveFuture,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut dialled: Vec<(String, faucet_core::resolve::ResourceRef)> = Vec::new();
+    for n in nodes {
+        let mut connectors = vec![
+            (&n.source.kind, &n.source.config),
+            (&n.sink.kind, &n.sink.config),
+        ];
+        if let Some(d) = &n.dlq {
+            connectors.push((&d.sink.kind, &d.sink.config));
+        }
+        for (kind, config) in connectors {
+            for r in crate::resources::connector_resources(kind, config) {
+                dialled.push((kind.clone(), r));
+            }
+        }
+        // A tenant's own state store (a redis / postgres URL) is dialled by a
+        // driver too; the server's default store is a local path.
+        if let Some(st) = n
+            .state
+            .as_ref()
+            .filter(|st| !is_default_state(&st.kind, &st.config))
+        {
+            for r in crate::resources::state_resources(&st.kind, &st.config) {
+                dialled.push((st.kind.clone(), r));
+            }
+        }
+    }
+    dialled.retain(|(_, r)| {
+        r.kind == ResourceKind::Url
+            || (r.kind == ResourceKind::Path && local_path(&r.value).is_none())
+    });
+    // Every distinct bare host, resolved once, concurrently, under a timeout.
+    let mut hosts = std::collections::BTreeSet::new();
+    for (_, r) in &dialled {
+        let syntax = (r.kind == ResourceKind::Url).then_some(r.syntax).flatten();
+        for h in faucet_core::resolve::url_hosts_as(&r.value, syntax) {
+            let bare = h.trim_start_matches('[').trim_end_matches(']').to_string();
+            if !h.contains("${") && bare.parse::<std::net::IpAddr>().is_err() {
+                hosts.insert(bare);
+            }
+        }
+    }
+    // A timed-out lookup keeps its blocking resolver thread until the system
+    // resolver gives up, so the lookups in flight are bounded (#1190, PR #1194
+    // review R5-2). The number of names is not: a tenant run is admitted by
+    // the same screen at submit, whatever its size.
+    let answers: std::collections::HashMap<String, std::io::Result<Vec<std::net::SocketAddr>>> = {
+        use futures::StreamExt as _;
+        futures::stream::iter(hosts.into_iter().map(|h| {
+            let fut = resolver(h.clone());
+            async move {
+                let answer = match tokio::time::timeout(timeout, fut).await {
+                    Ok(a) => a,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the lookup did not answer in time",
+                    )),
+                };
+                (h, answer)
+            }
+        }))
+        .buffer_unordered(RUN_START_LOOKUP_CONCURRENCY)
+        .collect()
+        .await
+    };
+    for (kind, r) in &dialled {
+        let unresolved = std::cell::RefCell::new(None::<String>);
+        let lookup = |host: &str| match answers.get(host) {
+            Some(Ok(a)) => Ok(a.clone()),
+            Some(Err(e)) => {
+                unresolved
+                    .borrow_mut()
+                    .get_or_insert_with(|| format!("{host}: {e}"));
+                Err(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            // Every name the policy asks about was resolved above; one that
+            // was not is refused like a failed lookup, never let through.
+            None => {
+                unresolved
+                    .borrow_mut()
+                    .get_or_insert_with(|| format!("{host}: not resolved"));
+                Err(std::io::Error::other("not resolved"))
+            }
+        };
+        let hosts_text = || {
+            faucet_core::resolve::url_hosts_as(&r.value, r.syntax)
+                .iter()
+                .map(|h| format!("`{h}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Err(e) = policy.check_resolved_with(r, &lookup) {
+            return Err(format!(
+                "`{kind}{}` connects to host {} which no longer passes the tenant \
+                 network policy: {}",
+                r.pointer,
+                hosts_text(),
+                e.reason
+            ));
+        }
+        if let Some(why) = unresolved.into_inner() {
+            return Err(format!(
+                "`{kind}{}` connects to host {} which could not be resolved at run start \
+                 ({why}); the tenant network policy refuses a host it cannot verify",
+                r.pointer,
+                hosts_text(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The refusal a screening pass's findings amount to, if any.
 fn findings_error(mut found: Findings) -> Result<(), ServeError> {
     for list in [&mut found.protected, &mut found.policy] {
@@ -2583,13 +2747,58 @@ fn check_resolving(
     if !policy.refuses_local_hosts() {
         return Ok(());
     }
-    let key = format!("dns:{}", r.value);
+    let key = dns_memo_key(r.kind, r.syntax, &r.value);
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }
-    let answer = offload(|| policy.check_resolved(r));
+    let answer = offload(|| policy.check_resolved_with(r, &resolve_host));
     screen_memo_put(&key, Access::Write, true, answer.is_err());
     answer
+}
+
+/// The resolver the submit-time screens use: the system's, or in a test the
+/// one the test installed ([`set_test_lookup`]).
+fn resolve_host(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    #[cfg(test)]
+    if let Some(lookup) = TEST_LOOKUP.with(|l| l.borrow().clone()) {
+        return lookup(host);
+    }
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)).map(|a| a.collect())
+}
+
+#[cfg(test)]
+type TestLookup = std::rc::Rc<dyn Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOOKUP: std::cell::RefCell<Option<TestLookup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a resolver for the screens run on this thread (tests); dropped
+/// with the returned guard.
+#[cfg(test)]
+pub(crate) fn set_test_lookup(lookup: TestLookup) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOOKUP.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    TEST_LOOKUP.with(|l| *l.borrow_mut() = Some(lookup));
+    Reset
+}
+
+/// The memo key of one value's DNS screening. The grammar decides which hosts
+/// a value names, so the kind and the syntax are part of the key: the answer
+/// for a plain string must not stand for the same text read as an ADO string
+/// or a broker list (#1194 round 2, R2S5).
+fn dns_memo_key(
+    kind: ResourceKind,
+    syntax: Option<faucet_core::resolve::UrlSyntax>,
+    value: &str,
+) -> String {
+    format!("dns:{kind:?}:{syntax:?}:{value}")
 }
 
 /// [`check_resolving`] for a URL written as a plain string.
@@ -2601,11 +2810,11 @@ pub(crate) fn check_url_resolving(
     if !policy.refuses_local_hosts() {
         return Ok(());
     }
-    let key = format!("dns:{url}");
+    let key = dns_memo_key(ResourceKind::Url, None, url);
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }
-    let answer = offload(|| policy.check_url_resolved(url));
+    let answer = offload(|| policy.check_url_resolved_with(url, None, &resolve_host));
     screen_memo_put(&key, Access::Write, true, answer.is_err());
     answer
 }
@@ -2779,74 +2988,113 @@ pub fn refuse_server_secrets(doc: &Value) -> Result<(), ServeError> {
 /// secret-manager references read the server's own credentials, or reach
 /// anything `policy` does not allow (#881).
 pub fn screen_references(doc: &Value, policy: &ReferencePolicy) -> Result<(), ServeError> {
-    screen_plaintext_credentials(doc, policy)?;
     screen_references_except(doc, policy, &std::collections::BTreeSet::new())
 }
 
-/// The hosts of ClickHouse connectors in `doc` that would send a password over
-/// plain HTTP to a host outside loopback and private networks. Reads only the
-/// connection fields (`url` / `host` + `tls`, `password`); never the password.
-pub fn plaintext_clickhouse_hosts(doc: &Value) -> Vec<String> {
-    fn visit(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::Object(o) => {
-                if o.get("type").and_then(Value::as_str) == Some("clickhouse")
-                    && let Some(cfg) = o.get("config").and_then(Value::as_object)
-                    && cfg.get("password").is_some_and(|p| !p.is_null())
-                    && let Some(host) = clickhouse_plain_http_host(cfg)
-                {
-                    out.push(host);
-                }
-                o.values().for_each(|c| visit(c, out));
+/// Why a ClickHouse connection config, as it will run, may send a password over
+/// plain HTTP to a host the screen cannot show to be private: the host (or the
+/// reason it cannot be judged). Reads only the connection fields (`url` /
+/// `host` + `tls`, `password`); never the password. A tokenised or unparseable
+/// `url` / `host` counts as unjudgeable, and a password in the URL's userinfo
+/// as a password.
+fn clickhouse_plaintext_exposure(cfg: &serde_json::Map<String, Value>) -> Option<String> {
+    let has_password = cfg.get("password").is_some_and(|p| !p.is_null());
+    let (url, host) = (
+        cfg.get("url").and_then(Value::as_str),
+        cfg.get("host").and_then(Value::as_str),
+    );
+    let parsed = match (url, host) {
+        (Some(url), _) => match url::Url::parse(url) {
+            Ok(u) => u,
+            // Unparseable: only a config that carries a password is a concern.
+            Err(_) => return has_password.then(|| format!("an unreadable url ({url})")),
+        },
+        (None, Some(host)) => {
+            if cfg.get("tls").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
             }
-            Value::Array(a) => a.iter().for_each(|c| visit(c, out)),
-            _ => {}
+            let wrapped = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            match url::Url::parse(&format!("http://{wrapped}:1/")) {
+                Ok(u) => u,
+                Err(_) => return has_password.then(|| format!("an unreadable host ({host})")),
+            }
+        }
+        _ => return None,
+    };
+    if parsed.scheme() != "http" || !(has_password || parsed.password().is_some()) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_owned();
+    (!faucet_core::resolve::is_local_host(host.trim_matches(['[', ']']))).then_some(host)
+}
+
+/// The ClickHouse connectors among `nodes` (and a topology's configs) that
+/// would send a password over plain HTTP to a host outside loopback and private
+/// addresses, or whose host cannot be judged.
+fn plaintext_clickhouse_nodes(cfg: &PipelineConfig, nodes: &[ExpandedNode]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |kind: &str, config: &Value| {
+        if kind == "clickhouse"
+            && let Some(c) = config.as_object()
+            && let Some(why) = clickhouse_plaintext_exposure(c)
+        {
+            out.push(why);
+        }
+    };
+    for n in nodes {
+        check(&n.source.kind, &n.source.config);
+        check(&n.sink.kind, &n.sink.config);
+        if let Some(d) = &n.dlq {
+            check(&d.sink.kind, &d.sink.config);
         }
     }
-    let mut out = Vec::new();
-    visit(doc, &mut out);
+    if nodes.is_empty() {
+        // A topology carries no rows: read the resolved document.
+        fn visit(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(o) => {
+                    if o.get("type").and_then(Value::as_str) == Some("clickhouse")
+                        && let Some(c) = o.get("config").and_then(Value::as_object)
+                        && let Some(why) = clickhouse_plaintext_exposure(c)
+                    {
+                        out.push(why);
+                    }
+                    o.values().for_each(|c| visit(c, out));
+                }
+                Value::Array(a) => a.iter().for_each(|c| visit(c, out)),
+                _ => {}
+            }
+        }
+        visit(&serde_json::to_value(cfg).unwrap_or_default(), &mut out);
+    }
     out.sort();
     out.dedup();
     out
 }
 
-fn clickhouse_plain_http_host(cfg: &serde_json::Map<String, Value>) -> Option<String> {
-    let host = match (
-        cfg.get("url").and_then(Value::as_str),
-        cfg.get("host").and_then(Value::as_str),
-    ) {
-        (Some(url), _) => {
-            let parsed = url::Url::parse(url).ok()?;
-            if parsed.scheme() != "http" {
-                return None;
-            }
-            parsed.host_str()?.to_owned()
-        }
-        (None, Some(host)) => {
-            if cfg.get("tls").and_then(Value::as_bool).unwrap_or(false) {
-                return None;
-            }
-            host.to_owned()
-        }
-        _ => return None,
-    };
-    (!faucet_core::resolve::is_local_host(host.trim_matches(['[', ']']))).then_some(host)
-}
-
 /// A config a caller submitted may not send a ClickHouse password over plain
-/// HTTP to a non-private host: the password would cross the network readable.
-/// Operator-authored configs (an open policy) only get the connector's WARN.
-fn screen_plaintext_credentials(doc: &Value, policy: &ReferencePolicy) -> Result<(), ServeError> {
-    if policy.path_roots().is_none() {
-        return Ok(());
-    }
-    let hosts = plaintext_clickhouse_hosts(doc);
+/// HTTP to a host that is not a loopback or private *address*: the password
+/// would cross the network readable. Runs on the expanded nodes, so variables,
+/// parameters and matrix-row overrides are already merged. A private DNS name
+/// (`http://clickhouse:8123`) is not recognised as private and is refused too:
+/// use `https://` / `tls: true`, or an operator-authored template. Operator
+/// configs only get the connector's WARN.
+fn screen_plaintext_credentials(
+    cfg: &PipelineConfig,
+    nodes: &[ExpandedNode],
+) -> Result<(), ServeError> {
+    let hosts = plaintext_clickhouse_nodes(cfg, nodes);
     if hosts.is_empty() {
         return Ok(());
     }
     Err(ServeError::Forbidden(format!(
-        "a submitted config may not send a ClickHouse password over plain HTTP to {}; use an \
-         `https://` url or `tls: true`",
+        "a submitted config may not send a ClickHouse password over plain HTTP to {} (only \
+         loopback and private IP addresses are recognised as private, not private DNS \
+         names); use an `https://` url or `tls: true`",
         hosts.join(", ")
     )))
 }
@@ -3590,6 +3838,7 @@ pub async fn load_submission_inputs(
         refuse_server_paths_with(&cfg, &[], origin, &refs)?;
         if matches!(origin, BodyOrigin::Caller { .. }) {
             crate::serve::caller_limits::screen(&cfg, &[])?;
+            screen_plaintext_credentials(&cfg, &[])?;
         }
         return Ok(LoadedSubmission {
             default_base: None,
@@ -3617,6 +3866,7 @@ pub async fn load_submission_inputs(
     crate::serve::listen::screen(&nodes, &refs)?;
     if matches!(origin, BodyOrigin::Caller { .. }) {
         crate::serve::caller_limits::screen(&cfg, &nodes)?;
+        screen_plaintext_credentials(&cfg, &nodes)?;
     }
 
     if let Some(t) = &tenant {

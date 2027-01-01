@@ -291,8 +291,12 @@ pub struct IcebergSinkConfig {
     #[serde(default = "default_target_file_size_mb")]
     pub target_file_size_mb: u64,
 
-    /// Bound on the Arrow bytes a partitioned table's open writers may hold
-    /// (MiB, default `512`, `1` to `65536`). A wide partition fan-out keeps one
+    /// Bound on the bytes a partitioned table's open writers may hold (MiB,
+    /// default `512`, `1` to `65536`). The count is what the open data files
+    /// currently hold (encoded row groups in progress plus bytes already handed
+    /// to the object writer); it falls when a file rolls or a writer closes, so
+    /// a long multi-partition load whose resident total stays below the bound
+    /// never closes a file early. A wide partition fan-out keeps one
     /// Parquet encoder per partition; past this bound the largest writer is
     /// closed into a finished data file (committed with the rest at the next
     /// flush) and a later row of its partition opens a new file, so memory stays

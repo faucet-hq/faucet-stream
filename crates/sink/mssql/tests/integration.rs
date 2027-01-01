@@ -494,8 +494,8 @@ async fn review_862_unmatched_fields_widening_and_nested_text() {
     assert!(diff.incompatible.is_empty(), "{diff:?}");
 }
 
-/// SQL-SINK-L3: a failing first statement of a chunk (its `BEGIN TRAN` travelled
-/// in the same batch) is rolled back and leaves the connection clean: the next
+/// SQL-SINK-L3: a failing first statement of a chunk (its `BEGIN TRAN` is its own
+/// round trip) is rolled back and leaves the connection clean: the next
 /// page, on the only pooled connection, commits, and no transaction is left
 /// open.
 #[tokio::test(flavor = "multi_thread")]
@@ -527,7 +527,7 @@ async fn a_failing_first_statement_leaves_no_open_transaction() {
     let mut conn = pool.get().await.expect("checkout");
     let rows = conn
         .query(
-            "SELECT id, @@TRANCOUNT AS open FROM dbo.pk ORDER BY id",
+            "SELECT id, @@TRANCOUNT AS trancount FROM dbo.pk ORDER BY id",
             &[],
         )
         .await
@@ -541,5 +541,5 @@ async fn a_failing_first_statement_leaves_no_open_transaction() {
         vec![2],
         "the failed page left nothing, the next committed"
     );
-    assert!(rows.iter().all(|r| r.get::<i32, _>("open") == Some(0)));
+    assert!(rows.iter().all(|r| r.get::<i32, _>("trancount") == Some(0)));
 }

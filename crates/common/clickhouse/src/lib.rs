@@ -159,10 +159,11 @@ impl ClickHouseConnection {
                 "ClickHouse config requires either `url` or `host`".into(),
             )),
             (None, Some(host)) => {
-                if host.is_empty() || host.contains('/') || host.chars().any(char::is_whitespace) {
+                if !is_bare_host(host) {
                     return Err(FaucetError::Config(format!(
                         "ClickHouse `host` {host:?} must be a bare host name or address \
-                         (no scheme, path or whitespace); use `url` for a full URL"
+                         (no scheme, path, userinfo, `#`, `?` or whitespace); use `url` for a \
+                         full URL"
                     )));
                 }
                 self.warn_if_plaintext_credentials();
@@ -178,9 +179,11 @@ impl ClickHouseConnection {
     /// Whether a password would travel over plain HTTP to a host outside
     /// loopback and private networks: names the host, never the password.
     pub fn sends_password_in_clear(&self) -> Option<String> {
-        self.password.as_ref()?;
         let base = self.base_url().ok()?;
         let url = url::Url::parse(&base).ok()?;
+        if self.password.is_none() && url.password().is_none() {
+            return None;
+        }
         if url.scheme() != "http" {
             return None;
         }
@@ -253,6 +256,35 @@ impl ClickHouseConnection {
             "ClickHouse config requires either `url` or `host`".into(),
         ))
     }
+}
+
+/// Whether `host` is a bare host name or address that the URL built from it
+/// reads back as the same host: no scheme, path, userinfo, query or fragment
+/// (a `#` or `@` would move the real host, and the screens that judge the host
+/// would judge the wrong one).
+fn is_bare_host(host: &str) -> bool {
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if host.contains(['/', '\\', '#', '?', '@']) {
+        return false;
+    }
+    let wrapped = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let Ok(url) = url::Url::parse(&format!("http://{wrapped}:1/")) else {
+        return false;
+    };
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .eq_ignore_ascii_case(host.trim_matches(['[', ']']))
+        })
 }
 
 /// TCP connect timeout of [`build_client`].
@@ -540,7 +572,17 @@ mod tests {
 
     #[test]
     fn a_host_with_a_path_or_whitespace_is_refused() {
-        for bad in ["db/x", "db host", "", "http://db"] {
+        // `#`, `?`, `@` and `\\` would move the host the URL really names.
+        for bad in [
+            "db/x",
+            "db host",
+            "",
+            "http://db",
+            "evil.example#.localhost",
+            "evil.example?x.localhost",
+            "user@evil.example",
+            "a\\b",
+        ] {
             let conn = ClickHouseConnection {
                 host: Some(bad.into()),
                 ..Default::default()
@@ -575,6 +617,25 @@ mod tests {
             mk("http://db.example.com", None).sends_password_in_clear(),
             None
         );
+        // A password in the URL's userinfo travels the same way.
+        assert_eq!(
+            mk("http://u:pw@db.example.com:8123", None).sends_password_in_clear(),
+            Some("db.example.com".to_string())
+        );
+        for good in [
+            "db.example.com",
+            "localhost",
+            "10.0.0.5",
+            "::1",
+            "[::1]",
+            "DB.Example.com",
+        ] {
+            let conn = ClickHouseConnection {
+                host: Some(good.into()),
+                ..Default::default()
+            };
+            assert!(conn.validate().is_ok(), "{good}");
+        }
         // validate() itself still succeeds: a visibility warning, not a refusal
         assert!(
             mk("http://db.example.com:8123", Some("s3cret"))

@@ -561,16 +561,67 @@ pub fn dedupe_key(
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&piece.payload).ok()?;
-    let mut at = &value;
-    for part in path.split('.') {
-        at = at.get(part)?;
-    }
+    let at = body_path_value(&value, path)?;
     match at {
         serde_json::Value::String(s) if !s.is_empty() => Some(fit_key(s.clone())),
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
+}
+
+/// A dedupe `body_path`, parsed once for both the validator and the lookup so
+/// they cannot disagree about what names a field.
+enum BodyPath<'a> {
+    /// A JSON pointer (`/event/id`); empty tokens are legal keys.
+    Pointer(&'a str),
+    /// Dotted keys (`event.id`, `$.event.id`); `/` is an ordinary key character.
+    Keys(Vec<&'a str>),
+}
+
+/// Parse a `body_path`; `None` when it names no field (empty, a lone `$` or
+/// `/`, or a dotted path with an empty key).
+fn parse_body_path(path: &str) -> Option<BodyPath<'_>> {
+    let path = path.trim();
+    if path.starts_with('/') {
+        return path
+            .split('/')
+            .skip(1)
+            .any(|token| !token.is_empty())
+            .then_some(BodyPath::Pointer(path));
+    }
+    let bare = path
+        .strip_prefix("$.")
+        .or_else(|| path.strip_prefix('$'))
+        .unwrap_or(path);
+    let keys: Vec<&str> = bare.split('.').collect();
+    (!bare.is_empty() && keys.iter().all(|k| !k.is_empty())).then_some(BodyPath::Keys(keys))
+}
+
+/// The value a dedupe `body_path` names: dotted (`event.id`), the same with a
+/// JSONPath root (`$.event.id`), or a JSON pointer (`/event/id`). The console
+/// writes the `$.` form, so it is read as the plain one rather than never
+/// matching anything.
+pub fn body_path_value<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    match parse_body_path(path)? {
+        BodyPath::Pointer(pointer) => value.pointer(pointer),
+        BodyPath::Keys(keys) => {
+            let mut at = value;
+            for key in keys {
+                at = at.get(key)?;
+            }
+            Some(at)
+        }
+    }
+}
+
+/// Whether a dedupe `body_path` names at least one field (see
+/// [`body_path_value`]).
+pub fn body_path_is_usable(path: &str) -> bool {
+    parse_body_path(path).is_some()
 }
 
 /// The key that stands for a request signed with a timestamp, so the store
@@ -2115,6 +2166,57 @@ mod tests {
         )
         .unwrap();
         assert!(key.starts_with("sha256:") && key.len() == 71, "{key}");
+    }
+
+    /// PR #1194 round 2 (R2F5): the console writes `$.id`; it names the same
+    /// field as `id` instead of silently never deduplicating.
+    #[test]
+    fn a_dedupe_body_path_may_carry_a_jsonpath_root_or_be_a_pointer() {
+        let headers = HeaderMap::new();
+        let piece = Piece {
+            content_type: "application/json".into(),
+            payload: br#"{"id": "a1", "event": {"id": 7}}"#.to_vec(),
+        };
+        for (path, want) in [
+            ("id", "a1"),
+            ("$.id", "a1"),
+            ("$.event.id", "7"),
+            ("/event/id", "7"),
+        ] {
+            assert_eq!(
+                dedupe_key(&dedupe(None, Some(path)), &headers, &piece, 0, 1).as_deref(),
+                Some(want),
+                "{path}"
+            );
+        }
+        for path in ["$", "$.", "", "a..b", "/"] {
+            assert!(!body_path_is_usable(path), "{path:?}");
+        }
+        assert!(body_path_is_usable("$.id") && body_path_is_usable("/a/b"));
+    }
+
+    /// PR #1194 round 3 (R3-7): the validator and the lookup share one parser,
+    /// so a path the validator accepts can match and one it refuses cannot.
+    #[test]
+    fn the_body_path_validator_and_lookup_agree() {
+        let doc: serde_json::Value =
+            serde_json::from_str(r#"{"a/b": 1, "$.k": 2, "a": {"b": 3, "": {"c": 4}}}"#).unwrap();
+        // `/` is an ordinary key character in a dotted path.
+        assert_eq!(body_path_value(&doc, "a/b"), Some(&serde_json::json!(1)));
+        assert_eq!(body_path_value(&doc, "$.a/b"), Some(&serde_json::json!(1)));
+        assert!(body_path_is_usable("a/b") && body_path_is_usable("$.a/b"));
+        // A pointer splits on `/` only, and an empty token is a legal key.
+        assert_eq!(body_path_value(&doc, "/a/b"), Some(&serde_json::json!(3)));
+        assert_eq!(body_path_value(&doc, "/a//c"), Some(&serde_json::json!(4)));
+        assert!(body_path_is_usable("/a//c"));
+        // A pointer takes `$.` and `.` literally; a dotted path strips the root.
+        assert_eq!(body_path_value(&doc, "/$.k"), Some(&serde_json::json!(2)));
+        assert_eq!(body_path_value(&doc, "$.$.k"), None);
+        // Whatever the validator refuses names nothing.
+        for path in ["", "$", "$.", "a..b", "/", "//"] {
+            assert!(!body_path_is_usable(path), "{path:?}");
+            assert_eq!(body_path_value(&doc, path), None, "{path:?}");
+        }
     }
 
     #[test]

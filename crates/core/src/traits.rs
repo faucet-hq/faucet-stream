@@ -115,6 +115,15 @@ pub trait Source: Send + Sync {
         })
     }
 
+    /// Whether the source's config asks for scalar Arrow batches
+    /// (`columnar: true`). Default: `false`. The pipeline uses it to say, once
+    /// per run, why a requested columnar read is served on rows when the
+    /// pipeline (transforms, a DLQ, governance, the write mode or the sink)
+    /// rules batches out. Additive and defaulted.
+    fn scalar_batches_requested(&self) -> bool {
+        false
+    }
+
     /// Optionally select scalar Arrow batches or rows during a single read.
     #[cfg(feature = "arrow")]
     fn stream_scalar_pages<'a>(

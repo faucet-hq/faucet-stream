@@ -133,6 +133,8 @@ pub(crate) fn is_idle(row: &LogShipRow, now: DateTime<Utc>, retention: Duration)
 
 /// Runs whose shipping attributes are cached.
 const ATTRS_CACHE_CAP: usize = 1_024;
+/// Idle runs remembered as already looked at.
+const DAMAGE_CHECKED_CAP: usize = ATTRS_CACHE_CAP * 8;
 
 /// Runs shipped concurrently in one pass (each under its own lease).
 const SHIP_CONCURRENCY: usize = 4;
@@ -475,10 +477,24 @@ impl LogExport {
             .damage_checked
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if set.len() >= ATTRS_CACHE_CAP * 8 {
-            set.clear();
+        if set.len() >= DAMAGE_CHECKED_CAP
+            && !set.contains(run_id)
+            && let Some(victim) = set.iter().next().cloned()
+        {
+            // One entry goes, never the whole set: a wholesale clear would
+            // send every idle row back through a claim and a read.
+            set.remove(&victim);
         }
         set.insert(run_id.to_string());
+    }
+
+    /// A row that is not idle again may have gained lines since it was
+    /// looked at: the next time it is idle it is looked at once more.
+    fn forget_damage_checked(&self, run_id: &str) {
+        self.damage_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
     }
 
     fn hold(&self, run_id: &str) {
@@ -725,8 +741,11 @@ impl LogExport {
         // unknown.
         if rec.is_some() {
             let mut cache = self.attrs.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= ATTRS_CACHE_CAP {
-                cache.clear();
+            if cache.len() >= ATTRS_CACHE_CAP
+                && !cache.contains_key(run_id)
+                && let Some(victim) = cache.keys().next().cloned()
+            {
+                cache.remove(&victim);
             }
             cache.insert(run_id.to_string(), attrs.clone());
         }
@@ -851,6 +870,9 @@ impl LogExport {
             let idle = is_idle(&listed, now, self.retention);
             if idle && self.was_damage_checked(&listed.run_id) {
                 continue;
+            }
+            if !idle {
+                self.forget_damage_checked(&listed.run_id);
             }
             if !history
                 .log_ship_claim(&listed.run_id, self.lease_ttl)
@@ -1158,6 +1180,28 @@ mod idle_tests {
             !is_idle(&row(10, Some(10), 5, false), now, Duration::ZERO),
             "no retention"
         );
+    }
+
+    /// PR #1194 round 2 (R2C6, R2P5): the "looked at" set evicts one entry at
+    /// its cap, never everything, and a run that is active again is forgotten
+    /// so its next idle pass looks once more.
+    #[test]
+    fn the_damage_checked_set_evicts_singly_and_rearms() {
+        let export = LogExport::from_config(&crate::serve::test_support::test_config());
+        for i in 0..DAMAGE_CHECKED_CAP + 10 {
+            export.note_damage_checked(&format!("run-{i}"));
+        }
+        let kept = (0..DAMAGE_CHECKED_CAP + 10)
+            .filter(|i| export.was_damage_checked(&format!("run-{i}")))
+            .count();
+        assert_eq!(
+            kept, DAMAGE_CHECKED_CAP,
+            "one in, one out, never a wholesale clear"
+        );
+        export.note_damage_checked("again");
+        assert!(export.was_damage_checked("again"));
+        export.forget_damage_checked("again");
+        assert!(!export.was_damage_checked("again"));
     }
 
     /// PR #1194 review (AUTO-L8): the run record is read once for a run's

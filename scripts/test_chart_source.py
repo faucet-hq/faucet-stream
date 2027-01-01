@@ -56,6 +56,15 @@ class ServerConstants(unittest.TestCase):
                       (CHART / "templates" / "_helpers.tpl").read_text())
 
 
+class LimitsRenderZero(unittest.TestCase):
+    def test_the_numeric_limits_are_not_dropped_for_zero_or_an_int64(self):
+        text = (CHART / "templates" / "deployment.yaml").read_text()
+        for key in ("maxConnectionsPerPeer", "requestBodyTotalTimeoutSecs", "writeTimeoutSecs"):
+            self.assertIn(f'(kindIs "invalid" .{key})', text, key)
+            self.assertNotIn(f"with .{key}", text, key)
+        self.assertNotIn('kindIs "float64"', text)
+
+
 class WorkingDirectory(unittest.TestCase):
     def test_the_chart_helper_names_the_images_workdir(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
@@ -246,6 +255,24 @@ class Rendered(unittest.TestCase):
             self.assertIn(f"{fullname}-env", secrets)
             self.assertIn(f"{fullname}-serve-auth", secrets)
             self.assertIn(f"{fullname}-config", names_of(docs, "ConfigMap"))
+
+    def test_limits_set_on_the_command_line_and_zero_are_rendered(self):
+        # `--set` types integers int64 (a values file gives float64); both, and
+        # an explicit 0, must reach the server.
+        for args in (
+            ["--set", "serve.limits.maxConnectionsPerPeer=0", "--set", "serve.limits.writeTimeoutSecs=0",
+             "--set", "serve.limits.requestBodyTotalTimeoutSecs=7"],
+            ["--set-json", "serve.limits.maxConnectionsPerPeer=0", "--set-json", "serve.limits.writeTimeoutSecs=0",
+             "--set-json", "serve.limits.requestBodyTotalTimeoutSecs=7"],
+        ):
+            r = subprocess.run(
+                ["helm", "template", "t", str(CHART), "--namespace", "faucet", *args],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout, r'FAUCET_SERVE_MAX_CONNECTIONS_PER_PEER\n\s+value: "0"')
+            self.assertRegex(r.stdout, r'FAUCET_SERVE_WRITE_TIMEOUT_SECS\n\s+value: "0"')
+            self.assertRegex(r.stdout, r'FAUCET_SERVE_REQUEST_BODY_TOTAL_TIMEOUT_SECS\n\s+value: "7"')
 
     def test_secret_files_reach_every_pod(self):
         values = pipeline()

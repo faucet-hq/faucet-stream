@@ -319,7 +319,10 @@ enqueue no run. A request that arrives while the accepted fire is still
 being submitted gets `503` and should retry: that fire may not go through,
 and if it fails (or its request is abandoned) the window is undone so the
 retry fires. The window re-arms once `debounce_secs` have fully elapsed
-since the last accepted fire. When the run history is shared (a SQL history or
+since the last accepted fire. If the write that settles a fire (records it as
+committed, or undoes the window) itself fails, the claim stays in flight:
+requests inside the window get `503` (retry) for up to 60 seconds, after which
+the next request takes the claim over and fires. When the run history is shared (a SQL history or
 `--cluster`) the window is cluster-wide: the first replica to store its stamp in
 the history fires, and a request that meets another replica's stamp inside the
 window is coalesced and learns the stamp, so the rest of the window is answered

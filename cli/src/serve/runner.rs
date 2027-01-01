@@ -122,7 +122,7 @@ pub struct SubmitRequest {
     #[serde(skip)]
     pub caller_fields: crate::params::CallerFields,
     /// Set in-process by [`crate::runtime::server::submit`], never accepted
-    /// from a client: the digest of this request ([`request_digest`]), stored
+    /// from a client: the digest of this request (`request_digest`), stored
     /// with its idempotency claim once the run is recorded so a replay is
     /// answered before its config is loaded (#1190, SERVE-CORE-L13).
     #[serde(skip)]
@@ -1817,7 +1817,7 @@ pub(crate) async fn enqueue(
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();
-    rec.operator_hosts = principal.operator_hosts().to_vec();
+    rec.operator_hosts = principal.operator_hosts().map(<[String]>::to_vec);
     rec.caller_params = req.caller_fields.clone();
     rec.pool = req
         .pool
@@ -2780,6 +2780,30 @@ fn spawn_run(
     });
 }
 
+/// Screen a tenant run's config again under its run-time reference policy:
+/// the hosts its connectors dial with their own drivers are resolved now, so a
+/// name re-pointed while the run waited (queue, approval) is refused. Not
+/// address pinning: a driver resolves the name itself when it connects, so a
+/// re-pointing in the seconds between this check and the dial remains.
+pub(crate) async fn rescreen_tenant_hosts(
+    refs: &crate::serve::references::ServeReferencePolicy,
+    principal: &crate::runtime::Principal,
+    nodes: &[crate::expand::ExpandedNode],
+) -> Result<(), String> {
+    if principal.tenant().is_none() {
+        return Ok(());
+    }
+    // The policy the submit used: the server's own configured one, for this
+    // tenant, with the hosts the operator wrote into the run's stored body.
+    let Some(policy) = principal.reference_policy_under(refs) else {
+        return Ok(());
+    };
+    if !policy.refuses_local_hosts() {
+        return Ok(());
+    }
+    crate::serve::load::refuse_dialled_hosts(nodes, &policy).await
+}
+
 /// The queued→running→finalize execution tail, shared by the submit path
 /// (`spawn_run`) and the cluster claim path (`resume_claimed_run`). Assumes the
 /// caller already holds an execution permit and has registered `run_token`.
@@ -2898,6 +2922,27 @@ async fn execute_run(
             return;
         }
     };
+    // A run admitted on this server is executed as admitted, so a host a
+    // tenant's connector dials with its own driver was last resolved when the
+    // run was submitted. Resolve it again right before the run starts, as a
+    // cluster claim does by reloading the config (#1194 round 2, R2S4).
+    if !claim_path
+        && let Err(reason) = rescreen_tenant_hosts(&state.references(), &principal, &nodes).await
+    {
+        finalize(
+            &state,
+            Some(own.clone()),
+            &run_id,
+            started,
+            Terminal::Failed {
+                reason,
+                records: 0,
+                invs: Vec::new(),
+            },
+        )
+        .await;
+        return;
+    }
 
     // Cooperative-cancel token the pipeline observes so it flushes buffered
     // output (e.g. a Parquet footer, an S3 multipart upload) at its next
@@ -3805,6 +3850,310 @@ fn recount_refusal(
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
     use super::*;
+
+    /// PR #1194 round 2 (R2S4): a tenant run's hosts are screened again right
+    /// before it starts, so a private host that appeared while it queued is
+    /// refused; an operator's run, and a tenant run whose host is public, are
+    /// not.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_tenant_run_is_screened_again_before_it_starts() {
+        // The run-start screen refuses a name it cannot resolve (R4-3), so the
+        // test names a public answer instead of reaching the real resolver.
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Ok(vec!["93.184.216.34:0".parse().unwrap()])
+        }));
+        let cfg = |base: &str| {
+            crate::config::PipelineConfig::from_value(serde_json::json!({
+                "version": 1,
+                "pipeline": {
+                    "source": {"type": "rest", "config": {"base_url": base}},
+                    "sink": {"type": "stdout", "config": {}}
+                }
+            }))
+            .unwrap()
+        };
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = |c: &str| crate::expand::expand(&cfg(c)).unwrap();
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes("http://10.1.2.3/api"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        assert!(err.contains("`10.1.2.3`"), "the host is named: {err}");
+        rescreen_tenant_hosts(&refs, &tenant, &nodes("https://api.example.com/v1"))
+            .await
+            .unwrap();
+        // Not a tenant's run: nothing to screen again.
+        rescreen_tenant_hosts(
+            &refs,
+            &crate::runtime::Principal::local(),
+            &nodes("http://10.1.2.3/api"),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// PR #1194 round 3 (R3-2): a NAME that resolved to a public address when
+    /// the run was admitted and points at a private one when it starts is
+    /// refused by the second screen (nothing is remembered between the two).
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_name_that_re_points_while_a_tenant_run_waits_is_refused_at_start() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let answer = std::rc::Rc::new(std::cell::RefCell::new("93.184.216.34:0"));
+        let current = answer.clone();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(move |_host: &str| {
+            Ok(vec![current.borrow().parse().unwrap()])
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        // Admission: the name is public.
+        rescreen_tenant_hosts(&refs, &tenant, &nodes).await.unwrap();
+        // While the run waited, the name was re-pointed at a private address.
+        *answer.borrow_mut() = "10.1.2.3:0";
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        assert!(err.contains("api.tenant.test"), "the host is named: {err}");
+    }
+
+    /// The run-start screen judges hosts only, under the server's own policy:
+    /// a tenant run writing files under a custom tenant path root is not
+    /// refused for its paths (the defect that failed the tenants tests).
+    #[cfg(all(feature = "source-rest", feature = "sink-jsonl"))]
+    #[tokio::test]
+    async fn the_run_start_screen_does_not_re_judge_paths() {
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Ok(vec!["93.184.216.34:0".parse().unwrap()])
+        }));
+        let root = tempfile::tempdir().unwrap();
+        let refs =
+            crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
+                tenant_path_root: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .unwrap();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.example.com/v1"}},
+                "sink": {"type": "jsonl", "config": {
+                    "path": root.path().join("acme/out.jsonl").display().to_string()
+                }}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        // A caller-supplied body and an operator's template body alike.
+        for origin in [
+            crate::runtime::Origin::Trusted,
+            crate::runtime::Origin::Caller {
+                allow_subprocess: false,
+            },
+        ] {
+            let tenant = crate::runtime::Principal::new(actor.clone(), origin);
+            rescreen_tenant_hosts(&refs, &tenant, &nodes).await.unwrap();
+        }
+    }
+
+    fn tenant_principal() -> crate::runtime::Principal {
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted)
+    }
+
+    /// PR #1194 round 4 (R4-1): a tenant's own state store is dialled by a
+    /// driver, so a name re-pointed at a private address is refused at start
+    /// when only the state URL changed.
+    #[cfg(all(
+        feature = "source-rest",
+        feature = "sink-stdout",
+        feature = "state-redis"
+    ))]
+    #[tokio::test]
+    async fn a_state_store_host_re_pointed_while_a_tenant_run_waits_is_refused() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.example.com/v1"}},
+                "sink": {"type": "stdout", "config": {}},
+                "state": {"type": "redis", "config": {"url": "redis://state.tenant.test:6379"}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let answer = std::rc::Rc::new(std::cell::RefCell::new("93.184.216.34:0"));
+        let current = answer.clone();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(move |host: &str| {
+            if host == "state.tenant.test" {
+                Ok(vec![current.borrow().parse().unwrap()])
+            } else {
+                Ok(vec!["93.184.216.34:0".parse().unwrap()])
+            }
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap();
+        *answer.borrow_mut() = "10.9.9.9:0";
+        let err = rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("state.tenant.test"), "{err}");
+        assert!(err.contains("tenant network policy"), "{err}");
+    }
+
+    /// R4-3: at run start a name that does not resolve is refused, not passed.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_refused_at_start() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://gone.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(|_h: &str| {
+            Err(std::io::Error::other("SERVFAIL"))
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let err = rescreen_tenant_hosts(&refs, &tenant_principal(), &nodes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("could not be resolved"), "{err}");
+        assert!(err.contains("gone.tenant.test"), "{err}");
+    }
+
+    /// R4-2: a resolver that never answers is cut off by the timeout and the
+    /// run is refused, without blocking a worker; hosts resolve concurrently.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn a_resolver_that_never_answers_is_timed_out_and_refused() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://hung.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let started = std::time::Instant::now();
+        let err = crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            |_h| Box::pin(std::future::pending()),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("did not answer in time"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Nodes whose REST sources dial `count` distinct host names.
+    fn nodes_dialling(count: usize) -> Vec<crate::expand::ExpandedNode> {
+        let matrix: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("r{i}"),
+                    "source": {"config": {"base_url": format!("https://h{i}.tenant.test/v1")}}
+                })
+            })
+            .collect();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://h0.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            },
+            "matrix": matrix
+        }))
+        .unwrap();
+        crate::expand::expand(&cfg).unwrap()
+    }
+
+    /// PR #1194 review R6-1: a run naming many distinct hosts is screened
+    /// whole at start (no size refusal that submit does not make), each name
+    /// looked up once, and public answers pass.
+    #[tokio::test]
+    async fn a_run_naming_many_hosts_is_screened_whole_at_start() {
+        // Above the 64-host refusal an earlier build made, so this fails on it.
+        let count = 65;
+        let nodes = nodes_dialling(count);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = lookups.clone();
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(vec!["93.184.216.34:443".parse().unwrap()]) })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("public answers pass");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), count);
+    }
+
+    /// PR #1194 review R5-2: at most a bounded number of lookups run at once.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // holds each fake lookup open; not a connector call
+    async fn run_start_lookups_are_bounded_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let nodes = nodes_dialling(40);
+        let policy = crate::serve::references::ServeReferencePolicy::default();
+        let policy = tenant_principal().reference_policy_under(&policy).unwrap();
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let (f, p) = (in_flight.clone(), peak.clone());
+        crate::serve::load::refuse_dialled_hosts_with(
+            &nodes,
+            &policy,
+            move |_h| {
+                let (f, p) = (f.clone(), p.clone());
+                Box::pin(async move {
+                    let now = f.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    f.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec!["93.184.216.34:443".parse().unwrap()])
+                })
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("public answers pass");
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=crate::serve::load::RUN_START_LOOKUP_CONCURRENCY).contains(&peak),
+            "peak lookups in flight: {peak}"
+        );
+    }
 
     /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is
     /// reported; the list itself is never truncated.
