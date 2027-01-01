@@ -313,9 +313,21 @@ impl ParquetSource {
         let member = self.shard_member();
         let mut selected = Vec::new();
         let mut reference: Option<(String, arrow::datatypes::SchemaRef)> = None;
-        for target in targets {
-            let display = target.display();
-            let opened = self.open_target_stream(&target, &display).await?;
+        // Footers are opened `concurrency` at a time (a 20,000-file glob
+        // otherwise pays one round trip per file before the first row); results
+        // are taken in file order, so the reference schema, the mismatch error
+        // and the shard selection are unchanged, and each opened stream is
+        // dropped right after its schemas are read (memory is bounded by
+        // `concurrency`, not by the file count).
+        let mut opened_all = futures::stream::iter(targets)
+            .map(|target| async move {
+                let display = target.display();
+                let opened = self.open_target_stream(&target, &display).await;
+                (target, display, opened)
+            })
+            .buffered(self.config.concurrency.max(1));
+        while let Some((target, display, opened)) = opened_all.next().await {
+            let opened = opened?;
             if let Some((first_path, first_schema)) = &reference {
                 if first_schema.fields() != opened.output_schema.fields() {
                     return Err(FaucetError::Source(schema_mismatch_message_pair(
