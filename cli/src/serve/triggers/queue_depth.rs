@@ -124,15 +124,14 @@ impl Watcher for QueueDepthWatcher {
             // A re-fire mostly replays a run another poll already started.
             return Ok(outcome.committed() && !refire);
         }
-        // Retract only when the fire definitely did not commit. An error whose
-        // outcome is unknown (the history failed after the submission) leaves
+        // Retract only when the fire definitely did not commit. A fire whose
+        // outcome is unknown (the history failed after the submission, or
+        // answered "unavailable" / in doubt about the idempotency key) leaves
         // the crossing pending: the next poll re-fires it under the same key,
-        // which replays a run that did start.
-        // A refusal before any run key was claimed is definite: retract it so
-        // the watcher backs off like any other uncommitted fire.
-        let definite =
-            matches!(&outcome, FireOutcome::Error(m) if m.starts_with("submission refused"));
-        if matches!(outcome, FireOutcome::Error(_)) && !definite {
+        // which replays a run that did start. A refusal before any run key was
+        // claimed is definite: retract it so the watcher backs off like any
+        // other uncommitted fire.
+        if keeps_edge(&outcome) {
             return uncommitted_result(outcome);
         }
         if let Err(e) = history.trigger_edge_retract(&self.name, edge).await {
@@ -191,6 +190,16 @@ impl QueueDepthWatcher {
 /// fire (backpressure) is retried quietly, a failed or erroring one is an
 /// error, so the watcher backs off and turns unhealthy instead of refiring a
 /// run that cannot start on every poll while reporting healthy.
+/// Whether an uncommitted fire leaves its crossing pending (to be re-fired
+/// under the same key) instead of retracting it.
+fn keeps_edge(outcome: &FireOutcome) -> bool {
+    match outcome {
+        FireOutcome::Error(m) => !m.starts_with("submission refused"),
+        FireOutcome::Dropped(reason) => *reason == "unavailable",
+        _ => false,
+    }
+}
+
 fn uncommitted_result(outcome: FireOutcome) -> Result<bool, super::watcher::PollError> {
     use super::watcher::PollError;
     match outcome {
@@ -655,6 +664,21 @@ mod tests {
             Duration::from_secs(54)
         );
         assert!(probe_budget(Duration::from_secs(1)) < Duration::from_secs(1));
+    }
+
+    /// PR #1194 review (A-11): a submit the server could not take right now
+    /// keeps the crossing (same key on the next poll); a definite refusal, a
+    /// full queue and a tenant limit retract it.
+    #[test]
+    fn an_unavailable_submit_keeps_the_crossing_pending() {
+        assert!(keeps_edge(&FireOutcome::Dropped("unavailable")));
+        assert!(keeps_edge(&FireOutcome::Error("history failed".into())));
+        assert!(!keeps_edge(&FireOutcome::Error(
+            "submission refused, retrying: x".into()
+        )));
+        assert!(!keeps_edge(&FireOutcome::Dropped("queue_full")));
+        assert!(!keeps_edge(&FireOutcome::Dropped("draining")));
+        assert!(!keeps_edge(&FireOutcome::Coalesced));
     }
 
     #[test]
