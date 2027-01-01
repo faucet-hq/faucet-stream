@@ -331,13 +331,15 @@ The connector is fully resumable. After each committed transaction the pipeline 
 
 All persisted bookmarks use `{ file, pos }` — even when `start_position` is `gtid_set`. This avoids accumulating executed-GTID intervals across sessions while still guaranteeing unambiguous resume: `{ file, pos }` is always available and honoured by the server regardless of whether GTID mode is on.
 
-**State key** (one per `server_id`):
+**State key** (one per server and `server_id`):
 
 ```
-mysql-cdc:<server_id>
+mysql-cdc:<host>:<port>:<server_id>
 ```
 
-Example: `server_id: 1001` → state key `mysql-cdc:1001`.
+Example: host `db1.example.com`, port 3306, `server_id: 1001` → `mysql-cdc:db1.example.com:3306:1001`. The host is the connection's own, lower-cased (anything outside letters, digits, `.`, `-`, `_` becomes `_`); no credential or option is part of it. **Renaming the host (a new DNS name, a moved replica) changes the key**, so the run would start from `start_position` (default the current position) and skip the changes in between: set an explicit state key (the CLI always does: its executor overrides the key with `<name>::<row>`), or copy the bookmark to the new key with `faucet state set`.
+
+Earlier releases used `mysql-cdc:<server_id>`, which named no server and so could be shared by two servers. Such a bookmark is **not adopted automatically**: when the new key is empty and the old one holds a bookmark the run fails naming both keys. If the old bookmark is this server's, read it with `faucet state show mysql-cdc:<server_id>` and copy it with `faucet state set <new key> <bookmark>`; to start fresh, delete the old key.
 
 Any [`StateStore`](https://crates.io/crates/faucet-core) works — `file` and `memory` ship in `faucet-core`; [`faucet-state-redis`](https://crates.io/crates/faucet-state-redis) and [`faucet-state-postgres`](https://crates.io/crates/faucet-state-postgres) provide durable shared backends.
 

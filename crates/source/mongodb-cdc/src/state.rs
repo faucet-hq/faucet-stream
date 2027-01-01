@@ -31,10 +31,12 @@ pub fn state_key(scope: &Scope) -> String {
     }
 }
 
-/// The cluster identity of a connection string: its sorted, lower-cased
-/// `host[:port]` list plus the `replicaSet` name when there is one. Never
-/// credentials or other options. Characters outside letters, digits, `.`,
-/// `-` and `_` become `_`, and hosts join with `+`.
+/// The cluster identity of a connection string: the `replicaSet` name when
+/// there is one (`rs..<name>`, stable when a member is replaced, the host list
+/// edited, or the URI switched to `mongodb+srv://`), otherwise its sorted,
+/// lower-cased `host[:port]` list. Never credentials or other options.
+/// Characters outside letters, digits, `.`, `-` and `_` become `_`, and hosts
+/// join with `+`.
 pub fn cluster_identity(uri: &str) -> String {
     let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -45,17 +47,17 @@ pub fn cluster_identity(uri: &str) -> String {
         .map(|h| h.trim().to_ascii_lowercase())
         .collect();
     hosts.sort();
-    let mut out = hosts.join("+");
-    if let Some(rs) = uri
+    let out = match uri
         .split_once('?')
         .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("replicaSet=")))
+        .filter(|rs| !rs.is_empty())
     {
-        out.push_str("+rs=");
-        out.push_str(rs);
-    }
+        Some(rs) => format!("rs..{rs}"),
+        None => hosts.join(".."),
+    };
     out.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=') {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
             } else {
                 '_'
@@ -143,21 +145,38 @@ mod scoped_tests {
         let a = cluster_identity(
             "mongodb://user:secret@B.example:27017,a.example:27018/db?replicaSet=rs0&tls=true",
         );
-        assert_eq!(a, "a.example_27018+b.example_27017+rs=rs0");
+        assert_eq!(a, "rs..rs0");
         assert!(!a.contains("secret") && !a.contains("user"));
         assert_eq!(
             cluster_identity("mongodb://a.example:27018,b.example:27017"),
-            "a.example_27018+b.example_27017"
+            "a.example_27018..b.example_27017"
+        );
+        // C1: with a replica-set name the hosts are not part of the identity, so
+        // replacing a member or switching to srv keeps the key (and the bookmark).
+        assert_eq!(
+            scoped_state_key("mongodb://a,b,c/?replicaSet=rs0", &Scope::Cluster),
+            scoped_state_key(
+                "mongodb+srv://cluster.example/?replicaSet=rs0",
+                &Scope::Cluster
+            )
+        );
+        assert_ne!(
+            scoped_state_key("mongodb://a/?replicaSet=rs0", &Scope::Cluster),
+            scoped_state_key("mongodb://a/?replicaSet=rs1", &Scope::Cluster)
         );
         assert_ne!(
             scoped_state_key("mongodb://h1/", &Scope::Cluster),
             scoped_state_key("mongodb://h2/", &Scope::Cluster)
         );
-        faucet_core::state::validate_state_key(&scoped_state_key(
+        // Every rendering is a legal state key (no `+` or `=`).
+        for uri in [
             "mongodb://h1:1/?replicaSet=r",
-            &Scope::Cluster,
-        ))
-        .unwrap();
+            "mongodb://a:1,b:2,c:3/",
+            "mongodb+srv://cluster.example/",
+        ] {
+            faucet_core::state::validate_state_key(&scoped_state_key(uri, &Scope::Cluster))
+                .unwrap_or_else(|e| panic!("{uri}: {e}"));
+        }
     }
 }
 

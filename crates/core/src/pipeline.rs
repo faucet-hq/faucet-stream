@@ -923,15 +923,7 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             // A key the source used to derive differently: move its bookmark
             // to the current key (raw, before the versioned envelope layer).
             if let (Some(store), Some(key)) = (wrapped_state_store.as_ref(), state_key.as_ref()) {
-                let legacy = self.source.legacy_state_keys();
-                if !legacy.is_empty() {
-                    if self.source.legacy_state_keys_need_validation() {
-                        crate::state_key::refuse_unvalidated_legacy(store.as_ref(), key, &legacy)
-                            .await?;
-                    } else {
-                        crate::state_key::migrate_state_key(store.as_ref(), key, &legacy).await?;
-                    }
-                }
+                crate::state_key::adopt_legacy_keys(store.as_ref(), key, &*self.source).await?;
             }
             let codec = crate::state_version::StateCodec::for_source(
                 &wrapped_source,
@@ -1149,6 +1141,25 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     wrapped_sink.dedups_by_key(),
                     wrapped_sink.batch_atomicity() == crate::dlq::BatchAtomicity::PerRow,
                 );
+                // A read that asked for `columnar: true` but that the pipeline
+                // itself rules out says so, once per run.
+                if wrapped_source.scalar_batches_requested()
+                    && let Some(reason) = crate::columnar::scalar::pipeline_fallback_reason(
+                        &features,
+                        wrapped_sink.accepts_scalar_batches(),
+                    )
+                {
+                    let calls =
+                        crate::io::CallContext::new().with_recorder(Arc::clone(&recorders.source));
+                    calls.scalar_fallback(reason.as_str());
+                    crate::columnar::scalar::log_fallback_once(
+                        &calls,
+                        wrapped_source.connector_name(),
+                        reason,
+                        "the pipeline cannot take scalar batches (transforms, DLQ, governance, \
+                         write mode, or a sink that does not accept them)",
+                    );
+                }
                 let scalar = if crate::compat::scalar_batches_allowed(&features)
                     && !source_drains_on_cancel
                     && !wrapped_source.consumes_destructively()
@@ -10641,5 +10652,71 @@ mod declared_columns_tests {
         .await
         .unwrap_err();
         assert!(matches!(err, FaucetError::Config(_)), "{err}");
+    }
+}
+
+/// COLUMNAR-L2: a source that asked for `columnar: true` says, once per run,
+/// why the pipeline serves it on rows.
+#[cfg(all(test, feature = "arrow"))]
+mod scalar_fallback_reason_tests {
+    use super::*;
+    use crate::observability::decorator::source_tests::{LOCK, snapshotter};
+    use async_trait::async_trait;
+    use metrics_util::debugging::DebugValue;
+    use serde_json::json;
+
+    struct AsksForBatches;
+
+    #[async_trait]
+    impl Source for AsksForBatches {
+        async fn fetch_with_context(
+            &self,
+            _context: &std::collections::HashMap<String, Value>,
+        ) -> Result<Vec<Value>, FaucetError> {
+            Ok(vec![json!({"id": 1})])
+        }
+        fn scalar_batches_requested(&self) -> bool {
+            true
+        }
+    }
+
+    struct RowsOnly;
+
+    #[async_trait]
+    impl Sink for RowsOnly {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            Ok(records.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sink_that_takes_no_batches_is_counted_as_the_reason() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = snapshotter();
+        let source = AsksForBatches;
+        let sink = RowsOnly;
+        Pipeline::new(&source, &sink).run().await.unwrap();
+        let counted = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| {
+                k.key().name() == "faucet_source_scalar_fallback_total"
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == "sink_not_columnar")
+            })
+            .any(|(_, _, _, v)| matches!(v, DebugValue::Counter(n) if n >= 1));
+        let all: Vec<String> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| k.key().name() == "faucet_source_scalar_fallback_total")
+            .map(|(k, _, _, _)| format!("{:?}", k.key()))
+            .collect();
+        assert!(
+            counted,
+            "the pipeline-level fallback is counted with its reason: {all:?}"
+        );
     }
 }
