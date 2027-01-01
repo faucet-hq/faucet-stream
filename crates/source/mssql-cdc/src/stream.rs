@@ -422,30 +422,26 @@ impl MssqlCdcSource {
         opt_lsn(row, "max_lsn")
     }
 
-    /// Read a capture instance's retained `(min, max)` LSN range. Either may be
-    /// `None` (no changes retained / no changes at all).
-    async fn query_lsn_bounds(
+    /// Read every capture instance's retained `(min, max)` LSN range, one
+    /// statement per [`BOUNDS_PER_STATEMENT`] instances (CDC-L10). Either end
+    /// may be `None` (no changes retained / no changes at all). Each branch
+    /// of the statement is the per-instance query, so the result is the one a
+    /// round trip per instance gave.
+    async fn query_all_lsn_bounds(
         &self,
         conn: &mut MssqlPooledConnection<'_>,
-        capture_instance: &str,
-    ) -> Result<LsnBounds, FaucetError> {
-        const SQL: &str = "SELECT CONVERT(VARCHAR(20), sys.fn_cdc_get_min_lsn(@P1), 2) AS min_lsn, \
-                                  CONVERT(VARCHAR(20), sys.fn_cdc_get_max_lsn(), 2) AS max_lsn, \
-                                  (SELECT CONVERT(VARCHAR(20), start_lsn, 2) FROM cdc.change_tables \
-                                   WHERE capture_instance = @P1) AS start_lsn";
-        // Bind an owned String (guaranteed `ToSql`) for the capture-instance
-        // name — never interpolate it into the SQL text.
-        let ci_owned = capture_instance.to_string();
-        let ci: &dyn ToSql = &ci_owned;
-        let rows = self.run_collect(conn, SQL, &[ci]).await?;
-        let Some(row) = rows.first() else {
-            return Ok(LsnBounds::default());
-        };
-        Ok(LsnBounds {
-            min: opt_lsn(row, "min_lsn")?,
-            max: opt_lsn(row, "max_lsn")?,
-            start: opt_lsn(row, "start_lsn")?,
-        })
+        capture_instances: &[String],
+    ) -> Result<Vec<LsnBounds>, FaucetError> {
+        let mut out = Vec::with_capacity(capture_instances.len());
+        for group in capture_instances.chunks(BOUNDS_PER_STATEMENT) {
+            let sql = bounds_sql(group.len());
+            // Bind owned Strings (guaranteed `ToSql`) for the capture-instance
+            // names — never interpolate them into the SQL text.
+            let params: Vec<&dyn ToSql> = group.iter().map(|c| c as &dyn ToSql).collect();
+            let rows = self.run_collect(conn, &sql, &params).await?;
+            out.extend(bounds_from_rows(&rows, group.len())?);
+        }
+        Ok(out)
     }
 
     /// Open `fn_cdc_get_all_changes` for one capture instance (the statement
@@ -657,6 +653,50 @@ fn slowest_position(marks: &Bookmarks, capture_instances: &[String]) -> Option<L
         .min()
 }
 
+/// Capture instances bounded per statement (one bind per instance; SQL
+/// Server allows 2100).
+const BOUNDS_PER_STATEMENT: usize = 200;
+
+/// The statement reading the LSN bounds of `n` capture instances in one
+/// round trip: one branch per instance (parameter `@P<k>`), ordered by
+/// position. Pure.
+fn bounds_sql(n: usize) -> String {
+    (1..=n)
+        .map(|k| {
+            format!(
+                "SELECT {ord} AS ord, \
+                        CONVERT(VARCHAR(20), sys.fn_cdc_get_min_lsn(@P{k}), 2) AS min_lsn, \
+                        CONVERT(VARCHAR(20), sys.fn_cdc_get_max_lsn(), 2) AS max_lsn, \
+                        (SELECT CONVERT(VARCHAR(20), start_lsn, 2) FROM cdc.change_tables \
+                         WHERE capture_instance = @P{k}) AS start_lsn",
+                ord = k - 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+        + " ORDER BY ord"
+}
+
+/// The bounds of `n` instances from the rows [`bounds_sql`] returned, in
+/// instance order. A row count other than `n` is an error, never a shift.
+fn bounds_from_rows(rows: &[tiberius::Row], n: usize) -> Result<Vec<LsnBounds>, FaucetError> {
+    if rows.len() != n {
+        return Err(FaucetError::Source(format!(
+            "mssql-cdc: the LSN bounds query returned {} row(s) for {n} capture instance(s)",
+            rows.len()
+        )));
+    }
+    rows.iter()
+        .map(|row| {
+            Ok(LsnBounds {
+                min: opt_lsn(row, "min_lsn")?,
+                max: opt_lsn(row, "max_lsn")?,
+                start: opt_lsn(row, "start_lsn")?,
+            })
+        })
+        .collect()
+}
+
 fn opt_lsn(row: &tiberius::Row, col: &str) -> Result<Option<Lsn>, FaucetError> {
     match row
         .try_get::<&str, _>(col)
@@ -710,10 +750,9 @@ impl MssqlCdcSource {
                 // before the change streams open.
                 let (queries, anchored): (Vec<ChangeQuery>, Vec<String>) = {
                     let mut conn = self.checkout("pool").await?;
-                    let mut all_bounds = Vec::with_capacity(self.config.capture_instances.len());
-                    for ci in &self.config.capture_instances {
-                        all_bounds.push(self.query_lsn_bounds(&mut conn, ci).await?);
-                    }
+                    let all_bounds = self
+                        .query_all_lsn_bounds(&mut conn, &self.config.capture_instances)
+                        .await?;
                     plan_all(
                         &self.config.capture_instances,
                         &self.tables,
@@ -1235,6 +1274,22 @@ fn schema_table(record: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounds_statement_has_one_ordered_branch_per_instance() {
+        use super::bounds_sql;
+        let one = bounds_sql(1);
+        assert!(one.starts_with("SELECT 0 AS ord"));
+        assert!(!one.contains("UNION ALL"));
+        assert!(one.ends_with(" ORDER BY ord"));
+        let three = bounds_sql(3);
+        assert_eq!(three.matches("UNION ALL").count(), 2);
+        for (k, ord) in [(1, 0), (2, 1), (3, 2)] {
+            assert!(three.contains(&format!("SELECT {ord} AS ord")));
+            assert_eq!(three.matches(&format!("@P{k})")).count(), 2, "min_lsn and start_lsn bind @P{k}");
+        }
+        assert!(!three.contains("@P4"));
+    }
+
 
     #[test]
     fn routes_by_schema_table() {
