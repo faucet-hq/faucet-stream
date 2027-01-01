@@ -55,14 +55,30 @@ impl<T: Clone + Send + 'static> LeaseExtender<T> {
 
     /// Replace the set of held messages.
     pub fn hold(&self, items: Vec<T>) {
-        if let Ok(mut g) = self.held.lock() {
-            *g = items;
-        }
+        self.update(|g| *g = items);
+    }
+
+    /// Change the held set in place (no rebuild of the whole set per message
+    /// or page). The lock is only held for the mutation, never across an
+    /// await; a poisoned lock is recovered because the set is plain data.
+    pub fn update<R>(&self, f: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        let mut g = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
+
+    /// Add one message to the held set.
+    pub fn push(&self, item: T) {
+        self.update(|v| v.push(item));
+    }
+
+    /// Add several messages to the held set.
+    pub fn extend(&self, items: impl IntoIterator<Item = T>) {
+        self.update(|v| v.extend(items));
     }
 
     /// The number of messages currently held.
     pub fn held(&self) -> usize {
-        self.held.lock().map(|g| g.len()).unwrap_or(0)
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -77,6 +93,26 @@ impl<T> Drop for LeaseExtender<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn update_push_and_extend_change_the_set_in_place() {
+        let e = LeaseExtender::spawn(Duration::from_secs(3600), |_: Vec<u32>| async {});
+        e.push(1);
+        e.extend([2, 3, 4]);
+        assert_eq!(e.held(), 4);
+        let drained = e.update(|v| v.drain(..2).collect::<Vec<_>>());
+        assert_eq!(drained, vec![1, 2]);
+        assert_eq!(e.held(), 2);
+        // A panic while the lock is held poisons it; the set stays usable.
+        let shared = Arc::clone(&e.held);
+        let _ = std::thread::spawn(move || {
+            let _g = shared.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        e.push(9);
+        assert_eq!(e.held(), 3);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn renews_only_while_messages_are_held_and_stops_on_drop() {

@@ -240,7 +240,8 @@ impl OAuth2RefreshProvider {
         self
     }
 
-    /// See [`RefreshCore::unadopted_legacy_key`].
+    /// The pre-#789 shared persist key, when an entry exists under it that this
+    /// provider does not adopt (see the provider's persist notes).
     pub async fn unadopted_legacy_key(&self) -> Option<String> {
         self.core.unadopted_legacy_key().await
     }

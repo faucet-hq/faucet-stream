@@ -17,6 +17,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 schemars.workspace = true
 gcloud-pubsub.workspace = true
+gcloud-googleapis.workspace = true
 async-trait.workspace = true
 async-stream.workspace = true
 futures.workspace = true

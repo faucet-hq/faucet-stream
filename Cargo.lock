@@ -7081,6 +7081,7 @@ dependencies = [
  "faucet-core",
  "futures",
  "gcloud-gax",
+ "gcloud-googleapis",
  "gcloud-pubsub",
  "schemars 1.2.3",
  "serde",
