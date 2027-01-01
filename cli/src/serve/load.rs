@@ -2530,6 +2530,56 @@ fn refuse_server_paths_inner(
     findings_error(found)
 }
 
+/// Screen only the HOSTS the connectors of `nodes` dial (the literal host
+/// and the addresses a name resolves to) against `policy`'s private-network
+/// refusal. No path, listener or other resource is looked at: this is the
+/// run-start half of the tenant network policy, which must not re-judge what
+/// the submit already admitted. The error names the connector field and the
+/// host.
+pub fn refuse_dialled_hosts(
+    nodes: &[ExpandedNode],
+    policy: &ReferencePolicy,
+) -> Result<(), String> {
+    offload(|| {
+        with_screen_memo(|| {
+            let connectors = nodes.iter().flat_map(|n| {
+                let mut v = vec![
+                    (&n.source.kind, &n.source.config),
+                    (&n.sink.kind, &n.sink.config),
+                ];
+                if let Some(d) = &n.dlq {
+                    v.push((&d.sink.kind, &d.sink.config));
+                }
+                v
+            });
+            for (kind, config) in connectors {
+                for r in crate::resources::connector_resources(kind, config) {
+                    let dials = r.kind == ResourceKind::Url
+                        || (r.kind == ResourceKind::Path && local_path(&r.value).is_none());
+                    if !dials {
+                        continue;
+                    }
+                    if let Err(e) = check_resolving(policy, &r) {
+                        let hosts = faucet_core::resolve::url_hosts_as(&r.value, r.syntax);
+                        return Err(format!(
+                            "`{kind}{}` connects to host {} which no longer passes the tenant \
+                             network policy: {}",
+                            r.pointer,
+                            hosts
+                                .iter()
+                                .map(|h| format!("`{h}`"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            e.reason
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
 /// The refusal a screening pass's findings amount to, if any.
 fn findings_error(mut found: Findings) -> Result<(), ServeError> {
     for list in [&mut found.protected, &mut found.policy] {
@@ -2587,9 +2637,42 @@ fn check_resolving(
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }
-    let answer = offload(|| policy.check_resolved(r));
+    let answer = offload(|| policy.check_resolved_with(r, &resolve_host));
     screen_memo_put(&key, Access::Write, true, answer.is_err());
     answer
+}
+
+/// The resolver the submit-time screens use: the system's, or in a test the
+/// one the test installed ([`set_test_lookup`]).
+fn resolve_host(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    #[cfg(test)]
+    if let Some(lookup) = TEST_LOOKUP.with(|l| l.borrow().clone()) {
+        return lookup(host);
+    }
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)).map(|a| a.collect())
+}
+
+#[cfg(test)]
+type TestLookup = std::rc::Rc<dyn Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOOKUP: std::cell::RefCell<Option<TestLookup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a resolver for the screens run on this thread (tests); dropped
+/// with the returned guard.
+#[cfg(test)]
+pub(crate) fn set_test_lookup(lookup: TestLookup) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOOKUP.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    TEST_LOOKUP.with(|l| *l.borrow_mut() = Some(lookup));
+    Reset
 }
 
 /// The memo key of one value's DNS screening. The grammar decides which hosts
@@ -2617,7 +2700,7 @@ pub(crate) fn check_url_resolving(
     if screen_memo_get(&key, Access::Write, true) == Some(false) {
         return Ok(());
     }
-    let answer = offload(|| policy.check_url_resolved(url));
+    let answer = offload(|| policy.check_url_resolved_with(url, None, &resolve_host));
     screen_memo_put(&key, Access::Write, true, answer.is_err());
     answer
 }

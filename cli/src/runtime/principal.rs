@@ -85,7 +85,18 @@ impl Principal {
     pub fn reference_policy(
         &self,
     ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
+        self.reference_policy_under(&crate::serve::references::installed())
+    }
+
+    /// [`reference_policy`](Self::reference_policy) built from `refs`, the
+    /// server's own configured policy, rather than the process-wide one.
+    #[cfg(feature = "serve")]
+    pub fn reference_policy_under(
+        &self,
+        refs: &crate::serve::references::ServeReferencePolicy,
+    ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
         scoped_policy(
+            refs,
             self.caller_body,
             matches!(self.origin, Origin::ServerFile),
             self.tenant.as_deref(),
@@ -115,29 +126,28 @@ impl Principal {
 /// access by design); none otherwise.
 #[cfg(feature = "serve")]
 fn scoped_policy(
+    refs: &crate::serve::references::ServeReferencePolicy,
     caller_body: bool,
     server_file: bool,
     tenant: Option<&str>,
     operator_hosts: Option<&[String]>,
 ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
     if caller_body {
-        return Some(std::sync::Arc::new(
-            crate::serve::references::installed().for_origin(
-                crate::serve::load::BodyOrigin::Caller {
-                    allow_subprocess: false,
-                },
-                tenant,
-            ),
-        ));
+        return Some(std::sync::Arc::new(refs.for_origin(
+            crate::serve::load::BodyOrigin::Caller {
+                allow_subprocess: false,
+            },
+            tenant,
+        )));
     }
     if server_file {
         return None;
     }
     // A record without the list (an older release stored it) keeps the
     // behaviour it was admitted under; an empty list confines the run.
-    tenant.zip(operator_hosts).map(|(_, hosts)| {
-        std::sync::Arc::new(crate::serve::references::installed().tenant_runtime_with(hosts))
-    })
+    tenant
+        .zip(operator_hosts)
+        .map(|(_, hosts)| std::sync::Arc::new(refs.tenant_runtime_with(hosts)))
 }
 
 /// The runtime reference policy a stored run executes under
@@ -148,6 +158,7 @@ pub fn record_reference_policy(
     rec: &crate::serve::history::RunRecord,
 ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
     scoped_policy(
+        &crate::serve::references::installed(),
         rec.caller_config,
         rec.host_access,
         rec.tenant.as_deref(),
@@ -340,8 +351,13 @@ mod tests {
         rec.caller_config = false;
         let p = Principal::stored(&state, runtime(), &rec);
         assert_eq!(p.origin(), Origin::Trusted);
-        // PR #1194 review: a tenant's run on an operator's body still runs
-        // under the tenant's private-network refusal.
+        // A record that never stored the operator's host list (stored before
+        // the field existed) runs unconfined, as it was admitted (R2S2).
+        assert!(p.reference_policy().is_none());
+        // PR #1194 review: a tenant's run on an operator's body, with the
+        // list stored, runs under the tenant's private-network refusal.
+        rec.operator_hosts = Some(Vec::new());
+        let p = Principal::stored(&state, runtime(), &rec);
         let policy = p.reference_policy().expect("a tenant run is scoped");
         assert!(policy.refuses_local_hosts());
         assert!(policy.check_url("http://127.0.0.1:9/x").is_err());

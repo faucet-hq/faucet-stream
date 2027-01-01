@@ -2786,23 +2786,22 @@ fn spawn_run(
 /// address pinning: a driver resolves the name itself when it connects, so a
 /// re-pointing in the seconds between this check and the dial remains.
 pub(crate) fn rescreen_tenant_hosts(
+    refs: &crate::serve::references::ServeReferencePolicy,
     principal: &crate::runtime::Principal,
-    cfg: &crate::config::PipelineConfig,
     nodes: &[crate::expand::ExpandedNode],
 ) -> Result<(), String> {
     if principal.tenant().is_none() {
         return Ok(());
     }
-    let Some(policy) = principal.reference_policy() else {
+    // The policy the submit used: the server's own configured one, for this
+    // tenant, with the hosts the operator wrote into the run's stored body.
+    let Some(policy) = principal.reference_policy_under(refs) else {
         return Ok(());
     };
     if !policy.refuses_local_hosts() {
         return Ok(());
     }
-    crate::serve::load::refuse_server_paths_with(cfg, nodes, principal.body_origin(), &policy)
-        .map_err(|e| {
-            format!("a host the run connects to no longer passes the tenant network policy: {e}")
-        })
+    crate::serve::load::refuse_dialled_hosts(nodes, &policy)
 }
 
 /// The queued→running→finalize execution tail, shared by the submit path
@@ -2927,7 +2926,9 @@ async fn execute_run(
     // tenant's connector dials with its own driver was last resolved when the
     // run was submitted. Resolve it again right before the run starts, as a
     // cluster claim does by reloading the config (#1194 round 2, R2S4).
-    if !claim_path && let Err(reason) = rescreen_tenant_hosts(&principal, &cfg, &nodes) {
+    if !claim_path
+        && let Err(reason) = rescreen_tenant_hosts(&state.references(), &principal, &nodes)
+    {
         finalize(
             &state,
             Some(own.clone()),
@@ -3870,16 +3871,90 @@ mod tests {
         let mut actor = crate::serve::rbac::AuthContext::system("t");
         actor.tenant = Some("acme".into());
         let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
-        let err = rescreen_tenant_hosts(&tenant, &cfg("http://10.1.2.3/api"), &[]).unwrap_err();
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = |c: &str| crate::expand::expand(&cfg(c)).unwrap();
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes("http://10.1.2.3/api")).unwrap_err();
         assert!(err.contains("tenant network policy"), "{err}");
-        rescreen_tenant_hosts(&tenant, &cfg("https://api.example.com/v1"), &[]).unwrap();
+        assert!(err.contains("`10.1.2.3`"), "the host is named: {err}");
+        rescreen_tenant_hosts(&refs, &tenant, &nodes("https://api.example.com/v1")).unwrap();
         // Not a tenant's run: nothing to screen again.
         rescreen_tenant_hosts(
+            &refs,
             &crate::runtime::Principal::local(),
-            &cfg("http://10.1.2.3/api"),
-            &[],
+            &nodes("http://10.1.2.3/api"),
         )
         .unwrap();
+    }
+
+    /// PR #1194 round 3 (R3-2): a NAME that resolved to a public address when
+    /// the run was admitted and points at a private one when it starts is
+    /// refused by the second screen (nothing is remembered between the two).
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[test]
+    fn a_name_that_re_points_while_a_tenant_run_waits_is_refused_at_start() {
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.tenant.test/v1"}},
+                "sink": {"type": "stdout", "config": {}}
+            }
+        }))
+        .unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let answer = std::rc::Rc::new(std::cell::RefCell::new("93.184.216.34:0"));
+        let current = answer.clone();
+        let _lookup = crate::serve::load::set_test_lookup(std::rc::Rc::new(move |_host: &str| {
+            Ok(vec![current.borrow().parse().unwrap()])
+        }));
+        let refs = crate::serve::references::ServeReferencePolicy::default();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        // Admission: the name is public.
+        rescreen_tenant_hosts(&refs, &tenant, &nodes).unwrap();
+        // While the run waited, the name was re-pointed at a private address.
+        *answer.borrow_mut() = "10.1.2.3:0";
+        let err = rescreen_tenant_hosts(&refs, &tenant, &nodes).unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        assert!(err.contains("api.tenant.test"), "the host is named: {err}");
+    }
+
+    /// The run-start screen judges hosts only, under the server's own policy:
+    /// a tenant run writing files under a custom tenant path root is not
+    /// refused for its paths (the defect that failed the tenants tests).
+    #[cfg(all(feature = "source-rest", feature = "sink-jsonl"))]
+    #[test]
+    fn the_run_start_screen_does_not_re_judge_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let refs =
+            crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
+                tenant_path_root: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .unwrap();
+        let cfg = crate::config::PipelineConfig::from_value(serde_json::json!({
+            "version": 1,
+            "pipeline": {
+                "source": {"type": "rest", "config": {"base_url": "https://api.example.com/v1"}},
+                "sink": {"type": "jsonl", "config": {
+                    "path": root.path().join("acme/out.jsonl").display().to_string()
+                }}
+            }
+        }))
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        // A caller-supplied body and an operator's template body alike.
+        for origin in [
+            crate::runtime::Origin::Trusted,
+            crate::runtime::Origin::Caller {
+                allow_subprocess: false,
+            },
+        ] {
+            let tenant = crate::runtime::Principal::new(actor.clone(), origin);
+            rescreen_tenant_hosts(&refs, &tenant, &nodes).unwrap();
+        }
     }
 
     /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is

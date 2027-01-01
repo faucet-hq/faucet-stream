@@ -2915,6 +2915,37 @@ fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
     assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
 }
 
+/// PR #1194 round 3 (R3-2): with the memo active, the same text under two
+/// grammars is resolved under each (a counting resolver sees both), and an
+/// answer the memo holds for one grammar is not reused for the other.
+#[test]
+fn the_dns_memo_is_not_shared_between_grammars_in_one_pass() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef, UrlSyntax};
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _lookup = set_test_lookup(std::rc::Rc::new(move |host: &str| {
+        log.borrow_mut().push(host.to_string());
+        Ok(vec!["93.184.216.34:0".parse().unwrap()])
+    }));
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let value = "http://pub.test:9092";
+    with_screen_memo(|| {
+        let plain = ResourceRef::new("/u", ResourceKind::Url, value);
+        let list =
+            ResourceRef::new("/u", ResourceKind::Url, value).with_syntax(Some(UrlSyntax::UrlList));
+        check_resolving(&tenant, &plain).unwrap();
+        check_resolving(&tenant, &plain).unwrap();
+        assert_eq!(seen.borrow().len(), 1, "the same grammar reuses its answer");
+        check_resolving(&tenant, &list).unwrap();
+        assert_eq!(
+            seen.borrow().len(),
+            2,
+            "another grammar is resolved again: {:?}",
+            seen.borrow()
+        );
+    });
+}
+
 /// PR #1194 round 2 (R2S5): one value screened under two grammars is resolved
 /// under each: the memo key carries the kind and the syntax.
 #[test]
