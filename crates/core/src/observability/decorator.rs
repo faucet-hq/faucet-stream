@@ -2094,19 +2094,26 @@ mod sink_tests {
             }
         }
         use futures::StreamExt;
-        let snap = snapshotter();
-        let before = connector_counters(snap);
+        // A recorder of this test's own (the current-thread runtime polls every
+        // stream on this thread), so tests sharing the global one cannot move
+        // the counts.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
         let src = InstrumentedSource::new(&Mixed, labels());
         let ctx = HashMap::new();
         assert_eq!(src.stream_batches(&ctx, 10).count().await, 2);
         assert_eq!(src.stream_scalar_pages(&ctx, 10).unwrap().count().await, 2);
-        let after = connector_counters(snap);
-        let delta = |name: &str| {
-            counter_in(&after, name, "pages-mixed") - counter_in(&before, name, "pages-mixed")
-        };
-        assert_eq!(delta("faucet_source_pages_total"), 4);
+        let counts = connector_counters(&snap);
+        assert_eq!(
+            counter_in(&counts, "faucet_source_pages_total", "pages-mixed"),
+            4
+        );
         // Only the rows page's two records: batch rows belong to the loop.
-        assert_eq!(delta("faucet_source_records_total"), 2);
+        assert_eq!(
+            counter_in(&counts, "faucet_source_records_total", "pages-mixed"),
+            2
+        );
     }
 
     #[cfg(feature = "arrow")]
