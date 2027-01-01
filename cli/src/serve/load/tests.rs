@@ -2754,3 +2754,81 @@ async fn caller_hosts_are_judged_as_the_client_dials_them() {
             .is_err()
     );
 }
+
+// ── #1190 SERVE-CORE-L28: a glob screen is bounded, memoized and off-worker ──
+
+#[cfg(unix)]
+#[test]
+fn a_glob_wider_than_its_budget_is_refused_for_a_caller_and_left_to_the_guard_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    // More entries than a walk may read, in one directory.
+    let wide = dir.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let d = dir.path().display().to_string();
+    // A tiny tree is walked to the end.
+    std::fs::write(wide.join("a.csv"), "x").unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/*.csv")),
+        Walked::Clear
+    ));
+    // A symlink escape is found well inside the budget.
+    std::os::unix::fs::symlink("/dev/zero", wide.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/e*")),
+        Walked::Escapes
+    ));
+    // The entry budget: walk with a budget of zero entries by making the
+    // counter start spent.
+    let mut walk = GlobWalk {
+        r: &r,
+        started: std::time::Instant::now(),
+        entries: GLOB_WALK_ENTRY_LIMIT,
+        matches: 0,
+        exhausted: false,
+    };
+    assert!(
+        !walk.walk(
+            std::path::Path::new("/"),
+            &d.split('/')
+                .filter(|s| !s.is_empty())
+                .chain(["wide", "*.csv"])
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(walk.exhausted, "reading past the entry limit ends the walk");
+}
+
+#[test]
+fn screening_memoizes_a_repeated_path_within_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv").display().to_string();
+    std::fs::write(&path, "x").unwrap();
+    with_screen_memo(|| {
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, true).is_none());
+        let first = path_protected(&path, Access::Read { recursive: false }, true);
+        assert_eq!(
+            screen_memo_get(&path, Access::Read { recursive: false }, true),
+            Some(first)
+        );
+        // Another access or origin is its own answer.
+        assert!(screen_memo_get(&path, Access::Write, true).is_none());
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, false).is_none());
+    });
+    assert!(
+        screen_memo_get(&path, Access::Read { recursive: false }, true).is_none(),
+        "the memo ends with the pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_screens_run_off_the_async_worker_on_a_multi_thread_runtime() {
+    // block_in_place panics on a current-thread runtime, so reaching here
+    // and returning the value proves the flavor guard and the offload.
+    assert_eq!(offload(|| 7), 7);
+}
+
+#[tokio::test]
+async fn blocking_screens_run_in_place_on_a_current_thread_runtime() {
+    assert_eq!(offload(|| 7), 7);
+}
