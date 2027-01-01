@@ -4453,3 +4453,59 @@ async fn the_default_full_lineage_read_is_the_default_report() {
     assert!(report.edges.is_empty());
     assert_eq!(report.skipped, 0);
 }
+
+/// #1190 SERVE-HIST-M1: a swap is guarded by the text stored in the row, so a
+/// row written before a later `serde(default)` field existed can still be
+/// replaced. A row holding a key this release does not know is a conflict.
+#[tokio::test]
+async fn swaps_match_the_stored_text_of_legacy_rows() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "legacy.db").await;
+    let url = format!("sqlite:{}", dir.path().join("legacy.db").display());
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "old", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert!(h.schedule_insert(&rec).await.unwrap());
+
+    // Rewrite the stored body the way a release before `id` existed stored it.
+    let mut body: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    body.as_object_mut().unwrap().remove("id");
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("UPDATE faucet_serve_schedules SET body = ? WHERE name = 'old'")
+        .bind(body.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let legacy = h.schedule_get("old").await.unwrap().unwrap();
+    let mut next = legacy.clone();
+    next.id = "fresh-id".into();
+    assert!(
+        h.schedule_replace(&legacy, &next).await.unwrap(),
+        "a legacy row is replaced although its text differs from the re-encoding"
+    );
+    assert_eq!(h.schedule_get("old").await.unwrap().unwrap().id, "fresh-id");
+
+    // A newer release's key the running decode does not know: a conflict.
+    let mut body: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("from_the_future".into(), serde_json::json!(1));
+    sqlx::query("UPDATE faucet_serve_schedules SET body = ? WHERE name = 'old'")
+        .bind(body.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut again = next.clone();
+    again.id = "other".into();
+    assert!(
+        !h.schedule_replace(&next, &again).await.unwrap(),
+        "a body with an unknown key is never swapped"
+    );
+}

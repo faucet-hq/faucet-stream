@@ -222,7 +222,179 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_events_pending \
         ON faucet_serve_runs (finished_at) \
         WHERE status = 'completed' AND dataset_events_at IS NULL",
+    // The retention purge's scan: terminal runs older than the cutoff
+    // (#1190, SERVE-HIST-L4).
+    "CREATE INDEX IF NOT EXISTS faucet_serve_runs_terminal_finished_idx \
+        ON faucet_serve_runs (finished_at) \
+        WHERE status IN ('completed', 'failed', 'cancelled')",
+    // The catalog dataset listing orders by `last_seen DESC, id DESC`, alone
+    // or within a kind (#1190, SERVE-HIST-L2).
+    "CREATE INDEX IF NOT EXISTS faucet_catalog_datasets_seen_idx \
+        ON faucet_catalog_datasets (last_seen, id)",
+    "CREATE INDEX IF NOT EXISTS faucet_catalog_datasets_kind_seen_idx \
+        ON faucet_catalog_datasets (kind, last_seen, id)",
+    // Audit filters by principal, action and tenant (#1190, SERVE-HIST-L5).
+    "CREATE INDEX IF NOT EXISTS faucet_serve_audit_principal_idx \
+        ON faucet_serve_audit (principal, ts)",
+    "CREATE INDEX IF NOT EXISTS faucet_serve_audit_action_idx \
+        ON faucet_serve_audit (action, ts)",
+    "CREATE INDEX IF NOT EXISTS faucet_serve_audit_tenants_tenant_idx \
+        ON faucet_serve_audit_tenants (tenant)",
 ];
+
+/// The audit listing for `filter`: only the filters that are present, each as
+/// a plain predicate the indexes on `principal`, `action`, `ts` and the
+/// tenant table can serve (a catch-all `($n IS NULL OR col = $m)` predicate
+/// cannot be planned onto an index), newest first. Returns the statement and
+/// its string binds in order (#1190, SERVE-HIST-L5).
+pub fn audit_query(
+    dialect: Dialect,
+    filter: &crate::serve::history::AuditFilter,
+) -> (String, Vec<String>) {
+    let mark = |n: usize| match dialect {
+        Dialect::Postgres => format!("${n}"),
+        Dialect::Sqlite => "?".to_string(),
+    };
+    let mut binds: Vec<String> = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
+    let mut add = |clause: &dyn Fn(&dyn Fn(usize) -> String, usize) -> String,
+                   values: &[String]| {
+        let first = binds.len() + 1;
+        clauses.push(clause(&mark, first));
+        binds.extend(values.iter().cloned());
+    };
+    if let Some(p) = &filter.principal {
+        add(&|m, n| format!("principal = {}", m(n)), &[p.clone()]);
+    }
+    if let Some(a) = &filter.action {
+        add(&|m, n| format!("action = {}", m(n)), &[a.clone()]);
+    }
+    if let Some(t) = filter.since {
+        add(&|m, n| format!("ts >= {}", m(n)), &[fmt_ts(t)]);
+    }
+    if let Some(t) = filter.until {
+        add(&|m, n| format!("ts <= {}", m(n)), &[fmt_ts(t)]);
+    }
+    if let Some(t) = &filter.tenant {
+        add(
+            &|m, n| {
+                format!(
+                    "a.id IN (SELECT id FROM faucet_serve_audit_tenants WHERE tenant = {})",
+                    m(n)
+                )
+            },
+            &[t.clone()],
+        );
+    }
+    if let Some(r) = &filter.result {
+        add(&|m, n| format!("result = {}", m(n)), &[r.clone()]);
+    }
+    if let Some(b) = &filter.before {
+        add(
+            &|m, n| {
+                format!(
+                    "(a.ts < (SELECT ts FROM faucet_serve_audit WHERE id = {}) \
+                     OR (a.ts = (SELECT ts FROM faucet_serve_audit WHERE id = {}) AND a.id < {}))",
+                    m(n),
+                    m(n + 1),
+                    m(n + 2)
+                )
+            },
+            &[b.clone(), b.clone(), b.clone()],
+        );
+    }
+    let filters = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let text = format!(
+        "SELECT a.id AS id, ts, principal, role, action, run_id, config_fingerprint, source_ip, \
+         result, a.target AS target, a.detail AS detail, t.tenant AS tenant \
+         FROM faucet_serve_audit a LEFT JOIN faucet_serve_audit_tenants t ON t.id = a.id{filters} \
+         ORDER BY a.ts DESC, a.id DESC LIMIT {}",
+        filter.limit.max(1)
+    );
+    (text, binds)
+}
+
+/// `%q%` for a `LIKE ... ESCAPE '\'` substring match: ASCII-lower-cased, with
+/// `%`, `_` and `\` in `q` escaped so they match themselves (#1190,
+/// SERVE-HIST-L3).
+pub fn like_contains(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for c in q.to_ascii_lowercase().chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// How often a process runs the whole-table orphan sweeps when no purge
+/// removed rows (#1190, SERVE-HIST-L4).
+pub const ORPHAN_SWEEP_EVERY_MS: i64 = 30 * 60 * 1000;
+
+static LAST_ORPHAN_SWEEP_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Whether the orphan sweeps run now: `removed` (a purge just removed runs)
+/// or the cadence elapsed since this process last swept. Taking the slot is
+/// atomic, so concurrent purges in one process sweep once.
+pub fn orphan_sweep_due(removed: bool, now_ms: i64) -> bool {
+    orphan_sweep_due_with(
+        &LAST_ORPHAN_SWEEP_MS,
+        removed,
+        now_ms,
+        ORPHAN_SWEEP_EVERY_MS,
+    )
+}
+
+fn orphan_sweep_due_with(
+    last: &std::sync::atomic::AtomicI64,
+    removed: bool,
+    now_ms: i64,
+    every_ms: i64,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let seen = last.load(Ordering::SeqCst);
+    if !removed && now_ms.saturating_sub(seen) < every_ms {
+        return false;
+    }
+    if removed {
+        last.store(now_ms, Ordering::SeqCst);
+        return true;
+    }
+    last.compare_exchange(seen, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// The post-migration statements for `dialect`. On Postgres an index is
+/// built `CONCURRENTLY`, so the build does not hold a write lock on a large
+/// table (the migration pool autocommits each statement, which
+/// `CONCURRENTLY` needs); SQLite keeps the plain statement (#1190).
+pub fn post_migration_statements(dialect: Dialect) -> Vec<String> {
+    POST_MIGRATION_DDL
+        .iter()
+        .map(|stmt| match dialect {
+            Dialect::Postgres => stmt.replacen(
+                "CREATE INDEX IF NOT EXISTS",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS",
+                1,
+            ),
+            Dialect::Sqlite => (*stmt).to_string(),
+        })
+        .collect()
+}
+
+/// The name of the index a `CREATE INDEX [CONCURRENTLY] IF NOT EXISTS <name>`
+/// statement creates.
+pub fn created_index_name(stmt: &str) -> Option<&str> {
+    let after = stmt.split("IF NOT EXISTS").nth(1)?;
+    after.split_whitespace().next()
+}
 
 /// Decode `faucet_template_test_results` bodies.
 pub fn decode_test_bodies(
@@ -293,7 +465,7 @@ macro_rules! migrate {
     ($pool:expr, $begin_write:expr) => {{
         use sqlx::Row as _;
         use $crate::serve::history::sql::{
-            ADDED_COLUMNS, DDL, MIN_READABLE_SCHEMA, POST_MIGRATION_DDL, SCHEMA_VERSION,
+            ADDED_COLUMNS, DDL, MIN_READABLE_SCHEMA, SCHEMA_VERSION,
             classify_backend_error_with_context as ctx,
         };
         async {
@@ -520,8 +692,37 @@ macro_rules! migrate {
                     "run history: indexed the labels of existing runs"
                 );
             }
-            for stmt in POST_MIGRATION_DDL {
-                $crate::serve::history::sql::run_ddl!($pool, *stmt, "creating run-history schema")?;
+            let dialect = $crate::serve::history::sql::dialect_of(&*$pool);
+            for stmt in $crate::serve::history::sql::post_migration_statements(dialect) {
+                // A `CREATE INDEX CONCURRENTLY` that was interrupted leaves an
+                // INVALID index that `IF NOT EXISTS` would then accept: drop it
+                // so the statement rebuilds it.
+                if dialect == $crate::serve::history::sql::Dialect::Postgres
+                    && let Some(name) = $crate::serve::history::sql::created_index_name(&stmt)
+                {
+                    let invalid: Option<i32> = sqlx::query_scalar(
+                        "SELECT 1 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+                         WHERE c.relname = $1 AND NOT i.indisvalid",
+                    )
+                    .bind(name)
+                    .fetch_optional($pool)
+                    .await
+                    .map_err(|e| ctx("checking for an interrupted index build", e))?;
+                    if invalid.is_some() {
+                        tracing::warn!(index = name, "run history: dropping an index left invalid by an interrupted build; it is rebuilt");
+                        let drop = format!("DROP INDEX CONCURRENTLY IF EXISTS {name}");
+                        $crate::serve::history::sql::run_ddl!(
+                            $pool,
+                            drop.as_str(),
+                            "dropping an invalid run-history index"
+                        )?;
+                    }
+                }
+                $crate::serve::history::sql::run_ddl!(
+                    $pool,
+                    stmt.as_str(),
+                    "creating run-history schema"
+                )?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -1356,7 +1557,7 @@ pub fn change_limit(filter: &crate::serve::changes::ChangeListFilter) -> usize {
 }
 
 /// SQL placeholder dialect.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     Postgres,
     Sqlite,
@@ -1901,9 +2102,6 @@ pub struct Stmts {
     // ── Audit log (RBAC, #205) ───────────────────────────────────────────────
     /// Append one audit record.
     pub insert_audit: String,
-    /// Newest-first audit records matching the (nullable) filters. Param order:
-    /// principal, action, since, until, limit.
-    pub list_audit: String,
     /// Purge audit records older than a threshold (retention).
     pub purge_audit: String,
     /// One audit record by id (#998), with its tenant.
@@ -2372,6 +2570,13 @@ impl Stmts {
             binds.push(kind.clone());
             clauses.push(format!("kind={}", self.placeholder(binds.len())));
         }
+        if let Some(q) = &filter.q {
+            binds.push(like_contains(q));
+            clauses.push(format!(
+                "lower(uri) LIKE {} ESCAPE '\\'",
+                self.placeholder(binds.len())
+            ));
+        }
         if let Some((ts, id)) = filter
             .cursor
             .as_deref()
@@ -2393,7 +2598,7 @@ impl Stmts {
             sql.push_str(&clauses.join(" AND "));
         }
         sql.push_str(" ORDER BY last_seen DESC, id DESC");
-        if filter.q.is_none() && filter.cursor.as_deref().is_none_or(|c| c.contains('~')) {
+        if filter.cursor.as_deref().is_none_or(|c| c.contains('~')) {
             sql.push_str(&format!(" LIMIT {}", sql_limit(filter.limit.max(1) + 1)));
         }
         (sql, binds)
@@ -2404,19 +2609,25 @@ impl Stmts {
         &self,
         filter: &crate::serve::history::catalog::CatalogListFilter,
     ) -> (String, Vec<String>) {
-        match &filter.kind {
-            Some(kind) => (
-                format!(
-                    "SELECT COUNT(*) AS n FROM faucet_catalog_datasets WHERE kind={}",
-                    self.placeholder(1)
-                ),
-                vec![kind.clone()],
-            ),
-            None => (
-                "SELECT COUNT(*) AS n FROM faucet_catalog_datasets".into(),
-                Vec::new(),
-            ),
+        let mut binds: Vec<String> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(kind) = &filter.kind {
+            binds.push(kind.clone());
+            clauses.push(format!("kind={}", self.placeholder(binds.len())));
         }
+        if let Some(q) = &filter.q {
+            binds.push(like_contains(q));
+            clauses.push(format!(
+                "lower(uri) LIKE {} ESCAPE '\\'",
+                self.placeholder(binds.len())
+            ));
+        }
+        let mut sql = String::from("SELECT COUNT(*) AS n FROM faucet_catalog_datasets");
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        (sql, binds)
     }
 
     /// Build the change-request listing query for `filter` (#703): clauses
@@ -3012,20 +3223,6 @@ impl Stmts {
             insert_audit: "INSERT INTO faucet_serve_audit \
                 (id, ts, principal, role, action, run_id, config_fingerprint, source_ip, result, \
                 target, detail) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
-                .into(),
-            list_audit: "SELECT a.id AS id, ts, principal, role, action, run_id, \
-                config_fingerprint, source_ip, result, a.target AS target, a.detail AS detail, \
-                t.tenant AS tenant \
-                FROM faucet_serve_audit a LEFT JOIN faucet_serve_audit_tenants t ON t.id = a.id \
-                WHERE ($1::text IS NULL OR principal = $2::text) \
-                AND ($3::text IS NULL OR action = $4::text) \
-                AND ($5::text IS NULL OR ts >= $6::text) \
-                AND ($7::text IS NULL OR ts <= $8::text) \
-                AND ($9::text IS NULL OR t.tenant = $10::text) \
-                AND ($11::text IS NULL OR result = $12::text) \
-                AND ($13::text IS NULL OR a.ts < (SELECT ts FROM faucet_serve_audit WHERE id = $14::text) \
-                    OR (a.ts = (SELECT ts FROM faucet_serve_audit WHERE id = $15::text) AND a.id < $16::text)) \
-                ORDER BY a.ts DESC, a.id DESC LIMIT $17"
                 .into(),
             purge_audit: "DELETE FROM faucet_serve_audit WHERE ts < $1".into(),
             get_audit: "SELECT a.id AS id, ts, principal, role, action, run_id, \
@@ -3864,20 +4061,6 @@ impl Stmts {
                 (id, ts, principal, role, action, run_id, config_fingerprint, source_ip, result, \
                 target, detail) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
                 .into(),
-            list_audit: "SELECT a.id AS id, ts, principal, role, action, run_id, \
-                config_fingerprint, source_ip, result, a.target AS target, a.detail AS detail, \
-                t.tenant AS tenant \
-                FROM faucet_serve_audit a LEFT JOIN faucet_serve_audit_tenants t ON t.id = a.id \
-                WHERE (? IS NULL OR principal = ?) \
-                AND (? IS NULL OR action = ?) \
-                AND (? IS NULL OR ts >= ?) \
-                AND (? IS NULL OR ts <= ?) \
-                AND (? IS NULL OR t.tenant = ?) \
-                AND (? IS NULL OR result = ?) \
-                AND (? IS NULL OR a.ts < (SELECT ts FROM faucet_serve_audit WHERE id = ?) \
-                    OR (a.ts = (SELECT ts FROM faucet_serve_audit WHERE id = ?) AND a.id < ?)) \
-                ORDER BY a.ts DESC, a.id DESC LIMIT ?"
-                .into(),
             purge_audit: "DELETE FROM faucet_serve_audit WHERE ts < ?".into(),
             get_audit: "SELECT a.id AS id, ts, principal, role, action, run_id, \
                 config_fingerprint, source_ip, result, a.target AS target, a.detail AS detail, \
@@ -4665,6 +4848,7 @@ pub enum StoredRow {
     Schema,
     Template,
     Trigger,
+    FeedStatus,
 }
 
 /// The name [`StoredRow`] had while it labelled timestamps only (#1112).
@@ -4686,6 +4870,7 @@ impl StoredRow {
             StoredRow::Schema => "schema",
             StoredRow::Template => "templates",
             StoredRow::Trigger => "trigger_edges",
+            StoredRow::FeedStatus => "feed_status",
         }
     }
 }
@@ -5181,6 +5366,67 @@ pub fn decode_json<T: serde::de::DeserializeOwned>(
     what: &str,
 ) -> Result<T, HistoryError> {
     serde_json::from_str(body).map_err(|e| HistoryError::Backend(format!("decode {what}: {e}")))
+}
+
+/// Whether the text stored in a row is the record a compare-and-swap caller
+/// expects, decided by reading the stored text and not by re-serializing the
+/// caller's copy (#1190, SERVE-HIST-M1).
+///
+/// A caller holds a record decoded from the stored text. Re-encoding it with
+/// this binary's serializer does not give the stored text back when a field
+/// was added later with a serde default (a row written before the field
+/// exists is re-emitted with it), so a swap guarded by the re-encoded text
+/// could never match such a row. The comparison is structural (map order and
+/// spelling of defaults do not matter); the statement that follows is guarded
+/// by the stored text itself, so a concurrent write still loses the swap.
+///
+/// A stored body holding a key the running decode does not know was written by
+/// a newer release; it answers `false` (a conflict) and is never replaced,
+/// because the swap would drop that field.
+pub fn stored_matches<T>(stored: &str, expected: &T, what: &str) -> Result<bool, HistoryError>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let decoded: T = decode_json(stored, what)?;
+    let raw: serde_json::Value = serde_json::from_str(stored)
+        .map_err(|e| HistoryError::Backend(format!("decode {what}: {e}")))?;
+    let decoded_value = serde_json::to_value(&decoded)
+        .map_err(|e| HistoryError::Backend(format!("encode {what}: {e}")))?;
+    let expected_value = serde_json::to_value(expected)
+        .map_err(|e| HistoryError::Backend(format!("encode {what}: {e}")))?;
+    if let (Some(raw), Some(known)) = (raw.as_object(), decoded_value.as_object()) {
+        if raw
+            .iter()
+            .any(|(k, v)| !known.contains_key(k) && !v.is_null())
+        {
+            return Ok(false);
+        }
+        if raw != known {
+            note_legacy_shape(what, stored);
+        }
+    }
+    Ok(decoded_value == expected_value)
+}
+
+/// One WARN per (kind, stored text) shape the first time a swap meets a row
+/// whose stored text differs from its own re-encoding, so operators see legacy
+/// rows being healed. Capped like the other stored-value notes.
+fn note_legacy_shape(what: &str, stored: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut seen) = seen.lock() else { return };
+    if seen.len() >= 1024 {
+        return;
+    }
+    if seen.insert(what.to_owned()) {
+        tracing::warn!(
+            kind = what,
+            bytes = stored.len(),
+            "a stored row was written before a newer field existed; this swap rewrites it in the current shape"
+        );
+    }
 }
 
 pub fn parse_status(s: &str) -> RunStatus {
@@ -6068,6 +6314,26 @@ macro_rules! impl_sql_history {
             }
 
             /// Run a statement returning at most one `body` row and decode it.
+            /// The stored text of one row's body, for a swap guarded by the
+            /// text itself (#1190, SERVE-HIST-M1).
+            async fn stored_body_text(
+                &self,
+                stmt: &str,
+                key: &str,
+            ) -> Result<Option<String>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let Some(row) = sqlx::query(stmt)
+                    .bind(key)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(row.try_get("body").map_err(backend)?))
+            }
+
             async fn select_one_body<T: serde::de::DeserializeOwned>(
                 &self,
                 stmt: &str,
@@ -6705,10 +6971,6 @@ macro_rules! impl_sql_history {
                     .await
                     .map_err(backend)?
                     .rows_affected() as usize;
-                sqlx::query(&self.stmts.purge_orphan_run_labels)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(backend)?;
                 sqlx::query(&self.stmts.callbacks.purge)
                     .bind((now - retain_for).timestamp_micros())
                     .execute(&mut *tx)
@@ -6732,26 +6994,40 @@ macro_rules! impl_sql_history {
                 let _ = sqlx::query(&self.stmts.prune_instance_caps)
                     .execute(&self.pool)
                     .await;
-                // Reclaim shard rows whose parent run was just purged (F25):
-                // `purge_runs` removed the expired terminal records above, so any
-                // shard row no longer matching a run is orphaned. Best-effort.
-                let _ = sqlx::query(&self.stmts.purge_orphan_shards)
-                    .execute(&self.pool)
-                    .await;
-                let _ = sqlx::query(&self.stmts.purge_orphan_tenant_runs)
-                    .execute(&self.pool)
-                    .await;
-                let _ = sqlx::query(&self.stmts.purge_orphan_budgets)
-                    .execute(&self.pool)
-                    .await;
                 // Drop audit records older than the run-retention window (#205).
-                let _ = sqlx::query(&self.stmts.purge_audit)
+                let audit_removed = sqlx::query(&self.stmts.purge_audit)
                     .bind(sql::threshold(now, retain_for))
                     .execute(&self.pool)
-                    .await;
-                let _ = sqlx::query(&self.stmts.purge_audit_tenants)
-                    .execute(&self.pool)
-                    .await;
+                    .await
+                    .map(|r| r.rows_affected())
+                    .unwrap_or(0);
+                // The orphan sweeps are whole-table anti-joins: they run when
+                // a purge just removed rows they could now find, and otherwise
+                // at most once per `ORPHAN_SWEEP_EVERY` per process (#1190,
+                // SERVE-HIST-L4). A row left meanwhile is joined only by id,
+                // so it is harmless until the next sweep.
+                let sweep = sql::orphan_sweep_due(removed > 0, now.timestamp_millis());
+                if sweep {
+                    // Reclaim shard rows whose parent run was just purged (F25),
+                    // and the other tables keyed by run id. Best-effort.
+                    let _ = sqlx::query(&self.stmts.purge_orphan_run_labels)
+                        .execute(&self.pool)
+                        .await;
+                    let _ = sqlx::query(&self.stmts.purge_orphan_shards)
+                        .execute(&self.pool)
+                        .await;
+                    let _ = sqlx::query(&self.stmts.purge_orphan_tenant_runs)
+                        .execute(&self.pool)
+                        .await;
+                    let _ = sqlx::query(&self.stmts.purge_orphan_budgets)
+                        .execute(&self.pool)
+                        .await;
+                }
+                if sweep || audit_removed > 0 {
+                    let _ = sqlx::query(&self.stmts.purge_audit_tenants)
+                        .execute(&self.pool)
+                        .await;
+                }
                 Ok(removed)
             }
 
@@ -8547,31 +8823,12 @@ macro_rules! impl_sql_history {
             > {
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
-                let principal = filter.principal.as_deref();
-                let action = filter.action.as_deref();
-                let since = filter.since.map(sql::fmt_ts);
-                let until = filter.until.map(sql::fmt_ts);
-                let result = filter.result.as_deref();
-                let before = filter.before.as_deref();
-                let limit = filter.limit.max(1) as i64;
-                let rows = sqlx::query(&self.stmts.list_audit)
-                    .bind(principal)
-                    .bind(principal)
-                    .bind(action)
-                    .bind(action)
-                    .bind(since.as_deref())
-                    .bind(since.as_deref())
-                    .bind(until.as_deref())
-                    .bind(until.as_deref())
-                    .bind(filter.tenant.as_deref())
-                    .bind(filter.tenant.as_deref())
-                    .bind(result)
-                    .bind(result)
-                    .bind(before)
-                    .bind(before)
-                    .bind(before)
-                    .bind(before)
-                    .bind(limit)
+                let (text, binds) = sql::audit_query(sql::dialect_of(&self.pool), filter);
+                let mut query = sqlx::query(&text);
+                for b in &binds {
+                    query = query.bind(b);
+                }
+                let rows = query
                     .fetch_all(&self.pool)
                     .await
                     .map_err(backend)?;
@@ -9508,7 +9765,7 @@ macro_rules! impl_sql_history {
                     all.push(sql::decode_json(&body, "catalog dataset")?);
                 }
                 let mut page = catalog::filter_datasets(all, filter);
-                if filter.cursor.is_none() && filter.q.is_none() {
+                if filter.cursor.is_none() {
                     let (count_text, count_binds) = self.stmts.catalog_count_query(filter);
                     let mut count = sqlx::query(&count_text);
                     for bind in &count_binds {
@@ -10098,11 +10355,20 @@ macro_rules! impl_sql_history {
             ) -> Result<bool, $crate::serve::history::HistoryError> {
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
+                let Some(stored) = self
+                    .stored_body_text(&self.stmts.tenant_select, &expected.id)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "tenant")? {
+                    return Ok(false);
+                }
                 let n = sqlx::query(&self.stmts.tenant_replace)
                     .bind(sql::fmt_ts(new.updated_at))
                     .bind(sql::encode_json(new, "tenant")?)
                     .bind(&expected.id)
-                    .bind(sql::encode_json(expected, "tenant")?)
+                    .bind(&stored)
                     .execute(&self.pool)
                     .await
                     .map_err(backend)?
@@ -10147,12 +10413,21 @@ macro_rules! impl_sql_history {
             ) -> Result<bool, $crate::serve::history::HistoryError> {
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
+                let Some(stored) = self
+                    .stored_body_text(&self.stmts.schedule_select, expected.name())
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "schedule")? {
+                    return Ok(false);
+                }
                 let n = sqlx::query(&self.stmts.schedule_replace)
                     .bind(new.tenant.as_deref())
                     .bind(sql::fmt_ts(new.updated_at))
                     .bind(sql::encode_json(new, "schedule")?)
                     .bind(expected.name())
-                    .bind(sql::encode_json(expected, "schedule")?)
+                    .bind(&stored)
                     .execute(&self.pool)
                     .await
                     .map_err(backend)?
@@ -10251,11 +10526,20 @@ macro_rules! impl_sql_history {
                 if new.key() != expected.key() {
                     return Ok(false);
                 }
+                let Some(stored) = self
+                    .stored_body_text(&self.stmts.feed_select, &expected.key())
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "feed")? {
+                    return Ok(false);
+                }
                 let n = sqlx::query(&self.stmts.feed_replace)
                     .bind(sql::fmt_ts(new.updated_at))
                     .bind(sql::encode_json(new, "feed")?)
                     .bind(expected.key())
-                    .bind(sql::encode_json(expected, "feed")?)
+                    .bind(&stored)
                     .execute(&self.pool)
                     .await
                     .map_err(backend)?
@@ -10307,10 +10591,19 @@ macro_rules! impl_sql_history {
             ) -> Result<bool, $crate::serve::history::HistoryError> {
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
+                let Some(stored) = self
+                    .stored_body_text(&self.stmts.feed_select, &expected.key())
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "feed")? {
+                    return Ok(false);
+                }
                 let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
                 let n = sqlx::query(&self.stmts.feed_remove)
                     .bind(expected.key())
-                    .bind(sql::encode_json(expected, "feed")?)
+                    .bind(&stored)
                     .execute(&mut *tx)
                     .await
                     .map_err(backend)?
@@ -10354,11 +10647,24 @@ macro_rules! impl_sql_history {
                 if new.id != expected.id {
                     return Ok(false);
                 }
+                let select = format!(
+                    "SELECT body FROM faucet_feed_tokens WHERE id={}",
+                    sql::bind_mark(&self.pool, 1)
+                );
+                let Some(stored) = self
+                    .stored_body_text(&select, &expected.id)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "feed token")? {
+                    return Ok(false);
+                }
                 let n = sqlx::query(&self.stmts.feed_token_replace)
                     .bind(sql::fmt_ts(chrono::Utc::now()))
                     .bind(sql::encode_json(new, "feed token")?)
                     .bind(&expected.id)
-                    .bind(sql::encode_json(expected, "feed token")?)
+                    .bind(&stored)
                     .execute(&self.pool)
                     .await
                     .map_err(backend)?
@@ -11281,14 +11587,66 @@ macro_rules! impl_sql_history {
                 use sqlx::Row as _;
                 use $crate::serve::history::{sql, templates};
                 let backend = $crate::serve::history::sql::classify_backend_error;
-                let rows = sqlx::query(&self.stmts.template_select_all)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(backend)?;
-                let mut all = Vec::with_capacity(rows.len());
-                for r in &rows {
-                    let body: String = r.try_get("body").map_err(backend)?;
-                    all.push(sql::decode_json(&body, "pipeline template")?);
+                // Two steps, so the list reads one body per template and not
+                // every retained version of each (#1190, SERVE-HIST-L6): the
+                // ids and versions first (a version that does not parse fails
+                // the read, #1126), then only the winning bodies.
+                let mut all = Vec::new();
+                for attempt in 0..2 {
+                    let rows = sqlx::query("SELECT id, version FROM faucet_templates")
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(backend)?;
+                    let mut best: std::collections::BTreeMap<String, (u32, String)> =
+                        std::collections::BTreeMap::new();
+                    for r in &rows {
+                        let id: String = r.try_get("id").map_err(backend)?;
+                        let text: String = r.try_get("version").map_err(backend)?;
+                        let v = sql::require_stored_num::<u32>(
+                            &text,
+                            sql::StoredRow::Template,
+                            "version",
+                            &id,
+                        )?;
+                        match best.get(&id) {
+                            Some((have, _)) if *have >= v => {}
+                            _ => {
+                                best.insert(id, (v, text));
+                            }
+                        }
+                    }
+                    let winners: Vec<(&String, &(u32, String))> = best.iter().collect();
+                    all = Vec::with_capacity(winners.len());
+                    for chunk in winners.chunks(100) {
+                        let mut text = String::from("SELECT body FROM faucet_templates WHERE ");
+                        let mut n = 0usize;
+                        let groups: Vec<String> = chunk
+                            .iter()
+                            .map(|_| {
+                                let g = format!(
+                                    "(id = {} AND version = {})",
+                                    sql::bind_mark(&self.pool, n + 1),
+                                    sql::bind_mark(&self.pool, n + 2)
+                                );
+                                n += 2;
+                                g
+                            })
+                            .collect();
+                        text.push_str(&groups.join(" OR "));
+                        let mut query = sqlx::query(&text);
+                        for (id, (_, version)) in chunk {
+                            query = query.bind(id.as_str()).bind(version.as_str());
+                        }
+                        for r in query.fetch_all(&self.pool).await.map_err(backend)? {
+                            let body: String = r.try_get("body").map_err(backend)?;
+                            all.push(sql::decode_json(&body, "pipeline template")?);
+                        }
+                    }
+                    // A template pruned or deleted between the two reads: read
+                    // the ids again once.
+                    if all.len() == winners.len() || attempt == 1 {
+                        break;
+                    }
                 }
                 Ok(templates::latest_per_id(all))
             }
@@ -12325,6 +12683,144 @@ mod tests {
         let row = super::decode_log_ship(columns(&good));
         assert!(row.delivered_at.is_some() && row.lease_expires_at.is_some());
         assert_eq!(row.failing_since.map(super::fmt_ts), Some(good));
+    }
+
+    #[test]
+    fn the_orphan_sweeps_follow_removals_or_the_cadence() {
+        use std::sync::atomic::AtomicI64;
+        let last = AtomicI64::new(0);
+        let every = 1_000;
+        assert!(
+            super::orphan_sweep_due_with(&last, false, 5_000, every),
+            "first, after the cadence"
+        );
+        assert!(!super::orphan_sweep_due_with(&last, false, 5_500, every));
+        assert!(
+            super::orphan_sweep_due_with(&last, true, 5_600, every),
+            "a purge that removed rows always sweeps"
+        );
+        assert!(
+            !super::orphan_sweep_due_with(&last, false, 6_000, every),
+            "and restarts the cadence"
+        );
+        assert!(super::orphan_sweep_due_with(&last, false, 6_700, every));
+    }
+
+    /// #1190 SERVE-HIST-L5: only the present filters appear, in bind order.
+    #[test]
+    fn the_audit_listing_carries_only_the_filters_it_has() {
+        use crate::serve::history::AuditFilter;
+        let none = AuditFilter {
+            limit: 7,
+            ..Default::default()
+        };
+        let (text, binds) = super::audit_query(super::Dialect::Sqlite, &none);
+        assert!(
+            !text.contains("WHERE") && text.ends_with("LIMIT 7"),
+            "{text}"
+        );
+        assert!(binds.is_empty());
+        let filter = AuditFilter {
+            principal: Some("alice".into()),
+            tenant: Some("acme".into()),
+            result: Some("ok".into()),
+            before: Some("id9".into()),
+            limit: 0,
+            ..Default::default()
+        };
+        let (text, binds) = super::audit_query(super::Dialect::Postgres, &filter);
+        assert!(text.contains("principal = $1"), "{text}");
+        assert!(
+            text.contains("tenant = $2") && text.contains("result = $3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("id = $4") && text.contains("id = $5") && text.contains("a.id < $6"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("LIMIT 1"),
+            "a zero limit reads as one: {text}"
+        );
+        assert_eq!(binds, vec!["alice", "acme", "ok", "id9", "id9", "id9"]);
+        let (text, _) = super::audit_query(super::Dialect::Sqlite, &filter);
+        assert!(
+            text.contains("principal = ?") && !text.contains('$'),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_catalog_search_is_pushed_into_sql_and_escaped() {
+        assert_eq!(super::like_contains("Ab_%\\c"), "%ab\\_\\%\\\\c%");
+        let stmts = super::Stmts::new(super::Dialect::Sqlite);
+        let filter = crate::serve::history::catalog::CatalogListFilter {
+            kind: Some("csv".into()),
+            q: Some("s3://B_".into()),
+            limit: 10,
+            ..Default::default()
+        };
+        let (text, binds) = stmts.catalog_dataset_query(&filter);
+        assert!(
+            text.contains("kind=?") && text.contains("lower(uri) LIKE ? ESCAPE"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("LIMIT 11"),
+            "a search is a bounded page too: {text}"
+        );
+        assert_eq!(binds, vec!["csv".to_string(), "%s3://b\\_%".to_string()]);
+        let (count, count_binds) = stmts.catalog_count_query(&filter);
+        assert!(count.contains("kind=? AND lower(uri) LIKE ?"), "{count}");
+        assert_eq!(count_binds, binds);
+    }
+
+    #[test]
+    fn indexes_build_concurrently_on_postgres_only() {
+        let pg = super::post_migration_statements(super::Dialect::Postgres);
+        let lite = super::post_migration_statements(super::Dialect::Sqlite);
+        assert_eq!(pg.len(), lite.len());
+        assert!(
+            pg.iter()
+                .all(|s| s.starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS "))
+        );
+        assert!(
+            lite.iter()
+                .all(|s| s.starts_with("CREATE INDEX IF NOT EXISTS "))
+        );
+        let names: Vec<_> = pg
+            .iter()
+            .filter_map(|s| super::created_index_name(s))
+            .collect();
+        assert!(names.contains(&"faucet_serve_audit_principal_idx"));
+        assert!(names.contains(&"faucet_serve_runs_terminal_finished_idx"));
+        assert_eq!(names.len(), pg.len());
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Swap {
+        name: String,
+        #[serde(default)]
+        id: String,
+    }
+
+    /// #1190 SERVE-HIST-M1: the guard is decided from the stored text.
+    #[test]
+    fn stored_matches_reads_the_stored_text() {
+        let expected = Swap {
+            name: "a".into(),
+            id: String::new(),
+        };
+        // Stored before `id` existed: still the same record.
+        assert!(super::stored_matches(r#"{"name":"a"}"#, &expected, "t").unwrap());
+        // Key order does not matter.
+        assert!(super::stored_matches(r#"{"id":"","name":"a"}"#, &expected, "t").unwrap());
+        // Another record.
+        assert!(!super::stored_matches(r#"{"name":"b"}"#, &expected, "t").unwrap());
+        // A key written by a newer release: a conflict, never a swap.
+        assert!(!super::stored_matches(r#"{"name":"a","new":1}"#, &expected, "t").unwrap());
+        // Damage surfaces as an error, not a silent conflict.
+        assert!(super::stored_matches("not json", &expected, "t").is_err());
     }
 
     /// #1126: a sequence reads only in its stored form, and an all-zero one

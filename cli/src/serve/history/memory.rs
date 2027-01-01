@@ -635,32 +635,36 @@ impl RunHistory for MemoryHistory {
                 self.runs.get(c).map(|r| (r.submitted_at, r.run_id.clone()))
             }
         });
-        let mut rows: Vec<RunRecord> = self
+        // Order and page over the keys of the matching runs and clone only the
+        // page (#1190, SERVE-HIST-L1): a large retained set is not copied per
+        // request.
+        let mut keys: Vec<(DateTime<Utc>, String)> = self
             .runs
             .iter()
             .filter(|r| filter.matches(r))
-            .map(|r| r.clone())
+            .map(|r| (r.submitted_at, r.run_id.clone()))
             .collect();
         // (submitted_at DESC, run_id DESC)
-        rows.sort_by(|a, b| {
-            b.submitted_at
-                .cmp(&a.submitted_at)
-                .then_with(|| b.run_id.cmp(&a.run_id))
-        });
+        keys.sort_by(|a, b| b.cmp(a));
         if let Some(cursor) = &filter.cursor {
             if let Some((ts, id)) = crate::serve::history::decode_run_cursor(cursor) {
-                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
+                keys.retain(|(t, r)| (*t, r.as_str()) < (ts, id.as_str()));
             } else if let Some((ts, id)) = bare_boundary {
-                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
+                keys.retain(|(t, r)| (*t, r.as_str()) < (ts, id.as_str()));
             }
         }
         let limit = filter.limit.max(1);
-        let next_cursor = if rows.len() > limit {
-            Some(crate::serve::history::encode_run_cursor(&rows[limit - 1]))
+        let has_more = keys.len() > limit;
+        keys.truncate(limit);
+        let rows: Vec<RunRecord> = keys
+            .iter()
+            .filter_map(|(_, id)| self.runs.get(id).map(|r| r.clone()))
+            .collect();
+        let next_cursor = if has_more {
+            rows.last().map(crate::serve::history::encode_run_cursor)
         } else {
             None
         };
-        rows.truncate(limit);
         Ok(ListPage {
             runs: rows,
             next_cursor,
