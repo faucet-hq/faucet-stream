@@ -466,7 +466,14 @@ pub fn list_local(path: &str, recursive: bool) -> Result<Vec<Candidate>, FaucetE
     // re-read or skip files.
     let mut links = std::collections::VecDeque::new();
     let mut skipped = Skipped::default();
-    walk(root, recursive, &mut seen, &mut links, &mut out, &mut skipped)?;
+    walk(
+        root,
+        recursive,
+        &mut seen,
+        &mut links,
+        &mut out,
+        &mut skipped,
+    )?;
     while let Some(link) = links.pop_front() {
         let canonical = match std::fs::canonicalize(&link) {
             Ok(c) => c,
@@ -477,7 +484,14 @@ pub fn list_local(path: &str, recursive: bool) -> Result<Vec<Candidate>, FaucetE
             Err(e) => return Err(io_err(&link, e)),
         };
         if seen.insert(canonical) {
-            walk(&link, recursive, &mut seen, &mut links, &mut out, &mut skipped)?;
+            walk(
+                &link,
+                recursive,
+                &mut seen,
+                &mut links,
+                &mut out,
+                &mut skipped,
+            )?;
         }
     }
     if skipped.hidden > 0 {
@@ -594,9 +608,11 @@ mod tests {
         let pat = format!("{}/export [2026]/*.jsonl", d.display());
         assert_eq!(list_local(&pat, false).unwrap().len(), 1);
         // A pattern matching nothing is empty, not an error.
-        assert!(list_local(&format!("{}/nope*.jsonl", d.display()), false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            list_local(&format!("{}/nope*.jsonl", d.display()), false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

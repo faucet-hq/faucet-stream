@@ -179,8 +179,7 @@ fn evaluate_record(
                 Value::Number(n) => cmp_number_to_bound(n, bound),
                 // `exact_strings` admitted this string: compare exactly.
                 Value::String(s) => crate::replication::Decimal::parse(s).and_then(|d| {
-                    crate::replication::Decimal::parse(&bound.to_string())
-                        .map(|b| d.cmp(&b))
+                    crate::replication::Decimal::parse(&bound.to_string()).map(|b| d.cmp(&b))
                 }),
                 _ => None,
             };

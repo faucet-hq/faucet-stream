@@ -441,7 +441,17 @@ mod limit_tests {
         for ok in ["512MB", "1 GiB", "1GB", "80%", "100%", "16GiB", "1.5GB"] {
             assert!(parse_memory_limit(ok).is_ok(), "{ok}");
         }
-        for bad in ["0", "0MB", "-1", "abc", "17GiB", "101%", "0%", "", "12 parsecs"] {
+        for bad in [
+            "0",
+            "0MB",
+            "-1",
+            "abc",
+            "17GiB",
+            "101%",
+            "0%",
+            "",
+            "12 parsecs",
+        ] {
             assert!(parse_memory_limit(bad).is_err(), "{bad}");
         }
     }

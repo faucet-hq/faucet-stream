@@ -410,13 +410,28 @@ mod tests {
     fn zero_limits_are_refused() {
         let mut c = WebhookSourceConfig::new();
         c.max_payloads = Some(0);
-        assert!(c.validate_settings().unwrap_err().to_string().contains("max_payloads"));
+        assert!(
+            c.validate_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("max_payloads")
+        );
         let mut c = WebhookSourceConfig::new();
         c.timeout_secs = 0;
-        assert!(c.validate_settings().unwrap_err().to_string().contains("timeout_secs"));
+        assert!(
+            c.validate_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("timeout_secs")
+        );
         let mut c = WebhookSourceConfig::new();
         c.max_body_bytes = 0;
-        assert!(c.validate_settings().unwrap_err().to_string().contains("max_body_bytes"));
+        assert!(
+            c.validate_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("max_body_bytes")
+        );
     }
 
     #[tokio::test]

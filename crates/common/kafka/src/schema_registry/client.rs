@@ -60,9 +60,8 @@ fn split_userinfo(
     url: &str,
     auth: Option<crate::BasicAuth>,
 ) -> Result<(String, Option<crate::BasicAuth>), FaucetError> {
-    let mut parsed = url::Url::parse(url).map_err(|_| {
-        FaucetError::Config("schema_registry.url is not a valid URL".to_string())
-    })?;
+    let mut parsed = url::Url::parse(url)
+        .map_err(|_| FaucetError::Config("schema_registry.url is not a valid URL".to_string()))?;
     let mut auth = auth;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         if auth.is_none() {
@@ -343,10 +342,7 @@ impl SchemaRegistryClient {
     async fn fetch_schema(&self, url: &str) -> Result<RegistrySchema, FaucetError> {
         self.calls
             .call("schema", || async {
-                let resp = self
-                    .http
-                    .send(self.apply_auth(self.http.get(url)))
-                    .await?;
+                let resp = self.http.send(self.apply_auth(self.http.get(url))).await?;
                 if !resp.status().is_success() {
                     return Err(faucet_core::http::status_error(resp).await);
                 }
@@ -467,12 +463,14 @@ impl SchemaRegistryClient {
             .call("register", || async {
                 let resp = self
                     .http
-                    .send(self.apply_auth(
-                        self.http
-                            .post(&url)
-                            .header("Content-Type", "application/vnd.schemaregistry.v1+json")
-                            .body(bytes.clone()),
-                    ))
+                    .send(
+                        self.apply_auth(
+                            self.http
+                                .post(&url)
+                                .header("Content-Type", "application/vnd.schemaregistry.v1+json")
+                                .body(bytes.clone()),
+                        ),
+                    )
                     .await?;
                 if !resp.status().is_success() {
                     return Err(faucet_core::http::status_error(resp).await);
@@ -719,7 +717,10 @@ mod tests {
         let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(url.clone())).unwrap();
         let err = client.get_schema(9).await.unwrap_err();
         let text = err.to_string();
-        assert!(text.contains("500"), "the basic credentials were sent: {text}");
+        assert!(
+            text.contains("500"),
+            "the basic credentials were sent: {text}"
+        );
         assert!(!text.contains("pw"), "{text}");
         let dbg = format!("{:?}", SchemaRegistryConfig::new(url));
         assert!(!dbg.contains("pw"), "{dbg}");

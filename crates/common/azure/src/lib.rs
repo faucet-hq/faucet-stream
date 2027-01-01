@@ -187,11 +187,10 @@ fn validate_authority_host(raw: &str) -> Result<(), FaucetError> {
     let shown = url::Url::parse(raw.trim())
         .ok()
         .and_then(|u| {
-            u.host_str()
-                .map(|h| match u.port() {
-                    Some(p) => format!("{}://{h}:{p}", u.scheme()),
-                    None => format!("{}://{h}", u.scheme()),
-                })
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{}://{h}:{p}", u.scheme()),
+                None => format!("{}://{h}", u.scheme()),
+            })
         })
         .unwrap_or_default();
     let bad = |why: &str| {
@@ -433,8 +432,7 @@ impl AzureConnection {
         &self,
         base: object_store::ClientOptions,
     ) -> (object_store::ClientOptions, object_store::RetryConfig) {
-        let mut options =
-            base.with_connect_timeout(Duration::from_secs(self.connect_timeout_secs));
+        let mut options = base.with_connect_timeout(Duration::from_secs(self.connect_timeout_secs));
         options = match self.timeout_secs {
             Some(secs) => options.with_timeout(Duration::from_secs(secs)),
             None => options.with_timeout_disabled(),
@@ -638,7 +636,9 @@ fn configured_builder_with(
     let base = env
         .into_iter()
         .filter(|(k, _)| !matches!(k, AzureConfigKey::Client(_)))
-        .fold(MicrosoftAzureBuilder::new(), |b, (k, v)| b.with_config(k, v));
+        .fold(MicrosoftAzureBuilder::new(), |b, (k, v)| {
+            b.with_config(k, v)
+        });
     let mut builder = base
         .with_container_name(&conn.container)
         .with_client_options(options)
@@ -1245,7 +1245,10 @@ mod tests {
                     // credentials and an unparseable value are never shown.
                     assert!(msg.contains(why), "{host}: {msg}");
                     assert!(!msg.contains("user:pw"), "{host}: {msg}");
-                    if !host.contains("user:pw") && !host.starts_with("login") && !host.starts_with("unix") {
+                    if !host.contains("user:pw")
+                        && !host.starts_with("login")
+                        && !host.starts_with("unix")
+                    {
                         assert!(msg.contains("login.microsoftonline.us"), "{host}: {msg}");
                     }
                 }
@@ -1380,7 +1383,9 @@ mod tests {
         );
         let options = env_client_options(&env);
         assert_eq!(
-            options.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            options
+                .get_config_value(&ClientConfigKey::AllowHttp)
+                .as_deref(),
             Some("true")
         );
         // The typed timeouts go on top of it.
@@ -1388,7 +1393,9 @@ mod tests {
         conn.connect_timeout_secs = 3;
         let (merged, _) = conn.client_settings_over(options);
         assert_eq!(
-            merged.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            merged
+                .get_config_value(&ClientConfigKey::AllowHttp)
+                .as_deref(),
             Some("true")
         );
         assert_eq!(

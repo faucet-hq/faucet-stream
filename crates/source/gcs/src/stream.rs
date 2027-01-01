@@ -375,10 +375,10 @@ impl GcsSource {
         tokio::task::spawn_blocking(move || {
             decode_parquet_bytes_bounded(data, &key_owned, &opts, max_decoded_bytes)
         })
-            .await
-            .map_err(|e| {
-                FaucetError::Source(format!("parquet decode task for '{key}' panicked: {e}"))
-            })?
+        .await
+        .map_err(|e| {
+            FaucetError::Source(format!("parquet decode task for '{key}' panicked: {e}"))
+        })?
     }
 
     /// Read the full body of a single GCS object into a UTF-8 `String`.

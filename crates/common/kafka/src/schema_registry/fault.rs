@@ -76,8 +76,10 @@ mod tests {
         let FaucetError::Custom(inner) = twice else {
             panic!("custom")
         };
-        assert!(inner.downcast_ref::<RegistryFault>().is_some_and(|r| {
-            matches!(r.0, FaucetError::Source(_))
-        }));
+        assert!(
+            inner
+                .downcast_ref::<RegistryFault>()
+                .is_some_and(|r| { matches!(r.0, FaucetError::Source(_)) })
+        );
     }
 }

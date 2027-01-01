@@ -409,13 +409,28 @@ mod tests {
     fn zero_limits_and_intervals_are_refused() {
         let mut c = minimal_config();
         c.max_messages = Some(0);
-        assert!(c.validate().unwrap_err().to_string().contains("max_messages"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_messages")
+        );
         let mut c = minimal_config();
         c.idle_timeout = Some(Duration::ZERO);
-        assert!(c.validate().unwrap_err().to_string().contains("idle_timeout"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("idle_timeout")
+        );
         let mut c = minimal_config();
         c.poll_timeout = Duration::ZERO;
-        assert!(c.validate().unwrap_err().to_string().contains("poll_timeout"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("poll_timeout")
+        );
     }
 
     #[test]

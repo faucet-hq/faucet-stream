@@ -1903,8 +1903,7 @@ mod tests {
             "15.0"
         );
         assert_eq!(
-            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2)
-                .unwrap(),
+            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2).unwrap(),
             "1.23"
         );
         assert!(decimal_from_str("1.234", 2, 5).is_err());
@@ -1922,8 +1921,7 @@ mod tests {
             assert!(err.contains("precision"), "{huge}: {err}");
         }
         assert_eq!(
-            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2)
-                .unwrap(),
+            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2).unwrap(),
             "0.00"
         );
         assert!(decimal_from_str("1e-9223372036854775807", 2, 5).is_err());

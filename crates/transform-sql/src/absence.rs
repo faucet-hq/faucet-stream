@@ -123,9 +123,32 @@ const FORBIDDEN: &[&str] = &[
 
 /// Words that follow a table reference and so are never its alias.
 const NOT_ALIAS: &[&str] = &[
-    "where", "join", "inner", "left", "right", "full", "cross", "natural", "on", "using", "order",
-    "limit", "offset", "having", "window", "select", "from", "as", "union", "asof", "positional",
-    "semi", "anti", "outer", "tablesample", "sample",
+    "where",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "natural",
+    "on",
+    "using",
+    "order",
+    "limit",
+    "offset",
+    "having",
+    "window",
+    "select",
+    "from",
+    "as",
+    "union",
+    "asof",
+    "positional",
+    "semi",
+    "anti",
+    "outer",
+    "tablesample",
+    "sample",
 ];
 
 fn word<'a>(t: Option<&'a Tok>) -> Option<&'a str> {
@@ -259,9 +282,10 @@ pub(crate) fn marker_unobservable(query: &str) -> bool {
         }
         // A top-level select item that is exactly the alias: a struct, cleaned
         // structurally on output.
-        let item_start = matches!(word(prev), Some("select")) || matches!(prev, Some(Tok::Punct(',')));
-        let item_end = matches!(next, Some(Tok::Punct(',')))
-            || matches!(word(next), Some("from" | "as"));
+        let item_start =
+            matches!(word(prev), Some("select")) || matches!(prev, Some(Tok::Punct(',')));
+        let item_end =
+            matches!(next, Some(Tok::Punct(','))) || matches!(word(next), Some("from" | "as"));
         if depth == 0 && item_start && item_end {
             continue;
         }
@@ -321,6 +345,8 @@ mod tests {
 
     #[test]
     fn words_inside_literals_and_comments_do_not_confuse_the_lexer() {
-        assert!(ok("SELECT 'union distinct group' AS s, \"group\" FROM batch"));
+        assert!(ok(
+            "SELECT 'union distinct group' AS s, \"group\" FROM batch"
+        ));
     }
 }

@@ -247,7 +247,12 @@ mod tests {
             initial_backoff_ms: 100,
             max_backoff_ms: 1000,
         });
-        assert!(c.validate().unwrap_err().to_string().contains("retry.max_attempts"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("retry.max_attempts")
+        );
         // A flat 0 is not checked when a `retry:` block supersedes it.
         c.retry = Some(faucet_core::retry::PartialRetrySpec {
             max_attempts: 3,
@@ -258,7 +263,12 @@ mod tests {
         assert!(c.validate().is_ok());
         let mut c = SqsSinkConfig::new("https://q");
         c.message_group_id = Some("  ".into());
-        assert!(c.validate().unwrap_err().to_string().contains("message_group_id"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("message_group_id")
+        );
     }
 
     #[test]

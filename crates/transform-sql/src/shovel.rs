@@ -410,8 +410,8 @@ mod tests {
     fn a_values_relation_with_a_repeated_column_is_refused() {
         for columns in [["id", "ID"], ["id", "id"]] {
             let cols: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
-            let err = values_to_record_batch(&cols, &[vec![Value::from(1), Value::from(2)]])
-                .unwrap_err();
+            let err =
+                values_to_record_batch(&cols, &[vec![Value::from(1), Value::from(2)]]).unwrap_err();
             assert!(matches!(err, FaucetError::Config(_)), "{err:?}");
         }
     }

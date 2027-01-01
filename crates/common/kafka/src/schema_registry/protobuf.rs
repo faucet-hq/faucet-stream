@@ -71,8 +71,8 @@ pub async fn decode(client: &SchemaRegistryClient, bytes: &[u8]) -> Result<Value
                 .into_iter()
                 .map(|(name, s)| (name, s.schema))
                 .collect();
-            let compiled = compiled_with(client, &registered.schema, &imports)
-                .map_err(fault::registry)?;
+            let compiled =
+                compiled_with(client, &registered.schema, &imports).map_err(fault::registry)?;
             client.remember_compiled("protobuf", schema_id, compiled.clone());
             compiled
         }

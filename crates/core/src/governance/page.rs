@@ -242,8 +242,8 @@ impl GovernedBatch {
         // A schema with no columns (every field ignored) still has N rows:
         // arrow-json would yield none, so build the batch with its row count.
         if schema.fields().is_empty() && !page.records().is_empty() {
-            let options = arrow::array::RecordBatchOptions::new()
-                .with_row_count(Some(page.records().len()));
+            let options =
+                arrow::array::RecordBatchOptions::new().with_row_count(Some(page.records().len()));
             let batch = arrow::array::RecordBatch::try_new_with_options(schema, vec![], &options)
                 .map_err(|e| crate::FaucetError::Sink(format!("arrow batch: {e}")))?;
             return Ok(Self { batch });

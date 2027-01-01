@@ -499,7 +499,9 @@ impl KafkaSinkConfig {
                     "kafka sink: topic.name must not be empty".into(),
                 ));
             }
-            KafkaSinkTopic::Fixed { name } if *name == self.exactly_once_spec().commit_token_topic => {
+            KafkaSinkTopic::Fixed { name }
+                if *name == self.exactly_once_spec().commit_token_topic =>
+            {
                 return Err(FaucetError::Config(format!(
                     "kafka sink: topic.name `{name}` is the exactly-once commit-token topic; \
                      data records on that compacted watermark topic would collide with the \
@@ -768,12 +770,22 @@ mod tests {
     fn a_zero_message_timeout_and_the_commit_token_topic_are_refused() {
         let mut c = minimal();
         c.message_timeout = Duration::ZERO;
-        assert!(c.validate().unwrap_err().to_string().contains("message_timeout"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("message_timeout")
+        );
         let mut c = minimal();
         c.topic = KafkaSinkTopic::Fixed {
             name: c.exactly_once_spec().commit_token_topic.clone(),
         };
-        assert!(c.validate().unwrap_err().to_string().contains("commit-token"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("commit-token")
+        );
     }
 
     #[test]
