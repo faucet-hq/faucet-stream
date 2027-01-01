@@ -101,6 +101,11 @@ pub struct TriggerInfo {
     /// Dataset updated: the trigger's live position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset: Option<DatasetTriggerStatus>,
+    /// Dataset updated: why it reads unhealthy when a standing problem holds
+    /// (the last fire refused for good, a reference never seen), redacted.
+    /// It is this server's view: another replica may not share it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl TriggerInfo {
@@ -136,6 +141,7 @@ impl TriggerInfo {
             datasets: None,
             wait_for: None,
             dataset: None,
+            problem: None,
         };
         match &t.spec.kind {
             TriggerKind::Webhook {
@@ -333,6 +339,19 @@ impl TriggersHandle {
         }
     }
 
+    /// Learn a window another replica already holds (its stamp, read from the
+    /// history): later requests here coalesce without a history call until it
+    /// elapses. A newer local stamp is kept.
+    pub fn adopt_stamp(&self, name: &str, stamp: i64) {
+        let mut e = self.inner.debounce.entry(name.to_string()).or_default();
+        if stamp > e.stamp {
+            *e = Window {
+                stamp,
+                in_flight: false,
+            };
+        }
+    }
+
     /// End the fire armed at `armed_ms`: a committed fire keeps the window, any
     /// other is undone so the caller's retry is not coalesced into a run that
     /// never started. A later accepted fire (a different stamp) is left alone.
@@ -442,6 +461,13 @@ impl TriggersHandle {
                     t.errors_total = c.errors;
                 }
                 if t.datasets.is_some() {
+                    if !t.healthy {
+                        t.problem = self
+                            .inner
+                            .health
+                            .get(&t.name)
+                            .and_then(|h| h.last_error.clone());
+                    }
                     t.dataset = self.dataset_status(&t.name);
                 }
                 t

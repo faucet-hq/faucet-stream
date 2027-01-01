@@ -454,3 +454,10 @@ mod tests {
         assert_eq!(super::INLINE_ABANDONED_KEY, "inline_abandoned_at");
     }
 }
+
+/// A non-idempotent history statement ended with a connectivity error that may
+/// have arrived after it committed; it was returned, not replayed (#1190,
+/// SERVE-HIST-L8).
+pub fn history_ambiguous(op: &'static str) {
+    metrics::counter!("faucet_serve_history_ambiguous_total", "op" => op).increment(1);
+}

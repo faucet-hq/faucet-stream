@@ -31,17 +31,20 @@ pub async fn poll_bounded<W: Watcher + ?Sized>(
     limit: Option<Duration>,
     shutdown: &CancellationToken,
 ) -> Option<Result<bool, PollError>> {
+    let name = watcher.name().to_string();
     let poll = async {
         match limit {
-            Some(limit) => match tokio::time::timeout(limit, watcher.poll(state)).await {
-                Ok(r) => r,
-                Err(_) => Err(PollError::from(format!(
-                    "poll did not finish within {}s (raise the trigger's poll_timeout_secs if \
+            Some(limit) => {
+                match tokio::time::timeout(limit, guarded_poll(&name, watcher.poll(state))).await {
+                    Ok(r) => r,
+                    Err(_) => Err(PollError::from(format!(
+                        "poll did not finish within {}s (raise the trigger's poll_timeout_secs if \
                      a poll legitimately takes longer)",
-                    limit.as_secs()
-                ))),
-            },
-            None => watcher.poll(state).await,
+                        limit.as_secs()
+                    ))),
+                }
+            }
+            None => guarded_poll(&name, watcher.poll(state)).await,
         }
     };
     tokio::select! {
@@ -49,6 +52,35 @@ pub async fn poll_bounded<W: Watcher + ?Sized>(
         _ = shutdown.cancelled() => None,
         r = poll => Some(r),
     }
+}
+
+/// Run one poll future, turning a panic inside it into a failed poll (backoff,
+/// unhealthy after the threshold) instead of a dead supervisor task that leaves
+/// the trigger silent while its gauge still reads healthy (#1190,
+/// SERVE-AUTO-L21).
+async fn guarded_poll<F>(name: &str, fut: F) -> Result<bool, PollError>
+where
+    F: std::future::Future<Output = Result<bool, PollError>>,
+{
+    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await {
+        Ok(r) => r,
+        Err(payload) => {
+            metrics::watcher_panic(name);
+            Err(PollError::from(format!(
+                "the watcher panicked: {}",
+                panic_text(payload.as_ref())
+            )))
+        }
+    }
+}
+
+/// The text of a panic payload.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no message".into())
 }
 
 /// Why a poll failed. `counted` is set when the failure is a fire the fire
@@ -139,6 +171,11 @@ pub async fn run_supervised<W: Watcher>(
                 break;
             }
             _ = tokio::time::sleep(wait) => {
+                // No new fires while the server drains: a fire admitted now
+                // would only be refused, and shutdown is already under way.
+                if state.is_draining() {
+                    continue;
+                }
                 let limit = watcher.poll_timeout();
                 let Some(outcome) = poll_bounded(&mut watcher, &state, limit, &shutdown).await else {
                     tracing::info!(trigger = watcher.name(), "trigger watcher stopping");
@@ -218,6 +255,45 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    struct Panics(u32);
+
+    #[async_trait]
+    impl Watcher for Panics {
+        fn name(&self) -> &str {
+            "panics"
+        }
+        fn kind(&self) -> &'static str {
+            "queue_depth"
+        }
+        fn poll_interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        async fn poll(&mut self, _state: &ServerState) -> Result<bool, PollError> {
+            self.0 += 1;
+            if self.0 == 1 {
+                panic!("boom");
+            }
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_poll_is_a_failed_poll_and_the_next_one_runs() {
+        let state = crate::serve::test_support::test_state();
+        let token = CancellationToken::new();
+        let mut w = Panics(0);
+        let err = poll_bounded(&mut w, &state, None, &token)
+            .await
+            .expect("not shut down")
+            .unwrap_err();
+        assert!(err.message.contains("the watcher panicked: boom"), "{err}");
+        assert!(!err.counted);
+        let ok = poll_bounded(&mut w, &state, Some(POLL_TIMEOUT_FLOOR), &token)
+            .await
+            .expect("not shut down");
+        assert_eq!(ok, Ok(true), "the watcher recovers");
     }
 
     #[test]

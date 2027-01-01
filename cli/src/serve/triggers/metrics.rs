@@ -113,6 +113,17 @@ pub fn tenant_failed(trigger: &str, tenant: &str) {
     )
     .increment(1);
 }
+/// A trigger sits on a loop the catalog's edges suggest (#1190, DSTRIG-M1).
+pub fn loop_suspected(trigger: &str, suspected: bool) {
+    gauge!("faucet_serve_dataset_trigger_loop_suspected", "trigger" => trigger.to_string())
+        .set(if suspected { 1.0 } else { 0.0 });
+}
+
+/// A poll panicked and was turned into a failed poll (#1190, SERVE-AUTO-L21).
+pub fn watcher_panic(trigger: &str) {
+    counter!("faucet_serve_trigger_watcher_panics_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
 pub fn error(trigger: &str, kind: &'static str) {
     counter!("faucet_serve_trigger_errors_total", "trigger" => trigger.to_string(), "type" => kind)
         .increment(1);

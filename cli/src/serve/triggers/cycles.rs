@@ -126,43 +126,104 @@ pub fn nodes_of(compiled: &CompiledTriggers) -> Vec<Node> {
         .collect()
 }
 
-/// Refuse a triggers file whose `dataset_updated` triggers lead back to
-/// themselves through the datasets their targets last wrote.
-pub async fn check(history: &dyn RunHistory, compiled: &CompiledTriggers) -> Result<(), String> {
-    let nodes = nodes_of(compiled);
-    if nodes.iter().all(|n| n.target.is_none()) || nodes.is_empty() {
-        return Ok(());
-    }
-    let edges = history
-        .catalog_lineage(None, 0)
-        .await
-        .map_err(|e| format!("triggers: reading the catalog for the cycle check: {e}"))?;
+/// Edges (and writers) the catalog has not seen for this long are not
+/// evidence of a loop any more: a pipeline that stopped writing a dataset
+/// does not keep a trigger looping.
+pub const EDGE_EVIDENCE_AGE: chrono::TimeDelta = chrono::TimeDelta::days(30);
+
+/// The datasets each pipeline wrote, from catalog edges seen since `since`.
+pub fn writes_from(
+    edges: &[crate::serve::history::catalog::CatalogLineageEdge],
+    since: chrono::DateTime<chrono::Utc>,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut writes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for e in edges {
-        writes
-            .entry(e.pipeline.clone())
-            .or_default()
-            .insert(e.dst_id.clone());
-        for w in &e.writers {
+        if e.writers.is_empty() {
+            if e.last_seen >= since {
+                writes
+                    .entry(e.pipeline.clone())
+                    .or_default()
+                    .insert(e.dst_id.clone());
+            }
+            continue;
+        }
+        for w in e.writers.iter().filter(|w| w.last_seen >= since) {
             writes
                 .entry(w.pipeline.clone())
                 .or_default()
                 .insert(e.dst_id.clone());
         }
     }
-    match find_cycle(&nodes, &writes) {
-        None => Ok(()),
-        Some(cycle) => Err(format!(
-            "triggers: dataset_updated triggers form a loop: {} (each one's pipeline writes a \
-             dataset the next watches, so runs would start forever). Break the chain, or point \
-             one trigger at a dataset its own chain does not write",
-            cycle.join(" -> ")
-        )),
+    writes
+}
+
+/// Look for a loop between the `dataset_updated` triggers of `compiled`,
+/// through the datasets their targets last wrote (the catalog's edges seen in
+/// the last [`EDGE_EVIDENCE_AGE`]). The cycle is evidence, not proof (the
+/// edges are history), so the caller warns, sets the gauge and lets the
+/// run-time chain-depth and fire-rate guards enforce; an operator who wants
+/// the old refusal passes `--refuse-trigger-loops`. `Err` is a catalog that
+/// could not be read.
+pub async fn check(
+    history: &dyn RunHistory,
+    compiled: &CompiledTriggers,
+) -> Result<Option<Vec<String>>, String> {
+    let nodes = nodes_of(compiled);
+    if nodes.iter().all(|n| n.target.is_none()) || nodes.is_empty() {
+        return Ok(None);
     }
+    let edges = history
+        .catalog_lineage(None, 0)
+        .await
+        .map_err(|e| format!("triggers: reading the catalog for the cycle check: {e}"))?;
+    let writes = writes_from(&edges, chrono::Utc::now() - EDGE_EVIDENCE_AGE);
+    Ok(find_cycle(&nodes, &writes))
+}
+
+/// The message naming a suspected loop.
+pub fn loop_message(cycle: &[String]) -> String {
+    format!(
+        "triggers: dataset_updated triggers form a loop: {} (each one's pipeline writes a \
+         dataset the next watches, so runs would start forever). Break the chain, or point \
+         one trigger at a dataset its own chain does not write",
+        cycle.join(" -> ")
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    fn edge(
+        pipeline: &str,
+        dst: &str,
+        seen_days_ago: i64,
+    ) -> crate::serve::history::catalog::CatalogLineageEdge {
+        let seen = chrono::Utc::now() - chrono::TimeDelta::days(seen_days_ago);
+        serde_json::from_value(serde_json::json!({
+            "src_id": "s", "dst_id": dst, "src_uri": "u", "dst_uri": "u",
+            "pipeline": pipeline, "row": "r",
+            "first_seen": seen, "last_seen": seen,
+            "last_run_id": "x", "runs": 1, "last_records": 1
+        }))
+        .unwrap()
+    }
+
+    /// #1190 DSTRIG-M1: a stale edge is not evidence of a loop.
+    #[test]
+    fn edges_older_than_the_evidence_age_are_ignored() {
+        let edges = [edge("p_a", "clean", 1), edge("p_b", "raw", 35)];
+        let since = chrono::Utc::now() - EDGE_EVIDENCE_AGE;
+        let w = writes_from(&edges, since);
+        assert_eq!(w.get("p_a").map(|s| s.len()), Some(1));
+        assert!(!w.contains_key("p_b"), "a 35-day-old edge is history");
+        let nodes = [
+            node("a", &["raw"], Some("p_a")),
+            node("b", &["clean"], Some("p_b")),
+        ];
+        assert_eq!(find_cycle(&nodes, &w), None);
+        let fresh = writes_from(&[edge("p_a", "clean", 1), edge("p_b", "raw", 2)], since);
+        assert!(find_cycle(&nodes, &fresh).is_some());
+    }
+
     use super::*;
 
     fn node(name: &str, watches: &[&str], target: Option<&str>) -> Node {

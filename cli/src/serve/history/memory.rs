@@ -610,6 +610,24 @@ impl RunHistory for MemoryHistory {
         Ok(n)
     }
 
+    async fn mark_run_datasets_rolled_back(
+        &self,
+        run_id: &str,
+        dataset_ids: &[String],
+    ) -> Result<usize, HistoryError> {
+        let mut st = self.events()?;
+        let mut n = 0;
+        for e in st
+            .events
+            .iter_mut()
+            .filter(|e| e.run_id == run_id && dataset_ids.contains(&e.dataset_id))
+        {
+            e.rolled_back = true;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     async fn insert_new(&self, rec: &RunRecord) -> Result<bool, HistoryError> {
         match self.runs.entry(rec.run_id.clone()) {
             dashmap::mapref::entry::Entry::Occupied(_) => Ok(false),
@@ -2385,6 +2403,20 @@ impl RunHistory for MemoryHistory {
         match map.get(&expected.id) {
             Some(current) if current == expected && new.id == expected.id => {
                 map.insert(new.id.clone(), new.clone());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn feed_token_delete(
+        &self,
+        expected: &super::feeds::FeedTokenRecord,
+    ) -> Result<bool, HistoryError> {
+        let mut map = self.feed_token_map()?;
+        match map.get(&expected.id) {
+            Some(current) if current == expected => {
+                map.remove(&expected.id);
                 Ok(true)
             }
             _ => Ok(false),

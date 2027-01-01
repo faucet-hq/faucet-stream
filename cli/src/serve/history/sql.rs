@@ -1630,6 +1630,9 @@ impl CallbackStmts {
 pub const DATASET_EVENT_COLUMNS: &str = "seq, run_id, tenant, dataset_id, dataset_uri, \
     records, quarantined, run_status, finished_at, depth, rolled_back";
 
+/// Event rows inserted per statement (10 binds each).
+pub const DATASET_EVENT_CHUNK: usize = 500;
+
 /// Statements of the dataset-update events (#1184). Every one is written with
 /// `$n` placeholders in textual order, which SQLite takes as `?`.
 pub struct DatasetStmts {
@@ -1656,6 +1659,11 @@ pub struct DatasetStmts {
     pub purge_max_seq: String,
     /// Delete those events. Param: threshold.
     pub purge_events: String,
+    /// The highest `seq` of events whose run row is gone and that finished
+    /// before the threshold. Param: threshold.
+    pub orphan_max_seq: String,
+    /// Delete those events. Param: threshold.
+    pub purge_orphan_events: String,
     /// Delete a tenant's events. Param: tenant.
     pub delete_tenant: String,
     /// Bound the counter's lock wait (Postgres; SQLite serializes writers).
@@ -1711,6 +1719,17 @@ impl DatasetStmts {
             purge_events: query(&format!(
                 "DELETE FROM faucet_serve_dataset_events WHERE run_id IN ({purged})"
             )),
+            orphan_max_seq: query(
+                "SELECT MAX(seq) AS m FROM faucet_serve_dataset_events e \
+                 WHERE finished_at < $1 AND NOT EXISTS \
+                 (SELECT 1 FROM faucet_serve_runs r WHERE r.run_id = e.run_id)",
+            ),
+            purge_orphan_events: query(
+                "DELETE FROM faucet_serve_dataset_events \
+                 WHERE finished_at < $1 AND NOT EXISTS \
+                 (SELECT 1 FROM faucet_serve_runs r \
+                  WHERE r.run_id = faucet_serve_dataset_events.run_id)",
+            ),
             delete_tenant: query("DELETE FROM faucet_serve_dataset_events WHERE tenant = $1"),
             lock_timeout: match dialect {
                 Dialect::Postgres => Some(format!(
@@ -2240,6 +2259,7 @@ pub struct Stmts {
     pub feed_token_insert: String,
     /// Params: updated_at, body, id, expected body.
     pub feed_token_replace: String,
+    pub feed_token_delete: String,
     pub feed_token_list: String,
     pub feed_token_list_all: String,
     pub connection_upsert: String,
@@ -3435,6 +3455,8 @@ impl Stmts {
                 .into(),
             feed_token_insert: "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING"
                 .into(),
+            feed_token_delete: "DELETE FROM faucet_feed_tokens WHERE id=$1 AND body=$2"
+                .into(),
             feed_token_replace: "UPDATE faucet_feed_tokens SET updated_at=$1, body=$2 WHERE id=$3 AND body=$4"
                 .into(),
             feed_token_list: "SELECT body FROM faucet_feed_tokens WHERE feed=$1 ORDER BY id"
@@ -4271,6 +4293,8 @@ impl Stmts {
             feed_remove: "DELETE FROM faucet_feeds WHERE feed_key=? AND body=?"
                 .into(),
             feed_token_insert: "INSERT INTO faucet_feed_tokens (id, feed, updated_at, body) VALUES (?,?,?,?) ON CONFLICT (id) DO NOTHING"
+                .into(),
+            feed_token_delete: "DELETE FROM faucet_feed_tokens WHERE id=? AND body=?"
                 .into(),
             feed_token_replace: "UPDATE faucet_feed_tokens SET updated_at=?, body=? WHERE id=? AND body=?"
                 .into(),
@@ -5635,21 +5659,42 @@ macro_rules! impl_sql_history {
                     .try_get("n")
                     .map_err(backend)?;
                 let depth = i64::from($crate::serve::history::trigger_depth(&rec.labels));
-                for (i, w) in writes.iter().enumerate() {
-                    sqlx::query(&self.stmts.datasets.insert_event)
-                        .bind(top - k + 1 + i as i64)
-                        .bind(&rec.run_id)
-                        .bind(&rec.tenant)
-                        .bind(&w.dataset_id)
-                        .bind(&w.dataset_uri)
-                        .bind(sql::count_i64(w.records))
-                        .bind(sql::count_i64(w.quarantined))
-                        .bind(rec.status.as_str())
-                        .bind(at)
-                        .bind(depth)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(backend)?;
+                // Multi-row inserts of at most DATASET_EVENT_CHUNK rows (10 binds
+                // each, far under SQLite's and Postgres' limits), so the counter
+                // row stays locked for ceil(n/500) round trips, not n (#1190,
+                // DSTRIG-L19). `seq` is still reserved contiguously.
+                for (chunk_no, chunk) in writes.chunks(sql::DATASET_EVENT_CHUNK).enumerate() {
+                    let mut values = Vec::with_capacity(chunk.len());
+                    for row in 0..chunk.len() {
+                        let first = row * 10 + 1;
+                        let marks = (first..first + 10)
+                            .map(|n| sql::bind_mark(&self.pool, n))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        values.push(format!("({marks},0)"));
+                    }
+                    let text = format!(
+                        "INSERT INTO faucet_serve_dataset_events ({}) VALUES {} \
+                         ON CONFLICT (run_id, dataset_id) DO NOTHING",
+                        sql::DATASET_EVENT_COLUMNS,
+                        values.join(",")
+                    );
+                    let mut q = sqlx::query(&text);
+                    for (j, w) in chunk.iter().enumerate() {
+                        let i = chunk_no * sql::DATASET_EVENT_CHUNK + j;
+                        q = q
+                            .bind(top - k + 1 + i as i64)
+                            .bind(&rec.run_id)
+                            .bind(&rec.tenant)
+                            .bind(&w.dataset_id)
+                            .bind(&w.dataset_uri)
+                            .bind(sql::count_i64(w.records))
+                            .bind(sql::count_i64(w.quarantined))
+                            .bind(rec.status.as_str())
+                            .bind(at)
+                            .bind(depth);
+                    }
+                    q.execute(&mut **tx).await.map_err(backend)?;
                 }
                 Ok(writes.len())
             }
@@ -6965,6 +7010,41 @@ macro_rules! impl_sql_history {
                             .map_err(backend)?;
                     }
                 }
+                // Events whose run was deleted by hand are found by no purge of
+                // runs. They go once they are older than the retention window
+                // (so an update nobody consumed yet is not lost at delete time),
+                // and the purge mark advances for them too (#1190, DSTRIG-L5).
+                {
+                    use sqlx::Row as _;
+                    let orphan_max: Option<i64> = sqlx::query(&self.stmts.datasets.orphan_max_seq)
+                        .bind(sql::threshold(now, retain_for))
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .try_get("m")
+                        .map_err(backend)?;
+                    if let Some(max) = orphan_max {
+                        let prior: Option<i64> = sqlx::query(&self.stmts.meta_select)
+                            .bind("dataset_events_purged_through")
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(backend)?
+                            .and_then(|r| r.try_get::<String, _>("value").ok())
+                            .and_then(|v| v.parse().ok());
+                        sqlx::query(&self.stmts.meta_upsert)
+                            .bind("dataset_events_purged_through")
+                            .bind(prior.map_or(max, |p| p.max(max)).to_string())
+                            .bind(sql::fmt_ts(now))
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
+                        sqlx::query(&self.stmts.datasets.purge_orphan_events)
+                            .bind(sql::threshold(now, retain_for))
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
+                    }
+                }
                 let removed = sqlx::query(&self.stmts.purge_runs)
                     .bind(sql::threshold(now, retain_for))
                     .execute(&mut *tx)
@@ -7679,6 +7759,36 @@ macro_rules! impl_sql_history {
                     .map_err($crate::serve::history::sql::classify_backend_error)?
                     .rows_affected();
                 Ok(n as usize)
+            }
+
+            async fn mark_run_datasets_rolled_back(
+                &self,
+                run_id: &str,
+                dataset_ids: &[String],
+            ) -> Result<usize, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                if dataset_ids.is_empty() {
+                    return Ok(0);
+                }
+                let mut total = 0usize;
+                for chunk in dataset_ids.chunks(500) {
+                    let text = format!(
+                        "UPDATE faucet_serve_dataset_events SET rolled_back = 1 \
+                         WHERE run_id = {} AND dataset_id IN ({})",
+                        sql::bind_mark(&self.pool, 1),
+                        sql::in_list(&self.pool, 2, chunk.len())
+                    );
+                    let mut q = sqlx::query(&text).bind(run_id);
+                    for id in chunk {
+                        q = q.bind(id);
+                    }
+                    total += q
+                        .execute(&self.pool)
+                        .await
+                        .map_err(sql::classify_backend_error)?
+                        .rows_affected() as usize;
+                }
+                Ok(total)
             }
 
             async fn reconcile_dataset_events(
@@ -8954,11 +9064,14 @@ macro_rules! impl_sql_history {
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
+                    // The database's clock, as the delivery floor compares it
+                    // (#1190, SERVE-HIST-L9).
+                    let marked_at = self.tx_now(&mut tx).await?;
                     sqlx::query(&self.stmts.log_writer_mark)
                         .bind(run_id)
                         .bind(&self.instance_id)
                         .bind(sql::pad_seq(max))
-                        .bind(sql::fmt_ts(chrono::Utc::now()))
+                        .bind(marked_at)
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
@@ -10663,6 +10776,32 @@ macro_rules! impl_sql_history {
                 let n = sqlx::query(&self.stmts.feed_token_replace)
                     .bind(sql::fmt_ts(chrono::Utc::now()))
                     .bind(sql::encode_json(new, "feed token")?)
+                    .bind(&expected.id)
+                    .bind(&stored)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(backend)?
+                    .rows_affected();
+                Ok(n > 0)
+            }
+
+            async fn feed_token_delete(
+                &self,
+                expected: &$crate::serve::history::feeds::FeedTokenRecord,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let select = format!(
+                    "SELECT body FROM faucet_feed_tokens WHERE id={}",
+                    sql::bind_mark(&self.pool, 1)
+                );
+                let Some(stored) = self.stored_body_text(&select, &expected.id).await? else {
+                    return Ok(false);
+                };
+                if !sql::stored_matches(&stored, expected, "feed token")? {
+                    return Ok(false);
+                }
+                let n = sqlx::query(&self.stmts.feed_token_delete)
                     .bind(&expected.id)
                     .bind(&stored)
                     .execute(&self.pool)

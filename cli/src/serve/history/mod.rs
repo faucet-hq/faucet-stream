@@ -254,14 +254,22 @@ pub fn dataset_writes_of(invocations: &[InvocationRecord]) -> Vec<DatasetWrite> 
 
 /// Sum writes per dataset id, keeping first-seen order and the first URI.
 pub fn merge_dataset_writes(writes: impl IntoIterator<Item = DatasetWrite>) -> Vec<DatasetWrite> {
+    // One pass with an index: a run with thousands of datasets must not cost
+    // a quadratic scan while the event counter's row lock is held (#1190,
+    // DSTRIG-L19).
     let mut out: Vec<DatasetWrite> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for w in writes {
-        match out.iter_mut().find(|o| o.dataset_id == w.dataset_id) {
-            Some(o) => {
+        match at.get(&w.dataset_id) {
+            Some(&i) => {
+                let o = &mut out[i];
                 o.records = o.records.saturating_add(w.records);
                 o.quarantined = o.quarantined.saturating_add(w.quarantined);
             }
-            None => out.push(w),
+            None => {
+                at.insert(w.dataset_id.clone(), out.len());
+                out.push(w);
+            }
         }
     }
     out
@@ -2025,6 +2033,19 @@ pub trait RunHistory: Send + Sync {
         Ok(0)
     }
 
+    /// Mark the events of `run_id` for these datasets rolled back: what a
+    /// rollback of one matrix row undid, leaving the run's other datasets'
+    /// events to fire downstream triggers. Default: the whole run
+    /// ([`mark_run_rolled_back`](Self::mark_run_rolled_back)).
+    async fn mark_run_datasets_rolled_back(
+        &self,
+        run_id: &str,
+        dataset_ids: &[String],
+    ) -> Result<usize, HistoryError> {
+        let _ = dataset_ids;
+        self.mark_run_rolled_back(run_id).await
+    }
+
     /// Record the events of up to `limit` completed runs a release without
     /// [`CAP_DATASET_EVENTS`] finalized, so no completion since the upgrade is
     /// missed. Returns the runs settled. Default: none.
@@ -3453,6 +3474,18 @@ pub trait RunHistory: Send + Sync {
         new: &feeds::FeedTokenRecord,
     ) -> Result<bool, HistoryError> {
         let _ = (expected, new);
+        Err(HistoryError::Backend(
+            "this run-history backend does not store feed tokens".into(),
+        ))
+    }
+
+    /// Delete token `expected` only while it is unchanged (a compare-and-delete:
+    /// a token used or revoked since is left). Default: unsupported.
+    async fn feed_token_delete(
+        &self,
+        expected: &feeds::FeedTokenRecord,
+    ) -> Result<bool, HistoryError> {
+        let _ = expected;
         Err(HistoryError::Backend(
             "this run-history backend does not store feed tokens".into(),
         ))

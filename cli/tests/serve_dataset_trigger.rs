@@ -44,6 +44,9 @@ fn test_config() -> ServeConfig {
         auth: AuthMode::None,
         max_concurrent_runs: 4,
         max_queued_runs: 16,
+        max_run_concurrency: 1024,
+        run_log_level: None,
+        refuse_trigger_loops: false,
         default_config_path: None,
         history: HistoryBackendSpec::Memory,
         cors_origins: vec![],
@@ -1692,4 +1695,188 @@ async fn the_loop_check_passes_when_no_target_is_known() {
     cycles::check(&h, &compile_file("version: 1\ntriggers: []\n"))
         .await
         .unwrap();
+}
+
+/// #1190 DSTRIG-M3 / M4: after a fire settles the scope is evaluated again,
+/// so the backlog it reports is the remainder, and nothing is left waiting for
+/// an unrelated event.
+#[tokio::test]
+async fn the_backlog_is_recounted_after_a_fire() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up-a", A)).await;
+    emit(&*state.history(), update("up-b", B)).await;
+    assert!(poll(&mut w, &state).await);
+    let status = state.triggers().dataset_status("roll").unwrap();
+    assert_eq!(status.backlog, 0, "the fired updates are not a backlog");
+    // Whatever one poll left is fired by the next one without a new event.
+    poll(&mut w, &state).await;
+    wait_terminal(&state, 2).await;
+    assert!(!poll(&mut w, &state).await);
+    assert_eq!(fired_runs(&state).await.len(), 2);
+}
+
+/// #1190 DSTRIG-L14 / L15: a reference is looked for on every poll until it
+/// is seen, so the problem clears on the poll after the first event.
+#[tokio::test]
+async fn a_dataset_seen_later_clears_the_problem_on_the_next_poll() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    poll(&mut w, &state).await;
+    assert_eq!(
+        state.triggers().dataset_status("roll").unwrap().never_seen,
+        [B.to_string()]
+    );
+    emit(&*state.history(), update("u2", B)).await;
+    poll(&mut w, &state).await;
+    assert!(
+        state
+            .triggers()
+            .dataset_status("roll")
+            .unwrap()
+            .never_seen
+            .is_empty(),
+        "seen, so not looked for again"
+    );
+    assert!(w.standing_problem().is_none());
+}
+
+/// #1190 DSTRIG-M2: a fire that meets a draining server is kept, never
+/// counted toward being dropped.
+#[tokio::test]
+async fn a_fire_submitted_while_draining_is_kept() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up-a", A)).await;
+    state.set_draining();
+    for _ in 0..8 {
+        assert!(!poll(&mut w, &state).await);
+    }
+    let st = stored(&state, None).await;
+    let pending = st.pending.expect("the fire is still pending");
+    assert_eq!(pending.attempts, 0, "a draining server is not an attempt");
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+fn every_scope() -> faucet_cli::serve::history::EventScope {
+    faucet_cli::serve::history::EventScope {
+        server: true,
+        tenants: Vec::new(),
+    }
+}
+
+/// #1190 DSTRIG-L5: the events of a run deleted by hand are purged (after the
+/// retention window) instead of staying forever.
+#[tokio::test]
+async fn the_events_of_a_deleted_run_are_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "a").await;
+    emit(&*h, update("gone", A)).await;
+    emit(&*h, update("kept", B)).await;
+    h.delete("gone").await.unwrap();
+    // Not consumed yet and inside retention: still there for a trigger.
+    h.purge_expired(Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(
+        h.dataset_events_after(&[A.to_string()], &every_scope(), 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Past retention: the orphan goes, the live run's events stay with it.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    h.purge_expired(Duration::ZERO).await.unwrap();
+    assert!(
+        h.dataset_events_after(&[A.to_string()], &every_scope(), 0, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the deleted run's event is purged"
+    );
+    assert!(
+        h.meta_get("dataset_events_purged_through")
+            .await
+            .unwrap()
+            .is_some(),
+        "the purge mark advanced"
+    );
+}
+
+/// #1190 DSTRIG-L2: rolling back one dataset marks only its events.
+#[tokio::test]
+async fn a_rollback_marks_only_the_datasets_it_undid() {
+    let dir = tempfile::tempdir().unwrap();
+    let histories: Vec<Arc<dyn RunHistory>> = vec![memory(), sqlite(&dir, "b").await];
+    for h in histories {
+        let mut running = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+        running.status = RunStatus::Running;
+        h.upsert(&running).await.unwrap();
+        let mut done = running.clone();
+        done.status = RunStatus::Completed;
+        done.finished_at = Some(Utc::now());
+        let writes: Vec<DatasetWrite> = [A, B]
+            .iter()
+            .map(|d| DatasetWrite {
+                dataset_id: d.to_string(),
+                dataset_uri: format!("file:///{d}"),
+                records: 5,
+                quarantined: 0,
+            })
+            .collect();
+        assert!(h.finalize_owned_with(&done, &writes).await.unwrap());
+        let n = h
+            .mark_run_datasets_rolled_back("r", &[A.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let rolled = |d: &str| {
+            let h = h.clone();
+            let d = d.to_string();
+            async move {
+                h.dataset_events_after(&[d], &every_scope(), 0, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.rolled_back)
+            }
+        };
+        assert!(rolled(A).await && !rolled(B).await);
+    }
+}
+
+/// #1190 DSTRIG-L19: a run that wrote thousands of distinct datasets finalizes
+/// (multi-row inserts) and every event is recorded in order.
+#[tokio::test]
+async fn a_run_with_thousands_of_datasets_finalizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "c").await;
+    let mut running = RunRecord::queued("big".into(), None, BTreeMap::new(), None, Utc::now());
+    running.status = RunStatus::Running;
+    h.upsert(&running).await.unwrap();
+    let mut done = running.clone();
+    done.status = RunStatus::Completed;
+    done.finished_at = Some(Utc::now());
+    let writes: Vec<DatasetWrite> = (0..1_200)
+        .map(|i| DatasetWrite {
+            dataset_id: format!("d{i:05}"),
+            dataset_uri: format!("file:///d{i}"),
+            records: 1,
+            quarantined: 0,
+        })
+        .collect();
+    assert!(h.finalize_owned_with(&done, &writes).await.unwrap());
+    assert_eq!(h.dataset_events_newest_seq().await.unwrap(), 1_200);
+    let ids: Vec<String> = writes.iter().map(|w| w.dataset_id.clone()).collect();
+    let events = h
+        .dataset_events_after(&ids[..1000], &every_scope(), 0, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1_000);
 }

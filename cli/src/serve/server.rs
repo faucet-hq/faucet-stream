@@ -1455,6 +1455,7 @@ pub async fn retry_policy_seed(state: &ServerState) -> Result<(), crate::serve::
 /// Boot the server: install observability, build state + router, bind, serve
 /// until SIGTERM/SIGINT, then drain in-flight runs up to the grace window.
 pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> CliResult<()> {
+    crate::serve::observability::set_run_log_level(config.run_log_level.as_deref());
     let (prom, log_hub) = crate::serve::observability::install_with(
         &config.log_level,
         config.log_format,
@@ -1528,6 +1529,16 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         tracing::warn!(
             "--history memory: the run history is kept in this process only; on restart it \
              loses {}",
+            crate::serve::config::MEMORY_HISTORY_LOSES
+        );
+    }
+    if let crate::serve::config::HistoryBackendSpec::Sqlite(url) = &config.history
+        && crate::serve::config::sqlite_url_is_in_memory(url)
+    {
+        tracing::warn!(
+            "--history names an in-memory SQLite database: it is lost when its last pooled \
+             connection is recycled or the process stops, exactly like --history memory \
+             (it loses {}); use sqlite:<path> or postgres://…",
             crate::serve::config::MEMORY_HISTORY_LOSES
         );
     }
@@ -1629,9 +1640,24 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // target pipeline last wrote (#1184).
     #[cfg(all(feature = "triggers", feature = "catalog"))]
     if let Some(c) = &triggers {
-        crate::serve::triggers::cycles::check(&*history, c)
-            .await
-            .map_err(CliError::Serve)?;
+        match crate::serve::triggers::cycles::check(&*history, c).await {
+            Ok(None) => {}
+            Ok(Some(cycle)) => {
+                let message = crate::serve::triggers::cycles::loop_message(&cycle);
+                if config.refuse_trigger_loops {
+                    return Err(CliError::Serve(message));
+                }
+                // The catalog's edges are history, not proof: the server
+                // starts, the gauge and the log say so, and the run-time
+                // chain-depth and fire-rate guards enforce.
+                tracing::warn!("{message}; starting anyway (--refuse-trigger-loops refuses)");
+                for name in cycle.iter().take(cycle.len().saturating_sub(1)) {
+                    crate::serve::triggers::metrics::loop_suspected(name, true);
+                }
+            }
+            Err(e) if config.refuse_trigger_loops => return Err(CliError::Serve(e)),
+            Err(e) => tracing::warn!("{e}; the trigger-loop check was skipped"),
+        }
     }
     #[cfg(feature = "triggers")]
     let triggers_handle = match &triggers {

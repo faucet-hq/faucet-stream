@@ -92,11 +92,34 @@ pub async fn handle(
             }
         }
     }
-    // Idempotency key: dedupe header value, else a per-request UUID.
+    // The window is cluster-wide when the history is shared: the local window
+    // is the fast path, the history's stamp arbitrates between replicas
+    // (#1190, SERVE-AUTO-L22).
+    let mut shared_stamp: Option<Option<String>> = None;
+    if let Some(a) = armed.as_mut() {
+        match claim_shared_window(&state, &name, debounce_secs, a.at).await? {
+            SharedWindow::Mine { previous } => shared_stamp = Some(previous),
+            SharedWindow::NotShared => {}
+            SharedWindow::Held(stamp) => {
+                // Another replica fired inside the window. Undo the local arm,
+                // then learn the stored stamp so the rest of the window is
+                // answered here without another history call.
+                drop(armed.take());
+                state.triggers().adopt_stamp(&name, stamp);
+                crate::serve::triggers::metrics::coalesced(&name);
+                return Ok((StatusCode::OK, Json(json!({ "status": "coalesced" }))));
+            }
+        }
+    }
+    // Idempotency key: dedupe header value, else a per-request UUID. An empty
+    // or whitespace-only value is no value: every such request would
+    // otherwise share one key and the second would be dropped as a replay
+    // (#1190, SERVE-AUTO-L23).
     let idem = dedupe_header
         .as_ref()
         .and_then(|h| headers.get(h.as_str()))
         .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
@@ -129,6 +152,13 @@ pub async fn handle(
             let outcome = enqueue::fire(&state, &compiled, event, &fired_at).await;
             if let Some(mut a) = armed {
                 a.committed = outcome.committed();
+                // A fire that did not go through gives the shared window back,
+                // only while the stamp is still this request's.
+                if !a.committed
+                    && let Some(previous) = shared_stamp
+                {
+                    release_shared_window(&state, &a.name, a.at, previous).await;
+                }
             }
             outcome
         }
@@ -168,6 +198,70 @@ pub async fn handle(
             Err(ServeError::Internal(msg))
         }
     }
+}
+
+/// The history key of a webhook trigger's cluster-wide debounce stamp.
+fn window_key(name: &str) -> String {
+    format!("trigger_debounce:{name}")
+}
+
+/// What the cluster-wide window said about a request the local window let through.
+enum SharedWindow {
+    /// The history is not shared: the local window is the whole answer.
+    NotShared,
+    /// This request's stamp was stored; `previous` is what it replaced.
+    Mine { previous: Option<String> },
+    /// Another replica's stamp (ms) is inside the window.
+    Held(i64),
+}
+
+/// Take the cluster-wide window with a compare-and-set on the history, or
+/// learn that another replica holds it. A history error answers 503: nothing
+/// is admitted that the cluster cannot arbitrate.
+async fn claim_shared_window(
+    state: &ServerState,
+    name: &str,
+    debounce_secs: u64,
+    now_ms: i64,
+) -> Result<SharedWindow, ServeError> {
+    if !state.persistent_history() && !state.cluster().enabled() {
+        return Ok(SharedWindow::NotShared);
+    }
+    let window_ms = (debounce_secs as i64).saturating_mul(1000);
+    let key = window_key(name);
+    let unavailable = |e: crate::serve::history::HistoryError| {
+        ServeError::Unavailable(format!("webhook trigger '{name}': {e}"))
+    };
+    for _ in 0..3 {
+        let stored = state.history().meta_get(&key).await.map_err(unavailable)?;
+        if let Some(stamp) = stored.as_deref().and_then(|s| s.parse::<i64>().ok())
+            && now_ms.saturating_sub(stamp) < window_ms
+            && stamp <= now_ms.saturating_add(window_ms)
+        {
+            return Ok(SharedWindow::Held(stamp));
+        }
+        if state
+            .history()
+            .meta_compare_and_set(&key, stored.as_deref(), &now_ms.to_string())
+            .await
+            .map_err(unavailable)?
+        {
+            return Ok(SharedWindow::Mine { previous: stored });
+        }
+    }
+    Err(ServeError::Unavailable(format!(
+        "webhook trigger '{name}': the debounce window kept changing; retry shortly"
+    )))
+}
+
+/// Give the shared window back after a fire that did not go through: the
+/// stamp returns to what it replaced, but only while it is still ours.
+async fn release_shared_window(state: &ServerState, name: &str, at: i64, previous: Option<String>) {
+    let restored = previous.unwrap_or_else(|| i64::MIN.to_string());
+    let _ = state
+        .history()
+        .meta_compare_and_set(&window_key(name), Some(&at.to_string()), &restored)
+        .await;
 }
 
 /// A debounce window this request armed; settled when its fire ends — kept

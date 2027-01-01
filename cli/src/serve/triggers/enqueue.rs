@@ -655,6 +655,30 @@ async fn fire_one_inner(
             }
             FireOutcome::Dropped(TENANT_LIMIT)
         }
+        // A server that is draining, or whose history is not answering, cannot
+        // take the run now: the fire is kept and tried again, never counted
+        // as an attempt that brings it nearer to being dropped (#1190,
+        // DSTRIG-M2).
+        Err(crate::serve::error::ServeError::Draining) => {
+            if !quiet() {
+                metrics::dropped(compiled.name(), "draining");
+            }
+            FireOutcome::Dropped("draining")
+        }
+        Err(
+            e @ (crate::serve::error::ServeError::Unavailable(_)
+            | crate::serve::error::ServeError::IdempotencyInDoubt { .. }),
+        ) => {
+            tracing::warn!(
+                trigger = compiled.name(),
+                error = %crate::secrets::registry::redact_message(&e.api_error().error.message),
+                "a trigger fire could not be submitted right now; it is kept"
+            );
+            if !quiet() {
+                metrics::dropped(compiled.name(), "unavailable");
+            }
+            FireOutcome::Dropped("unavailable")
+        }
         // Only the idempotency key naming a run (a receipt that this crossing
         // already submitted) settles a queue edge; any other conflict (a
         // tenant connection missing or needing re-auth, a limit) stopped the

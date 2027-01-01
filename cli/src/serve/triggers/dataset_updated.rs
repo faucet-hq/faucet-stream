@@ -29,8 +29,17 @@ use std::time::{Duration, Instant};
 /// unused update come from it.
 const EVENT_PAGE: usize = 1000;
 
-/// How often a watched reference that nothing has named is looked for again.
-const NEVER_SEEN_EVERY: Duration = Duration::from_secs(600);
+/// The most fires one scope makes in one poll: after a fire is settled the
+/// scope is evaluated again, so a backlog is counted true and a leftover or a
+/// second ready dataset is not left waiting for an unrelated event (#1190,
+/// DSTRIG-M3 / M4). Past it the scope stays busy for the next poll.
+const MAX_FIRES_PER_POLL: usize = 8;
+
+/// The most fires a trigger makes per minute on one replica. A loop between
+/// triggers runs at most this fast (and `max_chain_depth` bounds each chain);
+/// past it a pending fire waits for the next poll instead of submitting
+/// (#1190, DSTRIG-M1: the startup refusal of a suspected loop is advisory).
+pub const MAX_FIRES_PER_MINUTE: usize = 60;
 
 pub struct DatasetUpdatedWatcher {
     compiled: Arc<CompiledTrigger>,
@@ -50,7 +59,14 @@ pub struct DatasetUpdatedWatcher {
     last_failure: Option<String>,
     /// References nothing has named, as of the last check.
     never_seen: Vec<String>,
-    never_seen_at: Option<Instant>,
+    /// References an event or catalog record has named, for good.
+    seen_refs: BTreeSet<String>,
+    /// When this replica submitted its recent fires (for
+    /// [`MAX_FIRES_PER_MINUTE`]).
+    recent_fires: std::collections::VecDeque<Instant>,
+    /// The pending fire each scope already counted a "kept" outcome for, so
+    /// a queue that stays full is counted once, not on every poll.
+    kept_noted: BTreeMap<Option<String>, String>,
     cursors: BTreeMap<Option<String>, i64>,
     backlogs: BTreeMap<Option<String>, u64>,
 }
@@ -71,7 +87,9 @@ impl DatasetUpdatedWatcher {
             busy: BTreeSet::new(),
             last_failure: None,
             never_seen: Vec::new(),
-            never_seen_at: None,
+            seen_refs: BTreeSet::new(),
+            recent_fires: std::collections::VecDeque::new(),
+            kept_noted: BTreeMap::new(),
             cursors: BTreeMap::new(),
             backlogs: BTreeMap::new(),
         })
@@ -243,9 +261,36 @@ impl DatasetUpdatedWatcher {
         Ok((out, backlog))
     }
 
-    /// One scope's poll. `Ok(true)` = a run was started (or an earlier fire
-    /// of the same key had started it).
+    /// One scope's poll: evaluate it, and after each fire that settles
+    /// evaluate it again, up to [`MAX_FIRES_PER_POLL`]. `Ok(true)` = a run was
+    /// started.
     async fn poll_scope(
+        &mut self,
+        state: &ServerState,
+        history: &dyn RunHistory,
+        scope: &Option<String>,
+        newest_seq: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PollError> {
+        let mut fired = false;
+        for pass in 0..MAX_FIRES_PER_POLL {
+            if !self
+                .poll_scope_once(state, history, scope, newest_seq, now)
+                .await?
+            {
+                return Ok(fired);
+            }
+            fired = true;
+            if pass + 1 == MAX_FIRES_PER_POLL {
+                self.busy.insert(scope.clone());
+            }
+        }
+        Ok(fired)
+    }
+
+    /// One evaluation of a scope. `Ok(true)` = a run was started (or an
+    /// earlier fire of the same key had started it).
+    async fn poll_scope_once(
         &mut self,
         state: &ServerState,
         history: &dyn RunHistory,
@@ -373,6 +418,29 @@ impl DatasetUpdatedWatcher {
             self.busy.remove(scope);
             return Ok(false);
         }
+        // A trigger that fires faster than the guard allows (a loop between
+        // triggers) waits: the pending fire stays and is submitted at a
+        // later poll, at most MAX_FIRES_PER_MINUTE a minute.
+        let window = Duration::from_secs(60);
+        while self
+            .recent_fires
+            .front()
+            .is_some_and(|t| t.elapsed() >= window)
+        {
+            self.recent_fires.pop_front();
+        }
+        if self.recent_fires.len() >= MAX_FIRES_PER_MINUTE {
+            metrics::dropped(&self.name, "rate_limited");
+            tracing::warn!(
+                trigger = %self.name,
+                limit = MAX_FIRES_PER_MINUTE,
+                "this dataset_updated trigger is firing more than {MAX_FIRES_PER_MINUTE} times a \
+                 minute (a loop between triggers?); the fire waits"
+            );
+            self.busy.insert(scope.clone());
+            return Ok(false);
+        }
+        self.recent_fires.push_back(Instant::now());
         let event = TriggerEvent::DatasetUpdated {
             key: pending.key.clone(),
             upstream_runs: pending.upstream_runs(),
@@ -422,7 +490,12 @@ impl DatasetUpdatedWatcher {
                 Ok(false)
             }
             Settle::Keep => {
-                enqueue::note_outcome(state, &self.compiled, &outcome);
+                // Counted once per pending fire, not on every poll of a
+                // queue that stays full (#1190, DSTRIG-L13).
+                if self.kept_noted.get(scope) != Some(&pending.key) {
+                    self.kept_noted.insert(scope.clone(), pending.key.clone());
+                    enqueue::note_outcome(state, &self.compiled, &outcome);
+                }
                 self.busy.insert(scope.clone());
                 Ok(false)
             }
@@ -442,6 +515,9 @@ impl DatasetUpdatedWatcher {
                         "a dataset_updated fire failed {} times; it is dropped",
                         ds::MAX_ATTEMPTS
                     );
+                    if let Some(t) = scope {
+                        enqueue::notify_refused(state, &self.name, t, &message).await;
+                    }
                 }
                 Err(PollError::fired(message))
             }
@@ -489,15 +565,20 @@ impl DatasetUpdatedWatcher {
         history: &dyn RunHistory,
         scopes: &[Option<String>],
     ) -> Result<(), PollError> {
-        if self
-            .never_seen_at
-            .is_some_and(|at| at.elapsed() < NEVER_SEEN_EVERY)
-        {
+        // Only the references nothing has named yet are looked for, on every
+        // poll (one indexed query each); one that was seen stays seen, so a
+        // trigger created before its dataset reads healthy on the poll after
+        // the first event, not ten minutes later (#1190, DSTRIG-L14 / L15).
+        if scopes.is_empty() {
+            self.never_seen.clear();
             return Ok(());
         }
         let all = Self::all_scopes(scopes);
         let mut missing = Vec::new();
         for (i, id) in self.params.datasets.iter().enumerate() {
+            if self.seen_refs.contains(id) {
+                continue;
+            }
             let seen_event = !history
                 .dataset_events_after(std::slice::from_ref(id), &all, 0, 1)
                 .await
@@ -511,12 +592,13 @@ impl DatasetUpdatedWatcher {
                 .is_some();
             #[cfg(not(feature = "catalog"))]
             let seen_catalog = false;
-            if !seen_event && !seen_catalog {
+            if seen_event || seen_catalog {
+                self.seen_refs.insert(id.clone());
+            } else {
                 missing.push(self.params.references[i].clone());
             }
         }
         self.never_seen = missing;
-        self.never_seen_at = Some(Instant::now());
         Ok(())
     }
 
@@ -591,6 +673,12 @@ impl Watcher for DatasetUpdatedWatcher {
             .dataset_events_newest_seq()
             .await
             .map_err(|e| format!("reading dataset events: {e}"))?;
+        // A tenant that left the scope list leaves the per-scope tables too
+        // (#1190, DSTRIG-L12).
+        self.backlogs.retain(|s, _| scopes.contains(s));
+        self.cursors.retain(|s, _| scopes.contains(s));
+        self.busy.retain(|s| scopes.contains(s));
+        self.kept_noted.retain(|s, _| scopes.contains(s));
         let to_run = self.select_scopes(&*history, &scopes, newest_seq).await?;
         let mut fired = false;
         let mut failure: Option<PollError> = None;

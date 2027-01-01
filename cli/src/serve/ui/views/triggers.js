@@ -211,6 +211,7 @@ triggers:
       const parts = [];
       if (st.held) parts.push(html`Held: the run history is unavailable, so no update is read or fired until it recovers.`);
       if (unseen.length) parts.push(html`Never seen: ${unseen.map((x) => html`<span class="mono">${x}</span>`).reduce((a, b) => html`${a}, ${b}`)}. No run has written ${unseen.length === 1 ? "this dataset" : "these datasets"} yet; check the reference.`);
+      if (t.problem) parts.push(html`Problem: <span class="mono">${t.problem}</span>`);
       if (st.mixed_cluster) parts.push(html`A replica on an older release is running; its finished runs are picked up by the next sweep.`);
       parts.push(html`Runs are labelled <code>trigger_upstream_run</code> with the newest upstream run.`);
       note = parts.reduce((a, b) => html`${a} ${b}`);
