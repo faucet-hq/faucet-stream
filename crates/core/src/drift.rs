@@ -239,7 +239,7 @@ pub fn adds_null(from: &Value, to: &Value) -> bool {
 
 /// Is `s` the exact text of a JSON number — the rendering
 /// [`crate::fidelity`] gives an exact decimal or an integer past `i64`?
-fn is_numeric_text(s: &str) -> bool {
+pub(crate) fn is_numeric_text(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     if b.first() == Some(&b'-') {

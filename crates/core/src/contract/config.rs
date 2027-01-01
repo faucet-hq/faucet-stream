@@ -156,6 +156,14 @@ pub struct FieldContract {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
 
+    /// Accept a JSON string holding an exact decimal or big integer (how
+    /// exact `DECIMAL` / `NUMERIC` / 64-bit-overflow columns are rendered) for
+    /// a `number` or `integer` field, and apply `min` / `max` to it exactly.
+    /// `integer`/`number` fields only. Default `false`: a string breaches the
+    /// declared type.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_strings: bool,
+
     /// Column description (documentation metadata; carried into exports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

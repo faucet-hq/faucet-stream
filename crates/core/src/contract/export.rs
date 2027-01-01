@@ -66,10 +66,25 @@ fn json_schema_type(ty: ContractFieldType) -> &'static str {
 fn field_schema(f: &FieldContract) -> Value {
     let mut prop = Map::new();
     let base = json_schema_type(f.field_type);
+    // An exact-strings field also admits the numeric text an exact decimal or
+    // big integer is rendered as.
+    let mut types = vec![base];
+    if f.exact_strings {
+        types.push("string");
+    }
     if f.nullable {
-        prop.insert("type".into(), json!([base, "null"]));
-    } else {
+        types.push("null");
+    }
+    if types.len() == 1 {
         prop.insert("type".into(), json!(base));
+    } else {
+        prop.insert("type".into(), json!(types));
+    }
+    if f.exact_strings {
+        prop.insert(
+            "pattern".into(),
+            json!(r"^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$"),
+        );
     }
     if let Some(values) = &f.allowed_values {
         let mut e = values.clone();

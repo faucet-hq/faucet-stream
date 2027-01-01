@@ -375,6 +375,11 @@ impl Decimal {
         })
     }
 
+    /// Whether the value has no fractional part.
+    pub(crate) fn is_integral(&self) -> bool {
+        self.digits.is_empty() || self.exp >= i64::try_from(self.digits.len()).unwrap_or(i64::MAX)
+    }
+
     fn signum(&self) -> i8 {
         match (self.digits.is_empty(), self.negative) {
             (true, _) => 0,
