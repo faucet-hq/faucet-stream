@@ -803,6 +803,9 @@ pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
 /// (#1190): a same-key retry with another callback is a conflict. The fold is
 /// used only once every member advertises this.
 pub const CAP_IDEM_CALLBACK: &str = "idem_callback";
+/// A sharded parent run carries the `started_at` its shards measure their
+/// timeout and duration budget from (#1190, SERVE-CORE-M3).
+pub const CAP_SHARD_START: &str = "shard_start";
 /// The prefix of the capability naming a member's tzdata release
 /// (`tzdata:2026f`, #1116). Not in [`INSTANCE_CAPABILITIES`]: its value is
 /// the build's, added by [`instance_capabilities`].
@@ -842,6 +845,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
     CAP_DYNAMIC_ROWS_PIN,
+    CAP_SHARD_START,
     CAP_TRIGGER_KEYS_V2,
     CAP_DATASET_EVENTS,
     #[cfg(feature = "feeds")]

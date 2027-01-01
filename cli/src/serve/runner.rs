@@ -530,10 +530,53 @@ pub(crate) const RELOAD_RETRY_BASE: Duration = Duration::from_secs(5);
 /// The longest wait between reload attempts.
 pub(crate) const RELOAD_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// The longest `timeout_secs` a run may ask for: 30 days. A run that needs
+/// more is not bounded by a timeout at all; the knob is a runaway guard
+/// (#1190, SERVE-CORE-M4).
+pub const MAX_RUN_TIMEOUT_SECS: u64 = 2_592_000;
+
+/// Refuse a `timeout_secs` outside `1..=`[`MAX_RUN_TIMEOUT_SECS`]. `None` (no
+/// timeout) is valid. Every entry that accepts a run's timeout calls this, so
+/// the bound is the same over HTTP, schedules, triggers, feeds and backfill.
+pub fn check_run_timeout(timeout_secs: Option<u64>) -> Result<(), String> {
+    match timeout_secs {
+        Some(s) if !(1..=MAX_RUN_TIMEOUT_SECS).contains(&s) => Err(format!(
+            "timeout_secs must be between 1 and {MAX_RUN_TIMEOUT_SECS} (omit it for no timeout)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `now + secs`, or `None` when it does not fit: a stored record written by
+/// an older release may hold any value, and the run then has no practical
+/// deadline instead of panicking the claim task.
+fn deadline_after(secs: u64) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(Duration::from_secs(secs))
+}
+
+/// How long a shard may still run under the run's `timeout_secs` (#1190,
+/// SERVE-CORE-M3). When the coordinator stamped the parent's `started_at`
+/// (`run_started`), the timeout is one wall-clock for every wave of shards
+/// (what is left of it, zero when it has passed, so the shard ends at once);
+/// a run split by a release that does not stamp it keeps the per-shard timer.
+/// `None` is no timeout. Saturating: a stored value of any size never panics.
+/// The time a shard spent queued for a slot counts, because the run's clock
+/// started at the split.
+fn shard_timeout(
+    timeout_secs: Option<u64>,
+    run_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let secs = timeout_secs?;
+    let elapsed = run_started
+        .map(|s| u64::try_from(now.signed_duration_since(s).num_seconds()).unwrap_or(0))
+        .unwrap_or(0);
+    Some(Duration::from_secs(secs.saturating_sub(elapsed)))
+}
+
 /// The instant a claimed run's own timeout ends its retries, if it has one.
 fn retry_deadline(rec: &RunRecord) -> Option<tokio::time::Instant> {
-    rec.timeout_secs
-        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s))
+    rec.timeout_secs.and_then(deadline_after)
 }
 
 /// End a claimed run that stopped before it executed: a hand-back (the
@@ -667,10 +710,14 @@ async fn shard_with_retry(
         if cancel.is_cancelled() {
             return Err(Terminal::cancelled());
         }
-        match coordinate_sharded_run(state, rec, loaded, count, cancel).await {
+        match coordinate_sharded_run_until(state, rec, loaded, count, cancel, deadline).await {
             Ok(Coordinated::Whole) => return Ok(false),
             Ok(Coordinated::Sharded | Coordinated::Lost) => return Ok(true),
             Ok(Coordinated::Cancelled) => return Err(Terminal::cancelled()),
+            Ok(Coordinated::Shutdown) => return Err(Terminal::shutdown_failed()),
+            Ok(Coordinated::TimedOut) => {
+                return Err(Terminal::timeout(rec.timeout_secs.unwrap_or(0)));
+            }
             Err(crate::error::CliError::HistoryUnavailable(m)) => {
                 metrics::record_run_reload_retry();
                 tracing::warn!(run_id = %rec.run_id, error = %m, "sharding a claimed run waits for the run history");
@@ -699,6 +746,10 @@ enum Coordinated {
     Lost,
     /// A cancel was requested before the split.
     Cancelled,
+    /// The server began shutting down while the plan was computed.
+    Shutdown,
+    /// The run's own timeout ended while the plan was computed.
+    TimedOut,
 }
 
 /// Coordinator step (Mode B): split a sharded run into `faucet_serve_shards`
@@ -717,12 +768,32 @@ enum Coordinated {
 /// rolling upgrade.)
 ///
 /// [`RunHistory::coordinate_shards`]: crate::serve::history::RunHistory::coordinate_shards
+#[cfg(test)]
 async fn coordinate_sharded_run(
     state: &ServerState,
     rec: &RunRecord,
     loaded: &LoadedSubmission,
     count: usize,
     cancel: &CancellationToken,
+) -> crate::error::CliResult<Coordinated> {
+    coordinate_sharded_run_until(state, rec, loaded, count, cancel, None).await
+}
+
+/// [`coordinate_sharded_run`] with the run's own `deadline`. Building the
+/// source and asking it for its shard bounds may scan a large table or hang
+/// on a backend, so that step is raced against a cancel, a shutdown and the
+/// deadline; dropping it closes the source's connection. The history write
+/// that follows is one fenced transaction and is **not** raced: dropping it
+/// mid-commit could leave a `sharded` run this instance believes cancelled
+/// (#1190, SERVE-CORE-L27).
+#[allow(clippy::disallowed_methods)] // races a deadline timer, not a connector call
+async fn coordinate_sharded_run_until(
+    state: &ServerState,
+    rec: &RunRecord,
+    loaded: &LoadedSubmission,
+    count: usize,
+    cancel: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> crate::error::CliResult<Coordinated> {
     use crate::error::CliError;
     use crate::serve::history::CoordinateOutcome;
@@ -742,20 +813,40 @@ async fn coordinate_sharded_run(
     let auth = loaded
         .auth_catalog()
         .map_err(|e| CliError::Internal(format!("auth catalog: {e}")))?;
-    let source = build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
-    if !source.is_shardable() {
-        tracing::warn!(
-            run_id,
-            kind = %node.source.kind,
-            "source is not shardable; running the run whole"
-        );
+    let plan = async {
+        let source =
+            build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
+        if !source.is_shardable() {
+            tracing::warn!(
+                run_id,
+                kind = %node.source.kind,
+                "source is not shardable; running the run whole"
+            );
+            return Ok(None);
+        }
+        source
+            .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
+            .await
+            .map(Some)
+            .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))
+    };
+    let shutdown = state.shutdown_token();
+    let timed_out = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let planned = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Coordinated::Cancelled),
+        _ = shutdown.cancelled() => return Ok(Coordinated::Shutdown),
+        _ = timed_out => return Ok(Coordinated::TimedOut),
+        planned = plan => planned?,
+    };
+    let Some(shards) = planned else {
         return Ok(Coordinated::Whole);
-    }
-
-    let shards = source
-        .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
-        .await
-        .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))?;
+    };
     if cancel.is_cancelled() {
         return Ok(Coordinated::Cancelled);
     }
@@ -772,6 +863,18 @@ async fn coordinate_sharded_run(
     // owner- and claim-fenced, so nothing a peer could have changed is lost.
     let mut sharded = rec.clone();
     sharded.status = RunStatus::Sharded;
+    // The split is the run's start: its timeout and duration budget count
+    // from here, across every wave of shards (#1190, SERVE-CORE-M3). Stamped
+    // only once every live member reads it as the anchor, so a replica from
+    // before this change never takes the parent's `started_at` as a budget
+    // anchor while it still runs a per-shard timer.
+    if sharded.started_at.is_none()
+        && crate::runtime::server::members_have(state, crate::serve::history::CAP_SHARD_START)
+            .await
+            .unwrap_or(false)
+    {
+        sharded.started_at = Some(Utc::now());
+    }
     let outcome = state
         .history()
         .coordinate_shards(&sharded, &inserts)
@@ -1159,8 +1262,8 @@ async fn execute_shard(
     .instrument(span);
     tokio::pin!(work);
     let timeout_fut = async {
-        match timeout_secs {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+        match shard_timeout(timeout_secs, run_started_at, Utc::now()) {
+            Some(d) => tokio::time::sleep(d).await,
             None => std::future::pending::<()>().await,
         }
     };
@@ -1498,9 +1601,9 @@ pub(crate) async fn enqueue(
     // `0` would cancel the run the moment it starts; schedules and feeds
     // already refuse it. This is the one place every submit passes through
     // (#1190, SERVE-AUTO-L5).
-    if req.timeout_secs == Some(0) {
+    if let Err(message) = check_run_timeout(req.timeout_secs) {
         return Err(ServeError::Unprocessable {
-            message: "timeout_secs must be >= 1 (omit it for no timeout)".into(),
+            message,
             details: None,
         });
     }
@@ -1532,7 +1635,7 @@ pub(crate) async fn enqueue(
     // Config fingerprint (sha256) — the idempotency identity AND the value
     // recorded on the `run.submit` audit entry (#205).
     let fp_config = idempotency::fingerprint(
-        &submitted_document(&req, state.default_base().as_ref())?,
+        &submitted_document(&req, loaded.default_base.as_deref())?,
         loaded.cfg.name.as_deref(),
     );
 
@@ -1693,7 +1796,7 @@ pub(crate) async fn enqueue(
     rec.selection = req.selection.clone();
     rec.dynamic_rows_digest = dynamic_rows_digest;
     if state.cluster().enabled() {
-        rec.default_base_digest = state.default_base_digest();
+        rec.default_base_digest = loaded.default_base_digest.clone();
     }
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
@@ -7930,5 +8033,69 @@ mod tests {
         let now = state.history().get("ro").await.unwrap().unwrap();
         assert_eq!(now.status, RunStatus::Pending);
         eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_timeout_is_bounded_to_thirty_days() {
+        assert!(check_run_timeout(None).is_ok());
+        assert!(check_run_timeout(Some(1)).is_ok());
+        assert!(check_run_timeout(Some(MAX_RUN_TIMEOUT_SECS)).is_ok());
+        for bad in [0, MAX_RUN_TIMEOUT_SECS + 1, u64::MAX] {
+            let e = check_run_timeout(Some(bad)).unwrap_err();
+            assert!(e.contains("between 1 and 2592000"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_stored_timeout_of_any_size_never_panics_the_claim() {
+        let mut rec = RunRecord::queued(
+            "t".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.timeout_secs = Some(u64::MAX);
+        assert!(retry_deadline(&rec).is_none(), "no practical deadline");
+        rec.timeout_secs = Some(30);
+        assert!(retry_deadline(&rec).is_some());
+        rec.timeout_secs = None;
+        assert!(retry_deadline(&rec).is_none());
+    }
+
+    #[test]
+    fn a_shard_timeout_is_what_is_left_of_the_runs_clock() {
+        let now = Utc::now();
+        let secs = |s: i64| chrono::TimeDelta::try_seconds(s).unwrap();
+        assert_eq!(shard_timeout(None, Some(now), now), None);
+        // No stamped start: the per-shard timer of an older coordinator.
+        assert_eq!(
+            shard_timeout(Some(60), None, now),
+            Some(Duration::from_secs(60))
+        );
+        // Stamped: one wall-clock across every wave.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(45)), now),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(600)), now),
+            Some(Duration::ZERO),
+            "an elapsed deadline ends the shard at once"
+        );
+        // A start in the future (clock step) is not negative time.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now + secs(30)), now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            shard_timeout(Some(u64::MAX), Some(now), now),
+            Some(Duration::from_secs(u64::MAX))
+        );
     }
 }

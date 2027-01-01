@@ -2732,6 +2732,11 @@ pub enum ConfigFormat {
 /// A loaded submission: the merged/resolved config and its expanded nodes.
 #[derive(Debug)]
 pub struct LoadedSubmission {
+    /// The `--default-config` base this submission was merged onto and its
+    /// digest, read once at admission (#1190, SERVE-CORE-L22); `None` when no
+    /// base was read (stored-run reloads and tests).
+    pub default_base: Option<std::sync::Arc<Value>>,
+    pub default_base_digest: Option<String>,
     pub cfg: PipelineConfig,
     pub nodes: Vec<ExpandedNode>,
     /// The tenant this submission runs for (#709), with what it needs at run
@@ -3183,6 +3188,8 @@ pub async fn load_submission_inputs(
             crate::serve::caller_limits::screen(&cfg, &[])?;
         }
         return Ok(LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes: Vec::new(),
             tenant,
@@ -3213,6 +3220,8 @@ pub async fn load_submission_inputs(
     }
 
     Ok(LoadedSubmission {
+        default_base: None,
+        default_base_digest: None,
         cfg,
         nodes,
         tenant,

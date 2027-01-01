@@ -131,11 +131,8 @@ impl CompiledTriggers {
             }
             crate::serve::history::labels::check_submitted(&t.run.labels, false)
                 .map_err(|e| format!("triggers: '{}' run.labels: {e}", t.name))?;
-            if t.run.timeout_secs == Some(0) {
-                return Err(format!(
-                    "triggers: '{}' run.timeout_secs must be >= 1 (omit it for no timeout)",
-                    t.name
-                ));
+            if let Err(e) = crate::serve::runner::check_run_timeout(t.run.timeout_secs) {
+                return Err(format!("triggers: '{}' run.{e}", t.name));
             }
             if let Some(sel) = &t.tenants {
                 require_feature(&t.name, "tenants")?;

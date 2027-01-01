@@ -492,7 +492,7 @@ fn spawn_metrics_upkeep(
 
 /// Load the optional `--default-config` once at startup, fully resolved, as a
 /// merge base `Value`.
-async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
+async fn load_default_base(config: &ServeConfig) -> CliResult<Option<(Value, Option<String>)>> {
     match &config.default_config_path {
         None => Ok(None),
         Some(path) => {
@@ -515,18 +515,38 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
 pub(crate) async fn load_default_base_protected(
     path: &std::path::Path,
     profile: Option<&str>,
-) -> CliResult<Value> {
+) -> CliResult<(Value, Option<String>)> {
     crate::serve::load::protect_file(path);
     if let Ok(text) = std::fs::read_to_string(path)
         && let Ok(doc) = crate::yaml::from_str::<Value>(&text)
     {
         crate::serve::load::protect_references(&doc);
     }
-    let cfg = crate::config::PipelineConfig::from_path_async(path, profile).await?;
+    // Compose once (off the async worker): the digest and the value come from
+    // the same text, so an edit between two reads cannot give a digest of one
+    // document for the base of another (#1190, SERVE-CORE-L22).
+    let (p, prof) = (path.to_path_buf(), profile.map(str::to_string));
+    let composed =
+        tokio::task::spawn_blocking(move || crate::compose::compose(&p, prof.as_deref()))
+            .await
+            .map_err(|e| CliError::Serve(format!("composing --default-config: {e}")))??;
+    let digest = digest_of_composed(&composed);
+    let cfg = crate::config::PipelineConfig::from_text_async_with(
+        &composed,
+        path,
+        &crate::config::RunInputs::default(),
+    )
+    .await?;
     let base = serde_json::to_value(&cfg)
         .map_err(|e| CliError::Serve(format!("serializing --default-config: {e}")))?;
     crate::serve::load::protect_default_state(&base);
-    Ok(base)
+    Ok((base, digest))
+}
+
+/// The digest of an already composed default-config text.
+fn digest_of_composed(composed: &str) -> Option<String> {
+    let doc: Value = crate::yaml::from_str(composed).ok()?;
+    Some(crate::serve::idempotency::fingerprint(&doc, None))
 }
 
 /// The digest of the default config document as composed (`extends:`,
@@ -535,10 +555,10 @@ pub(crate) async fn load_default_base_protected(
 /// and a rotated secret value or an unrelated environment change must not
 /// make replicas disagree. Nothing resolved goes into it, so nothing resolved
 /// is stored (#1168, R300).
+#[cfg(test)]
 pub(crate) fn default_base_digest(path: &std::path::Path, profile: Option<&str>) -> Option<String> {
     let text = crate::compose::compose(path, profile).ok()?;
-    let doc: Value = crate::yaml::from_str(&text).ok()?;
-    Some(crate::serve::idempotency::fingerprint(&doc, None))
+    digest_of_composed(&text)
 }
 
 /// How often the background maintenance task purges expired history.
@@ -1030,6 +1050,11 @@ fn fence(state: &ServerState, fence_after: Duration) -> usize {
 /// The part of a lease tick that renews nothing: the policy seed and feed
 /// check (bounded), then the pending terminal writes (never cut).
 async fn lease_upkeep(state: &ServerState) {
+    // No history call: bounds the default-config mismatch clocks (#1190).
+    crate::runtime::server::prune_default_base_mismatches(
+        crate::runtime::server::DEFAULT_BASE_MISMATCH_MAX_AGE,
+        &state.registry().live_run_ids(),
+    );
     let bound = crate::serve::history::sql::lease_call_bound(state.lease_ttl());
     crate::serve::history::fallback::with_call_bound(bound, async {
         #[cfg(feature = "policy")]
@@ -1123,6 +1148,10 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+/// How long the lease loop may take to finish its in-flight pass once the
+/// shutdown has drained, before it is aborted.
+pub(crate) const LEASE_STOP_GRACE: Duration = Duration::from_secs(5);
 
 pub(crate) async fn lease_loop(state: ServerState, period: Duration, shutdown: CancellationToken) {
     // Member-liveness window ≈ the real lease TTL (period == lease_ttl/3), so a
@@ -1579,7 +1608,10 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         );
     }
 
-    let default_base = load_default_base(&config).await?;
+    let (default_base, default_base_digest) = match load_default_base(&config).await? {
+        Some((base, digest)) => (Some(base), digest),
+        None => (None, None),
+    };
 
     // Event-driven triggers (#196): load + validate the file (fail-fast), then
     // build the shared handle (webhook table + health rows).
@@ -1733,12 +1765,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         #[cfg(feature = "triggers")]
         triggers_handle,
     );
-    if let Some(path) = &config.default_config_path {
-        state.set_default_base_digest(default_base_digest(
-            path,
-            std::env::var("FAUCET_PROFILE").ok().as_deref(),
-        ));
-    }
+    state.set_default_base_digest(default_base_digest);
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]
@@ -1961,7 +1988,11 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // instance's run leases and reclaims runs whose owning instance's lease has
     // expired. A no-op for the in-memory backend.
     let lease_period = lease_interval(config.lease_ttl);
-    let leases = tokio::spawn(lease_loop(state.clone(), lease_period, shutdown.clone()));
+    // Its own stop token, not the server's: `shutdown` fires when the drain
+    // grace expires, and the runs then flush (and terminal writes drain) under
+    // leases that must keep renewing (#1190, SERVE-CORE-M5).
+    let lease_stop = CancellationToken::new();
+    let mut leases = tokio::spawn(lease_loop(state.clone(), lease_period, lease_stop.clone()));
 
     // Change-request expiry sweep (#703): a pending request past its window
     // lapses even if nobody looks at it.
@@ -2140,7 +2171,13 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     if let Some(worker) = callback_worker {
         worker.abort();
     }
-    leases.abort();
+    lease_stop.cancel();
+    if tokio::time::timeout(LEASE_STOP_GRACE, &mut leases)
+        .await
+        .is_err()
+    {
+        leases.abort();
+    }
     change_expiry.abort();
     #[cfg(feature = "catalog")]
     if let Some(gc) = local_output_gc {

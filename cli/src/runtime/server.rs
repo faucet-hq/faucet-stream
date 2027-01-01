@@ -185,12 +185,12 @@ pub async fn load(
         Option<()>,
         Option<crate::serve::history::policies::PolicyPin>,
     ) = (None, None);
-    let default_base = state.default_base();
+    let (default_base, default_base_digest) = state.default_base_snapshot();
     let references = state.references();
     let loading = crate::serve::load::load_submission_inputs(
         sub.body,
         sub.format,
-        default_base.as_ref(),
+        default_base.as_deref(),
         policy.as_ref(),
         principal.body_origin(),
         scope,
@@ -222,6 +222,8 @@ pub async fn load(
         other => other?,
     };
     loaded.policy_pin = policy_pin;
+    loaded.default_base = default_base;
+    loaded.default_base_digest = default_base_digest;
     if let Some(suffix) = sub.name_suffix {
         loaded.cfg.name = Some(delivery_pipeline_name(loaded.cfg.name.as_deref(), suffix));
     }
@@ -575,6 +577,24 @@ static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::I
 pub fn forget_default_base_mismatch(run_id: &str) {
     FIRST_MISMATCH.remove(run_id);
 }
+
+/// Drop the mismatch clocks that are older than `max_age` and whose run is not
+/// live on this instance (#1190, SERVE-CORE-L20). A handed-back run keeps its
+/// entry on purpose, so a run nobody matches eventually fails instead of
+/// bouncing; pruning only bounds how long the entry of a run that never came
+/// back lives. A pruned run that returns starts one fresh grace. Returns how
+/// many entries were removed.
+pub fn prune_default_base_mismatches(
+    max_age: std::time::Duration,
+    live: &std::collections::BTreeSet<String>,
+) -> usize {
+    let before = FIRST_MISMATCH.len();
+    FIRST_MISMATCH.retain(|run_id, since| since.elapsed() < max_age || live.contains(run_id));
+    before.saturating_sub(FIRST_MISMATCH.len())
+}
+
+/// How long a mismatch clock outlives its run: two graces.
+pub const DEFAULT_BASE_MISMATCH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The marker a mismatch answer starts with, so the claim loop can hand the
 /// run back to a replica that matches instead of waiting in place.
@@ -2652,6 +2672,24 @@ mod templates {
 mod tests {
     use super::*;
 
+    /// #1190 SERVE-CORE-L20: a mismatch clock outlives its run by a bounded
+    /// time; a live run's clock is kept.
+    #[test]
+    fn old_mismatch_clocks_of_runs_that_are_gone_are_pruned() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        FIRST_MISMATCH.insert("l20-gone".into(), old);
+        FIRST_MISMATCH.insert("l20-live".into(), old);
+        FIRST_MISMATCH.insert("l20-young".into(), std::time::Instant::now());
+        let live: std::collections::BTreeSet<String> = ["l20-live".to_string()].into();
+        let removed = prune_default_base_mismatches(DEFAULT_BASE_MISMATCH_MAX_AGE, &live);
+        assert!(removed >= 1);
+        assert!(!FIRST_MISMATCH.contains_key("l20-gone"));
+        assert!(FIRST_MISMATCH.contains_key("l20-live"));
+        assert!(FIRST_MISMATCH.contains_key("l20-young"));
+        forget_default_base_mismatch("l20-live");
+        forget_default_base_mismatch("l20-young");
+    }
+
     /// #1168 R300 (review): while a live member advertises the run's default
     /// config the run is never failed; it is handed back for that member.
     #[test]
@@ -2774,6 +2812,8 @@ matrix:
         let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         let mut loaded = LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes,
             tenant: None,
@@ -2815,6 +2855,8 @@ matrix:
         let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes,
             tenant: None,

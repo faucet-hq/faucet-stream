@@ -20,6 +20,26 @@ pub struct ServerState {
     inner: Arc<Inner>,
 }
 
+/// The `--default-config` merge base, its digest and when it was loaded:
+/// one value, so a reader and a reload can never disagree about which base a
+/// digest belongs to (#1190, SERVE-CORE-L22).
+struct DefaultBase {
+    value: Option<Arc<Value>>,
+    digest: Option<String>,
+    loaded_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl DefaultBase {
+    fn new(value: Option<Value>, digest: Option<String>) -> Self {
+        let loaded_at = value.as_ref().map(|_| chrono::Utc::now());
+        Self {
+            value: value.map(Arc::new),
+            digest,
+            loaded_at,
+        }
+    }
+}
+
 struct Inner {
     auth: AuthMode,
     prometheus: Option<PrometheusHandle>,
@@ -31,13 +51,15 @@ struct Inner {
     log_export: Arc<crate::serve::log_export::LogExport>,
     /// The `--default-config` merge base, hot-reloadable via `POST /v1/reload`
     /// (#198). An `RwLock` so a reload can swap it while runs read it.
-    default_base: RwLock<Option<Value>>,
-    /// Digest of the unresolved `--default-config` document (#1168, R300).
-    default_base_digest: RwLock<Option<String>>,
+    ///
+    /// The merge base, its digest and its load time are one value, swapped
+    /// together (#1190, SERVE-CORE-L22): a reader never sees a digest that
+    /// describes another base than the one it merged with.
+    default_base: RwLock<DefaultBase>,
     /// Path the default-config was loaded from, so a reload can re-read it.
     default_config_path: Option<PathBuf>,
-    /// When the current merge base was loaded (startup or the last reload).
-    default_loaded_at: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Serializes hot reloads so the last one to start is the last one to land.
+    reload_lock: tokio::sync::Mutex<()>,
     idempotency_retention: Duration,
     probe_timeout: Duration,
     /// Default retention window (days) for local sink outputs (#587), so the
@@ -147,9 +169,8 @@ impl ServerState {
                 history,
                 log_hub,
                 log_export: Arc::new(crate::serve::log_export::LogExport::from_config(config)),
-                default_loaded_at: RwLock::new(default_base.as_ref().map(|_| chrono::Utc::now())),
-                default_base: RwLock::new(default_base),
-                default_base_digest: RwLock::new(None),
+                default_base: RwLock::new(DefaultBase::new(default_base, None)),
+                reload_lock: tokio::sync::Mutex::new(()),
                 default_config_path: config.default_config_path.clone(),
                 idempotency_retention: config.idempotency_retention,
                 probe_timeout: config.probe_timeout,
@@ -516,7 +537,20 @@ impl ServerState {
     /// A snapshot of the `--default-config` merge base (cloned under the read
     /// lock, so a concurrent hot reload can't tear it).
     pub fn default_base(&self) -> Option<Value> {
-        self.inner.default_base.read().unwrap().clone()
+        self.inner
+            .default_base
+            .read()
+            .unwrap()
+            .value
+            .as_deref()
+            .cloned()
+    }
+
+    /// The merge base and its digest read under one lock: what an admission
+    /// records, so the digest always describes the base the run merged with.
+    pub fn default_base_snapshot(&self) -> (Option<Arc<Value>>, Option<String>) {
+        let g = self.inner.default_base.read().unwrap();
+        (g.value.clone(), g.digest.clone())
     }
 
     /// The digest of the `--default-config` document as composed, before any
@@ -524,12 +558,18 @@ impl ServerState {
     /// records at admission so a claim on a replica with other defaults fails
     /// (#1168, R300). `None` without a default config.
     pub fn default_base_digest(&self) -> Option<String> {
-        self.inner.default_base_digest.read().unwrap().clone()
+        self.inner.default_base.read().unwrap().digest.clone()
     }
 
     /// Set the digest of the default config's unresolved document.
     pub fn set_default_base_digest(&self, digest: Option<String>) {
-        *self.inner.default_base_digest.write().unwrap() = digest;
+        self.inner.default_base.write().unwrap().digest = digest;
+    }
+
+    /// Hold this guard across a reload (compose, parse, swap) so two reloads
+    /// never interleave.
+    pub async fn lock_reload(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.reload_lock.lock().await
     }
 
     /// The run-history backend: `memory`, `sqlite` or `postgres` (#1049).
@@ -544,15 +584,21 @@ impl ServerState {
     }
 
     /// Atomically swap the `--default-config` merge base (hot reload, #198).
+    /// The digest is cleared: use [`Self::set_default_base_with_digest`] when
+    /// the digest of the same composed text is known.
     pub fn set_default_base(&self, base: Option<Value>) {
-        *self.inner.default_loaded_at.write().unwrap() = base.as_ref().map(|_| chrono::Utc::now());
-        *self.inner.default_base.write().unwrap() = base;
+        *self.inner.default_base.write().unwrap() = DefaultBase::new(base, None);
+    }
+
+    /// Swap the merge base, its digest and its load time as one value.
+    pub fn set_default_base_with_digest(&self, base: Option<Value>, digest: Option<String>) {
+        *self.inner.default_base.write().unwrap() = DefaultBase::new(base, digest);
     }
 
     /// When the current `--default-config` merge base was loaded (#998):
     /// at startup or by the last reload; `None` without one.
     pub fn default_loaded_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        *self.inner.default_loaded_at.read().unwrap()
+        self.inner.default_base.read().unwrap().loaded_at
     }
 
     pub fn idempotency_retention(&self) -> Duration {
@@ -808,6 +854,39 @@ mod tests {
         assert_eq!(s.default_base(), Some(serde_json::json!({"version": 1})));
         s.set_default_base(None);
         assert!(s.default_base().is_none());
+    }
+
+    /// #1190 SERVE-CORE-L22: the base and its digest are one value; a reader
+    /// never sees the digest of another base.
+    #[test]
+    fn the_default_base_and_its_digest_are_swapped_as_a_pair() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let s = state(AuthMode::None);
+        s.set_default_base_with_digest(Some(serde_json::json!({"n": 0})), Some("0".into()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 1u32;
+                while !stop.load(Ordering::Relaxed) {
+                    s.set_default_base_with_digest(
+                        Some(serde_json::json!({"n": i})),
+                        Some(i.to_string()),
+                    );
+                    i += 1;
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let (value, digest) = s.default_base_snapshot();
+            let n = value.unwrap()["n"].as_u64().unwrap();
+            assert_eq!(digest.unwrap(), n.to_string());
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(s.default_loaded_at().is_some());
+        s.set_default_base(None);
+        assert_eq!(s.default_base_snapshot().1, None);
     }
 
     // The reload handler is a no-op (200 `reloaded:false`) when the server was
