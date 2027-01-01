@@ -1045,6 +1045,10 @@ pub fn resume_claimed_shard(
             }
         }
 
+        // A shard claimed after an earlier shard of this run finished here
+        // (which closed the run's log buffer) logs normally again, and its
+        // writer watermark is registered before it can log.
+        state.log_hub().open_run(&run_id).await;
         let shard = faucet_core::ShardSpec {
             id: shard_id.clone(),
             descriptor,
