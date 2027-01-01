@@ -93,6 +93,13 @@ pub struct RedisSourceConfig {
     /// off.
     #[serde(default = "default_max_tracked_keys")]
     pub max_tracked_keys: usize,
+    /// Seconds one Redis command may wait for its response before it fails,
+    /// so a peer that stops answering (a blackholed route, a stopped process)
+    /// ends the run instead of holding it forever. Defaults to 300. `null`
+    /// removes the bound (the run's deadline and cancellation still apply).
+    #[serde(default = "faucet_common_redis::default_request_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub request_timeout_secs: Option<u64>,
 }
 
 /// Default for [`RedisSourceConfig::max_tracked_keys`].
@@ -159,6 +166,7 @@ impl RedisSourceConfig {
             parse_json: RedisJsonParsing::default(),
             binary: RedisBinary::default(),
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
+            request_timeout_secs: faucet_common_redis::default_request_timeout_secs(),
         }
     }
 

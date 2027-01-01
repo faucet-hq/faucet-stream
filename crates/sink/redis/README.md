@@ -82,6 +82,7 @@ faucet run pipeline.yaml
 |-------|------|---------|-------------|
 | `ttl_secs` | int | *(none)* | `KeyValue` only: every written key expires after this many seconds (`SET … EX`). Must be > 0. |
 | `stream_max_len` | int | *(none)* | `Stream` only: cap the stream at about this many entries (`XADD … MAXLEN ~ n`), trimming the oldest. Must be > 0. |
+| `request_timeout_secs` | int | `300` | Seconds one command may wait for its response. `null` is refused: a hung write could not be ended. A write that times out (or loses its connection after the commands were sent) may have been applied, so it fails as an **unknown outcome** (`OutcomeUnknown`): the page fails whole, nothing is dead-lettered, and this layer never resends it. TCP keepalive (30 s idle, 10 s interval) is always on. |
 
 Setting either on another sink type is a config error. The connection reconnects on its own after the server drops it (a failover).
 

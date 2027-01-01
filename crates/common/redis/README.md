@@ -5,6 +5,10 @@ Redis **source** ([`faucet-source-redis`](https://crates.io/crates/faucet-source
 **sink** ([`faucet-sink-redis`](https://crates.io/crates/faucet-sink-redis)) and
 **state store** ([`faucet-state-redis`](https://crates.io/crates/faucet-state-redis)).
 
+## Connection settings
+
+`build_client` sets TCP keepalive (30 s idle, 10 s interval) on every connection, plain or TLS. `manager_config(request_timeout_secs)` is the connection-manager configuration the source and sink share (three reconnect attempts, a 10 s connect bound, and the per-command response bound; `default_request_timeout_secs()` = 300 s, `validate_request_timeout` refuses 0).
+
 ## Types
 
 - **`RedisTls`** — the `tls:` block (an alias of `faucet_core::TlsOptions`).

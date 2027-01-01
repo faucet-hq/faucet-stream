@@ -109,6 +109,7 @@ impl RedisSource {
     pub fn new(config: RedisSourceConfig) -> Result<Self, FaucetError> {
         faucet_core::validate_batch_size(config.batch_size)?;
         config.tls.validate("redis source")?;
+        faucet_common_redis::validate_request_timeout("redis source", config.request_timeout_secs)?;
         Ok(Self {
             config,
             conn: std::panic::AssertUnwindSafe(tokio::sync::OnceCell::new()),
@@ -127,12 +128,8 @@ impl RedisSource {
                 calls.call_once("connect", async {
                     let client =
                         faucet_common_redis::build_client(&self.config.url, &self.config.tls)?;
-                    let manager = redis::aio::ConnectionManagerConfig::new()
-                        .set_number_of_retries(3)
-                        .set_min_delay(std::time::Duration::from_millis(2))
-                        .set_max_delay(std::time::Duration::from_secs(1))
-                        .set_connection_timeout(Some(std::time::Duration::from_secs(10)))
-                        .set_response_timeout(None);
+                    let manager =
+                        faucet_common_redis::manager_config(self.config.request_timeout_secs);
                     ConnectionManager::new_with_config(client, manager)
                         .await
                         .map_err(|e| FaucetError::Source(format!("Redis connection failed: {e}")))
