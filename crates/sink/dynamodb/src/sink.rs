@@ -328,13 +328,16 @@ impl DynamoDbDriver {
         let mut attempt = 0u32;
         let ctx = calls.get();
         loop {
-            let requests: Vec<_> = pending.iter().map(Op::write_request).collect();
+            // Each attempt builds its requests from the pending ops once (the
+            // SDK takes them by value); no second copy is kept alongside.
+            let pending_ref = &pending;
             let sent = ctx
-                .call("batch_write", || async {
+                .call("batch_write", || async move {
+                    let requests: Vec<_> = pending_ref.iter().map(Op::write_request).collect();
                     Ok(self
                         .client
                         .batch_write_item()
-                        .request_items(table.clone(), requests.clone())
+                        .request_items(table.clone(), requests)
                         .send()
                         .await)
                 })
@@ -678,11 +681,7 @@ mod tests {
     }
 
     fn op(canon: &str, rows: Vec<usize>) -> Op {
-        Op {
-            rows,
-            kind: OpKind::Delete(HashMap::new()),
-            canon: canon.into(),
-        }
+        Op::new(rows, OpKind::Delete(HashMap::new()), canon.into())
     }
 
     #[test]

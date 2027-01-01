@@ -31,14 +31,36 @@ pub(crate) struct Op {
     pub rows: Vec<usize>,
     pub kind: OpKind,
     pub canon: String,
+    /// Bytes this op contributes to a request, computed once (planning and
+    /// chunking both read it).
+    size: usize,
 }
 
 impl Op {
+    /// An op for `rows`; its size is measured here, once.
+    pub fn new(rows: Vec<usize>, kind: OpKind, canon: String) -> Self {
+        let size = match &kind {
+            OpKind::Put(i) | OpKind::Delete(i) => item_size(i),
+        };
+        Op {
+            rows,
+            kind,
+            canon,
+            size,
+        }
+    }
+
+    /// Replace the operation (a later write of the same key); re-measures.
+    pub fn replace_kind(&mut self, kind: OpKind) {
+        self.size = match &kind {
+            OpKind::Put(i) | OpKind::Delete(i) => item_size(i),
+        };
+        self.kind = kind;
+    }
+
     /// Bytes this op contributes to a request.
     pub fn size(&self) -> usize {
-        match &self.kind {
-            OpKind::Put(i) | OpKind::Delete(i) => item_size(i),
-        }
+        self.size
     }
 
     /// The `WriteRequest` for `BatchWriteItem`.
@@ -249,9 +271,13 @@ pub(crate) fn plan_as(
         let kind = if is_delete {
             OpKind::Delete(key_item)
         } else {
-            let mut body = rec.clone();
+            // The record is copied only when the delete-marker field has to
+            // be stripped from it.
+            let mut body = std::borrow::Cow::Borrowed(rec);
             if mode == WriteMode::Upsert
-                && let (Some(dm), Value::Object(map)) = (&spec.delete_marker, &mut body)
+                && let Some(dm) = &spec.delete_marker
+                && obj.contains_key(&dm.field)
+                && let Value::Object(map) = body.to_mut()
             {
                 map.remove(&dm.field);
             }
@@ -279,16 +305,12 @@ pub(crate) fn plan_as(
         match slots.get(&canon).filter(|_| !ordered) {
             Some(&slot) => {
                 let op = &mut planned.ops[slot];
-                op.kind = kind;
+                op.replace_kind(kind);
                 op.rows.push(i);
             }
             None => {
                 slots.entry(canon.clone()).or_insert(planned.ops.len());
-                planned.ops.push(Op {
-                    rows: vec![i],
-                    kind,
-                    canon,
-                });
+                planned.ops.push(Op::new(vec![i], kind, canon));
             }
         }
     }
@@ -363,6 +385,41 @@ mod tests {
             key: names(),
             ..Default::default()
         }
+    }
+
+    /// CDC-L3: an op's size is measured once and follows a replacement; a
+    /// record without the delete-marker field is planned without being
+    /// copied, one with it has the marker stripped.
+    #[test]
+    fn op_size_is_cached_and_marker_is_stripped_only_when_present() {
+        let mut sp = spec(WriteMode::Upsert);
+        sp.delete_marker = Some(DeleteMarker {
+            field: "op".into(),
+            values: vec!["d".into()],
+        });
+        let rows = vec![
+            json!({"pk": "a", "sk": 1, "v": 1}),
+            json!({"pk": "b", "sk": 1, "v": 2, "op": "u"}),
+        ];
+        let p = plan_as(&rows, &sp, &keys(), ValueFormat::Plain, false);
+        assert_eq!(p.ops.len(), 2);
+        for op in &p.ops {
+            let OpKind::Put(item) = &op.kind else {
+                panic!("put expected")
+            };
+            assert!(!item.contains_key("op"), "marker field is not stored");
+            assert_eq!(op.size(), item_size(item));
+        }
+        let mut op = p.ops[0].clone();
+        let small = op.size();
+        let mut bigger = match &op.kind {
+            OpKind::Put(i) => i.clone(),
+            OpKind::Delete(_) => unreachable!(),
+        };
+        bigger.insert("extra".into(), AttributeValue::S("x".repeat(100)));
+        op.replace_kind(OpKind::Put(bigger.clone()));
+        assert_eq!(op.size(), item_size(&bigger));
+        assert!(op.size() > small);
     }
 
     #[test]
