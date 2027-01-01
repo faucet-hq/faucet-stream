@@ -286,7 +286,13 @@ impl CursorTracker {
         }
         match (a, b) {
             (Value::String(x), Value::String(y)) => {
-                x.trim_end_matches(' ').to_lowercase() == y.trim_end_matches(' ').to_lowercase()
+                let (x, y) = (x.trim_end_matches(' '), y.trim_end_matches(' '));
+                // For ASCII text the two spellings are the same comparison, without a copy.
+                if x.is_ascii() && y.is_ascii() {
+                    x.eq_ignore_ascii_case(y)
+                } else {
+                    x.to_lowercase() == y.to_lowercase()
+                }
             }
             (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
             _ => false,

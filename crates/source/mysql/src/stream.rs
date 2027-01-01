@@ -1246,6 +1246,10 @@ fn charset_probe_query(query: &str, columns: &[String]) -> Option<String> {
 /// coarse as the default collations' equality (R156).
 fn accent_fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    // ASCII text is its own NFKD form and holds no combining marks.
+    if s.is_ascii() {
+        return s.trim_end_matches(' ').to_ascii_lowercase();
+    }
     s.trim_end_matches(' ')
         .nfkd()
         .filter(|c| !is_combining_mark(*c))

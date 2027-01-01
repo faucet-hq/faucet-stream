@@ -362,6 +362,10 @@ struct IncrementalCtx {
 /// coarse as the default collations' equality (R156).
 fn accent_fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    // ASCII text is its own NFKD form and holds no combining marks.
+    if s.is_ascii() {
+        return s.trim_end_matches(' ').to_ascii_lowercase();
+    }
     s.trim_end_matches(' ')
         .nfkd()
         .filter(|c| !is_combining_mark(*c))
@@ -1373,9 +1377,15 @@ mod tests {
         // differ from the stored one, so they are emitted again (a duplicate, never a skip)
         let at = json!({"id": 1, "ts": "2024-02-22T02:00:00.1234567"});
         let after = json!({"id": 2, "ts": "2024-02-22T02:00:00.1234568"});
-        assert!(tracker.admit(&at), "a boundary row must be re-emitted, not lost");
+        assert!(
+            tracker.admit(&at),
+            "a boundary row must be re-emitted, not lost"
+        );
         assert!(tracker.admit(&after));
-        assert_eq!(tracker.bookmark().value, json!("2024-02-22T02:00:00.1234568"));
+        assert_eq!(
+            tracker.bookmark().value,
+            json!("2024-02-22T02:00:00.1234568")
+        );
     }
 
     #[test]
