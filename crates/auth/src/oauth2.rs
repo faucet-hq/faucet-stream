@@ -7,6 +7,7 @@
 //! plus a rotating refresh token can be shared across many connectors without
 //! racing.
 
+use crate::flight::Flight;
 use async_trait::async_trait;
 use faucet_core::http::Client;
 use faucet_core::{AuthProvider, Credential, FaucetError, StateStore};
@@ -55,6 +56,7 @@ pub struct OAuth2ClientCredentialsProvider {
     scopes: Vec<String>,
     expiry_ratio: f64,
     state: Mutex<CachedToken>,
+    flight: Flight,
 }
 
 // Hand-written so `{:?}` (the trait requires `AuthProvider: Debug`, and providers
@@ -84,6 +86,7 @@ impl OAuth2ClientCredentialsProvider {
             scopes: string_array(config, "scopes"),
             expiry_ratio: crate::parse_expiry_ratio(config)?,
             state: Mutex::new(CachedToken::default()),
+            flight: Flight::default(),
         })
     }
 
@@ -106,17 +109,22 @@ impl OAuth2ClientCredentialsProvider {
 #[async_trait]
 impl AuthProvider for OAuth2ClientCredentialsProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         if let Some(tok) = state.valid() {
             return Ok(Credential::Bearer(tok.to_string()));
         }
-        let body = self.fetch().await?;
+        if let Some(e) = self.flight.failed_since(&ticket, "oauth2") {
+            return Err(e);
+        }
+        let body = self.flight.run(self.fetch()).await?;
         state.access_token = Some(body.access_token.clone());
         state.expires_at = expiry_instant(body.expires_in, self.expiry_ratio);
         Ok(Credential::Bearer(body.access_token))
     }
 
     async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         // CAS: only refresh if the cache still holds the stale token.
         if let (Some(cur), Credential::Bearer(stale_tok)) = (state.valid(), stale)
@@ -124,7 +132,10 @@ impl AuthProvider for OAuth2ClientCredentialsProvider {
         {
             return Ok(Credential::Bearer(cur.to_string()));
         }
-        let body = self.fetch().await?;
+        if let Some(e) = self.flight.failed_since(&ticket, "oauth2") {
+            return Err(e);
+        }
+        let body = self.flight.run(self.fetch()).await?;
         state.access_token = Some(body.access_token.clone());
         state.expires_at = expiry_instant(body.expires_in, self.expiry_ratio);
         Ok(Credential::Bearer(body.access_token))
@@ -188,6 +199,7 @@ struct RefreshCore {
     /// when the default key holds nothing so the upgrade path can be named.
     legacy_key: Option<String>,
     state: Arc<Mutex<RefreshState>>,
+    flight: Flight,
 }
 
 /// A refresh-token grant: the access token is obtained by presenting a
@@ -268,6 +280,7 @@ impl RefreshCore {
             store_key,
             seed,
             legacy_key,
+            flight: Flight::default(),
             state: Arc::new(Mutex::new(RefreshState {
                 refresh_token,
                 ..Default::default()
@@ -667,7 +680,7 @@ impl OAuth2RefreshProvider {
             faucet_core::http::inherit_reference_policy(async move {
                 let _inflight = inflight;
                 let mut guard = guard;
-                core.refresh(&mut guard).await
+                core.flight.run(core.refresh(&mut guard)).await
             })
             .instrument(tracing::Span::current()),
         );
@@ -683,6 +696,7 @@ impl OAuth2RefreshProvider {
 #[async_trait]
 impl AuthProvider for OAuth2RefreshProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
+        let ticket = self.core.flight.ticket();
         let guard = self.core.state.clone().lock_owned().await;
         // A token without `expires_in` (optional in RFC 6749 §5.1) is reused
         // until a 401 invalidates it, like every other provider.
@@ -693,10 +707,14 @@ impl AuthProvider for OAuth2RefreshProvider {
             (Some(tok), None) => return Ok(Credential::Bearer(tok.clone())),
             _ => {}
         }
+        if let Some(e) = self.core.flight.failed_since(&ticket, "oauth2_refresh") {
+            return Err(e);
+        }
         self.refresh_detached(guard).await
     }
 
     async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let ticket = self.core.flight.ticket();
         let guard = self.core.state.clone().lock_owned().await;
         // CAS: another connector may have already refreshed; if the cached token
         // no longer equals the stale one, hand back the fresh token.
@@ -704,6 +722,9 @@ impl AuthProvider for OAuth2RefreshProvider {
             && cur != stale_tok
         {
             return Ok(Credential::Bearer(cur.clone()));
+        }
+        if let Some(e) = self.core.flight.failed_since(&ticket, "oauth2_refresh") {
+            return Err(e);
         }
         self.refresh_detached(guard).await
     }

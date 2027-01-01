@@ -4661,6 +4661,7 @@ dependencies = [
  "hmac 0.12.1",
  "jsonpath-rust",
  "jsonwebtoken 10.4.0",
+ "metrics",
  "percent-encoding",
  "reqwest 0.13.5",
  "serde",

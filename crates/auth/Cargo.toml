@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["time", "sync", "fs", "io-util", "rt"] }
 reqwest = { workspace = true, features = ["json", "form"] }
 jsonpath-rust.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 # HMAC-SHA256 request signing, used by the always-available `flow` provider
 # (#511) and by OAuth1 (#496).
 hmac.workspace = true

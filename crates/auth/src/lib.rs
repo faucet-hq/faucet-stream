@@ -22,6 +22,7 @@
 //!
 //! [`Arc`]: std::sync::Arc
 
+mod flight;
 mod flow;
 #[cfg(feature = "google-sa")]
 mod google_sa;
