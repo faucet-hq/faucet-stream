@@ -75,7 +75,10 @@ pub(crate) enum ScanEvent {
 }
 
 struct PageOut {
-    items: Vec<HashMap<String, AttributeValue>>,
+    /// The page's items as JSON, converted while the SDK output is borrowed (no
+    /// copy of the attribute maps); a conversion failure is the run's error, not
+    /// a retryable request failure.
+    items: Result<Vec<Value>, FaucetError>,
     last: Option<HashMap<String, AttributeValue>>,
     capacity: Option<f64>,
 }
@@ -109,7 +112,11 @@ async fn fetch_page(
             .await
             .map_err(|e| sdk_error_parts(&e))?;
         return Ok(PageOut {
-            items: out.items().to_vec(),
+            items: out
+                .items()
+                .iter()
+                .map(|i| config.value_format.item_to_json(i))
+                .collect(),
             last: out.last_evaluated_key().cloned(),
             capacity: out.consumed_capacity().and_then(|c| c.capacity_units()),
         });
@@ -133,7 +140,11 @@ async fn fetch_page(
         .await
         .map_err(|e| sdk_error_parts(&e))?;
     Ok(PageOut {
-        items: out.items().to_vec(),
+        items: out
+                .items()
+                .iter()
+                .map(|i| config.value_format.item_to_json(i))
+                .collect(),
         last: out.last_evaluated_key().cloned(),
         capacity: out.consumed_capacity().and_then(|c| c.capacity_units()),
     })
@@ -204,12 +215,7 @@ pub(crate) async fn run_segment_in(
             }
         };
         consumed += page.capacity.unwrap_or(0.0);
-        let items = match page
-            .items
-            .iter()
-            .map(|i| config.value_format.item_to_json(i))
-            .collect()
-        {
+        let items = match page.items {
             Ok(v) => v,
             Err(error) => {
                 let _ = tx.send(ScanEvent::Failed { segment, error }).await;
