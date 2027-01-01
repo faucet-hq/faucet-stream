@@ -168,12 +168,20 @@ pub fn record_covered(record: &Value, position: &Value) -> Option<bool> {
     let topic = record.get("topic")?.as_str()?;
     let partition = i32::try_from(record.get("partition")?.as_i64()?).ok()?;
     let offset = record.get("offset")?.as_i64()?;
-    let positions = offsets(position)?;
-    Some(
-        positions
-            .get(&(topic.to_string(), partition))
-            .is_some_and(|next| offset < *next),
-    )
+    // Scan the bookmark in place: no clone, no per-call map. The last
+    // matching entry wins (as a map insert would); a malformed entry is not
+    // a bookmark.
+    let entries = position.get("partition_offsets")?.as_array()?;
+    let mut next: Option<i64> = None;
+    for e in entries {
+        let t = e.get("topic")?.as_str()?;
+        let p = i32::try_from(e.get("partition")?.as_i64()?).ok()?;
+        let o = e.get("offset")?.as_i64()?;
+        if t == topic && p == partition {
+            next = Some(o);
+        }
+    }
+    Some(next.is_some_and(|next| offset < next))
 }
 
 /// Generate the `state_key` for a `(group_id, topics)` pair.
@@ -187,7 +195,24 @@ pub fn record_covered(record: &Value, position: &Value) -> Option<bool> {
 pub fn state_key(group_id: &str, topics: &[String]) -> String {
     let mut sorted = topics.to_vec();
     sorted.sort();
-    format!("kafka:{group_id}:{}", sorted.join(":"))
+    let topics = sorted.join(":");
+    let plain = format!("kafka:{group_id}:{topics}");
+    // Every key the state layer accepts keeps its rendering, so no stored
+    // bookmark is orphaned (a `:` in the group id stays ambiguous, exactly
+    // as before, for the same reason).
+    if faucet_core::state::validate_state_key(&plain).is_ok() {
+        return plain;
+    }
+    // Such a key was refused at run start, so no bookmark exists under it: it
+    // is rendered readable-plus-hash instead of failing.
+    use faucet_core::state_key::encode_component;
+    let group = encode_component(group_id, false);
+    let topics = if topics.len() <= 64 && encode_component(&topics, true) == topics {
+        topics
+    } else {
+        encode_component(&topics, false)
+    };
+    format!("kafka:{group}:{topics}")
 }
 
 #[cfg(test)]
@@ -277,6 +302,41 @@ mod tests {
         );
         assert_eq!(record_covered(&json!({ "value": 1 }), &at), None);
         assert_eq!(record_covered(&rec(0, 4), &json!(null)), None);
+    }
+
+    #[test]
+    fn state_key_keeps_every_accepted_rendering_and_fixes_the_rest() {
+        // Accepted keys are frozen (including `/`, `:` and long ids).
+        for g in ["g1", "grp/a", "a:b", "a.b-c_d"] {
+            assert_eq!(state_key(g, &["t".into()]), format!("kafka:{g}:t"));
+        }
+        let long = "x".repeat(100);
+        assert_eq!(state_key(&long, &["t".into()]), format!("kafka:{long}:t"));
+        // Refused keys are rendered valid.
+        for (g, topics) in [
+            ("my group", vec!["t".to_string()]),
+            ("g@x", vec!["t".to_string()]),
+            ("g", (0..60).map(|i| format!("topic-number-{i}")).collect()),
+        ] {
+            let k = state_key(g, &topics);
+            assert!(faucet_core::state::validate_state_key(&k).is_ok(), "{k}");
+        }
+    }
+
+    #[test]
+    fn record_covered_scanner_matches_the_map_version() {
+        let pos = json!({"partition_offsets": [
+            {"topic": "t", "partition": 0, "offset": 5},
+            {"topic": "t", "partition": 0, "offset": 9},
+            {"topic": "u", "partition": 1, "offset": 3},
+        ]});
+        let rec = |t: &str, p: i64, o: i64| json!({"topic": t, "partition": p, "offset": o});
+        assert_eq!(record_covered(&rec("t", 0, 8), &pos), Some(true));
+        assert_eq!(record_covered(&rec("t", 0, 9), &pos), Some(false));
+        assert_eq!(record_covered(&rec("u", 2, 0), &pos), Some(false));
+        assert_eq!(record_covered(&rec("t", 0, 1), &json!({"x": 1})), None);
+        let bad = json!({"partition_offsets": [{"topic": "t", "partition": 0}]});
+        assert_eq!(record_covered(&rec("t", 0, 1), &bad), None);
     }
 
     #[test]
