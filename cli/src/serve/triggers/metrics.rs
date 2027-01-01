@@ -119,6 +119,13 @@ pub fn loop_suspected(trigger: &str, suspected: bool) {
         .set(if suspected { 1.0 } else { 0.0 });
 }
 
+/// A `dataset_updated` fire waited for the fire-rate guard (counted once per
+/// throttled episode; the fire is kept, not dropped).
+pub fn rate_limited(trigger: &str) {
+    counter!("faucet_serve_dataset_trigger_rate_limited_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
+
 /// Another live server holds this trigger's state under a different
 /// definition; this server skips it (#1190, DSTRIG-L10).
 pub fn definition_mismatch(trigger: &str, held: bool) {

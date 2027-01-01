@@ -64,9 +64,9 @@ pub struct DatasetUpdatedWatcher {
     never_seen: Vec<String>,
     /// References an event or catalog record has named, for good.
     seen_refs: BTreeSet<String>,
-    /// When this replica submitted its recent fires (for
+    /// When this replica submitted its recent fires, per tenant scope (for
     /// [`MAX_FIRES_PER_MINUTE`]).
-    recent_fires: std::collections::VecDeque<Instant>,
+    fire_rate: FireRate,
     /// The pending fire each scope already counted a "kept" outcome for, so
     /// a queue that stays full is counted once, not on every poll.
     kept_noted: BTreeMap<Option<String>, String>,
@@ -88,6 +88,41 @@ pub struct DatasetUpdatedWatcher {
     /// Scopes whose state another live server's definition owns; this
     /// server skips them (DSTRIG-L10).
     held: BTreeSet<Option<String>>,
+}
+
+/// The fire-rate window of each tenant scope of one trigger, and which scopes
+/// are in a throttled episode (so one is reported once, not on every poll).
+#[derive(Debug, Default)]
+struct FireRate {
+    fires: BTreeMap<Option<String>, std::collections::VecDeque<Instant>>,
+    throttled: BTreeSet<Option<String>>,
+}
+
+impl FireRate {
+    /// Take a slot for a fire of `scope`: `Ok` when fewer than `limit` fires
+    /// started in the last `window`, else `Err(first)` where `first` is true
+    /// for the first refusal of an episode.
+    fn take(
+        &mut self,
+        scope: &Option<String>,
+        now: Instant,
+        limit: usize,
+        window: Duration,
+    ) -> Result<(), bool> {
+        let fires = self.fires.entry(scope.clone()).or_default();
+        while fires
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
+            fires.pop_front();
+        }
+        if fires.len() >= limit {
+            return Err(self.throttled.insert(scope.clone()));
+        }
+        fires.push_back(now);
+        self.throttled.remove(scope);
+        Ok(())
+    }
 }
 
 /// What reading a scope's state came to.
@@ -117,7 +152,7 @@ impl DatasetUpdatedWatcher {
             last_failure: None,
             never_seen: Vec::new(),
             seen_refs: BTreeSet::new(),
-            recent_fires: std::collections::VecDeque::new(),
+            fire_rate: FireRate::default(),
             kept_noted: BTreeMap::new(),
             cursors: BTreeMap::new(),
             backlogs: BTreeMap::new(),
@@ -566,26 +601,27 @@ impl DatasetUpdatedWatcher {
         // A trigger that fires faster than the guard allows (a loop between
         // triggers) waits: the pending fire stays and is submitted at a
         // later poll, at most MAX_FIRES_PER_MINUTE a minute.
-        let window = Duration::from_secs(60);
-        while self
-            .recent_fires
-            .front()
-            .is_some_and(|t| t.elapsed() >= window)
-        {
-            self.recent_fires.pop_front();
-        }
-        if self.recent_fires.len() >= MAX_FIRES_PER_MINUTE {
-            metrics::dropped(&self.name, "rate_limited");
-            tracing::warn!(
-                trigger = %self.name,
-                limit = MAX_FIRES_PER_MINUTE,
-                "this dataset_updated trigger is firing more than {MAX_FIRES_PER_MINUTE} times a \
-                 minute (a loop between triggers?); the fire waits"
-            );
+        if let Err(first) = self.fire_rate.take(
+            scope,
+            Instant::now(),
+            MAX_FIRES_PER_MINUTE,
+            Duration::from_secs(60),
+        ) {
+            // The fire is kept, so it is not a drop: one count and one WARN
+            // per throttled episode, not one per poll.
+            if first {
+                metrics::rate_limited(&self.name);
+                tracing::warn!(
+                    trigger = %self.name,
+                    tenant = scope.as_deref().unwrap_or("-"),
+                    limit = MAX_FIRES_PER_MINUTE,
+                    "this dataset_updated trigger is firing more than {MAX_FIRES_PER_MINUTE} times \
+                     a minute (a loop between triggers?); the fire waits"
+                );
+            }
             self.busy.insert(scope.clone());
             return Ok(false);
         }
-        self.recent_fires.push_back(Instant::now());
         let event = TriggerEvent::DatasetUpdated {
             key: pending.key.clone(),
             upstream_runs: pending.upstream_runs(),
@@ -925,5 +961,36 @@ impl Watcher for DatasetUpdatedWatcher {
             Some(e) => Err(e),
             None => Ok(fired),
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// PR #1194 review (A-6, DSTRIG-M1): the window is per tenant scope, an
+    /// episode is reported once, a slot freed by time ends the episode.
+    #[test]
+    fn the_fire_rate_window_is_per_scope_and_reports_an_episode_once() {
+        let mut rate = FireRate::default();
+        let (a, b): (Option<String>, Option<String>) = (Some("acme".into()), Some("beta".into()));
+        let t0 = Instant::now();
+        let window = Duration::from_secs(60);
+        assert_eq!(rate.take(&a, t0, 2, window), Ok(()));
+        assert_eq!(rate.take(&a, t0, 2, window), Ok(()));
+        // A third fire of acme waits; beta is unaffected by acme's fires.
+        assert_eq!(rate.take(&a, t0, 2, window), Err(true), "first refusal");
+        assert_eq!(rate.take(&a, t0, 2, window), Err(false), "same episode");
+        assert_eq!(rate.take(&b, t0, 2, window), Ok(()));
+        assert_eq!(rate.take(&None, t0, 2, window), Ok(()));
+        // After the window the slots are free again and the episode ends.
+        let later = t0 + window;
+        assert_eq!(rate.take(&a, later, 2, window), Ok(()));
+        assert_eq!(rate.take(&a, later, 2, window), Ok(()));
+        assert_eq!(
+            rate.take(&a, later, 2, window),
+            Err(true),
+            "a new episode is reported again"
+        );
     }
 }

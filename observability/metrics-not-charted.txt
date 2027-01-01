@@ -82,3 +82,4 @@ faucet_serve_connections: open HTTP connections of the control-plane listener (#
 faucet_serve_connection_timeouts_total: connections closed for a slow request head (#1190); a slowloris or broken-client signal
 faucet_serve_connection_refused_total: connections answered 503 over --max-connections (#1190)
 faucet_serve_callbacks_in_flight: completion callbacks being delivered by this replica (#1190); compare with --callback-concurrency
+faucet_serve_dataset_trigger_rate_limited_total: a dataset_updated fire waited for the 60-a-minute guard (#1190); alerted on by FaucetServeDatasetTriggerRateLimited

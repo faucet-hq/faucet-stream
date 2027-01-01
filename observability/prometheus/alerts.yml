@@ -497,6 +497,18 @@ groups:
             server started anyway: each chain is bounded by `max_chain_depth`
             and a trigger fires at most 60 times a minute. Break the chain, or
             start the server with `--refuse-trigger-loops` to refuse it.
+      - alert: FaucetServeDatasetTriggerRateLimited
+        expr: increase(faucet_serve_dataset_trigger_rate_limited_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} hit its fire-rate guard"
+          description: >-
+            The trigger (or one tenant's stream of it) started more than 60
+            runs in a minute and its next fire is waiting. That is what a loop
+            between triggers looks like; it can also be a burst. Check
+            GET /v1/triggers and the catalog's lineage for a chain that writes
+            a dataset the trigger watches.
       - alert: FaucetServeDatasetTriggerDefinitionMismatch
         expr: faucet_serve_dataset_trigger_definition_mismatch == 1
         for: 30m

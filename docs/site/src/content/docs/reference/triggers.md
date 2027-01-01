@@ -530,8 +530,8 @@ dataset that, through other `dataset_updated` triggers, leads back to the
 datasets it watches, the server warns (the cycle is named), sets
 `faucet_serve_dataset_trigger_loop_suspected{trigger}` to 1 and starts anyway,
 because the edges are history, not proof. A trigger fires at most 60 times a
-minute on one replica (a pending fire waits, counted
-`reason="rate_limited"`). `--refuse-trigger-loops` restores the refusal. A
+minute per tenant scope on one replica (a pending fire waits; the throttled episode is counted
+once in `faucet_serve_dataset_trigger_rate_limited_total` and alerted on). `--refuse-trigger-loops` restores the refusal. A
 target whose name or last datasets are unknown passes.
 
 **Rolling updates and state.** The stored state records which server wrote
@@ -714,8 +714,9 @@ faucet schema triggers     # print the JSON Schema for the triggers file
 | `faucet_serve_triggers_fired_total` | Counter | `trigger`, `type` | Total trigger fires |
 | `faucet_serve_trigger_runs_enqueued_total` | Counter | `trigger` | Runs successfully enqueued |
 | `faucet_serve_trigger_runs_coalesced_total` | Counter | `trigger` | Fires coalesced — webhook debounce, or an idempotency-conflict no-op |
-| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`), or the server was draining (`draining`) or could not answer (`unavailable`: these two keep the fire and are not attempts), or the trigger hit its fire-rate guard (`rate_limited`) |
+| `faucet_serve_trigger_runs_dropped_total` | Counter | `trigger`, `reason` | Fires dropped: the run queue was full (`queue_full`), the tenant was at its limit (`tenant_limit`), or a `dataset_updated` fire was dropped for its chain depth (`chain_depth`), a rolled-back upstream (`rolled_back`), five failed submits (`error`) or a refusal (`failed`), or the server was draining (`draining`) or could not answer (`unavailable`: these two keep the fire and are not attempts) |
 | `faucet_serve_trigger_watcher_panics_total` | Counter | `trigger` | Polls that panicked and were turned into failed polls |
+| `faucet_serve_dataset_trigger_rate_limited_total` | Counter | `trigger` | A `dataset_updated` trigger (one tenant's stream of it) reached its fire-rate guard of 60 fires a minute and the fire waits; counted once per throttled episode (the fire is kept, so it is not in `runs_dropped_total`) |
 | `faucet_serve_dataset_trigger_loop_suspected` | Gauge | `trigger` | 1 while the catalog suggests the trigger sits on a loop |
 | `faucet_serve_dataset_trigger_definition_mismatch` | Gauge | `trigger` | 1 while this server skips the trigger because another live server holds its state under a different definition (the trigger's `problem` says so); it takes the state over once that server is gone, with one reset |
 | `faucet_serve_trigger_upstream_lag_seconds` | Histogram | `trigger` | `dataset_updated`: seconds from the newest consumed update being recorded to the run being submitted |
