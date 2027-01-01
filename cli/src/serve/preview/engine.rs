@@ -109,6 +109,68 @@ pub const PREVIEW_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// streams at.
 pub const PREVIEW_UNLIMITED_PAGE_ROWS: usize = faucet_core::DEFAULT_BATCH_SIZE;
 
+/// How one read is paged so the byte budget can bind before a page is in
+/// memory (#1190, G-SERVE-M3): a page arrives whole, so its size is what the
+/// budget cannot interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagePlan {
+    /// The longest line or record the read accepts.
+    pub max_line: usize,
+    /// Rows per page asked of the source.
+    pub page_rows: usize,
+}
+
+/// A line limit never below this, so a small test budget does not reject
+/// ordinary lines.
+const MIN_LINE_BYTES: usize = 1024 * 1024;
+/// Pages never smaller than this many rows.
+const MIN_PAGE_ROWS: usize = 32;
+/// Pages never larger than this many rows.
+const MAX_PAGE_ROWS: usize = 1000;
+
+impl PagePlan {
+    /// The plan for a response-size budget: a line is at most a sixteenth of
+    /// the budget, a page at most about two budgets of such lines.
+    pub fn for_budget(max_bytes: usize) -> Self {
+        let max_line = (max_bytes / 16).max(MIN_LINE_BYTES);
+        let page_rows =
+            (max_bytes.saturating_mul(2) / max_line).clamp(MIN_PAGE_ROWS, MAX_PAGE_ROWS);
+        Self {
+            max_line,
+            page_rows,
+        }
+    }
+
+    /// `config` with the source's own page size and line limit lowered to the
+    /// plan, for the keys the connector declares. A key the config leaves out
+    /// keeps its default; a `batch_size` of `0` ("do not batch") is left
+    /// alone, it is the caller's choice and never sent by the handler.
+    pub fn apply(&self, kind: &str, mut config: Value) -> Value {
+        let declared = |key: &str| {
+            kind == super::jsonl::KIND
+                || crate::registry::cached_connector_schema(true, kind)
+                    .is_some_and(|s| s.get("properties").is_some_and(|p| p.get(key).is_some()))
+        };
+        let Some(obj) = config.as_object_mut() else {
+            return config;
+        };
+        if declared("batch_size")
+            && let Some(n) = obj.get("batch_size").and_then(Value::as_u64)
+            && n > self.page_rows as u64
+        {
+            obj.insert("batch_size".into(), Value::from(self.page_rows as u64));
+        }
+        if declared("max_line_bytes") {
+            let lowered = match obj.get("max_line_bytes").and_then(Value::as_u64) {
+                Some(n) => n.min(self.max_line as u64),
+                None => self.max_line as u64,
+            };
+            obj.insert("max_line_bytes".into(), Value::from(lowered));
+        }
+        config
+    }
+}
+
 /// The non-row bounds on one read.
 ///
 /// Separated from the constants above, and passed in rather than read from them,
@@ -241,7 +303,8 @@ async fn read_inner(
         RowCap::Rows(n) => Some(n.max(1).saturating_add(1)),
         RowCap::Unlimited => None,
     };
-    let source = build_source(&req.kind, req.config.clone(), auth).await?;
+    let plan = PagePlan::for_budget(bounds.max_bytes);
+    let source = build_source(&req.kind, plan.apply(&req.kind, req.config.clone()), auth).await?;
 
     let mut rows: Vec<Value> = Vec::new();
     if let Some(want) = want {
@@ -257,7 +320,9 @@ async fn read_inner(
         // The per-page hint. Never `0` ("drain into one page"): a bound that is
         // checked as pages arrive cannot interrupt a read that arrives all at
         // once. An unlimited read is unlimited in rows, paged all the same.
-        let hint = want.unwrap_or(PREVIEW_UNLIMITED_PAGE_ROWS);
+        let hint = want
+            .unwrap_or(PREVIEW_UNLIMITED_PAGE_ROWS)
+            .min(plan.page_rows);
         let mut pages = source.stream_pages(&context, hint);
         'outer: while let Some(page) = pages.next().await {
             let page = page?;
@@ -601,6 +666,71 @@ mod tests {
             }),
             rows: RowCap::Unlimited,
         }
+    }
+
+    /// PR #1194 review (A-5, G-SERVE-M3): a read's page size and line limit
+    /// follow the byte budget, only for the keys a connector declares, and a
+    /// deliberate `batch_size: 0` is left alone.
+    #[test]
+    fn the_page_plan_follows_the_budget_and_touches_only_declared_keys() {
+        let default = PagePlan::for_budget(PREVIEW_MAX_BYTES);
+        assert_eq!(
+            default,
+            PagePlan {
+                max_line: 4 * 1024 * 1024,
+                page_rows: 32
+            }
+        );
+        let small = PagePlan::for_budget(64);
+        assert_eq!(small.max_line, 1024 * 1024, "never below the floor");
+        assert_eq!(small.page_rows, MIN_PAGE_ROWS);
+        assert!(PagePlan::for_budget(usize::MAX).page_rows <= MAX_PAGE_ROWS);
+
+        let lowered = default.apply(
+            "jsonl",
+            serde_json::json!({"path": "p", "batch_size": 5001, "max_line_bytes": 1u64 << 40}),
+        );
+        assert_eq!(lowered["batch_size"], 32);
+        assert_eq!(lowered["max_line_bytes"], 4 * 1024 * 1024);
+        // A smaller batch stays, an absent line limit gets the plan's, and
+        // the documented zero sentinel is not rewritten.
+        let kept = default.apply("jsonl", serde_json::json!({"path": "p", "batch_size": 10}));
+        assert_eq!(kept["batch_size"], 10);
+        assert_eq!(kept["max_line_bytes"], 4 * 1024 * 1024);
+        let zero = default.apply("jsonl", serde_json::json!({"path": "p", "batch_size": 0}));
+        assert_eq!(zero["batch_size"], 0);
+        // A kind that declares neither key is left as it was.
+        let other = default.apply(
+            "no-such-kind",
+            serde_json::json!({"batch_size": 5001, "x": 1}),
+        );
+        assert_eq!(other, serde_json::json!({"batch_size": 5001, "x": 1}));
+    }
+
+    /// PR #1194 review (A-5): a line past the plan's limit ends the read with
+    /// the source's own error instead of being buffered.
+    #[tokio::test]
+    async fn a_line_past_the_plans_limit_fails_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("wide.jsonl");
+        let blob = "x".repeat(1024 * 1024 + 1024);
+        std::fs::write(&p, format!("{{\"blob\":\"{blob}\"}}\n")).unwrap();
+        let req = PreviewRequest {
+            kind: "jsonl".into(),
+            config: serde_json::json!({ "path": p.to_string_lossy() }),
+            rows: RowCap::Rows(10),
+        };
+        let err = read_capped_with(
+            &req,
+            &AuthCatalog::new(),
+            Bounds {
+                max_bytes: 64,
+                ..Bounds::default()
+            },
+        )
+        .await
+        .expect_err("a line over the limit is an error");
+        assert!(err.to_string().to_lowercase().contains("line"), "{err}");
     }
 
     #[tokio::test]
