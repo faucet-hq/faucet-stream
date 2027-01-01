@@ -511,10 +511,10 @@ pub struct RunRecord {
     /// wrote literally into the stored body, which the run may reach although
     /// they are private ([`crate::serve::load::operator_written_hosts`]).
     /// A claim, a shard or a re-load on a peer applies the same list. `None`
-    /// is a record that never stored one (an older release, a run that is not
-    /// a tenant's run of an operator's template): it runs as it did before the
-    /// list existed, not confined to an empty one. `Some(vec![])` is a
-    /// confined run with no private host.
+    /// is a record stored before the field existed, or one that is not a
+    /// tenant's run of an operator's template: it runs unconfined, as such
+    /// runs did before the list. `Some(vec![])` is a confined run with no
+    /// private host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hosts: Option<Vec<String>>,
     /// The execution pool the run belongs to (#957): only a replica serving

@@ -174,6 +174,59 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
     }
 
+    /// PR #1194 round 3 (R3-8): after the concurrent index builds the
+    /// connection they used is back on the migration's short `lock_timeout`
+    /// (read from the server, not compared as SQL text). A one-connection
+    /// pool makes the connection read back the very one the builds used.
+    #[tokio::test]
+    async fn a_migration_connection_is_back_on_the_short_lock_timeout_after_the_indexes() {
+        use testcontainers::ImageExt;
+        let Some(pg) = faucet_conformance::containers::start_or_skip(
+            || testcontainers_modules::postgres::Postgres::default().with_tag("16-alpine"),
+            &Default::default(),
+        )
+        .await
+        else {
+            return;
+        };
+        let port = pg.get_host_port_ipv4(5432).await.expect("postgres port");
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let short_ms = super::super::sql::migration_lock_timeout_ms();
+        assert_ne!(
+            short_ms,
+            super::super::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS,
+            "the test needs the two timeouts to differ"
+        );
+        let set_short = format!("SET lock_timeout = '{short_ms}ms'; SET statement_timeout = 0");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(move |conn, _| {
+                let set_short = set_short.clone();
+                Box::pin(async move {
+                    sqlx::Executor::execute(&mut *conn, set_short.as_str()).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        super::super::sql::migrate!(&pool, "BEGIN").unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let now: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(&format!("SET lock_timeout = '{short_ms}ms'"))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let short: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(now, short, "the long index timeout must not stay behind");
+    }
+
     #[tokio::test]
     async fn an_unreachable_database_fails_the_migration_lock() {
         let pool = PgPoolOptions::new()
