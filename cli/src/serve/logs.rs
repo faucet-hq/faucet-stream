@@ -19,13 +19,24 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
 /// Per-run ring-buffer capacity (lines). Past this the oldest line is evicted and
 /// late `/logs` subscribers see a `truncated` event.
 pub const RING_CAPACITY: usize = 10_000;
+
+/// Per-run ring-buffer size (bytes of line text). A run that logs 16 KiB lines
+/// would otherwise hold about 160 MB in its ring; past this the oldest lines
+/// are evicted too (#1190, SERVE-AUTO-L10). The durable run log is the full
+/// record.
+pub const RING_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long a finished run is remembered as closed, so a late line from a
+/// detached task does not re-create its buffer or its writer entry (#1190,
+/// SERVE-AUTO-L3).
+const CLOSED_TTL: Duration = Duration::from_secs(600);
 
 /// Live-tail broadcast channel depth. A `/logs` reader that falls this far behind
 /// gets a `truncated` event rather than blocking producers.
@@ -88,6 +99,8 @@ pub enum LogMsg {
 /// One run's bounded log buffer: a ring for backfill + a broadcast for live tail.
 struct RunBuffer {
     ring: Mutex<VecDeque<LogLine>>,
+    /// Bytes of line text in the ring; changed only under the ring lock.
+    ring_bytes: AtomicUsize,
     seq: AtomicU64,
     tx: broadcast::Sender<LogMsg>,
     ended: AtomicBool,
@@ -98,6 +111,7 @@ impl RunBuffer {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             ring: Mutex::new(VecDeque::with_capacity(64)),
+            ring_bytes: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
             tx,
             ended: AtomicBool::new(false),
@@ -114,10 +128,20 @@ impl RunBuffer {
         // never drops the lower as already seen (#1168, R411).
         let mut ring = self.ring.lock().expect("log ring poisoned");
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let size = line.len();
         let entry = LogLine { seq, line };
-        if ring.len() == RING_CAPACITY {
-            ring.pop_front();
+        let mut bytes = self.ring_bytes.load(Ordering::Relaxed);
+        let mut evicted = 0usize;
+        while ring.len() >= RING_CAPACITY || (bytes + size > RING_MAX_BYTES && !ring.is_empty()) {
+            let Some(old) = ring.pop_front() else { break };
+            bytes = bytes.saturating_sub(old.line.len());
+            evicted += old.line.len();
         }
+        if evicted > 0 {
+            metrics::counter!("faucet_serve_run_log_ring_evicted_bytes_total")
+                .increment(evicted as u64);
+        }
+        self.ring_bytes.store(bytes + size, Ordering::Relaxed);
         ring.push_back(entry.clone());
         // No live subscribers → Err; the ring still holds the line for backfill.
         let _ = self.tx.send(LogMsg::Line(entry));
@@ -159,6 +183,8 @@ pub struct LogHub {
     /// The history the writer persists to, set with persistence; used to
     /// register a run's writer watermark when the run opens.
     history: Arc<OnceLock<Arc<dyn RunHistory>>>,
+    /// Runs that ended on this instance, and when (#1190, SERVE-AUTO-L3).
+    closed: Arc<DashMap<String, std::time::Instant>>,
 }
 
 impl LogHub {
@@ -242,6 +268,9 @@ impl LogHub {
     /// unless persistence is on; a failed registration is counted and logged
     /// and the run proceeds (the writer registers at its first line instead).
     pub async fn open_run(&self, run_id: &str) {
+        // A run id that starts again on this instance (a second shard, a
+        // failover re-run) logs normally.
+        self.closed.remove(run_id);
         let (Some(tx), Some(history)) = (self.persist.get(), self.history.get()) else {
             return;
         };
@@ -283,8 +312,31 @@ impl LogHub {
         line: String,
         attrs: std::collections::BTreeMap<String, String>,
     ) {
-        let seq = self.buffer(run_id).push(line.clone());
-        if let Some(tx) = self.persist.get()
+        if self.closed.contains_key(run_id) {
+            // A late line of a finished run (a detached task warning after the
+            // end): the live tail may still show it while its buffer exists,
+            // but it is never persisted, and it does not bring a dropped
+            // buffer back. It still reaches the process's own log output.
+            if let Some(buf) = self.inner.get(run_id) {
+                buf.value().push(line);
+            }
+            if self.persist.get().is_some() {
+                metrics::counter!(
+                    "faucet_serve_run_logs_dropped_total", "reason" => "after_end"
+                )
+                .increment(1);
+            }
+            return;
+        }
+        // The line is cloned only when it is also persisted.
+        let tx = self.persist.get();
+        let buffer = self.buffer(run_id);
+        let (seq, persisted) = if tx.is_some() {
+            (buffer.push(line.clone()), Some(line))
+        } else {
+            (buffer.push(line), None)
+        };
+        if let (Some(tx), Some(line)) = (tx, persisted)
             && tx
                 .try_send(PersistMsg::Line {
                     run_id: run_id.to_string(),
@@ -329,6 +381,8 @@ impl LogHub {
     /// Mark a run terminal: broadcast `End` so live readers can close, and flush
     /// the run's durable-log buffer (#529).
     pub fn finish(&self, run_id: &str) {
+        self.closed
+            .insert(run_id.to_string(), std::time::Instant::now());
         if let Some(buf) = self.inner.get(run_id) {
             buf.finish();
         }
@@ -353,6 +407,14 @@ impl LogHub {
     /// Drop a run's buffer, freeing its ring (called after the drain window).
     pub fn drop_run(&self, run_id: &str) {
         self.inner.remove(run_id);
+        self.closed.retain(|_, at| at.elapsed() < CLOSED_TTL);
+    }
+
+    /// Whether `run_id` ended on this instance and has not started again
+    /// (tests).
+    #[cfg(test)]
+    fn is_closed(&self, run_id: &str) -> bool {
+        self.closed.contains_key(run_id)
     }
 }
 
@@ -408,6 +470,10 @@ async fn persist_writer(
 ) {
     let cap = max_lines_per_run as u64;
     let mut runs: HashMap<String, RunPersistState> = HashMap::new();
+    // Runs that ended here: a line of one that is still queued, or that a
+    // detached task logs afterwards, must not start a new writer entry the
+    // run never closes (#1190, SERVE-AUTO-L3).
+    let mut ended: HashMap<String, std::time::Instant> = HashMap::new();
 
     async fn flush(history: &Arc<dyn RunHistory>, run_id: &str, st: &mut RunPersistState) {
         if st.pending.is_empty() {
@@ -480,6 +546,7 @@ async fn persist_writer(
                 if rx.is_empty() {
                     mark_quiet(&history, &mut runs).await;
                 }
+                ended.retain(|_, at| at.elapsed() < CLOSED_TTL);
                 fold_queue_drops(&history, &queue_dropped).await;
                 continue;
             }
@@ -493,6 +560,17 @@ async fn persist_writer(
                 line,
                 attrs,
             } => {
+                if !runs.contains_key(&run_id)
+                    && ended
+                        .get(&run_id)
+                        .is_some_and(|at| at.elapsed() < CLOSED_TTL)
+                {
+                    metrics::counter!(
+                        "faucet_serve_run_logs_dropped_total", "reason" => "after_end"
+                    )
+                    .increment(1);
+                    continue;
+                }
                 if !runs.contains_key(&run_id)
                     && let Err(e) = history
                         .log_ship_writer_mark(&run_id, seq.saturating_sub(1))
@@ -529,12 +607,14 @@ async fn persist_writer(
                 }
             }
             PersistMsg::Open { run_id } => {
+                ended.remove(&run_id);
                 runs.entry(run_id).or_default();
             }
             PersistMsg::End { run_id } => {
                 if let Some(mut st) = runs.remove(&run_id) {
                     close(&history, &run_id, &mut st).await;
                 }
+                ended.insert(run_id, std::time::Instant::now());
                 fold_queue_drops(&history, &queue_dropped).await;
             }
             PersistMsg::Shutdown => {
@@ -991,6 +1071,48 @@ mod tests {
             snapshot.windows(2).all(|w| w[0].seq < w[1].seq),
             "sequence numbers must be strictly increasing"
         );
+    }
+
+    /// #1190 SERVE-AUTO-L10: the ring is bounded by bytes as well as lines,
+    /// keeps the newest lines and a contiguous sequence.
+    #[test]
+    fn the_ring_is_bounded_by_bytes_too() {
+        let hub = LogHub::new();
+        let big = "x".repeat(16 * 1024);
+        for i in 0..1_000 {
+            hub.append("r", format!("{i:04}{big}"));
+        }
+        let (snapshot, _rx, _) = hub.reader("r").unwrap();
+        let bytes: usize = snapshot.iter().map(|l| l.line.len()).sum();
+        assert!(bytes <= RING_MAX_BYTES, "{bytes}");
+        assert!(
+            snapshot.len() < 1_000 && snapshot.len() > 100,
+            "{}",
+            snapshot.len()
+        );
+        assert!(snapshot.last().unwrap().line.starts_with("0999"));
+        assert!(snapshot.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+    }
+
+    /// #1190 SERVE-AUTO-L3: a late line of a finished run does not bring its
+    /// buffer back; a run that opens again logs normally.
+    #[tokio::test]
+    async fn a_late_line_does_not_recreate_a_closed_runs_buffer() {
+        let hub = LogHub::new();
+        hub.capture("r", "INFO", "t".into(), "one".into());
+        hub.finish("r");
+        assert!(hub.is_closed("r"));
+        // While the buffer lives the live tail still shows the line.
+        hub.capture("r", "WARN", "t".into(), "late".into());
+        let (snapshot, _rx, ended) = hub.reader("r").unwrap();
+        assert!(ended && snapshot.len() == 2);
+        hub.drop_run("r");
+        hub.capture("r", "WARN", "t".into(), "later".into());
+        assert!(hub.reader("r").is_none(), "no buffer is re-created");
+        hub.open_run("r").await;
+        assert!(!hub.is_closed("r"));
+        hub.capture("r", "INFO", "t".into(), "again".into());
+        assert_eq!(hub.reader("r").unwrap().0.len(), 1);
     }
 
     #[test]

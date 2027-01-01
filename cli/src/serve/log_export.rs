@@ -67,9 +67,59 @@ pub struct LogExport {
     /// future at shutdown) still has its lease released at exit (#1168 R303).
     held: std::sync::Mutex<HashMap<String, usize>>,
     #[cfg(feature = "notify")]
-    notifiers: dashmap::DashMap<String, Arc<crate::notify::Notifier>>,
+    notifiers: dashmap::DashMap<String, NotifierEntry>,
     #[cfg(all(feature = "encryption", feature = "notify"))]
     vault: std::sync::RwLock<Option<Arc<crate::serve::vault::Vault>>>,
+}
+
+/// A run's notifier and when it was last used, so an entry whose run ended
+/// without a final delivery pass (an early return before the run started, a
+/// run that ended after its last pass) is swept instead of kept for the life
+/// of the process (#1190, SERVE-CORE-L15 / SERVE-AUTO-L2).
+#[cfg(feature = "notify")]
+struct NotifierEntry {
+    notifier: Arc<crate::notify::Notifier>,
+    used: std::sync::Mutex<std::time::Instant>,
+}
+
+#[cfg(feature = "notify")]
+impl NotifierEntry {
+    fn new(notifier: Arc<crate::notify::Notifier>) -> Self {
+        Self {
+            notifier,
+            used: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    fn touch(&self) -> Arc<crate::notify::Notifier> {
+        if let Ok(mut used) = self.used.lock() {
+            *used = std::time::Instant::now();
+        }
+        self.notifier.clone()
+    }
+
+    fn idle(&self) -> Duration {
+        self.used.lock().map(|u| u.elapsed()).unwrap_or_default()
+    }
+}
+
+/// How long a notifier may sit unused before the sweep drops it. A dropped
+/// entry is rebuilt from the run's stored config when it is needed again.
+#[cfg(feature = "notify")]
+pub const NOTIFIER_LINGER: Duration = Duration::from_secs(3600);
+
+/// Whether a delivery row needs nothing from the retention pass: its stored
+/// positions read, every captured line is delivered, and the delivery is still
+/// inside the retention window (so no delivered line is due to be purged).
+/// Every other condition the pass acts on (a damaged row, lines past the age
+/// or size bound, a run record that is gone) needs undelivered lines or an
+/// expired window.
+pub(crate) fn is_idle(row: &LogShipRow, now: DateTime<Utc>, retention: Duration) -> bool {
+    !row.damaged
+        && row.delivered_seq.is_some_and(|d| d >= row.total_seq)
+        && row
+            .delivered_at
+            .is_some_and(|at| now - at < chrono::Duration::from_std(retention).unwrap_or_default())
 }
 
 /// What one shipping pass did.
@@ -165,8 +215,25 @@ impl LogExport {
     #[cfg(feature = "notify")]
     pub fn register_notifier(&self, run_id: &str, notifier: Arc<crate::notify::Notifier>) {
         if self.configured {
-            self.notifiers.insert(run_id.to_string(), notifier);
+            self.notifiers
+                .insert(run_id.to_string(), NotifierEntry::new(notifier));
+            crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
         }
+    }
+
+    /// Drop the notifiers unused for `linger`; how many were dropped.
+    #[cfg(feature = "notify")]
+    pub fn sweep_notifiers(&self, linger: Duration) -> usize {
+        let before = self.notifiers.len();
+        self.notifiers.retain(|_, e| e.idle() < linger);
+        crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
+        before.saturating_sub(self.notifiers.len())
+    }
+
+    /// Notifiers held now (tests, the gauge).
+    #[cfg(feature = "notify")]
+    pub fn notifier_count(&self) -> usize {
+        self.notifiers.len()
     }
 
     #[cfg(feature = "notify")]
@@ -176,8 +243,8 @@ impl LogExport {
         rec: Option<&RunRecord>,
         run_id: &str,
     ) -> Option<Arc<crate::notify::Notifier>> {
-        if let Some(n) = self.notifiers.get(run_id) {
-            return Some(n.clone());
+        if let Some(entry) = self.notifiers.get(run_id) {
+            return Some(entry.touch());
         }
         let body = rec?.config_body.as_deref()?;
         #[cfg(feature = "encryption")]
@@ -218,7 +285,9 @@ impl LogExport {
             }
         };
         let n = notifier_from_body(&body)?;
-        self.notifiers.insert(run_id.to_string(), n.clone());
+        self.notifiers
+            .insert(run_id.to_string(), NotifierEntry::new(n.clone()));
+        crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
         Some(n)
     }
 
@@ -593,6 +662,7 @@ impl LogExport {
         #[cfg(feature = "notify")]
         if st.pending_lines == 0 && rec.is_some_and(|r| r.status.is_terminal()) {
             self.notifiers.remove(run_id);
+            crate::serve::metrics::set_log_export_notifiers(self.notifiers.len());
         }
         Ok(())
     }
@@ -631,6 +701,8 @@ impl LogExport {
     ) -> Result<MaintainSummary, HistoryError> {
         let mut s = MaintainSummary::default();
         let now = Utc::now();
+        #[cfg(feature = "notify")]
+        self.sweep_notifiers(NOTIFIER_LINGER);
         if !self.configured {
             if !self.retention.is_zero() {
                 s.purged += history.purge_run_logs(self.retention).await?;
@@ -665,6 +737,12 @@ impl LogExport {
         let mut pending: Vec<(LogShipRow, u64, u64)> = Vec::new();
         let mut dropped_runs: Vec<String> = Vec::new();
         for listed in history.log_ship_rows(false).await? {
+            // A fully delivered row inside its retention window has nothing to
+            // purge, bound, repair or count: skip it without a lease write
+            // (#1190, SERVE-AUTO-L9).
+            if is_idle(&listed, now, self.retention) {
+                continue;
+            }
             if !history
                 .log_ship_claim(&listed.run_id, self.lease_ttl)
                 .await?
@@ -875,4 +953,92 @@ pub async fn final_flush(export: &LogExport, history: &dyn RunHistory, grace: Du
     }
     // The timeout may have dropped the pass between claim and release.
     export.release_held(history, RELEASE_GRACE).await;
+}
+
+#[cfg(all(test, feature = "notify"))]
+mod notifier_sweep_tests {
+    use super::*;
+
+    fn notifier() -> Arc<crate::notify::Notifier> {
+        let spec: crate::notify::NotificationSpec = serde_json::from_value(serde_json::json!({
+            "name": "hook",
+            "on": ["run_failure"],
+            "channel": {"type": "webhook", "config": {"url": "https://hooks.example/x"}}
+        }))
+        .unwrap();
+        crate::notify::Notifier::from_specs(&[spec])
+            .unwrap()
+            .unwrap()
+    }
+
+    /// #1190 SERVE-CORE-L15 / SERVE-AUTO-L2: a notifier nobody used for the
+    /// linger is dropped; a recently used one stays.
+    #[test]
+    fn unused_notifiers_are_swept() {
+        let mut export = LogExport::from_config(&crate::serve::test_support::test_config());
+        export.configured = true;
+        export.register_notifier("old", notifier());
+        export.register_notifier("fresh", notifier());
+        assert_eq!(export.notifier_count(), 2);
+        std::thread::sleep(Duration::from_millis(30));
+        // Using one refreshes it.
+        let _ = export.notifiers.get("fresh").map(|e| e.touch());
+        assert_eq!(export.sweep_notifiers(Duration::from_secs(3600)), 0);
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = export.notifiers.get("fresh").map(|e| e.touch());
+        assert_eq!(export.sweep_notifiers(Duration::from_millis(40)), 1);
+        assert!(export.notifiers.contains_key("fresh"));
+        assert!(!export.notifiers.contains_key("old"));
+        assert_eq!(export.sweep_notifiers(Duration::ZERO), 1);
+        assert_eq!(export.notifier_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn row(total: u64, delivered: Option<u64>, ago_secs: i64, damaged: bool) -> LogShipRow {
+        LogShipRow {
+            run_id: "r".into(),
+            total_seq: total,
+            delivered_seq: delivered,
+            delivered_at: delivered.map(|_| Utc::now() - chrono::Duration::seconds(ago_secs)),
+            dropped: 0,
+            last_error: None,
+            last_attempt_at: None,
+            failing_since: None,
+            owner: None,
+            lease_expires_at: None,
+            notified_failure: false,
+            notified_drop: false,
+            damaged,
+        }
+    }
+
+    /// #1190 SERVE-AUTO-L9: only a fully delivered, undamaged row inside the
+    /// retention window is skipped.
+    #[test]
+    fn only_a_delivered_row_inside_retention_is_idle() {
+        let now = Utc::now();
+        let keep = Duration::from_secs(3600);
+        assert!(is_idle(&row(10, Some(10), 5, false), now, keep));
+        assert!(
+            !is_idle(&row(10, Some(9), 5, false), now, keep),
+            "undelivered lines"
+        );
+        assert!(
+            !is_idle(&row(10, None, 0, false), now, keep),
+            "never delivered"
+        );
+        assert!(!is_idle(&row(10, Some(10), 5, true), now, keep), "damaged");
+        assert!(
+            !is_idle(&row(10, Some(10), 7200, false), now, keep),
+            "past retention"
+        );
+        assert!(
+            !is_idle(&row(10, Some(10), 5, false), now, Duration::ZERO),
+            "no retention"
+        );
+    }
 }
