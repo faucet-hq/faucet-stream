@@ -1491,8 +1491,10 @@ impl MssqlDriver {
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            // Only the unreadable keys are needed here; the page is planned
+            // once, in `page_plans` (SINK-L8).
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "mssql {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
@@ -1577,12 +1579,12 @@ impl MssqlDriver {
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
+            let failed = faucet_core::key_failures(records, &self.config.write);
             self.apply_plans(&page_plans(records, &self.config.write))
                 .await?;
 
             let mut outcomes: Vec<RowOutcome> = records.iter().map(|_| Ok(())).collect();
-            for (idx, msg) in &plan.failed {
+            for (idx, msg) in &failed {
                 outcomes[*idx] = Err(FaucetError::Sink(format!(
                     "mssql {}: {msg}",
                     self.config.write.write_mode.as_str()
@@ -1937,23 +1939,20 @@ impl MssqlDriver {
         self.ensure_table_ready(records).await?;
         // For upsert/delete modes, plan the page before opening the transaction
         // so a key-extraction failure aborts without leaving an open tx.
-        let plan = if matches!(
+        let keyed = matches!(
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-        ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
-                return Err(FaucetError::Sink(format!(
-                    "mssql {}: row {idx}: {msg}",
-                    self.config.write.write_mode.as_str()
-                )));
-            }
-            Some(plan)
-        } else {
-            None
-        };
+        );
+        if keyed
+            && let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+        {
+            return Err(FaucetError::Sink(format!(
+                "mssql {}: row {idx}: {msg}",
+                self.config.write.write_mode.as_str()
+            )));
+        }
 
-        if plan.is_some()
+        if keyed
             || matches!(
                 self.config.column_mapping,
                 MssqlColumnMapping::AutoColumns { .. }
@@ -1970,8 +1969,8 @@ impl MssqlDriver {
         // page is committed atomically with its watermark. For upsert/delete the
         // planned upserts/deletes run via the same no-txn MERGE helpers used by
         // the append path's INSERTs, inside this same BEGIN TRAN.
-        let written = match &plan {
-            Some(_) => {
+        let written = match keyed {
+            true => {
                 let plans = page_plans(records, &self.config.write);
                 match self.apply_plans_no_txn(&mut conn, &plans).await {
                     Ok(n) => n,
@@ -1981,7 +1980,7 @@ impl MssqlDriver {
                     }
                 }
             }
-            None => match self.prepare_chunk(records).await {
+            false => match self.prepare_chunk(records).await {
                 Ok(Some(p)) => {
                     match self
                         .insert_rows_no_txn(&mut conn, &p.cols, &p.casts, &p.rows)
@@ -2362,6 +2361,34 @@ impl SchemaDriver for MssqlDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SINK-L8: the key check the write paths run (`key_failures`, no plan)
+    /// names the same rows and reasons as the planner they used to run.
+    #[test]
+    fn key_failures_equal_the_planners_failed_rows() {
+        use serde_json::json;
+        for mode in ["upsert", "delete"] {
+            let spec: faucet_core::WriteSpec = serde_json::from_value(json!({
+                "write_mode": mode,
+                "key": ["id", "k2"],
+                "delete_marker": { "field": "op", "values": ["d"] }
+            }))
+            .unwrap();
+            let page = [
+                json!({"id": 1, "k2": "a"}),
+                json!({"id": 2}),
+                json!({"id": null, "k2": "b"}),
+                json!(5),
+                json!({"id": 3, "k2": "c", "op": "d"}),
+                json!({"k2": "z"}),
+            ];
+            assert_eq!(
+                faucet_core::key_failures(&page, &spec),
+                faucet_core::plan_writes(&page, &spec).failed,
+                "{mode}"
+            );
+        }
+    }
 
     #[test]
     fn a_page_splits_into_op_runs_only_on_a_collation_collision() {
