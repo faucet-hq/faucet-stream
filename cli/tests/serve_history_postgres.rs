@@ -2304,7 +2304,7 @@ async fn postgres_feed_settings_lenient_and_retention_statements() {
         name: id.into(),
         hash: format!("{id:0>64}"),
         prefix: "fdt_".into(),
-        created_at: Utc::now(),
+        created_at: created,
         created_by: "alice".into(),
         expires_at: None,
         revoked_at: None,
@@ -2370,3 +2370,6 @@ async fn postgres_feed_settings_lenient_and_retention_statements() {
         "the newest version survives pruning"
     );
 }
+    // One instant for every token built below: the compare-and-delete matches
+    // the stored body exactly.
+    let created = Utc::now();

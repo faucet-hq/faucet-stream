@@ -367,7 +367,7 @@ pub fn connection_timeout(kind: &'static str) {
     metrics::counter!("faucet_serve_connection_timeouts_total", "kind" => kind).increment(1);
 }
 
-/// Holds `faucet_serve_connections{state="open"}` up while a connection lives.
+/// Holds `faucet_serve_http_connections{state="open"}` up while a connection lives.
 pub struct OpenConnection;
 
 impl Default for OpenConnection {
@@ -378,14 +378,14 @@ impl Default for OpenConnection {
 
 impl OpenConnection {
     pub fn new() -> Self {
-        metrics::gauge!("faucet_serve_connections", "state" => "open").increment(1.0);
+        metrics::gauge!("faucet_serve_http_connections", "state" => "open").increment(1.0);
         Self
     }
 }
 
 impl Drop for OpenConnection {
     fn drop(&mut self) {
-        metrics::gauge!("faucet_serve_connections", "state" => "open").decrement(1.0);
+        metrics::gauge!("faucet_serve_http_connections", "state" => "open").decrement(1.0);
     }
 }
 

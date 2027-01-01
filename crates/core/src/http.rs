@@ -769,13 +769,25 @@ async fn screen_through_proxy(
     let Ok(addrs) = lookup(host.to_string()).await else {
         return Ok(());
     };
+    let what = if hop == 0 { "request" } else { "redirect" };
     if addrs.iter().any(|a| crate::resolve::is_metadata_ip(a.ip())) {
-        let what = if hop == 0 { "request" } else { "redirect" };
         return Err(FaucetError::Config(format!(
             "{what} to {} refused: host `{}` resolves to a link-local / metadata endpoint",
             crate::util::redact_uri_credentials(url.as_str()),
             crate::resolve::canonical_host(host)
         )));
+    }
+    // Under a private-network refusal any address the policy would drop refuses
+    // the request: a pooled connection cannot be steered away from it.
+    if policy.refuses_local_hosts() {
+        for addr in &addrs {
+            if let Err(reason) = crate::resolve::screen_resolved(host, [*addr], Some(policy)) {
+                return Err(FaucetError::Config(format!(
+                    "{what} to {} refused: {reason}",
+                    crate::util::redact_uri_credentials(url.as_str())
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -875,8 +887,12 @@ impl Client {
         let mut hops = 0usize;
         loop {
             guard_target(policy.as_deref(), current.url(), hops)?;
-            if !self.direct_only
-                && let Some(p) = policy.as_deref()
+            // A direct client's resolver screens a new connection, but a pooled
+            // keep-alive connection made under a weaker scope never consults it:
+            // under a policy that refuses private hosts every request and hop is
+            // therefore resolved and screened here too.
+            if let Some(p) = policy.as_deref()
+                && (!self.direct_only || p.refuses_local_hosts())
             {
                 screen_through_proxy(&self.lookup, p, current.url(), hops).await?;
             }
@@ -2094,6 +2110,37 @@ mod tests {
             .unwrap();
         assert!(ok.status().is_success());
         // Reused under the stricter scope: refused.
+        let err = with_reference_policy(strict, async {
+            client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
+    }
+
+    /// A request that completed under the weaker scope leaves a pooled
+    /// connection; the stricter live scope still screens the next request
+    /// before it is sent, and a redirect hop gets the same treatment.
+    #[tokio::test]
+    async fn a_pooled_connection_does_not_skip_the_stricter_live_scope() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let weak = Arc::new(ReferencePolicy::open());
+        let strict = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(weak, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        for _ in 0..2 {
+            let ok = client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+                .unwrap();
+            assert!(ok.status().is_success());
+            assert_eq!(ok.text().await.unwrap(), "landed");
+        }
         let err = with_reference_policy(strict, async {
             client
                 .send(client.get(format!("http://name.test:{port}/land")))
