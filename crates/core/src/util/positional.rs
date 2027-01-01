@@ -199,7 +199,10 @@ impl BindOrder {
             run.push(d);
             if run.ends_with(close) {
                 let mut delim = close.chars();
+                // Only a quote doubles; a newline that ends a line comment
+                // never does (a blank line after a comment is not part of it).
                 if let (Some(only), None) = (delim.next(), delim.next())
+                    && only != '\n'
                     && chars.peek() == Some(&only)
                 {
                     chars.next();
@@ -246,6 +249,20 @@ mod tests {
             binds,
             vec![json!("p1"), json!("c0"), json!("p2"), json!("c1")]
         );
+    }
+
+    #[test]
+    fn a_blank_line_after_a_line_comment_ends_the_comment() {
+        for (lexing, comment) in [
+            (SqlLexing::snowflake(), "--"),
+            (SqlLexing::snowflake(), "//"),
+            (SqlLexing::bigquery(), "#"),
+        ] {
+            let marked = format!("SELECT 1 {comment} c\n\nWHERE a = ? AND b = {}", mark(0));
+            let (_, binds) =
+                order_positional_bindings(&marked, &[json!("p1")], vec![json!("c0")], lexing);
+            assert_eq!(binds, vec![json!("p1"), json!("c0")], "{comment}");
+        }
     }
 
     #[test]
