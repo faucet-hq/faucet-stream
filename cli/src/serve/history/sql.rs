@@ -5555,10 +5555,9 @@ where
     let expected_value = serde_json::to_value(expected)
         .map_err(|e| HistoryError::Backend(format!("encode {what}: {e}")))?;
     if let (Some(raw), Some(known)) = (raw.as_object(), decoded_value.as_object()) {
-        if raw
-            .iter()
-            .any(|(k, v)| !known.contains_key(k) && !v.is_null())
-        {
+        if raw.iter().any(|(k, v)| {
+            !known.contains_key(k) && !v.is_null() && !decoder_reads_key::<T>(raw, k, &decoded_value)
+        }) {
             return Ok(false);
         }
         if raw != known {
@@ -5566,6 +5565,35 @@ where
         }
     }
     Ok(decoded_value == expected_value)
+}
+
+/// Whether decoding reads the top-level key `key` of `raw`, which the
+/// re-serialized record (`decoded`) does not show: a field the serializer
+/// omits at its default (`skip_serializing_if`) or an alias spelling. It is
+/// read when replacing its value makes the decode fail or come out
+/// different; a key the decoder ignores changes nothing (a newer release's
+/// field).
+fn decoder_reads_key<T>(
+    raw: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    decoded: &serde_json::Value,
+) -> bool
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    [
+        serde_json::Value::String("\u{0}faucet-probe".into()),
+        serde_json::json!({ "\u{0}faucet-probe": [] }),
+    ]
+    .into_iter()
+    .any(|probe| {
+        let mut probed = raw.clone();
+        probed.insert(key.to_string(), probe);
+        match serde_json::from_value::<T>(serde_json::Value::Object(probed)) {
+            Err(_) => true,
+            Ok(again) => serde_json::to_value(&again).is_ok_and(|v| &v != decoded),
+        }
+    })
 }
 
 /// One WARN per (kind, stored text) shape the first time a swap meets a row
@@ -13334,6 +13362,34 @@ mod tests {
         name: String,
         #[serde(default)]
         id: String,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Skipped {
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, alias = "old_note", skip_serializing_if = "String::is_empty")]
+        note: String,
+    }
+
+    /// PR #1194 review: a row an older release stored with keys the serializer
+    /// now omits (defaults) or spells differently (aliases) is no conflict; a
+    /// key no decoder reads still is one.
+    #[test]
+    fn stored_matches_accepts_omitted_defaults_and_aliases() {
+        let expected = Skipped {
+            name: "a".into(),
+            paused: false,
+            tags: vec![],
+            note: "n".into(),
+        };
+        let stored = r#"{"name":"a","paused":false,"tags":[],"old_note":"n"}"#;
+        assert!(super::stored_matches(stored, &expected, "t").unwrap());
+        let newer = r#"{"name":"a","paused":false,"tags":[],"old_note":"n","future":{"x":1}}"#;
+        assert!(!super::stored_matches(newer, &expected, "t").unwrap());
     }
 
     /// #1190 SERVE-HIST-M1: the guard is decided from the stored text.
