@@ -338,11 +338,17 @@ fn insert_auto_map(
     table: &str,
     records: &[Value],
     create_table: bool,
+    resolved: &mut Option<(Vec<String>, HashSet<String>)>,
 ) -> Result<usize, FaucetError> {
     if records.is_empty() {
         return Ok(0);
     }
-    let (cols, naive_ts) = table_columns(conn, table)?;
+    // The table's columns are read once per transaction and again only after
+    // this transaction added one.
+    if resolved.is_none() {
+        *resolved = Some(table_columns(conn, table)?);
+    }
+    let (cols, naive_ts) = resolved.clone().expect("resolved just above");
     if cols.is_empty() {
         return Err(FaucetError::Sink(format!(
             "table '{table}' has no columns or does not exist"
@@ -359,7 +365,8 @@ fn insert_auto_map(
             conn.execute_batch(&add_column_sql(table, column))
                 .map_err(|e| FaucetError::Sink(format!("duckdb ADD COLUMN failed: {e}")))?;
         }
-        return insert_auto_map(conn, table, records, false);
+        *resolved = None;
+        return insert_auto_map(conn, table, records, false, resolved);
     }
     insert_rows(conn, table, records, &cols, &naive_ts)
 }
@@ -375,13 +382,16 @@ fn is_naive_timestamp(ty: &str) -> bool {
 /// Record fields (first-seen order) that match no column of the table, exactly
 /// or ignoring ASCII case.
 fn missing_fields(records: &[Value], cols: &[String]) -> Vec<String> {
+    // Each distinct key is judged once; the column names are folded once.
+    let known: HashSet<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for key in records
         .iter()
         .filter_map(Value::as_object)
         .flat_map(|o| o.keys())
     {
-        if !cols.iter().any(|c| c.eq_ignore_ascii_case(key)) && !out.contains(key) {
+        if seen.insert(key.as_str()) && !known.contains(&key.to_ascii_lowercase()) {
             out.push(key.clone());
         }
     }
@@ -548,6 +558,7 @@ fn write_transaction(
 
     let applied = (|| -> Result<usize, FaucetError> {
         let mut total = 0usize;
+        let mut resolved = None;
         for c in records.chunks(chunk) {
             if state.load(SeqCst) == WRITE_ABANDONED {
                 return Err(abandoned());
@@ -557,7 +568,7 @@ fn write_transaction(
                     insert_json(guard, &config.table_name, column, c)?
                 }
                 DuckdbColumnMapping::AutoMap => {
-                    insert_auto_map(guard, &config.table_name, c, config.create_table)?
+                    insert_auto_map(guard, &config.table_name, c, config.create_table, &mut resolved)?
                 }
             };
         }

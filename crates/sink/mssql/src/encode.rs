@@ -183,10 +183,29 @@ pub(crate) fn fold_to_columns<'a>(
     insertable: &[String],
     records: &'a [Value],
 ) -> std::borrow::Cow<'a, [Value]> {
-    let exact: std::collections::HashSet<&str> = insertable.iter().map(String::as_str).collect();
+    use std::collections::{HashMap, HashSet};
+    let exact: HashSet<&str> = insertable.iter().map(String::as_str).collect();
+    // A key is renamed only when it has exactly one column matching it ignoring
+    // case and the record does not already carry that column; every other record
+    // is borrowed unchanged (`fold_record` would return the same fields).
+    let mut by_fold: HashMap<String, Option<&str>> = HashMap::new();
+    for c in insertable {
+        by_fold
+            .entry(c.to_ascii_lowercase())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(c.as_str()));
+    }
     let needs_fold = records.iter().any(|r| {
-        r.as_object()
-            .is_some_and(|o| o.keys().any(|k| !exact.contains(k.as_str())))
+        r.as_object().is_some_and(|o| {
+            o.keys().any(|k| {
+                !exact.contains(k.as_str())
+                    && by_fold
+                        .get(&k.to_ascii_lowercase())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|c| !o.contains_key(c))
+            })
+        })
     });
     if !needs_fold {
         return std::borrow::Cow::Borrowed(records);
@@ -204,12 +223,13 @@ pub(crate) fn fold_to_columns<'a>(
 /// Indices of the object records in `records` with no field naming a writable
 /// column: writing one would insert an all-`NULL` row, or nothing at all.
 pub(crate) fn unmatched_rows(insertable: &[String], records: &[Value]) -> Vec<usize> {
+    let columns: std::collections::HashSet<&str> = insertable.iter().map(String::as_str).collect();
     records
         .iter()
         .enumerate()
         .filter(|(_, r)| {
             r.as_object()
-                .is_some_and(|o| !o.keys().any(|k| insertable.iter().any(|c| c == k)))
+                .is_some_and(|o| !o.keys().any(|k| columns.contains(k.as_str())))
         })
         .map(|(i, _)| i)
         .collect()
@@ -241,10 +261,15 @@ pub(crate) fn resolve_insert_columns(
 
     // Detect unknown keys across the batch.
     let mut unknown: Vec<String> = Vec::new();
+    let mut unknown_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Column names present in any record (for the union below), gathered in the same pass.
+    let mut present: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for record in records {
         if let Some(obj) = record.as_object() {
             for key in obj.keys() {
-                if !insertable_set.contains(key.as_str()) && !unknown.contains(key) {
+                if insertable_set.contains(key.as_str()) {
+                    present.insert(key.as_str());
+                } else if unknown_seen.insert(key.as_str()) {
                     unknown.push(key.clone());
                 }
             }
@@ -275,11 +300,7 @@ pub(crate) fn resolve_insert_columns(
     // a row missing a unioned column binds SQL NULL.
     let columns: Vec<String> = insertable
         .iter()
-        .filter(|c| {
-            records
-                .iter()
-                .any(|r| r.as_object().is_some_and(|o| o.contains_key(c.as_str())))
-        })
+        .filter(|c| present.contains(c.as_str()))
         .cloned()
         .collect();
     Ok(columns)
