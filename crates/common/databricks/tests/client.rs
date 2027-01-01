@@ -800,3 +800,72 @@ async fn a_whole_second_deadline_is_reported_in_seconds_with_the_last_state() {
     assert!(text.contains("within 1s"), "{text}");
     assert!(text.contains("last known state RUNNING"), "{text}");
 }
+
+/// The bearer rotates while a statement runs (a 401 on a poll re-reads the
+/// credential): the cancel of an abandoned statement carries the new token,
+/// not the one captured when the guard was armed.
+#[tokio::test]
+async fn a_dropped_execute_cancels_with_the_rotated_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .respond_with(seq(vec![
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token": "m2m-1", "expires_in": 3600})),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token": "m2m-2", "expires_in": 3600})),
+        ]))
+        .mount(&server)
+        .await;
+    let running = json!({"statement_id": "rot", "status": {"state": "RUNNING"}});
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(running.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/rot"))
+        .and(header("Authorization", "Bearer m2m-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/rot"))
+        .and(header("Authorization", "Bearer m2m-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(running))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/rot/cancel"))
+        .and(header("Authorization", "Bearer m2m-2"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = faucet_auth::build_provider(&json!({
+        "type": "oauth2",
+        "config": {
+            "token_url": format!("{}/oidc/v1/token", server.uri()),
+            "client_id": "sp",
+            "client_secret": "secret",
+            "scopes": ["all-apis"]
+        }
+    }))
+    .unwrap();
+    let c = StatementClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        "wh",
+        AuthSpec::Inline(DatabricksAuth::Pat {
+            token: "unused".into(),
+        }),
+        Some(provider),
+        opts(),
+        ErrorSide::Source,
+    );
+    let req = StatementRequest::new("SELECT 1");
+    let timed = tokio::time::timeout(Duration::from_millis(400), c.execute(&req)).await;
+    assert!(timed.is_err(), "the statement is still running");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.verify().await;
+}
