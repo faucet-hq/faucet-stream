@@ -878,10 +878,12 @@ fn apply_grpc_auth(
     match auth {
         GrpcAuth::None => {}
         GrpcAuth::Bearer { token } => {
-            let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            let mut val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
                 format!("Bearer {token}")
                     .parse()
                     .map_err(|e| FaucetError::Auth(format!("invalid bearer token: {e}")))?;
+            // A credential: redacted from Debug and never indexed by HPACK.
+            val.set_sensitive(true);
             request.metadata_mut().insert("authorization", val);
         }
         GrpcAuth::Metadata { entries } => {
@@ -901,16 +903,16 @@ fn apply_grpc_auth(
                         })?;
                     let key = tonic::metadata::BinaryMetadataKey::from_bytes(entry.key.as_bytes())
                         .map_err(|e| FaucetError::Auth(format!("invalid metadata key: {e}")))?;
-                    request.metadata_mut().append_bin(
-                        key,
-                        tonic::metadata::BinaryMetadataValue::from_bytes(&bytes),
-                    );
+                    let mut val = tonic::metadata::BinaryMetadataValue::from_bytes(&bytes);
+                    val.set_sensitive(true);
+                    request.metadata_mut().append_bin(key, val);
                     continue;
                 }
-                let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = entry
+                let mut val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = entry
                     .value
                     .parse()
                     .map_err(|e| FaucetError::Auth(format!("invalid metadata value: {e}")))?;
+                val.set_sensitive(true);
                 let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> =
                     entry
                         .key
@@ -1246,6 +1248,35 @@ impl Decoder for DynamicDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_metadata_values_are_marked_sensitive() {
+        let mut request = tonic::Request::new(Vec::new());
+        apply_grpc_auth(&GrpcAuth::Bearer { token: "t".into() }, &mut request).unwrap();
+        assert!(
+            request
+                .metadata()
+                .get("authorization")
+                .unwrap()
+                .is_sensitive()
+        );
+        let auth = GrpcAuth::Metadata {
+            entries: vec![
+                crate::config::MetadataEntry {
+                    key: "x-key".into(),
+                    value: "v".into(),
+                },
+                crate::config::MetadataEntry {
+                    key: "y-bin".into(),
+                    value: "AQ".into(),
+                },
+            ],
+        };
+        let mut request = tonic::Request::new(Vec::new());
+        apply_grpc_auth(&auth, &mut request).unwrap();
+        assert!(request.metadata().get("x-key").unwrap().is_sensitive());
+        assert!(request.metadata().get_bin("y-bin").unwrap().is_sensitive());
+    }
 
     #[test]
     fn binary_metadata_must_be_base64() {

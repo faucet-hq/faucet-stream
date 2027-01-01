@@ -842,13 +842,20 @@ impl XmlDriver {
                 .unwrap_or_else(|| value.clone());
             header_map.append(name.clone(), resolved);
         }
+        // A flow provider's header placements are credentials: marked
+        // sensitive (dropped on a cross-origin redirect) and a malformed one
+        // is an error, not a silently unauthenticated request.
         for (name, value) in &ra_headers {
-            if let (Ok(n), Ok(v)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(value),
-            ) {
-                header_map.insert(n, v);
-            }
+            let n = reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                FaucetError::Auth(format!("auth provider header name {name:?} is not valid"))
+            })?;
+            let mut v = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+                FaucetError::Auth(format!(
+                    "auth provider header {name:?} has an invalid value"
+                ))
+            })?;
+            v.set_sensitive(true);
+            header_map.insert(n, v);
         }
         if !ra_cookies.is_empty() {
             let cookie = ra_cookies
@@ -856,9 +863,11 @@ impl XmlDriver {
                 .map(|(n, v)| format!("{n}={v}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Ok(v) = reqwest::header::HeaderValue::from_str(&cookie) {
-                header_map.insert(reqwest::header::COOKIE, v);
-            }
+            let mut v = reqwest::header::HeaderValue::from_str(&cookie).map_err(|_| {
+                FaucetError::Auth("auth provider cookie has an invalid value".into())
+            })?;
+            v.set_sensitive(true);
+            header_map.insert(reqwest::header::COOKIE, v);
         }
 
         let mut req = self
