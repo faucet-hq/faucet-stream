@@ -262,33 +262,59 @@ mod redis_probe {
         url: String,
         key: String,
         kind: RedisQueueKind,
+        /// The connection the last poll used: a multiplexed connection is
+        /// cheap to share, so polls reuse it and reconnect only after an
+        /// error (#1190, SERVE-AUTO-L14).
+        conn: tokio::sync::Mutex<Option<redis::aio::MultiplexedConnection>>,
     }
     impl RedisProbe {
         pub fn new(url: String, key: String, kind: RedisQueueKind) -> Self {
-            Self { url, key, kind }
+            Self {
+                url,
+                key,
+                kind,
+                conn: tokio::sync::Mutex::new(None),
+            }
+        }
+
+        async fn connect(&self) -> Result<redis::aio::MultiplexedConnection, String> {
+            let client = redis::Client::open(self.url.as_str())
+                .map_err(|e| format!("invalid Redis URL: {e}"))?;
+            client
+                .get_multiplexed_async_connection()
+                .await
+                .map_err(|e| format!("Redis connect: {e}"))
+        }
+
+        async fn length(
+            &self,
+            conn: &mut redis::aio::MultiplexedConnection,
+        ) -> Result<i64, String> {
+            match self.kind {
+                RedisQueueKind::List => {
+                    conn.llen(&self.key).await.map_err(|e| format!("LLEN: {e}"))
+                }
+                RedisQueueKind::Stream => {
+                    conn.xlen(&self.key).await.map_err(|e| format!("XLEN: {e}"))
+                }
+            }
         }
     }
     #[async_trait]
     impl DepthProbe for RedisProbe {
         async fn depth(&self) -> Result<u64, String> {
-            // A fresh connection per poll is intentional: depth polling is low-frequency
-            // (poll_interval_secs, default 30s), so a pooled/cached client isn't worth it.
-            let client = redis::Client::open(self.url.as_str())
-                .map_err(|e| format!("invalid Redis URL: {e}"))?;
-            let mut conn = client
-                .get_multiplexed_async_connection()
-                .await
-                .map_err(|e| format!("Redis connect: {e}"))?;
-            let n: i64 = match self.kind {
-                RedisQueueKind::List => conn
-                    .llen(&self.key)
-                    .await
-                    .map_err(|e| format!("LLEN: {e}"))?,
-                RedisQueueKind::Stream => conn
-                    .xlen(&self.key)
-                    .await
-                    .map_err(|e| format!("XLEN: {e}"))?,
-            };
+            let mut cached = self.conn.lock().await;
+            // A cached connection that fails is dropped and one fresh
+            // connection is tried before the poll reports an error.
+            if let Some(mut conn) = cached.clone() {
+                if let Ok(n) = self.length(&mut conn).await {
+                    return Ok(n.max(0) as u64);
+                }
+                *cached = None;
+            }
+            let mut conn = self.connect().await?;
+            let n = self.length(&mut conn).await?;
+            *cached = Some(conn);
             Ok(n.max(0) as u64)
         }
         fn queue_label(&self) -> String {
@@ -353,6 +379,24 @@ mod kafka_probe {
         assert!(!probe.busy.load(std::sync::atomic::Ordering::Acquire));
     }
 
+    /// PR #1194 review (AUTO-L14): a partition list is reused while it is
+    /// younger than its TTL and read again after.
+    #[cfg(test)]
+    #[test]
+    fn a_partition_list_is_trusted_for_its_ttl() {
+        let now = std::time::Instant::now();
+        let cache = Some((now, vec![0, 1, 2]));
+        assert_eq!(
+            fresh_partitions(&cache, now + Duration::from_secs(59), PARTITIONS_TTL),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            fresh_partitions(&cache, now + Duration::from_secs(60), PARTITIONS_TTL),
+            None
+        );
+        assert_eq!(fresh_partitions(&None, now, PARTITIONS_TTL), None);
+    }
+
     #[cfg(test)]
     #[test]
     fn lag_starts_at_the_low_watermark_without_a_commit() {
@@ -395,7 +439,33 @@ mod kafka_probe {
         /// when a poll times out, so the next probe waits for it rather than
         /// starting a second one beside it.
         busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The consumer the probe reads offsets with, created on first use and
+        /// kept: it never subscribes, so it joins no group and triggers no
+        /// rebalance; it only asks for committed offsets and watermarks
+        /// (#1190, SERVE-AUTO-L14). Dropped after any error.
+        consumer: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<BaseConsumer>>>>,
+        /// The topic's partitions and when they were read.
+        partitions: std::sync::Arc<std::sync::Mutex<PartitionCache>>,
     }
+
+    /// A topic's partitions and when they were read.
+    type PartitionCache = Option<(std::time::Instant, Vec<i32>)>;
+
+    /// How long a partition list is trusted before metadata is read again.
+    pub(super) const PARTITIONS_TTL: Duration = Duration::from_secs(60);
+
+    /// The cached partitions while they are younger than `ttl`.
+    pub(super) fn fresh_partitions(
+        cache: &PartitionCache,
+        now: std::time::Instant,
+        ttl: Duration,
+    ) -> Option<Vec<i32>> {
+        cache
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < ttl)
+            .map(|(_, parts)| parts.clone())
+    }
+
     impl KafkaProbe {
         pub fn new(brokers: String, topic: String, group: String, budget: Duration) -> Self {
             Self {
@@ -404,6 +474,8 @@ mod kafka_probe {
                 group,
                 budget,
                 busy: Default::default(),
+                consumer: Default::default(),
+                partitions: Default::default(),
             }
         }
     }
@@ -430,53 +502,107 @@ mod kafka_probe {
             let topic = self.topic.clone();
             let group = self.group.clone();
             let budget = self.budget;
+            let consumer_slot = self.consumer.clone();
+            let partitions_slot = self.partitions.clone();
             tokio::task::spawn_blocking(move || -> Result<u64, String> {
                 let _busy = busy;
                 let deadline = std::time::Instant::now() + budget;
-                let consumer: BaseConsumer = ClientConfig::new()
-                    .set("bootstrap.servers", &brokers)
-                    .set("group.id", &group)
-                    .set("enable.auto.commit", "false")
-                    .create()
-                    .map_err(|e| format!("kafka consumer: {e}"))?;
-                let meta = consumer
-                    .fetch_metadata(Some(&topic), remaining(deadline, budget, "metadata")?)
-                    .map_err(|e| format!("kafka metadata: {e}"))?;
-                let parts: Vec<i32> = meta
-                    .topics()
-                    .iter()
-                    .find(|t| t.name() == topic)
-                    .map(|t| t.partitions().iter().map(|p| p.id()).collect())
-                    .unwrap_or_default();
-                if parts.is_empty() {
-                    return Err(format!(
-                        "kafka topic '{topic}' has no partitions in metadata (check the topic name / broker permissions)"
-                    ));
+                let consumer = {
+                    let mut slot = consumer_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    match slot.as_ref() {
+                        Some(c) => c.clone(),
+                        None => {
+                            let c: BaseConsumer = ClientConfig::new()
+                                .set("bootstrap.servers", &brokers)
+                                .set("group.id", &group)
+                                .set("enable.auto.commit", "false")
+                                .create()
+                                .map_err(|e| format!("kafka consumer: {e}"))?;
+                            let c = std::sync::Arc::new(c);
+                            *slot = Some(c.clone());
+                            c
+                        }
+                    }
+                };
+                let result = (|| -> Result<u64, String> {
+                    let cached = partitions_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let parts = match fresh_partitions(&cached, std::time::Instant::now(), PARTITIONS_TTL) {
+                        Some(parts) => parts,
+                        None => {
+                            let meta = consumer
+                                .fetch_metadata(
+                                    Some(&topic),
+                                    remaining(deadline, budget, "metadata")?,
+                                )
+                                .map_err(|e| format!("kafka metadata: {e}"))?;
+                            let parts: Vec<i32> = meta
+                                .topics()
+                                .iter()
+                                .find(|t| t.name() == topic)
+                                .map(|t| t.partitions().iter().map(|p| p.id()).collect())
+                                .unwrap_or_default();
+                            if parts.is_empty() {
+                                return Err(format!(
+                                    "kafka topic '{topic}' has no partitions in metadata (check the topic name / broker permissions)"
+                                ));
+                            }
+                            *partitions_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((std::time::Instant::now(), parts.clone()));
+                            parts
+                        }
+                    };
+                    // Sum (high watermark - committed) across partitions = consumer lag.
+                    let mut tpl = TopicPartitionList::new();
+                    for p in &parts {
+                        tpl.add_partition(&topic, *p);
+                    }
+                    let committed = consumer
+                        .committed_offsets(tpl, remaining(deadline, budget, "committed offsets")?)
+                        .map_err(|e| format!("kafka committed: {e}"))?;
+                    // Every partition's watermarks at once: the probe takes as
+                    // long as the slowest partition, not the sum.
+                    let timeout = remaining(deadline, budget, "partition watermarks")?;
+                    let marks: Vec<Result<(i64, i64), String>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = parts
+                            .iter()
+                            .map(|p| {
+                                let consumer = &consumer;
+                                let topic = &topic;
+                                scope.spawn(move || {
+                                    consumer
+                                        .fetch_watermarks(topic, *p, timeout)
+                                        .map_err(|e| format!("kafka watermarks: {e}"))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .unwrap_or_else(|_| Err("kafka watermarks: task panicked".into()))
+                            })
+                            .collect()
+                    });
+                    let mut lag: i64 = 0;
+                    for (p, mark) in parts.iter().zip(marks) {
+                        let (low, high) = mark?;
+                        let committed_off = committed
+                            .find_partition(&topic, *p)
+                            .map(|e| e.offset())
+                            .unwrap_or(Offset::Invalid);
+                        lag += partition_lag(low, high, committed_off);
+                    }
+                    Ok(lag.max(0) as u64)
+                })();
+                if result.is_err() {
+                    // Rebuild the client and re-read metadata on the next poll.
+                    *consumer_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *partitions_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
-                // Sum (high watermark - committed) across partitions = consumer lag.
-                let mut tpl = TopicPartitionList::new();
-                for p in &parts {
-                    tpl.add_partition(&topic, *p);
-                }
-                let committed = consumer
-                    .committed_offsets(tpl, remaining(deadline, budget, "committed offsets")?)
-                    .map_err(|e| format!("kafka committed: {e}"))?;
-                let mut lag: i64 = 0;
-                for p in &parts {
-                    let (low, high) = consumer
-                        .fetch_watermarks(
-                            &topic,
-                            *p,
-                            remaining(deadline, budget, "partition watermarks")?,
-                        )
-                        .map_err(|e| format!("kafka watermarks: {e}"))?;
-                    let committed_off = committed
-                        .find_partition(&topic, *p)
-                        .map(|e| e.offset())
-                        .unwrap_or(Offset::Invalid);
-                    lag += partition_lag(low, high, committed_off);
-                }
-                Ok(lag.max(0) as u64)
+                result
             })
             .await
             .map_err(|e| format!("kafka probe join: {e}"))?
@@ -520,6 +646,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.depth().await.unwrap(), 3);
+        // The second poll reuses the connection the first one opened.
+        let _: () = conn.rpush("jobs", &["d"]).await.unwrap();
+        assert_eq!(list.depth().await.unwrap(), 4);
         assert_eq!(list.queue_label(), "jobs");
         let stream = build_probe(
             &QueueSpec::Redis {
