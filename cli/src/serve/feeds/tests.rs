@@ -883,6 +883,7 @@ async fn the_24_hour_bytes_are_counted_once_per_ttl() {
     let counted = |n: Option<u64>| {
         let calls = calls.clone();
         move || async move {
+            #[allow(clippy::disallowed_methods)] // a test stand-in for a slow call
             tokio::time::sleep(Duration::from_millis(50)).await;
             calls.fetch_add(1, Ordering::SeqCst);
             n

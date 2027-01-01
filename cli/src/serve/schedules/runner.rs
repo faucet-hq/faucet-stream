@@ -508,6 +508,20 @@ impl Scheduler {
     }
 }
 
+/// Whether this is the first time `key` is reported unreadable (one log line
+/// per schedule, not one per reconcile).
+fn noted_unreadable(key: &str) -> bool {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Ok(mut seen) = SEEN.lock() else {
+        return false;
+    };
+    if seen.len() > 4096 {
+        seen.clear();
+    }
+    seen.insert(key.to_string())
+}
+
 /// Every schedule this server should tick: the file's, then the stored ones.
 /// A stored schedule never shadows a file one (the API refuses the name).
 pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
@@ -518,11 +532,21 @@ pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
         .cloned()
         .map(|s| (s, None, Source::File, true))
         .collect();
-    let stored = state
+    // One row that does not decode (a newer release's field, damage) must not
+    // stop every other schedule: it is not ticked on this replica (a peer that
+    // understands it does), counted, and logged once (#1190, SERVE-HIST-M2).
+    let listed = state
         .history()
-        .schedule_list()
+        .schedule_list_lenient()
         .await
         .map_err(|e| e.to_string())?;
+    crate::serve::metrics::history_unreadable("schedule", listed.unreadable.len());
+    for bad in &listed.unreadable {
+        if noted_unreadable(&bad.key) {
+            tracing::warn!(schedule = %bad.key, error = %bad.error, "a stored schedule cannot be read on this server; it is not ticked here");
+        }
+    }
+    let stored = listed.rows;
     // A set, not a scan of the file's schedules per stored one (#1190,
     // SERVE-AUTO-L11).
     let mut taken: std::collections::HashSet<String> =

@@ -257,6 +257,7 @@ pub fn audit_query(
     };
     let mut binds: Vec<String> = Vec::new();
     let mut clauses: Vec<String> = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut add = |clause: &dyn Fn(&dyn Fn(usize) -> String, usize) -> String,
                    values: &[String]| {
         let first = binds.len() + 1;
@@ -264,10 +265,16 @@ pub fn audit_query(
         binds.extend(values.iter().cloned());
     };
     if let Some(p) = &filter.principal {
-        add(&|m, n| format!("principal = {}", m(n)), &[p.clone()]);
+        add(
+            &|m, n| format!("principal = {}", m(n)),
+            std::slice::from_ref(p),
+        );
     }
     if let Some(a) = &filter.action {
-        add(&|m, n| format!("action = {}", m(n)), &[a.clone()]);
+        add(
+            &|m, n| format!("action = {}", m(n)),
+            std::slice::from_ref(a),
+        );
     }
     if let Some(t) = filter.since {
         add(&|m, n| format!("ts >= {}", m(n)), &[fmt_ts(t)]);
@@ -283,11 +290,14 @@ pub fn audit_query(
                     m(n)
                 )
             },
-            &[t.clone()],
+            std::slice::from_ref(t),
         );
     }
     if let Some(r) = &filter.result {
-        add(&|m, n| format!("result = {}", m(n)), &[r.clone()]);
+        add(
+            &|m, n| format!("result = {}", m(n)),
+            std::slice::from_ref(r),
+        );
     }
     if let Some(b) = &filter.before {
         add(
@@ -2344,6 +2354,8 @@ pub struct Stmts {
     pub catalog_replace_schema_version: String,
     /// A dataset's schema timeline, oldest first.
     pub catalog_select_schema_versions: String,
+    /// Delete a dataset's schema versions up to and including `$2`.
+    pub catalog_prune_schema_versions: String,
     /// Upsert one lineage edge. Params: src_id, dst_id, last_seen, body.
     pub catalog_upsert_edge: String,
     /// Every edge body, newest activity first.
@@ -3601,6 +3613,11 @@ impl Stmts {
                  WHERE dataset_id=$1 ORDER BY {} ASC",
                 total_cast(Dialect::Postgres, "version")
             ),
+            catalog_prune_schema_versions: format!(
+                "DELETE FROM faucet_catalog_schema_versions \
+                 WHERE dataset_id=$1 AND {} <= $2",
+                total_cast(Dialect::Postgres, "version")
+            ),
             catalog_upsert_edge: "INSERT INTO faucet_catalog_edges \
                 (src_id, dst_id, last_seen, body) VALUES ($1,$2,$3,$4) \
                 ON CONFLICT (src_id, dst_id) DO UPDATE SET \
@@ -4436,6 +4453,11 @@ impl Stmts {
             catalog_select_schema_versions: format!(
                 "SELECT body FROM faucet_catalog_schema_versions \
                  WHERE dataset_id=? ORDER BY {} ASC",
+                total_cast(Dialect::Sqlite, "version")
+            ),
+            catalog_prune_schema_versions: format!(
+                "DELETE FROM faucet_catalog_schema_versions \
+                 WHERE dataset_id=? AND {} <= ?",
                 total_cast(Dialect::Sqlite, "version")
             ),
             catalog_upsert_edge: "INSERT INTO faucet_catalog_edges \
@@ -6440,6 +6462,38 @@ macro_rules! impl_sql_history {
                     out.push($crate::serve::history::sql::decode_json(&body, what)?);
                 }
                 Ok(out)
+            }
+
+            /// [`select_bodies`](Self::select_bodies) that keeps going past a row
+            /// that does not decode: it is reported under its key (`key_col`)
+            /// with a fixed message, never its text (#1190, SERVE-HIST-M2).
+            async fn select_bodies_lenient<T: serde::de::DeserializeOwned>(
+                &self,
+                stmt: &str,
+                key_col: &str,
+                what: &str,
+            ) -> Result<$crate::serve::history::Lenient<T>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let keyed = stmt.replacen("SELECT body", &format!("SELECT {key_col} AS k, body"), 1);
+                let rows = sqlx::query(&keyed)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                let mut out = Vec::with_capacity(rows.len());
+                let mut unreadable = Vec::new();
+                for row in rows {
+                    let key: String = row.try_get("k").map_err(backend)?;
+                    let body: String = row.try_get("body").map_err(backend)?;
+                    match $crate::serve::history::sql::decode_json(&body, what) {
+                        Ok(v) => out.push(v),
+                        Err(_) => unreadable.push($crate::serve::history::Unreadable {
+                            key,
+                            error: format!("the stored {what} does not decode"),
+                        }),
+                    }
+                }
+                Ok($crate::serve::history::Lenient { rows: out, unreadable })
             }
 
             /// Borrow the underlying pool (tests close it to exercise fallback).
@@ -9678,6 +9732,20 @@ macro_rules! impl_sql_history {
                             .execute(&mut *tx)
                             .await
                             .map_err(backend)?;
+                        // The timeline is bounded: versions older than the
+                        // newest SCHEMA_VERSION_RETAIN go, in the same
+                        // transaction (#1190, SERVE-HIST-L12). The newest row,
+                        // which the heal above relies on, is never touched.
+                        let oldest_kept = i64::from(v.version)
+                            .saturating_sub(catalog::SCHEMA_VERSION_RETAIN as i64);
+                        if oldest_kept > 0 {
+                            sqlx::query(&self.stmts.catalog_prune_schema_versions)
+                                .bind(&v.dataset_id)
+                                .bind(oldest_kept)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(backend)?;
+                        }
                     } else if let Some(v) = existing.as_ref().and_then(catalog::heal_version) {
                         // Repair the gap the older two-step write could leave:
                         // the latest version's timeline row missing (or holding
@@ -10558,6 +10626,18 @@ macro_rules! impl_sql_history {
 
             async fn schedule_list(&self) -> Result<Vec<$crate::serve::history::schedules::ScheduleRecord>, $crate::serve::history::HistoryError> {
                 self.select_bodies(&self.stmts.schedule_list, &[], "schedule").await
+            }
+
+            async fn schedule_list_lenient(
+                &self,
+            ) -> Result<$crate::serve::history::Lenient<$crate::serve::history::schedules::ScheduleRecord>, $crate::serve::history::HistoryError> {
+                self.select_bodies_lenient(&self.stmts.schedule_list, "name", "schedule").await
+            }
+
+            async fn feed_list_lenient(
+                &self,
+            ) -> Result<$crate::serve::history::Lenient<$crate::serve::history::feeds::FeedRecord>, $crate::serve::history::HistoryError> {
+                self.select_bodies_lenient(&self.stmts.feed_list, "feed_key", "feed").await
             }
 
             async fn schedule_delete(&self, name: &str) -> Result<bool, $crate::serve::history::HistoryError> {

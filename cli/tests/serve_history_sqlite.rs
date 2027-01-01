@@ -4001,6 +4001,33 @@ mod catalog_timeline {
             .unwrap_or_default()
     }
 
+    /// #1190 SERVE-HIST-L12: the schema timeline keeps the newest 200 versions;
+    /// the dataset's version counter keeps counting.
+    #[tokio::test]
+    async fn the_schema_timeline_is_bounded_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "bounded.db").await;
+        for i in 0..250 {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": { format!("c{i}"): {"type": "integer"} }
+            });
+            s.catalog_record(&update(&format!("r{i}"), schema))
+                .await
+                .unwrap();
+        }
+        let detail = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.dataset.schema_versions, 250);
+        let versions: Vec<u32> = detail.schema_timeline.iter().map(|v| v.version).collect();
+        assert_eq!(versions.len(), 200);
+        assert_eq!(versions.first(), Some(&51));
+        assert_eq!(versions.last(), Some(&250));
+    }
+
     /// A failing timeline insert rolls the whole observation back (no dataset
     /// pointing at a missing version); once it works, the next run records
     /// version 1.
@@ -4509,4 +4536,38 @@ async fn swaps_match_the_stored_text_of_legacy_rows() {
         !h.schedule_replace(&next, &again).await.unwrap(),
         "a body with an unknown key is never swapped"
     );
+}
+
+// ── #1190 SERVE-HIST-M2: one unreadable row does not stall the rest ─────────
+
+#[tokio::test]
+async fn a_lenient_list_reports_an_undecodable_row_and_keeps_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lenient.db").await;
+    let path = dir.path().join("lenient.db");
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    // A schedule body that is not a schedule (a newer release's shape, or
+    // damage), and a feed row the same.
+    sqlx::query(
+        "INSERT INTO faucet_serve_schedules (name, tenant, updated_at, body) \
+         VALUES ('broken', NULL, '2026-01-01T00:00:00.000000Z', '{\"not\": \"a schedule\"}')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let strict = s.schedule_list().await;
+    assert!(strict.is_err(), "the strict list fails on the bad row");
+    let lenient = s.schedule_list_lenient().await.unwrap();
+    assert!(lenient.rows.is_empty());
+    assert_eq!(lenient.unreadable.len(), 1);
+    assert_eq!(lenient.unreadable[0].key, "broken");
+    assert!(
+        !lenient.unreadable[0].error.contains("a schedule"),
+        "the row's text is never in the report"
+    );
+    let feeds = s.feed_list_lenient().await.unwrap();
+    assert!(feeds.rows.is_empty() && feeds.unreadable.is_empty());
 }

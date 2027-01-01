@@ -471,6 +471,19 @@ groups:
             GET /v1/triggers for the trigger's `never_seen` references and
             `held` state; a `quiet_secs` / `max_wait_secs` longer than the
             window also reads this way.
+      - alert: FaucetServeHistoryUnreadableRows
+        expr: faucet_serve_history_unreadable > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} stored {{ $labels.kind }} row(s) cannot be read by this server"
+          description: >-
+            A stored schedule or feed does not decode on this replica (a newer
+            release's field during a rolling upgrade, or damage). The others
+            keep working; the unreadable one is not ticked (schedules) or
+            answers 503 (feeds) here. If it persists after the upgrade
+            finishes, inspect the row in the run history.
       - alert: FaucetServeDatasetTriggerLoopSuspected
         expr: faucet_serve_dataset_trigger_loop_suspected == 1
         for: 5m

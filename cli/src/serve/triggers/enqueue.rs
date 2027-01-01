@@ -428,13 +428,38 @@ pub(super) async fn fire_targets(
         let (run, skipped) = crate::serve::handlers::tenants::resolve_tenants(state, selector)
             .await
             .map_err(|e| e.api_error().error.message)?;
+        // A skipped (suspended) tenant is named at INFO only when the set
+        // changes, and at DEBUG on every poll (#1190, DSTRIG-L22).
+        let now: std::collections::BTreeSet<String> =
+            skipped.iter().map(|s| s.tenant.clone()).collect();
+        let changed = {
+            static SEEN: std::sync::LazyLock<
+                std::sync::Mutex<
+                    std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+                >,
+            > = std::sync::LazyLock::new(Default::default);
+            let mut seen = SEEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = seen.insert(compiled.name().to_string(), now);
+            before.is_none_or(|b| seen.get(compiled.name()).is_some_and(|n| *n != b))
+        };
         for s in skipped {
-            tracing::info!(
-                trigger = compiled.name(),
-                tenant = %s.tenant,
-                reason = s.reason.as_deref().unwrap_or(""),
-                "tenant skipped"
-            );
+            if changed {
+                tracing::info!(
+                    trigger = compiled.name(),
+                    tenant = %s.tenant,
+                    reason = s.reason.as_deref().unwrap_or(""),
+                    "tenant skipped"
+                );
+            } else {
+                tracing::debug!(
+                    trigger = compiled.name(),
+                    tenant = %s.tenant,
+                    reason = s.reason.as_deref().unwrap_or(""),
+                    "tenant skipped"
+                );
+            }
         }
         Ok(run.into_iter().map(Some).collect())
     }

@@ -1101,7 +1101,12 @@ impl RunHistory for MemoryHistory {
                 update.recorded_at,
             );
             if let Some(v) = new_version {
-                cat.schema_versions.entry(id.clone()).or_default().push(v);
+                let timeline = cat.schema_versions.entry(id.clone()).or_default();
+                timeline.push(v);
+                if timeline.len() > catalog::SCHEMA_VERSION_RETAIN {
+                    let excess = timeline.len() - catalog::SCHEMA_VERSION_RETAIN;
+                    timeline.drain(..excess);
+                }
             }
             if stat_ids_seen.insert(id.clone()) {
                 let points = cat.stats.entry(id.clone()).or_default();

@@ -543,15 +543,36 @@ impl DatasetUpdatedWatcher {
         scope: &EventScope,
         pending: &Pending,
     ) -> Result<bool, PollError> {
+        // One read for the datasets and the seq range of the pending events,
+        // not one per event; an event the page does not show (a full page)
+        // falls back to its own lookup (#1190, DSTRIG-L21).
+        let Some(min_seq) = pending.events.iter().map(|e| e.seq).min() else {
+            return Ok(false);
+        };
+        let mut datasets: Vec<String> = pending
+            .events
+            .iter()
+            .map(|e| e.dataset_id.clone())
+            .collect();
+        datasets.sort();
+        datasets.dedup();
+        let page = history
+            .dataset_events_after(&datasets, scope, min_seq - 1, EVENT_PAGE)
+            .await
+            .map_err(|err| format!("reading dataset events: {err}"))?;
+        let on_page: std::collections::HashMap<i64, bool> =
+            page.iter().map(|f| (f.seq, f.rolled_back)).collect();
         for e in &pending.events {
-            let found = history
-                .dataset_events_after(std::slice::from_ref(&e.dataset_id), scope, e.seq - 1, 1)
-                .await
-                .map_err(|err| format!("reading dataset events: {err}"))?;
-            if found
-                .first()
-                .is_some_and(|f| f.seq == e.seq && f.rolled_back)
-            {
+            let rolled = match on_page.get(&e.seq) {
+                Some(&r) => r,
+                None => history
+                    .dataset_events_after(std::slice::from_ref(&e.dataset_id), scope, e.seq - 1, 1)
+                    .await
+                    .map_err(|err| format!("reading dataset events: {err}"))?
+                    .first()
+                    .is_some_and(|f| f.seq == e.seq && f.rolled_back),
+            };
+            if rolled {
                 return Ok(true);
             }
         }

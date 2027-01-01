@@ -1880,3 +1880,51 @@ async fn a_run_with_thousands_of_datasets_finalizes() {
         .unwrap();
     assert_eq!(events.len(), 1_000);
 }
+
+/// #1190 DSTRIG-L6: deleting a tenant deletes its dataset-trigger state, so a
+/// tenant re-created under the same id starts fresh, and never touches the
+/// server-scope state of a trigger named like the tenant.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn deleting_a_tenant_deletes_its_dataset_trigger_state() {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\ntenants: [acme]");
+    let state = state_over(memory(), &compiled);
+    state
+        .history()
+        .tenant_upsert(&TenantRecord {
+            id: "acme".into(),
+            name: None,
+            labels: Default::default(),
+            limits: Default::default(),
+            notifications: Vec::new(),
+            notifications_sealed: None,
+            suspended: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: "test".into(),
+        })
+        .await
+        .unwrap();
+    let mut w = watcher(&compiled);
+    let mut acme = update("acme-run", A);
+    acme.tenant = Some("acme");
+    emit(&*state.history(), acme).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let key = state_key("roll", Some("acme"));
+    assert!(state.history().meta_get(&key).await.unwrap().is_some());
+    // A key of the same family that is another trigger's server-scope state.
+    let lookalike = "trigger_dataset:acme";
+    state.history().meta_put(lookalike, "{}").await.unwrap();
+    let report = faucet_cli::serve::tenants::delete_tenant(&state, "acme")
+        .await
+        .unwrap();
+    assert_eq!(report.trigger_state, 1);
+    assert!(state.history().meta_get(&key).await.unwrap().is_none());
+    assert!(
+        state.history().meta_get(lookalike).await.unwrap().is_some(),
+        "a trigger named like the tenant keeps its own state"
+    );
+}

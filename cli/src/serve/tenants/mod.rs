@@ -1186,6 +1186,11 @@ pub struct DeleteReport {
     /// positions and tokens (#1034).
     #[serde(default)]
     pub feeds: usize,
+    /// `dataset_updated` trigger states kept for the tenant (its position and
+    /// dataset URIs), deleted so a tenant re-created under the same id starts
+    /// fresh (#1190, DSTRIG-L6).
+    #[serde(default)]
+    pub trigger_state: usize,
     /// State keys that could not be deleted, with why. The tenant is deleted
     /// anyway; these keys are left for the operator.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1340,6 +1345,17 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
         report.feeds = crate::serve::feeds::service::purge_tenant(state, tenant)
             .await
             .map_err(|e| ServeError::Unavailable(format!("purging the tenant's feeds: {e}")))?;
+    }
+
+    #[cfg(feature = "triggers")]
+    for name in state.triggers().dataset_trigger_names() {
+        // The key is built, never parsed back, so a trigger named like a
+        // tenant cannot be mistaken for the tenant's state.
+        let key = crate::serve::triggers::dataset_state::state_key(&name, Some(tenant));
+        if history.meta_get(&key).await.map_err(store_err)?.is_some() {
+            history.meta_delete(&key).await.map_err(store_err)?;
+            report.trigger_state += 1;
+        }
     }
 
     let rt = state.tenants();

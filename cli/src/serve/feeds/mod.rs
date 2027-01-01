@@ -1001,7 +1001,20 @@ impl FeedsRuntime {
         if history.degraded() {
             return Err("the run history is unreachable".into());
         }
-        let stored = history.feed_list().await.map_err(|e| e.to_string())?;
+        // A feed row that does not decode must not make every feed answer 503:
+        // it is reported (and its name answers 503 rather than 401) while the
+        // others keep working (#1190, SERVE-HIST-M2).
+        let listed = history
+            .feed_list_lenient()
+            .await
+            .map_err(|e| e.to_string())?;
+        metrics::unreadable_rows(listed.unreadable.len());
+        let mut unreadable_feeds: HashSet<String> = HashSet::new();
+        for bad in &listed.unreadable {
+            unreadable_feeds.insert(bad.key.clone());
+            tracing::warn!(feed = %bad.key, error = %bad.error, "a stored feed cannot be read on this server");
+        }
+        let stored = listed.rows;
         let tokens = history
             .feed_token_list(None)
             .await
@@ -1020,7 +1033,7 @@ impl FeedsRuntime {
             }
         }
         let mut feeds: Vec<Arc<Feed>> = Vec::new();
-        let mut unprepared: HashSet<String> = HashSet::new();
+        let mut unprepared: HashSet<String> = unreadable_feeds;
         let mut taken: HashSet<String> = HashSet::new();
         for spec in &self.file.feeds {
             let key = feed_key(spec.tenant.as_deref(), &spec.name);

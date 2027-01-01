@@ -974,6 +974,7 @@ mod notifier_sweep_tests {
     /// #1190 SERVE-CORE-L15 / SERVE-AUTO-L2: a notifier nobody used for the
     /// linger is dropped; a recently used one stays.
     #[test]
+    #[allow(clippy::disallowed_methods)] // real elapsed time is what the sweep measures
     fn unused_notifiers_are_swept() {
         let mut export = LogExport::from_config(&crate::serve::test_support::test_config());
         export.configured = true;

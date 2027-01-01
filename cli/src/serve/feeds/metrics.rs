@@ -181,6 +181,11 @@ pub fn maintenance_behind(feed: &str, behind: bool) {
     });
 }
 
+/// Stored feed rows the last refresh could not decode.
+pub fn unreadable_rows(n: usize) {
+    crate::serve::metrics::history_unreadable("feed", n);
+}
+
 pub fn store_moved(feed: &str, moved: bool) {
     gauge!("faucet_feed_store_moved", "feed" => feed.to_string()).set(if moved {
         1.0

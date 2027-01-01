@@ -297,6 +297,17 @@ impl TriggersHandle {
         }
     }
 
+    /// The names of the configured `dataset_updated` triggers (their state
+    /// lives in the settings store, one key per tenant of a fan-out).
+    pub fn dataset_trigger_names(&self) -> Vec<String> {
+        self.inner
+            .catalog
+            .iter()
+            .filter(|t| t.datasets.is_some())
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
     pub fn webhook(&self, name: &str) -> Option<Arc<CompiledTrigger>> {
         self.inner.webhooks.get(name).cloned()
     }

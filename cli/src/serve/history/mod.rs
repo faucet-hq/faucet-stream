@@ -252,6 +252,31 @@ pub fn dataset_writes_of(invocations: &[InvocationRecord]) -> Vec<DatasetWrite> 
     )
 }
 
+/// A stored row a lenient list could not decode: which one (its key), and a
+/// fixed description: never the row's text, which may hold secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub key: String,
+    pub error: String,
+}
+
+/// The rows of a lenient list and the ones that did not decode.
+#[derive(Debug, Clone)]
+pub struct Lenient<T> {
+    pub rows: Vec<T>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+impl<T> Lenient<T> {
+    /// Every row read, none unreadable.
+    pub fn all(rows: Vec<T>) -> Self {
+        Self {
+            rows,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
 /// Sum writes per dataset id, keeping first-seen order and the first URI.
 pub fn merge_dataset_writes(writes: impl IntoIterator<Item = DatasetWrite>) -> Vec<DatasetWrite> {
     // One pass with an index: a run with thousands of datasets must not cost
@@ -3375,6 +3400,21 @@ pub trait RunHistory: Send + Sync {
     /// Every stored schedule, ordered by name. Default: empty.
     async fn schedule_list(&self) -> Result<Vec<schedules::ScheduleRecord>, HistoryError> {
         Ok(Vec::new())
+    }
+
+    /// [`schedule_list`](Self::schedule_list) where a row that does not decode
+    /// (a newer release's field, damage) is reported beside the rows that do,
+    /// instead of failing the whole read (#1190, SERVE-HIST-M2). Default: the
+    /// strict list with none unreadable.
+    async fn schedule_list_lenient(
+        &self,
+    ) -> Result<Lenient<schedules::ScheduleRecord>, HistoryError> {
+        Ok(Lenient::all(self.schedule_list().await?))
+    }
+
+    /// [`feed_list`](Self::feed_list) with the same leniency.
+    async fn feed_list_lenient(&self) -> Result<Lenient<feeds::FeedRecord>, HistoryError> {
+        Ok(Lenient::all(self.feed_list().await?))
     }
 
     /// Delete a schedule; returns whether it existed. Default: `false`.

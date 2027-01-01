@@ -1466,6 +1466,16 @@ impl RunHistory for FallbackHistory {
     async fn feed_get(&self, key: &str) -> Result<Option<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_get(key), f => f.feed_get(key))
     }
+    async fn schedule_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::schedules::ScheduleRecord>, HistoryError> {
+        strict!(self, p => p.schedule_list_lenient(), f => f.schedule_list_lenient())
+    }
+    async fn feed_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::feeds::FeedRecord>, HistoryError> {
+        strict!(self, p => p.feed_list_lenient(), f => f.feed_list_lenient())
+    }
     async fn feed_list(&self) -> Result<Vec<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_list(), f => f.feed_list())
     }

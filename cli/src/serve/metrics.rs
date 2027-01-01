@@ -345,6 +345,24 @@ pub fn inc_run_logs_purged(n: usize) {
     metrics::counter!("faucet_serve_run_logs_purged_total").increment(n as u64);
 }
 
+/// Stored rows of `kind` (`schedule`, `feed`) the last list could not decode:
+/// the gauge is the current number, the counter adds each sighting (#1190,
+/// SERVE-HIST-M2).
+pub fn history_unreadable(kind: &'static str, n: usize) {
+    metrics::gauge!("faucet_serve_history_unreadable", "kind" => kind).set(n as f64);
+    if n > 0 {
+        metrics::counter!("faucet_serve_history_unreadable_rows_total", "kind" => kind)
+            .increment(n as u64);
+    }
+}
+
+/// A non-idempotent history statement ended with a connectivity error that may
+/// have arrived after it committed; it was returned, not replayed (#1190,
+/// SERVE-HIST-L8).
+pub fn history_ambiguous(op: &'static str) {
+    metrics::counter!("faucet_serve_history_ambiguous_total", "op" => op).increment(1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,11 +471,4 @@ mod tests {
         super::record_shard_coordination("sharded");
         assert_eq!(super::INLINE_ABANDONED_KEY, "inline_abandoned_at");
     }
-}
-
-/// A non-idempotent history statement ended with a connectivity error that may
-/// have arrived after it committed; it was returned, not replayed (#1190,
-/// SERVE-HIST-L8).
-pub fn history_ambiguous(op: &'static str) {
-    metrics::counter!("faucet_serve_history_ambiguous_total", "op" => op).increment(1);
 }
