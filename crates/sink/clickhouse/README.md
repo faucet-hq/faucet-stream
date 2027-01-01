@@ -56,6 +56,16 @@ default) so the request is only acknowledged once the batch is durably accepted,
 preserving faucet's at-least-once contract (the bookmark advances only after the
 write is confirmed).
 
+## Computed columns
+
+A `MATERIALIZED` or `ALIAS` column is computed by the server and refused by an
+`INSERT` (a field naming one is an unknown field). The sink reads each column's
+`default_kind`, never writes a computed column, keeps it as a known column (no
+`ADD COLUMN` is attempted for a field that names one), drops a record's value for
+it with one warning per column, and fails a record that carries only computed
+columns (it would insert a row of pure defaults). `DEFAULT` and `EPHEMERAL`
+columns are insertable and written as usual.
+
 ## Staged loads map columns by name
 
 The staged `INSERT … SELECT FROM s3()/gcs()` names the columns on both sides, in

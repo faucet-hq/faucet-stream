@@ -544,3 +544,43 @@ async fn a_no_columns_answer_is_not_cached() {
     let rows = read_rows(&base, "SELECT id, added FROM late").await;
     assert_eq!(rows[0]["added"], json!("x"));
 }
+
+/// Decision 22: a `MATERIALIZED` / `ALIAS` column is never inserted (the server
+/// refuses a field naming one as unknown): its value is dropped, the row lands
+/// with the server-computed value, a field naming it is not added as a column,
+/// and a record carrying only computed columns is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn computed_columns_are_not_written_and_not_added() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    http_exec(
+        &base,
+        "CREATE TABLE computed (id Int64, a Int64, doubled Int64 MATERIALIZED a * 2, \
+         label String ALIAS toString(a)) ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    let sink = ClickHouseSink::new(ClickHouseSinkConfig::new(&base, "computed")).expect("sink");
+    sink.write_batch(&[
+        json!({"id": 1, "a": 5, "doubled": 999, "label": "stale"}),
+        json!({"id": 2, "a": 6}),
+    ])
+    .await
+    .expect("computed values are dropped, not refused");
+    sink.flush().await.expect("flush");
+    let rows = read_rows(&base, "SELECT id, doubled, label FROM computed ORDER BY id").await;
+    assert_eq!(rows[0]["doubled"], json!(10), "{rows:?}");
+    assert_eq!(rows[1]["doubled"], json!(12));
+    assert_eq!(rows[0]["label"], json!("5"));
+    let columns = read_rows(
+        &base,
+        "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'computed'",
+    )
+    .await;
+    assert_eq!(columns.len(), 4, "no column was added for a computed field");
+    let err = sink
+        .write_batch(&[json!({"doubled": 1})])
+        .await
+        .expect_err("only computed columns")
+        .to_string();
+    assert!(err.contains("computes"), "{err}");
+}

@@ -40,6 +40,12 @@ pub(crate) struct ClickHouseDriver {
     /// Set once a statement's outcome is unknown (see `commit_or_restore`).
     poisoned: std::sync::OnceLock<String>,
     known_columns: tokio::sync::Mutex<Option<Option<ColumnTypes>>>,
+    /// Columns the server computes (`MATERIALIZED` / `ALIAS`): an `INSERT` that
+    /// names one is refused as an unknown field, so their values are dropped.
+    /// Read with the column types.
+    computed_columns: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Computed columns already warned about (once each).
+    computed_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) config: ClickHouseSinkConfig,
     pub(crate) client: faucet_core::http::Client,
     /// Resolved once in [`ClickHouseSink::new`] so the hot path never re-parses.
@@ -144,7 +150,7 @@ fn columns_query(table: &str) -> String {
         None => ("currentDatabase()".to_string(), table),
     };
     format!(
-        "SELECT name, type FROM system.columns WHERE database = {db} AND table = {} FORMAT JSONEachRow",
+        "SELECT name, type, default_kind FROM system.columns WHERE database = {db} AND table = {} FORMAT JSONEachRow",
         faucet_common_clickhouse::sql_literal(&Value::String(name.to_string()))
     )
 }
@@ -163,6 +169,64 @@ fn parse_columns(body: &str) -> ColumnTypes {
             Some((name, ty))
         })
         .collect()
+}
+
+/// The columns of a [`columns_query`] response the server computes
+/// (`default_kind` `MATERIALIZED` or `ALIAS`): never written, so a value for
+/// one cannot be inserted (`EPHEMERAL` and `DEFAULT` columns can).
+fn parse_computed(body: &str) -> std::collections::HashSet<String> {
+    body.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            matches!(
+                v.get("default_kind").and_then(Value::as_str),
+                Some("MATERIALIZED" | "ALIAS")
+            )
+        })
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// `records` without the values of computed columns, borrowed when none carries
+/// one. A record that carried only computed columns would insert a row of pure
+/// defaults, so it is refused instead. Each computed column is warned about
+/// once through `warn`.
+fn without_computed<'a>(
+    records: &'a [Value],
+    computed: &std::collections::HashSet<String>,
+    mut warn: impl FnMut(&str),
+) -> Result<std::borrow::Cow<'a, [Value]>, FaucetError> {
+    if computed.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(records));
+    }
+    let carries = |o: &serde_json::Map<String, Value>| o.keys().any(|k| computed.contains(k));
+    if !records.iter().filter_map(Value::as_object).any(carries) {
+        return Ok(std::borrow::Cow::Borrowed(records));
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for (i, r) in records.iter().enumerate() {
+        match r.as_object() {
+            Some(o) if carries(o) => {
+                let kept: serde_json::Map<String, Value> = o
+                    .iter()
+                    .filter(|(k, _)| !computed.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for k in o.keys().filter(|k| computed.contains(k.as_str())) {
+                    warn(k);
+                }
+                if kept.is_empty() {
+                    return Err(FaucetError::Sink(format!(
+                        "clickhouse: record {i} carries only columns the table computes \
+                         (MATERIALIZED / ALIAS), so nothing of it can be inserted"
+                    )));
+                }
+                out.push(Value::Object(kept));
+            }
+            _ => out.push(r.clone()),
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 /// Whether a ClickHouse column type stores text (`String` / `FixedString`,
@@ -408,6 +472,7 @@ impl ClickHouseDriver {
             .query_text(calls, &columns_query(&self.config.table))
             .await?;
         let cols = parse_columns(&body);
+        self.set_computed(parse_computed(&body));
         let mut known = self.known_columns.lock().await;
         *known = Some((!cols.is_empty()).then(|| cols.clone()));
         if cols.is_empty() {
@@ -432,6 +497,7 @@ impl ClickHouseDriver {
                 .query_text(calls, &columns_query(&self.config.table))
                 .await?;
             let cols = parse_columns(&body);
+            self.set_computed(parse_computed(&body));
             *known = Some((!cols.is_empty()).then_some(cols));
         }
         let Some(Some(cols)) = known.as_mut() else {
@@ -461,15 +527,50 @@ impl ClickHouseDriver {
         Ok(())
     }
 
-    /// `records` with nested values for text columns rendered as JSON text
-    /// (after [`Self::ensure_columns`] loaded the column types).
-    async fn encode_nested<'a>(&self, records: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+    fn set_computed(&self, computed: std::collections::HashSet<String>) {
+        *self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = computed;
+    }
+
+    /// `records` ready to insert: values of computed columns dropped (a
+    /// `MATERIALIZED` / `ALIAS` column is refused by an `INSERT`, and the
+    /// column still counts as known, so no `ADD COLUMN` is attempted for it)
+    /// and nested values for text columns rendered as JSON text (after
+    /// [`Self::ensure_columns`] loaded the column types).
+    async fn encode_nested<'a>(
+        &self,
+        records: &'a [Value],
+    ) -> Result<std::borrow::Cow<'a, [Value]>, FaucetError> {
+        let computed = self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let stripped = without_computed(records, &computed, |column| {
+            let first = self
+                .computed_warned
+                .lock()
+                .map(|mut w| w.insert(column.to_string()))
+                .unwrap_or(false);
+            if first {
+                tracing::warn!(
+                    table = %self.config.table,
+                    column,
+                    "clickhouse: the column is computed by the table (MATERIALIZED / ALIAS); \
+                     its values are dropped (warned once per column)"
+                );
+            }
+        })?;
         let known = self.known_columns.lock().await;
-        match known.as_ref().and_then(Option::as_ref) {
-            Some(cols) => nested_as_text(records, cols)
-                .map_or(std::borrow::Cow::Borrowed(records), std::borrow::Cow::Owned),
-            None => std::borrow::Cow::Borrowed(records),
-        }
+        Ok(match known.as_ref().and_then(Option::as_ref) {
+            Some(cols) => match nested_as_text(&stripped, cols) {
+                Some(owned) => std::borrow::Cow::Owned(owned),
+                None => stripped,
+            },
+            None => stripped,
+        })
     }
 
     /// Run one statement and return the response body.
@@ -507,6 +608,8 @@ impl ClickHouseDriver {
             declared: faucet_core::DeclaredSlot::new(),
             poisoned: std::sync::OnceLock::new(),
             known_columns: tokio::sync::Mutex::new(None),
+            computed_columns: std::sync::Mutex::new(std::collections::HashSet::new()),
+            computed_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -664,7 +767,7 @@ impl ClickHouseDriver {
         self.flush_pending(calls).await?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
-        let encoded = self.encode_nested(records).await;
+        let encoded = self.encode_nested(records).await?;
         let records: &[Value] = &encoded;
         if self.config.staging.is_some() {
             self.write_page(calls, records).await?;
@@ -709,7 +812,7 @@ impl ClickHouseDriver {
         self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
-        let encoded = self.encode_nested(records).await;
+        let encoded = self.encode_nested(records).await?;
         let records: &[Value] = &encoded;
 
         // Staged bulk load (#528): stage the whole page and let the server pull
@@ -1059,11 +1162,49 @@ mod tests {
         assert!(nested_as_text(&[json!({"a": [1]})], &cols).is_none());
     }
 
+    /// Decision 22: computed (`MATERIALIZED` / `ALIAS`) columns are found from
+    /// `default_kind`, their values are dropped with one warning each, a record
+    /// with only such columns is refused, and the column stays a known column.
+    #[test]
+    fn computed_columns_are_never_written() {
+        let body = "{\"name\":\"id\",\"type\":\"Int64\",\"default_kind\":\"\"}\n\
+                    {\"name\":\"total\",\"type\":\"Int64\",\"default_kind\":\"MATERIALIZED\"}\n\
+                    {\"name\":\"shown\",\"type\":\"String\",\"default_kind\":\"ALIAS\"}\n\
+                    {\"name\":\"d\",\"type\":\"String\",\"default_kind\":\"DEFAULT\"}\n\
+                    {\"name\":\"e\",\"type\":\"String\",\"default_kind\":\"EPHEMERAL\"}\n";
+        let computed = parse_computed(body);
+        assert_eq!(
+            computed,
+            ["total".to_string(), "shown".to_string()].into(),
+            "DEFAULT and EPHEMERAL columns can be inserted"
+        );
+        assert_eq!(parse_columns(body).len(), 5, "a computed column is still a known column");
+        let records = vec![
+            json!({"id": 1, "total": 9, "shown": "x"}),
+            json!({"id": 2, "d": "y"}),
+        ];
+        let mut warned = Vec::new();
+        let out = without_computed(&records, &computed, |c| warned.push(c.to_string())).unwrap();
+        assert_eq!(out[0], json!({"id": 1}));
+        assert_eq!(out[1], json!({"id": 2, "d": "y"}));
+        warned.sort();
+        assert_eq!(warned, ["shown", "total"]);
+        // Nothing computed in the page: borrowed, untouched.
+        let plain = vec![json!({"id": 1})];
+        assert!(matches!(
+            without_computed(&plain, &computed, |_| {}).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let only = vec![json!({"id": 1}), json!({"total": 5})];
+        let err = without_computed(&only, &computed, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("record 1"), "{err}");
+    }
+
     #[test]
     fn column_helpers() {
         assert_eq!(
             columns_query("db.t"),
-            "SELECT name, type FROM system.columns WHERE database = 'db' AND table = 't' FORMAT JSONEachRow"
+            "SELECT name, type, default_kind FROM system.columns WHERE database = 'db' AND table = 't' FORMAT JSONEachRow"
         );
         assert!(columns_query("t").contains("database = currentDatabase() AND table = 't'"));
         let cols = parse_columns("{\"name\":\"id\",\"type\":\"Int64\"}\nnot json\n{\"x\":1}\n");
