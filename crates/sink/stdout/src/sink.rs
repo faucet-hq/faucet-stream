@@ -29,6 +29,8 @@ pub struct StdoutSink {
 /// The stdout/stderr I/O primitives.
 pub(crate) struct StdoutDriver {
     config: StdoutSinkConfig,
+    /// Whether control characters in text cells are escaped.
+    escape: bool,
     state: Mutex<State>,
 }
 
@@ -40,11 +42,18 @@ impl faucet_core::Sink for StdoutSink {
 impl StdoutSink {
     /// Create a new stdout/stderr sink. Opens the underlying stream eagerly.
     pub fn new(config: StdoutSinkConfig) -> Self {
-        let writer: Box<dyn AsyncWrite + Unpin + Send> = match config.destination {
-            StdStream::Stdout => Box::new(tokio::io::stdout()),
-            StdStream::Stderr => Box::new(tokio::io::stderr()),
+        use std::io::IsTerminal;
+        let (writer, terminal): (Box<dyn AsyncWrite + Unpin + Send>, bool) =
+            match config.destination {
+                StdStream::Stdout => (Box::new(tokio::io::stdout()), io::stdout().is_terminal()),
+                StdStream::Stderr => (Box::new(tokio::io::stderr()), io::stderr().is_terminal()),
+            };
+        let escape = match config.escape_control {
+            crate::config::EscapeControl::Auto => terminal,
+            crate::config::EscapeControl::Always => true,
+            crate::config::EscapeControl::Never => false,
         };
-        Self::with_writer(config, writer)
+        Self::build(config, writer, escape)
     }
 
     /// Construct with a caller-provided async writer. Used by tests to capture
@@ -54,9 +63,20 @@ impl StdoutSink {
         config: StdoutSinkConfig,
         writer: Box<dyn AsyncWrite + Unpin + Send>,
     ) -> Self {
+        // A caller-provided writer is not a terminal: `auto` leaves bytes as is.
+        let escape = config.escape_control == crate::config::EscapeControl::Always;
+        Self::build(config, writer, escape)
+    }
+
+    fn build(
+        config: StdoutSinkConfig,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+        escape: bool,
+    ) -> Self {
         Self {
             inner: DriverSink::new(StdoutDriver {
                 config,
+                escape,
                 state: Mutex::new(State {
                     writer,
                     written: 0,
@@ -82,8 +102,8 @@ impl StdoutDriver {
                 bytes.push(b'\n');
                 Ok(bytes)
             }
-            StdoutFormat::Tsv => encode_tsv(record),
-            StdoutFormat::Csv => encode_csv(record),
+            StdoutFormat::Tsv => encode_tsv(record, self.escape),
+            StdoutFormat::Csv => encode_csv(record, self.escape),
         }
     }
 }
@@ -95,7 +115,7 @@ fn consumer_closed() -> FaucetError {
     }
 }
 
-fn encode_tsv(record: &Value) -> Result<Vec<u8>, FaucetError> {
+fn encode_tsv(record: &Value, escape: bool) -> Result<Vec<u8>, FaucetError> {
     let obj = record.as_object().ok_or_else(|| {
         FaucetError::Sink("Tsv format requires each record to be a JSON object".into())
     })?;
@@ -107,17 +127,44 @@ fn encode_tsv(record: &Value) -> Result<Vec<u8>, FaucetError> {
             line.push('\t');
         }
         let value = &obj[*key];
-        line.push_str(&tsv_cell(value)?);
+        line.push_str(&tsv_cell(value, escape)?);
     }
     line.push('\n');
     Ok(line.into_bytes())
 }
 
-fn tsv_cell(value: &Value) -> Result<String, FaucetError> {
+/// `s` with every control character other than tab, newline and carriage
+/// return written as a visible escape: `\xNN` for C0 and DEL, `\u{NN}` for C1.
+fn escape_control(s: &str) -> std::borrow::Cow<'_, str> {
+    let hidden = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+    if !s.chars().any(hidden) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if !hidden(c) {
+            out.push(c);
+        } else if (c as u32) < 0x80 {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn tsv_cell(value: &Value, escape: bool) -> Result<String, FaucetError> {
     Ok(match value {
         // Render strings without JSON quoting, but neutralise control chars
         // that would corrupt the TSV layout.
-        Value::String(s) => s.replace(['\t', '\n', '\r'], " "),
+        Value::String(s) => {
+            let s = if escape {
+                escape_control(s)
+            } else {
+                s.as_str().into()
+            };
+            s.replace(['\t', '\n', '\r'], " ")
+        }
         Value::Null => String::new(),
         Value::Bool(_) | Value::Number(_) => value.to_string(),
         Value::Array(_) | Value::Object(_) => serde_json::to_string(value)
@@ -129,7 +176,7 @@ fn tsv_cell(value: &Value) -> Result<String, FaucetError> {
 /// [`encode_tsv`] (keys sorted, no header row), but the `csv` crate handles
 /// quoting/escaping so values with commas, quotes, or newlines round-trip.
 /// The line terminator is `\n` to match the sink's other formats.
-fn encode_csv(record: &Value) -> Result<Vec<u8>, FaucetError> {
+fn encode_csv(record: &Value, escape: bool) -> Result<Vec<u8>, FaucetError> {
     let obj = record.as_object().ok_or_else(|| {
         FaucetError::Sink("Csv format requires each record to be a JSON object".into())
     })?;
@@ -140,7 +187,7 @@ fn encode_csv(record: &Value) -> Result<Vec<u8>, FaucetError> {
         .from_writer(Vec::new());
     let cells: Vec<String> = keys
         .iter()
-        .map(|key| csv_cell(&obj[*key]))
+        .map(|key| csv_cell(&obj[*key], escape))
         .collect::<Result<_, _>>()?;
     wtr.write_record(&cells)
         .map_err(|e| FaucetError::Sink(format!("CSV serialization failed: {e}")))?;
@@ -150,8 +197,9 @@ fn encode_csv(record: &Value) -> Result<Vec<u8>, FaucetError> {
 
 /// A single CSV cell. Unlike [`tsv_cell`] we do NOT neutralise control chars —
 /// the `csv` writer quotes them per RFC-4180 instead.
-fn csv_cell(value: &Value) -> Result<String, FaucetError> {
+fn csv_cell(value: &Value, escape: bool) -> Result<String, FaucetError> {
     Ok(match value {
+        Value::String(s) if escape => escape_control(s).into_owned(),
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         Value::Bool(_) | Value::Number(_) => value.to_string(),
@@ -308,6 +356,23 @@ impl StdoutDriver {
 mod tests {
     use super::*;
     use faucet_core::Sink;
+
+    #[test]
+    fn control_characters_are_escaped_except_layout_whitespace() {
+        assert_eq!(
+            escape_control("a\u{1b}[31mb\u{7f}\u{85}"),
+            "a\\x1b[31mb\\x7f\\u{85}"
+        );
+        assert_eq!(escape_control("tab\tnl\ncr\r"), "tab\tnl\ncr\r");
+        assert!(matches!(
+            escape_control("plain"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let rec = json!({"a": "x\u{1b}y"});
+        assert_eq!(encode_csv(&rec, true).unwrap(), b"x\\x1by\n");
+        assert_eq!(encode_csv(&rec, false).unwrap(), "x\u{1b}y\n".as_bytes());
+        assert_eq!(encode_tsv(&rec, true).unwrap(), b"x\\x1by\n");
+    }
     use serde_json::json;
     use std::pin::Pin;
     use std::sync::Arc;
