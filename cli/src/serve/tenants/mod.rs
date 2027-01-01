@@ -2653,9 +2653,13 @@ mod tests {
         state.history().connection_upsert(&own).await.unwrap();
         let sc = std::sync::Arc::new(scope(&state, "acme").await.unwrap());
         assert!(!sc.operator_connections.contains("own"));
+        // A tenant's files live under `<tenant root>/<tenant id>`.
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("acme").join("out.jsonl");
         let refs =
             crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
                 allow_url_host: vec!["data.example".into()],
+                tenant_path_root: Some(root.path().to_path_buf()),
                 ..Default::default()
             })
             .unwrap();
@@ -2666,7 +2670,7 @@ mod tests {
             serde_json::json!({ "version": 1, "pipeline": {
                 "source": { "type": "rest", "config": {
                     "base_url": "https://data.example", "path": "/x", "auth": { "ref": auth } } },
-                "sink": { "type": "jsonl", "config": { "path": "out.jsonl" } } } })
+                "sink": { "type": "jsonl", "config": { "path": out } } } })
             .to_string()
         };
         let load = |auth: &'static str| {
