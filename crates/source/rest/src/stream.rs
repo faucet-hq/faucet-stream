@@ -3792,24 +3792,9 @@ fn plain_rate_limit(headers: &HeaderMap) -> FaucetError {
 
 fn parse_retry_after(headers: &HeaderMap) -> Duration {
     const DEFAULT: Duration = Duration::from_secs(60);
-    let Some(raw) = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    else {
-        return DEFAULT;
-    };
-    // delta-seconds form.
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Duration::from_secs(secs);
-    }
-    // HTTP-date form (IMF-fixdate / RFC 850 / asctime).
-    if let Ok(when) = httpdate::parse_http_date(raw) {
-        return when
-            .duration_since(std::time::SystemTime::now())
-            .unwrap_or(Duration::ZERO);
-    }
-    DEFAULT
+    // Seconds, fractional seconds or an HTTP date measured against the
+    // response's own `Date` (the shared core reader).
+    faucet_core::util::retry_after(headers).unwrap_or(DEFAULT)
 }
 
 /// Whether `path` addresses something in `body`, telling "no records" from "the

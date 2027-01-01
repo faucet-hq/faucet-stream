@@ -317,7 +317,14 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Du
         return Some(std::time::Duration::from_secs(secs.ceil() as u64));
     }
     let when = parse_http_date(raw)?;
-    Some((when - chrono::Utc::now()).to_std().unwrap_or_default())
+    // Measure against the server's own clock (its `Date` header) when it sent
+    // one, so a skewed local clock neither stretches nor cuts the wait.
+    let now = headers
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|d| parse_http_date(d.trim()))
+        .unwrap_or_else(chrono::Utc::now);
+    Some((when - now).to_std().unwrap_or_default())
 }
 
 /// An HTTP date in any of the three forms RFC 9110 §5.6.7 requires a recipient
@@ -1158,5 +1165,32 @@ mod encode_tests {
         );
         assert_eq!(encode_url_component("é"), "%C3%A9");
         assert_eq!(encode_url_component(""), "");
+    }
+}
+
+#[cfg(test)]
+mod retry_after_date_tests {
+    use super::*;
+    use reqwest::header::{DATE, HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn a_date_is_measured_against_the_responses_own_date_header() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            DATE,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:00 GMT"),
+        );
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        // 37 s by the server's clock, whatever the local clock says.
+        assert_eq!(retry_after(&h), Some(std::time::Duration::from_secs(37)));
+        h.remove(DATE);
+        assert_eq!(
+            retry_after(&h),
+            Some(std::time::Duration::ZERO),
+            "in the past locally"
+        );
     }
 }

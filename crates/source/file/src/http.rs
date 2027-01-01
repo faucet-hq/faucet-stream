@@ -260,20 +260,7 @@ fn backoff(attempt: u32) -> Duration {
 
 /// `Retry-After` as delta-seconds or an HTTP date, capped at [`MAX_BACKOFF`].
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let v = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    let wait = match v.parse::<u64>() {
-        Ok(secs) => Duration::from_secs(secs),
-        Err(_) => {
-            let at = parse_http_date(v)?;
-            let now = chrono::Utc::now().timestamp_nanos_opt()?;
-            Duration::from_nanos(u64::try_from(at.saturating_sub(now)).unwrap_or(0))
-        }
-    };
-    Some(wait.min(MAX_BACKOFF))
+    faucet_core::util::retry_after(headers).map(|wait| wait.min(MAX_BACKOFF))
 }
 
 /// An HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) in nanoseconds since the
