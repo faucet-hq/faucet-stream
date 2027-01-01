@@ -4094,16 +4094,19 @@ mod tests {
         crate::expand::expand(&cfg).unwrap()
     }
 
-    /// PR #1194 review R5-2: a run naming more distinct hosts than the
-    /// start-time screen resolves is refused before any lookup.
+    /// PR #1194 review R6-1: a run naming many distinct hosts is screened
+    /// whole at start (no size refusal that submit does not make), each name
+    /// looked up once, and public answers pass.
     #[tokio::test]
-    async fn a_run_naming_too_many_hosts_is_refused_before_any_lookup() {
-        let nodes = nodes_dialling(crate::serve::load::RUN_START_MAX_HOSTS + 1);
+    async fn a_run_naming_many_hosts_is_screened_whole_at_start() {
+        // Above the 64-host refusal an earlier build made, so this fails on it.
+        let count = 65;
+        let nodes = nodes_dialling(count);
         let policy = crate::serve::references::ServeReferencePolicy::default();
         let policy = tenant_principal().reference_policy_under(&policy).unwrap();
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = lookups.clone();
-        let err = crate::serve::load::refuse_dialled_hosts_with(
+        crate::serve::load::refuse_dialled_hosts_with(
             &nodes,
             &policy,
             move |_h| {
@@ -4113,19 +4116,8 @@ mod tests {
             std::time::Duration::from_secs(5),
         )
         .await
-        .unwrap_err();
-        assert!(err.contains("distinct host names"), "{err}");
-        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // At the limit every host is looked up and a public answer passes.
-        let nodes = nodes_dialling(crate::serve::load::RUN_START_MAX_HOSTS);
-        crate::serve::load::refuse_dialled_hosts_with(
-            &nodes,
-            &policy,
-            |_h| Box::pin(async { Ok(vec!["93.184.216.34:443".parse().unwrap()]) }),
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .expect("a run at the host limit with public answers passes");
+        .expect("public answers pass");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), count);
     }
 
     /// PR #1194 review R5-2: at most a bounded number of lookups run at once.

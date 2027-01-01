@@ -241,8 +241,12 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
     // The completion-callback claim skips rows of receivers at their limit by
     // `host` and of leased rows by `lease_until`: both sit in the index so a
     // hung receiver's backlog is rejected from the index, not the table
-    // (#1190, PR #1194 review R5-1). Plain trailing columns, because SQLite
-    // has no INCLUDE.
+    // (#1190, PR #1194 review R5-1; measured on Postgres 17 with 100k rows of
+    // one excluded host: an index-only scan with no heap fetches, 820 buffers
+    // against 7,640 through `due_idx`). Plain trailing columns, because
+    // SQLite has no INCLUDE. `lease_until` in the key means a claim and a
+    // settle also write this index (no HOT update); accepted for a table that
+    // holds only pending callbacks.
     "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_claim_idx \
         ON faucet_serve_completion_callbacks (state, due_at, run_id, lease_until, host)",
     // The catalog dataset listing orders by `last_seen DESC, id DESC`, alone

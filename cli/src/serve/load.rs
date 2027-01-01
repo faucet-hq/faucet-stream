@@ -2574,8 +2574,6 @@ pub async fn refuse_dialled_hosts(
     refuse_dialled_hosts_with(nodes, policy, resolve_host_async, RUN_START_LOOKUP_TIMEOUT).await
 }
 
-/// The most distinct host names a tenant run's start-time screen resolves.
-pub(crate) const RUN_START_MAX_HOSTS: usize = 64;
 /// Lookups the start-time screen runs at once.
 pub(crate) const RUN_START_LOOKUP_CONCURRENCY: usize = 16;
 
@@ -2627,15 +2625,9 @@ pub(crate) async fn refuse_dialled_hosts_with(
         }
     }
     // A timed-out lookup keeps its blocking resolver thread until the system
-    // resolver gives up, so both the number of names and the lookups in
-    // flight are bounded (#1190, PR #1194 review R5-2).
-    if hosts.len() > RUN_START_MAX_HOSTS {
-        return Err(format!(
-            "the run connects to {} distinct host names; a tenant run is screened at start for \
-             at most {RUN_START_MAX_HOSTS}",
-            hosts.len()
-        ));
-    }
+    // resolver gives up, so the lookups in flight are bounded (#1190, PR #1194
+    // review R5-2). The number of names is not: a tenant run is admitted by
+    // the same screen at submit, whatever its size.
     let answers: std::collections::HashMap<String, std::io::Result<Vec<std::net::SocketAddr>>> = {
         use futures::StreamExt as _;
         futures::stream::iter(hosts.into_iter().map(|h| {
