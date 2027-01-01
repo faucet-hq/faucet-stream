@@ -32,9 +32,20 @@ pub struct ShardBookmarks {
 impl ShardBookmarks {
     /// Record a shard's newest sequence number.
     pub fn advance(&mut self, shard_id: &str, sequence: &str) {
-        self.shards
-            .insert(shard_id.to_string(), sequence.to_string());
-        self.resume_at.remove(shard_id);
+        // Reuse the stored string: one advance per record must not allocate.
+        match self.shards.get_mut(shard_id) {
+            Some(cur) => {
+                cur.clear();
+                cur.push_str(sequence);
+            }
+            None => {
+                self.shards
+                    .insert(shard_id.to_string(), sequence.to_string());
+            }
+        }
+        if !self.resume_at.is_empty() {
+            self.resume_at.remove(shard_id);
+        }
     }
 
     /// Record that a shard with no sequence was read up to its tip at

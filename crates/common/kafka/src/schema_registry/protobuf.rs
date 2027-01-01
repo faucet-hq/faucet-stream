@@ -107,7 +107,7 @@ pub async fn encode(
     let id = client
         .register_schema(subject, "PROTOBUF", proto_source)
         .await?;
-    let dynamic = DynamicMessage::deserialize(message_descriptor, value.clone())
+    let dynamic = DynamicMessage::deserialize(message_descriptor, value)
         .map_err(|e| FaucetError::Sink(format!("json→protobuf: {e}")))?;
     // message_indexes prefix: a single 0x00 byte means "first message in file".
     let mut payload = vec![0u8];
