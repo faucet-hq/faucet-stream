@@ -325,7 +325,7 @@ mod tests {
         use crate::serve::history::tenants::TenantRecord;
         let dir = tempfile::tempdir().unwrap();
         let (cfg, from) = fixture(&acme_dir(dir.path()), 3, "");
-        let state = rooted_state();
+        let (state, _scoped) = rooted_state();
         state.set_tenants(crate::serve::tenants::TenantsRuntime::new(
             Some(
                 crate::serve::tenants::vault::Vault::new("0123456789abcdef0123456789abcdef", &[])
@@ -386,9 +386,10 @@ mod tests {
         std::env::temp_dir().join("faucet-dlq-handler-tests")
     }
 
-    /// A server (and the installed policy) whose tenants are confined to
-    /// `<test_tenant_root>/<tenant id>`.
-    fn rooted_state() -> ServerState {
+    /// A server (and the policy the handlers read, installed for this test's
+    /// thread only) whose tenants are confined to
+    /// `<test_tenant_root>/<tenant id>`. Keep the guard for the whole test.
+    fn rooted_state() -> (ServerState, crate::serve::references::ScopedPolicy) {
         let mut config = crate::serve::test_support::test_config();
         config.references =
             crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
@@ -396,8 +397,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        crate::serve::references::install(config.references.clone());
-        crate::serve::test_support::state_from(&config)
+        let scoped = crate::serve::references::install_scoped(config.references.clone());
+        (crate::serve::test_support::state_from(&config), scoped)
     }
 
     /// A directory of `acme`'s under [`rooted_state`], unique to the test
@@ -410,9 +411,11 @@ mod tests {
         p
     }
 
-    async fn tenant_state(max_concurrent_runs: Option<u32>) -> ServerState {
+    async fn tenant_state(
+        max_concurrent_runs: Option<u32>,
+    ) -> (ServerState, crate::serve::references::ScopedPolicy) {
         use crate::serve::history::tenants::TenantRecord;
-        let state = rooted_state();
+        let (state, scoped) = rooted_state();
         state.set_tenants(crate::serve::tenants::TenantsRuntime::new(
             Some(
                 crate::serve::tenants::vault::Vault::new("0123456789abcdef0123456789abcdef", &[])
@@ -435,7 +438,7 @@ mod tests {
         };
         t.limits.max_concurrent_runs = max_concurrent_runs;
         state.history().tenant_upsert(&t).await.unwrap();
-        state
+        (state, scoped)
     }
 
     /// #871: a running replay holds one of its tenant's `max_concurrent_runs`
@@ -445,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_tenant_replay_holds_a_concurrency_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let state = tenant_state(Some(1)).await;
+        let (state, _scoped) = tenant_state(Some(1)).await;
         let (admission, _) = admit_replay(&state, "acme").await.unwrap();
         let running = start_replay_record(&state, "rp-1", "/dlq", Some("acme"), Some(admission))
             .await
@@ -496,7 +499,7 @@ mod tests {
     async fn a_tenant_replay_is_recorded_as_a_run() {
         let dir = tempfile::tempdir().unwrap();
         let (cfg, from) = fixture(&acme_dir(dir.path()), 2, "");
-        let state = tenant_state(Some(1)).await;
+        let (state, _scoped) = tenant_state(Some(1)).await;
         let mut req = request(cfg, from.clone());
         req.id = Some("rp-2".into());
         let out = replay(
