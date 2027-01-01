@@ -68,6 +68,65 @@ pub fn request_fingerprint(
     format!("{:x}", hasher.finalize())
 }
 
+/// Fold the completion callback into a request fingerprint (#1190,
+/// SERVE-CORE-L9): a retry of the same key with another destination is a
+/// different request. `None` is folded as an explicit `none` marker, so "no
+/// callback" and "a callback" never share a fingerprint. Header values are
+/// credentials: only their hashes are folded. Used only once every cluster
+/// member advertises `idem_callback`, so no replica meets a fingerprint it
+/// cannot reproduce.
+pub fn fold_callback(
+    fingerprint: &str,
+    callback: Option<&crate::serve::callback::CallbackSpec>,
+) -> String {
+    let mut hasher = Sha256::new();
+    match callback {
+        None => hasher.update(b"none"),
+        Some(cb) => {
+            hasher.update(b"cb\0");
+            hasher.update(cb.url.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(cb.method.to_ascii_uppercase().as_bytes());
+            hasher.update([0u8]);
+            let mut on: Vec<&str> = cb.on.iter().map(|s| s.as_str()).collect();
+            on.sort_unstable();
+            on.dedup();
+            hasher.update(on.join(",").as_bytes());
+            hasher.update([0u8]);
+            let mut extra = String::new();
+            write_canonical(
+                &Value::Object(
+                    cb.extra_fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ),
+                &mut extra,
+            );
+            hasher.update(extra.as_bytes());
+            hasher.update([0u8]);
+            let mut headers: Vec<(String, String)> = cb
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_ascii_lowercase(),
+                        format!("{:x}", Sha256::digest(v.as_bytes())),
+                    )
+                })
+                .collect();
+            headers.sort();
+            for (k, v) in headers {
+                hasher.update(k.as_bytes());
+                hasher.update([0u8]);
+                hasher.update(v.as_bytes());
+                hasher.update([0u8]);
+            }
+        }
+    }
+    format!("{fingerprint}|cb={:x}", hasher.finalize())
+}
+
 /// Append a canonical (object keys sorted) JSON rendering of `v` to `out`.
 fn write_canonical(v: &Value, out: &mut String) {
     match v {
@@ -103,6 +162,47 @@ fn write_canonical(v: &Value, out: &mut String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn callback(v: Value) -> crate::serve::callback::CallbackSpec {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// #1190 SERVE-CORE-L9: the callback is part of the request's identity.
+    #[test]
+    fn the_callback_is_folded_into_the_fingerprint() {
+        let base = "abc";
+        let none = fold_callback(base, None);
+        assert_ne!(none, base);
+        assert_eq!(none, fold_callback(base, None));
+        let a = callback(
+            json!({"url": "https://h.example/x", "headers": {"A": "1", "b": "2"},
+            "extra_fields": {"z": 1, "y": {"q": 2}}, "on": ["failed", "completed"]}),
+        );
+        let same = callback(
+            json!({"url": "https://h.example/x", "headers": {"b": "2", "a": "1"},
+            "extra_fields": {"y": {"q": 2}, "z": 1}, "on": ["completed", "failed"], "method": "post"}),
+        );
+        assert_eq!(
+            fold_callback(base, Some(&a)),
+            fold_callback(base, Some(&same))
+        );
+        assert_ne!(fold_callback(base, Some(&a)), none);
+        for changed in [
+            json!({"url": "https://other.example/x", "headers": {"A": "1", "b": "2"}, "extra_fields": {"z": 1, "y": {"q": 2}}, "on": ["failed", "completed"]}),
+            json!({"url": "https://h.example/x", "headers": {"A": "9", "b": "2"}, "extra_fields": {"z": 1, "y": {"q": 2}}, "on": ["failed", "completed"]}),
+            json!({"url": "https://h.example/x", "headers": {"A": "1", "b": "2"}, "extra_fields": {"z": 2, "y": {"q": 2}}, "on": ["failed", "completed"]}),
+            json!({"url": "https://h.example/x", "headers": {"A": "1", "b": "2"}, "extra_fields": {"z": 1, "y": {"q": 2}}, "on": ["failed"]}),
+            json!({"url": "https://h.example/x", "method": "PUT", "headers": {"A": "1", "b": "2"}, "extra_fields": {"z": 1, "y": {"q": 2}}, "on": ["failed", "completed"]}),
+        ] {
+            assert_ne!(
+                fold_callback(base, Some(&a)),
+                fold_callback(base, Some(&callback(changed.clone()))),
+                "{changed}"
+            );
+        }
+        // A header value (a credential) never appears in the fingerprint.
+        assert!(!fold_callback(base, Some(&a)).contains("\"1\""));
+    }
 
     #[test]
     fn stable_and_order_independent() {

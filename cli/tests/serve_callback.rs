@@ -635,3 +635,121 @@ async fn persistent_callback_retries_with_the_same_key_and_reports_delivery() {
     assert_eq!(after["status"], "completed", "{after}");
     assert!(after.get("callback_delivery").is_none(), "{after}");
 }
+
+/// #1190 SERVE-CORE-L9: the completion callback is part of an idempotency
+/// key's identity. The same key with the same callback (or none) replays; the
+/// same key with another destination is a 409, not a silent replay that drops
+/// the new destination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_callback_under_one_idempotency_key_is_a_conflict() {
+    let receiver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+    let port = free_port();
+    spawn_server(port).await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.jsonl");
+    std::fs::write(&input, "id\n1\n").unwrap();
+    let client = reqwest::Client::new();
+    let submit = |key: &'static str, callback: Option<Value>| {
+        let mut body = json!({"config": ok_yaml(&input, &output), "idempotency_key": key});
+        if let Some(cb) = callback {
+            body["callback"] = cb;
+        }
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://127.0.0.1:{port}/v1/runs"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let cb = |path: &str| json!({"url": format!("{}/{path}", receiver.uri())});
+
+    let first = submit("k-cb", Some(cb("a"))).await;
+    assert_eq!(first.status(), 202);
+    let first: Value = first.json().await.unwrap();
+    let same = submit("k-cb", Some(cb("a"))).await;
+    assert!(same.status().is_success(), "{}", same.status());
+    let same: Value = same.json().await.unwrap();
+    assert_eq!(same["run_id"], first["run_id"], "the same request replays");
+    let other = submit("k-cb", Some(cb("b"))).await;
+    assert_eq!(other.status(), 409, "another callback is another request");
+    let dropped = submit("k-cb", None).await;
+    assert_eq!(
+        dropped.status(),
+        409,
+        "dropping the callback is another request"
+    );
+
+    let plain = submit("k-plain", None).await;
+    assert_eq!(plain.status(), 202);
+    let plain: Value = plain.json().await.unwrap();
+    let again = submit("k-plain", None).await;
+    let again: Value = again.json().await.unwrap();
+    assert_eq!(again["run_id"], plain["run_id"]);
+}
+
+/// #1190 SERVE-CORE-L16: a completion callback to a receiver that hangs is
+/// delivered off the run's task, so with one execution slot the next run
+/// starts as soon as the first finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hanging_callback_receiver_does_not_hold_the_execution_slot() {
+    let receiver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&receiver)
+        .await;
+    let port = free_port();
+    let mut args = args_on(port);
+    args.max_concurrent_runs = Some(1);
+    start_server(args).await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    std::fs::write(&input, "id\n1\n").unwrap();
+    let client = reqwest::Client::new();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let output = dir.path().join(format!("out-{i}.jsonl"));
+        let r: Value = client
+            .post(format!("http://127.0.0.1:{port}/v1/runs"))
+            .json(&json!({
+                "config": ok_yaml(&input, &output),
+                "callback": {"url": format!("{}/cb", receiver.uri())}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(r["run_id"].as_str().unwrap().to_string());
+    }
+    let started = std::time::Instant::now();
+    for id in &ids {
+        loop {
+            let rec: Value = client
+                .get(format!("http://127.0.0.1:{port}/v1/runs/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if rec["status"] == "completed" {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "run {id} still {} after 10 s behind a hanging callback",
+                rec["status"]
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

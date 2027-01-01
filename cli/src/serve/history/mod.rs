@@ -798,6 +798,11 @@ pub const CAP_DB_CLOCK: &str = "db_clock_leases";
 /// (#1168, R56): an abandoned claim may be taken over only while every live
 /// member does.
 pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
+
+/// A replica folds the completion callback into the idempotency fingerprint
+/// (#1190): a same-key retry with another callback is a conflict. The fold is
+/// used only once every member advertises this.
+pub const CAP_IDEM_CALLBACK: &str = "idem_callback";
 /// The prefix of the capability naming a member's tzdata release
 /// (`tzdata:2026f`, #1116). Not in [`INSTANCE_CAPABILITIES`]: its value is
 /// the build's, added by [`instance_capabilities`].
@@ -832,6 +837,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_RUN_BUDGET,
     CAP_DB_CLOCK,
     CAP_IDEM_CONFIRM,
+    CAP_IDEM_CALLBACK,
     CAP_CONNECTION_GENERATION,
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,

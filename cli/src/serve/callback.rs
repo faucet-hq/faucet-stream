@@ -144,7 +144,7 @@ impl CallbackSpec {
             .ok_or_else(|| "callback.url has no host".to_string())?;
 
         if !allow_hosts.is_empty() {
-            if !allow_hosts.iter().any(|h| h == host) {
+            if !host_is_allowed(allow_hosts, host) {
                 return Err(format!(
                     "callback.url host `{host}` is not in the server's callback allowlist \
                      ({}) — set --callback-allow-host to permit it",
@@ -215,6 +215,65 @@ fn is_loopback_literal(url: &reqwest::Url) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
         _ => false,
     }
+}
+
+/// Canonical form of one `--callback-allow-host` entry (#1190, SERVE-CORE-L7):
+/// trimmed, brackets of an IPv6 literal removed and the address written in its
+/// shortest form, a name lower-cased (IDNA) with one trailing dot removed.
+/// A scheme, a path or a port is refused, so an entry that can never match a
+/// URL host fails at start instead of silently allowing nothing.
+pub fn canonical_allow_host(raw: &str) -> Result<String, String> {
+    let entry = raw.trim();
+    let bad = |why: &str| {
+        Err(format!(
+            "--callback-allow-host `{raw}` {why}: give a bare host name or address"
+        ))
+    };
+    if entry.is_empty() {
+        return bad("is empty");
+    }
+    let inner = entry
+        .strip_prefix('[')
+        .and_then(|e| e.strip_suffix(']'))
+        .unwrap_or(entry);
+    if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+        return Ok(v6.to_string());
+    }
+    if entry.contains('/')
+        || entry.contains(':')
+        || entry.contains('@')
+        || entry.contains(char::is_whitespace)
+    {
+        return bad("carries a scheme, path, port or credentials");
+    }
+    let name = entry.strip_suffix('.').unwrap_or(entry);
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(d)) if !d.is_empty() => Ok(d),
+        Ok(url::Host::Ipv4(v4)) => Ok(v4.to_string()),
+        _ => bad("is not a valid host"),
+    }
+}
+
+/// The canonical spelling of a URL's host, comparable with
+/// [`canonical_allow_host`] output.
+fn canonical_url_host(host: &str) -> String {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+        return v6.to_string();
+    }
+    inner
+        .strip_suffix('.')
+        .unwrap_or(inner)
+        .to_ascii_lowercase()
+}
+
+/// Whether a URL host is on the (canonical) allowlist.
+fn host_is_allowed(allow_hosts: &[String], host: &str) -> bool {
+    let host = canonical_url_host(host);
+    allow_hosts.contains(&host)
 }
 
 /// The server's `--callback-allow-host` list, consulted again at delivery.
@@ -357,6 +416,68 @@ pub async fn fire(rec: &RunRecord) {
              (reconcile via GET /v1/runs/<id>)"
         ),
     }
+}
+
+/// Deliveries running detached from the run that finished (#1190,
+/// SERVE-CORE-L16): an in-process count the shutdown waits on.
+static DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DETACHED_IDLE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+/// At most this many deliveries run detached at once; past it a caller
+/// delivers inline, which is the back-pressure a flood of dead receivers needs.
+const MAX_DETACHED: usize = 256;
+
+fn detached_idle() -> &'static tokio::sync::Notify {
+    DETACHED_IDLE.get_or_init(tokio::sync::Notify::new)
+}
+
+/// How many non-durable completion callbacks are being delivered now.
+pub fn detached_in_flight() -> usize {
+    DETACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`fire`] off the caller's task: a run's execution slot and in-flight guard
+/// are released when the run finishes, not after up to three 10 s attempts
+/// against a receiver that hangs. Tracked, so shutdown can wait for pending
+/// deliveries ([`drain_detached`]). Past [`MAX_DETACHED`] it delivers inline.
+pub async fn fire_detached(rec: &RunRecord) {
+    use std::sync::atomic::Ordering;
+    if rec
+        .callback
+        .as_ref()
+        .is_none_or(|s| !s.fires_on(rec.status))
+    {
+        return;
+    }
+    if DETACHED.fetch_add(1, Ordering::SeqCst) >= MAX_DETACHED {
+        DETACHED.fetch_sub(1, Ordering::SeqCst);
+        fire(rec).await;
+        return;
+    }
+    crate::serve::metrics::set_callbacks_in_flight(detached_in_flight());
+    let rec = rec.clone();
+    tokio::spawn(async move {
+        fire(&rec).await;
+        if DETACHED.fetch_sub(1, Ordering::SeqCst) == 1 {
+            detached_idle().notify_waiters();
+        }
+        crate::serve::metrics::set_callbacks_in_flight(detached_in_flight());
+    });
+}
+
+/// Wait up to `wait` for detached deliveries to end (shutdown).
+pub async fn drain_detached(wait: std::time::Duration) {
+    let drained = async {
+        loop {
+            let idle = detached_idle().notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if detached_in_flight() == 0 {
+                return;
+            }
+            idle.await;
+        }
+    };
+    let _ = tokio::time::timeout(wait, drained).await;
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -581,7 +702,7 @@ async fn checked_addrs(
         .host_str()
         .ok_or_else(|| ClientFailure::Setup("callback.url has no host".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let allowlisted = allow_hosts.iter().any(|allowed| allowed == host);
+    let allowlisted = host_is_allowed(allow_hosts, host);
     if !allowlisted {
         if is_link_local(host) {
             return Err(ClientFailure::Setup(format!(
