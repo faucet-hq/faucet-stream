@@ -47,6 +47,10 @@ const SENSITIVE_MEMBERS: &[&str] = &[
     "password",
 ];
 
+/// Most of a token endpoint's reply that is read: a token reply is a few
+/// hundred bytes, so a larger body is a misbehaving or hostile server.
+pub(crate) const TOKEN_REPLY_MAX_BYTES: u64 = 1 << 20;
+
 /// A bounded, masked excerpt of a failed token response's body for an error
 /// message: at most [`faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN`] bytes
 /// are read, string values of credential members are replaced with `***`,

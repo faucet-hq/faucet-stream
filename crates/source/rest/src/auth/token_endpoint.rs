@@ -296,7 +296,8 @@ async fn fetch_token(
             )));
         }
 
-        let resp_body: Value = resp.json().await?;
+        let resp_body: Value =
+            faucet_core::http::read_json_limited(resp, Some(super::TOKEN_REPLY_MAX_BYTES)).await?;
 
         let token = extract_string(&resp_body, token_path).ok_or_else(|| {
             FaucetError::Auth(format!(
