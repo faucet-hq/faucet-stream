@@ -234,6 +234,10 @@ that ignores `If-None-Match` cannot coordinate writers; the sink warns once
 when it detects one. Upgrade every writer of an output: an older release
 does not take the lock.
 
+## Keys with special characters
+
+Blob names are used exactly as configured (through `faucet_core::object_path`): `%`, `#`, `[`, `~`, `?` and `*` are no longer percent-encoded a second time. **Upgrading:** an earlier release stored a name such as `out/a#b-00001.jsonl` as `out/a%23b-00001.jsonl`. Those blobs are not part of the raw listing, so part numbering, `if_exists: error` and `write_mode: overwrite` cleanup do not see them (an overwrite would leave the previous generation next to the new one). The sink checks once per output prefix and logs a WARN naming the count and the first blob found under the old encoded name; rename or remove them.
+
 ## Batch atomicity
 
 What a failed write leaves behind (#737): **atomic** without a rollover cap —

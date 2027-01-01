@@ -361,7 +361,7 @@ impl Stager for ObjectStoreStager {
     async fn put(&self, path: &str, body: Vec<u8>) -> Result<(), FaucetError> {
         use object_store::ObjectStoreExt;
         self.store
-            .put(&object_store::path::Path::from(path), body.into())
+            .put(&faucet_core::object_path(path), body.into())
             .await
             .map(|_| ())
             .map_err(|e| FaucetError::Sink(format!("databricks sink: upload `{path}`: {e}")))
@@ -369,11 +369,7 @@ impl Stager for ObjectStoreStager {
 
     async fn delete(&self, path: &str) -> Result<(), FaucetError> {
         use object_store::ObjectStoreExt;
-        match self
-            .store
-            .delete(&object_store::path::Path::from(path))
-            .await
-        {
+        match self.store.delete(&faucet_core::object_path(path)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(FaucetError::Sink(format!(
                 "databricks sink: delete `{path}`: {e}"

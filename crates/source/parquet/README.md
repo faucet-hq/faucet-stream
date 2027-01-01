@@ -96,6 +96,10 @@ source:
 
 S3 credentials come from the standard `object_store` AWS chain (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, IMDS, profile, …).
 
+## Keys with special characters
+
+An S3 `key` or `prefix` is passed to the store exactly as configured, through `faucet_core::object_path`: `%`, `#`, `[`, `~`, `?` and `*` are not percent-encoded a second time, so `dir/a%b#c.parquet` reads that object and a prefix containing them lists the right directory. Earlier releases addressed a different key and could report success with zero rows.
+
 ## Examples
 
 ### Projected columns from a partitioned tree, 8 files in parallel

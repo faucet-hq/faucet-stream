@@ -777,7 +777,7 @@ impl ObjectStoreFetcher {
         let trimmed = prefix.trim_matches('/');
         Self {
             store,
-            prefix: (!trimmed.is_empty()).then(|| object_store::path::Path::from(trimmed)),
+            prefix: (!trimmed.is_empty()).then(|| faucet_core::object_path(trimmed)),
             label: label.into(),
         }
     }
@@ -840,8 +840,8 @@ impl ObjectStoreFetcher {
 
     fn child(&self, name: &str) -> object_store::path::Path {
         match &self.prefix {
-            Some(p) => p.clone().join(name),
-            None => object_store::path::Path::from(name),
+            Some(p) => faucet_core::object_path(&format!("{}/{name}", p.as_ref())),
+            None => faucet_core::object_path(name),
         }
     }
 

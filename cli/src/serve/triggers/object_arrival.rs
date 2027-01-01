@@ -592,7 +592,7 @@ impl ObjectArrivalWatcher {
         if let Some(pager) = &self.pager {
             return self.list_paged(pager.as_ref(), keep).await;
         }
-        let prefix_path = self.prefix.as_deref().map(object_store::path::Path::from);
+        let prefix_path = self.prefix.as_deref().map(faucet_core::object_path);
         let mut stream = self.store.list(prefix_path.as_ref());
         // Bound each wait for the store: a large prefix takes as long as it
         // takes while pages keep arriving (the whole listing has its own,
@@ -648,7 +648,7 @@ impl ObjectArrivalWatcher {
         let prefix = self
             .prefix
             .as_deref()
-            .map(object_store::path::Path::from)
+            .map(faucet_core::object_path)
             .filter(|p| !p.as_ref().is_empty())
             .map(|p| format!("{}/", p.as_ref()));
         let mut offset: Option<String> = None;

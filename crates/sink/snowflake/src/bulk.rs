@@ -61,7 +61,7 @@ pub async fn upload(bs: &BulkStore, file: &str, bytes: Vec<u8>) -> Result<(), Fa
         full.push('/');
     }
     full.push_str(file);
-    let path = ObjPath::from(full);
+    let path = faucet_core::object_path(&full);
     bs.store
         .put(&path, object_store::PutPayload::from(bytes))
         .await

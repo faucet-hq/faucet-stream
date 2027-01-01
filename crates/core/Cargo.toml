@@ -95,7 +95,11 @@ compression = ["dep:async-compression", "dep:flate2", "dep:zstd"]
 # Staged bulk load (#528): the object-store uploader for staging pages to
 # S3/GCS/Azure. Pulls `object_store`; the pure spec/serialization stay in the
 # default build so connector authors who don't stage aren't burdened.
-staging = ["dep:object_store", "compression"]
+staging = ["object-path", "object_store/aws", "object_store/gcp", "object_store/azure", "compression"]
+# `faucet_core::object_path` (FILES-M1): the raw-key `object_store` path helper
+# every object-store connector uses. Provider-less: no aws/gcp/azure client is
+# compiled for a crate that only needs the helper (`staging` adds them).
+object-path = ["dep:object_store"]
 quality = ["dep:regex"]
 quality-jsonschema = ["quality", "dep:jsonschema"]
 # Data contracts (`contract:` config block, issue #204): a versioned output
@@ -185,8 +189,9 @@ opentelemetry-otlp = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 metrics-opentelemetry = { workspace = true, optional = true }
 async-compression = { workspace = true, optional = true }
-# Staged bulk load (#528, feature `staging`): S3/GCS/Azure uploader.
-object_store = { workspace = true, optional = true, features = ["aws", "gcp", "azure"] }
+# `object-path` (the path helper) and `staging` (#528, S3/GCS/Azure uploader,
+# which adds the provider features).
+object_store = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 chrono = { workspace = true }

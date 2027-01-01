@@ -9,6 +9,10 @@ build an [`object_store`](https://crates.io/crates/object_store)-backed client.
 ADLS Gen2 and classic Blob share the same `MicrosoftAzureBuilder`, so one code
 path serves both.
 
+## Blob names
+
+Every key and prefix goes through `faucet_core::object_path`, so special characters are stored and listed as configured. `list` also looks once per prefix for blobs written under the old percent-encoded name and warns (see the Azure Blob sink README).
+
 ## Credentials
 
 `AzureCredentials` serializes as `{ type, config }` (the project-wide auth wire

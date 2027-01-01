@@ -18,7 +18,7 @@ default = []
 staging = ["faucet-core/staging"]
 
 [dependencies]
-faucet-core.workspace = true
+faucet-core = { workspace = true, features = ["object-path"] }
 faucet-common-mssql.workspace = true
 faucet-common-sql.workspace = true
 schemars.workspace = true

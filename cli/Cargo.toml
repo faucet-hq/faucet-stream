@@ -578,7 +578,7 @@ templates-sync-object-store = ["templates-sync", "dep:object_store"]
 
 [dependencies]
 regex = { workspace = true, optional = true }
-faucet-core = { workspace = true, features = ["time-zones"] }
+faucet-core = { workspace = true, features = ["time-zones", "object-path"] }
 faucet-auth.workspace = true
 faucet-registry.workspace = true
 faucet-source-rest = { workspace = true, optional = true }

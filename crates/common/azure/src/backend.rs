@@ -46,7 +46,7 @@ fn err(what: &str, key: &str, e: impl std::fmt::Display) -> FaucetError {
 fn list_root(prefix: &str) -> Option<ObjectPath> {
     prefix
         .rfind('/')
-        .map(|i| ObjectPath::from(&prefix[..i]))
+        .map(|i| faucet_core::object_path(&prefix[..i]))
         .filter(|p| !p.as_ref().is_empty())
 }
 
@@ -92,15 +92,9 @@ impl AzureObjects {
             }
         }
     }
-}
 
-#[async_trait]
-impl ObjectClient for AzureObjects {
-    fn describe(&self, key: &str) -> String {
-        format!("az://{}/{key}", self.container)
-    }
-
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+    /// One listing by exactly `prefix`.
+    async fn list_raw(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         if let Some(paginated) = &self.paginated {
             return self.list_by_prefix(paginated.as_ref(), prefix).await;
         }
@@ -118,11 +112,62 @@ impl ObjectClient for AzureObjects {
         Ok(keys)
     }
 
+    /// Releases before the raw-key fix wrote and listed blobs under the
+    /// *percent-encoded* name (`a#b` was stored as `a%23b`). Those blobs are
+    /// invisible to a listing by the raw prefix: numbered-part discovery,
+    /// `if_exists: error` and overwrite cleanup do not see them. Look once per
+    /// prefix and say so, naming what was found.
+    async fn warn_about_legacy_names(&self, prefix: &str) {
+        let legacy = ObjectPath::from(prefix).as_ref().to_string();
+        // `Path::from` also drops surrounding slashes: only a changed
+        // *character* means an older release stored the name encoded.
+        if legacy == prefix.trim_matches('/') {
+            return;
+        }
+        static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+        let key = format!("{}/{prefix}", self.container);
+        let first = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut seen| seen.insert(key))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        match self.list_raw(&legacy).await {
+            Ok(found) if !found.is_empty() => tracing::warn!(
+                container = %self.container,
+                prefix,
+                legacy_prefix = %legacy,
+                count = found.len(),
+                first = %found[0],
+                "azure sink: blobs written by an older release under the percent-encoded name \
+                 exist; they are no longer seen as this output's files (part numbering, \
+                 `if_exists: error` and overwrite cleanup ignore them). Rename or remove them"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "azure sink: legacy-name check skipped"),
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectClient for AzureObjects {
+    fn describe(&self, key: &str) -> String {
+        format!("az://{}/{key}", self.container)
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+        let keys = self.list_raw(prefix).await?;
+        self.warn_about_legacy_names(prefix).await;
+        Ok(keys)
+    }
+
     async fn exists(&self, key: &str) -> Result<bool, FaucetError> {
         self.roundtrips.record("head");
         match self
             .store
-            .head(&ObjectPath::from(key))
+            .head(&faucet_core::object_path(key))
             .within(&self.calls, "head")
             .await?
         {
@@ -137,7 +182,7 @@ impl ObjectClient for AzureObjects {
         self.roundtrips.record("get");
         let got = self
             .store
-            .get(&ObjectPath::from(key))
+            .get(&faucet_core::object_path(key))
             .within(&self.calls, "get")
             .await?
             .map_err(|e| err("get", key, e))?;
@@ -167,7 +212,7 @@ impl ObjectClient for AzureObjects {
         match self
             .store
             .put_opts(
-                &ObjectPath::from(key),
+                &faucet_core::object_path(key),
                 bytes::Bytes::from(bytes.to_vec()).into(),
                 opts,
             )
@@ -185,7 +230,7 @@ impl ObjectClient for AzureObjects {
 
     async fn upload(&self, from: &Path, key: &str) -> Result<(), FaucetError> {
         use tokio::io::AsyncReadExt as _;
-        let path = ObjectPath::from(key);
+        let path = faucet_core::object_path(key);
         let len = tokio::fs::metadata(from)
             .await
             .map_err(|e| err("stat local file", key, e))?
@@ -254,7 +299,7 @@ impl ObjectClient for AzureObjects {
         self.roundtrips.record("delete");
         match self
             .store
-            .delete(&ObjectPath::from(key))
+            .delete(&faucet_core::object_path(key))
             .within(&self.calls, "delete")
             .await?
         {
@@ -266,7 +311,10 @@ impl ObjectClient for AzureObjects {
     async fn rename(&self, from: &str, to: &str) -> Result<(), FaucetError> {
         self.roundtrips.record("copy");
         self.store
-            .copy(&ObjectPath::from(from), &ObjectPath::from(to))
+            .copy(
+                &faucet_core::object_path(from),
+                &faucet_core::object_path(to),
+            )
             .within(&self.calls, "copy")
             .await?
             .map_err(|e| err("copy", to, e))?;
@@ -326,7 +374,7 @@ impl MultipartClient for AzureBlocks {
 
     async fn start(&self, key: &str) -> Result<Box<dyn MultipartUpload>, FaucetError> {
         let upload = faucet_core::CallExt::within(
-            self.store.put_multipart(&ObjectPath::from(key)),
+            self.store.put_multipart(&faucet_core::object_path(key)),
             &self.calls,
             "put",
         )
@@ -623,7 +671,7 @@ mod tests {
             let (keys, next) = self.pages[requests.len()];
             requests.push((prefix.map(str::to_string), opts.page_token));
             let meta = |k: &str| object_store::ObjectMeta {
-                location: ObjectPath::from(k),
+                location: faucet_core::object_path(k),
                 last_modified: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
                 size: 1,
                 e_tag: None,
@@ -786,6 +834,49 @@ mod tests {
         assert_eq!(ops["get"], 1);
         assert_eq!(ops["copy"], 1);
         assert_eq!(ops["delete"], 1);
+    }
+
+    /// FILES-M1: a key with `%`, `#` or `[` is stored, found and listed under
+    /// the name it was configured with, not its percent-encoding.
+    #[tokio::test]
+    async fn special_characters_in_keys_and_prefixes_are_not_encoded() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let objects = objects(mem.clone(), 4);
+        for key in ["out/a%b#c[1]-00001.jsonl", "out/a%b#c[1]-00002.jsonl"] {
+            mem.put(&faucet_core::object_path(key), b"{}".to_vec().into())
+                .await
+                .unwrap();
+            assert!(objects.exists(key).await.unwrap(), "{key}");
+        }
+        let mut keys = objects.list("out/a%b#c[1]-").await.unwrap();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["out/a%b#c[1]-00001.jsonl", "out/a%b#c[1]-00002.jsonl"]
+        );
+        objects.delete("out/a%b#c[1]-00001.jsonl").await.unwrap();
+        assert!(!objects.exists("out/a%b#c[1]-00001.jsonl").await.unwrap());
+    }
+
+    /// FILES-L1: blobs an older release wrote under the encoded name are not
+    /// part of the raw listing (and are only warned about, once).
+    #[tokio::test]
+    async fn blobs_under_the_legacy_encoded_name_are_not_listed_as_this_output() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let objects = objects(mem.clone(), 4);
+        // What the old release stored for the key `leg/a#b-1.jsonl`.
+        mem.put(&ObjectPath::from("leg/a#b-1.jsonl"), b"{}".to_vec().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            ObjectPath::from("leg/a#b-1.jsonl").as_ref(),
+            "leg/a%23b-1.jsonl"
+        );
+        assert!(objects.list("leg/a#b-").await.unwrap().is_empty());
+        // A second listing does not look again and still returns nothing.
+        assert!(objects.list("leg/a#b-").await.unwrap().is_empty());
+        // A prefix with nothing to encode never makes the extra listing.
+        assert!(objects.list("plain/").await.unwrap().is_empty());
     }
 
     fn objects(store: Arc<dyn ObjectStore>, part_bytes: usize) -> AzureObjects {

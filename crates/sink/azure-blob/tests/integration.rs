@@ -337,3 +337,47 @@ async fn sink_records_roundtrips_and_fails_on_a_missing_container() {
         "{err}"
     );
 }
+
+// ── Special characters in the prefix are stored and listed as configured ─────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefix_with_special_characters_is_not_percent_encoded() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_azurite().await;
+    create_container(port).await;
+
+    // Two separate sinks over one output: the second must see the first's
+    // blob (same raw name) rather than a differently encoded directory.
+    for round in 0..2 {
+        let sink = AzureBlobSink::new(
+            sink_config(port)
+                .prefix("we#ird%dir[1]/")
+                .with_batch_size(0),
+        )
+        .await
+        .expect("sink new");
+        let written = sink
+            .write_batch(&[json!({"round": round})])
+            .await
+            .expect("write_batch");
+        assert_eq!(written, 1);
+        sink.flush().await.expect("flush");
+    }
+
+    let store = verify_store(port);
+    let raw = ObjPath::parse("we#ird%dir[1]").expect("a valid raw prefix");
+    let mut listing = store.list(Some(&raw));
+    let mut keys = Vec::new();
+    while let Some(meta) = listing.next().await {
+        keys.push(meta.expect("list meta").location.to_string());
+    }
+    assert_eq!(keys.len(), 2, "both blobs sit under the raw name: {keys:?}");
+    assert!(
+        keys.iter().all(|k| k.starts_with("we#ird%dir[1]/")),
+        "{keys:?}"
+    );
+    // Nothing was written under the percent-encoded directory.
+    let encoded = ObjPath::from("we#ird%dir[1]");
+    let mut listing = store.list(Some(&encoded));
+    assert!(listing.next().await.is_none(), "no encoded twin");
+}

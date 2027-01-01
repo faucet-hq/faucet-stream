@@ -11,7 +11,7 @@ keywords = ["snowflake", "sql", "etl", "sink", "pipeline"]
 categories.workspace = true
 
 [dependencies]
-faucet-core.workspace = true
+faucet-core = { workspace = true, features = ["object-path"] }
 faucet-common-sql.workspace = true
 faucet-common-snowflake.workspace = true
 schemars.workspace = true

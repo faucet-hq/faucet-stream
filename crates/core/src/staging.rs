@@ -802,7 +802,7 @@ mod upload {
             let key = self
                 .location
                 .object_key(scope, run_id, seq, spec.format, spec.compression);
-            let path = object_store::path::Path::from(key.clone());
+            let path = crate::object_path::object_path(&key);
             let bytes = body.len();
             self.calls
                 .clone()
@@ -834,7 +834,7 @@ mod upload {
                 return;
             }
             for f in files {
-                let path = object_store::path::Path::from(f.key.clone());
+                let path = crate::object_path::object_path(&f.key);
                 let deleted = self
                     .calls
                     .call("stage_delete", || async {
@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(f.rows, 2);
         assert_eq!(f.uri, "s3://b/stage/pipe/run1/part-00000.jsonl");
         // object exists
-        let path = object_store::path::Path::from(f.key.clone());
+        let path = crate::object_path::object_path(&f.key);
         assert!(store.get(&path).await.is_ok());
         // cleanup on_success + succeeded -> deleted
         up.cleanup(std::slice::from_ref(&f), StagingCleanup::OnSuccess, true)
@@ -1242,7 +1242,7 @@ mod tests {
             .stage_page(&spec, "p", "r", 0, &[json!({"a": 1})], None)
             .await
             .expect("an upload slower than the attempt timeout still lands");
-        let path = object_store::path::Path::from(f.key.clone());
+        let path = crate::object_path::object_path(&f.key);
         assert!(store.get(&path).await.is_ok());
     }
 
@@ -1266,7 +1266,7 @@ mod tests {
             .stage_page(&spec, "p", "r", 1, &[json!({"a":1})], None)
             .await
             .unwrap();
-        let path = object_store::path::Path::from(f.key.clone());
+        let path = crate::object_path::object_path(&f.key);
         // on_success + failed -> kept
         up.cleanup(std::slice::from_ref(&f), StagingCleanup::OnSuccess, false)
             .await;
