@@ -709,8 +709,9 @@ impl XmlDriver {
         context: &HashMap<String, serde_json::Value>,
         next: Option<(&str, &str)>,
     ) -> Result<String, FaucetError> {
+        let mut sent: Option<faucet_core::Credential> = None;
         match self
-            .execute_request_once(calls, params, context, next)
+            .execute_request_once(calls, params, context, next, &mut sent)
             .await
         {
             Err(e)
@@ -725,10 +726,23 @@ impl XmlDriver {
                     provider = name,
                     "the server rejected the shared credential; re-authenticating and retrying once"
                 );
-                provider
-                    .invalidate(&faucet_core::Credential::Token(String::new()))
+                // Name the credential that was actually sent: the provider's
+                // compare-and-set only refreshes when the cached token is the
+                // rejected one. A request-auth (flow) provider records none,
+                // and an unparseable stale value makes it drop its live session.
+                let stale = sent
+                    .take()
+                    .unwrap_or_else(|| faucet_core::Credential::Token(String::new()));
+                // Inside the run's call scope, like the lookup, so the run's
+                // deadline and cancel token end a hung token endpoint.
+                calls
+                    .get()
+                    .with_roundtrip_metering(false)
+                    .without_timeout()
+                    .call_once("auth", provider.invalidate(&stale))
                     .await?;
-                self.execute_request_once(calls, params, context, next)
+                let mut resent = None;
+                self.execute_request_once(calls, params, context, next, &mut resent)
                     .await
             }
             other => other,
@@ -741,6 +755,7 @@ impl XmlDriver {
         params: &HashMap<String, String>,
         context: &HashMap<String, serde_json::Value>,
         next: Option<(&str, &str)>,
+        sent: &mut Option<faucet_core::Credential>,
     ) -> Result<String, FaucetError> {
         let path = if context.is_empty() {
             self.config.path.clone()
@@ -856,7 +871,14 @@ impl XmlDriver {
         // supplied the request auth above.
         if !used_request_auth {
             let effective_auth: XmlAuth = if let Some(provider) = &self.auth_provider {
-                credential_to_auth(provider.credential().await?)
+                let credential = calls
+                    .get()
+                    .with_roundtrip_metering(false)
+                    .without_timeout()
+                    .call_once("auth", provider.credential())
+                    .await?;
+                *sent = Some(credential.clone());
+                credential_to_auth(credential)
             } else {
                 match &self.config.auth {
                     AuthSpec::Inline(a) => a.clone(),
