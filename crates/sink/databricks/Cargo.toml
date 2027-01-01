@@ -17,7 +17,7 @@ categories.workspace = true
 staging = ["dep:object_store", "faucet-core/staging"]
 
 [dependencies]
-faucet-core = { workspace = true, features = ["object-path"] }
+faucet-core.workspace = true
 faucet-common-sql.workspace = true
 faucet-common-databricks.workspace = true
 serde = { workspace = true, features = ["derive"] }
