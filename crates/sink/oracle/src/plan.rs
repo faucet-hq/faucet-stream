@@ -396,11 +396,32 @@ pub(crate) fn qualify(owner: Option<&str>, name: &str) -> String {
 
 /// The staging table of an overwrite of `target`: `<target>__faucet_ovw`, or
 /// `<target>__faucet_ovw_<token>` for an overwrite run token.
+///
+/// Only the table identifier is bounded (Oracle's 128-byte limit): a longer
+/// name is cut and given a hash of the full table name, so the staging name is
+/// accepted and stays distinct from the target; the owner is kept whole. A name
+/// that already fits is unchanged, so staging an earlier release left is still
+/// recognised (p3-L14).
 pub(crate) fn staging_table_name(target: &str, run: Option<&str>) -> String {
-    format!(
-        "{target}{}",
-        faucet_core::idempotency::overwrite_staging_suffix(run)
-    )
+    match dictionary_binds(target) {
+        Ok((owner, name)) => qualify(
+            owner.as_deref(),
+            &faucet_common_sql::bounded_staging_table(&name, run, ORACLE_MAX_IDENT),
+        ),
+        Err(_) => format!(
+            "{target}{}",
+            faucet_core::idempotency::overwrite_staging_suffix(run)
+        ),
+    }
+}
+
+/// Oracle's identifier limit in bytes (12.2 and later).
+pub(crate) const ORACLE_MAX_IDENT: usize = 128;
+
+/// The table part every tokened staging of `table` (a bare identifier) shares,
+/// for the sweep that recognises other runs' staging.
+pub(crate) fn staging_base(table: &str) -> String {
+    faucet_common_sql::bounded_staging_base(table, ORACLE_MAX_IDENT)
 }
 
 /// Tables other than the target whose enabled foreign keys reference it
@@ -788,18 +809,22 @@ pub(crate) fn prepare_rows(
 /// The page with record keys (and the write `key`) mapped onto the table's
 /// `names` through the unquoted-identifier fallback (SQL-17). JSON-column mode
 /// and an empty page pass through.
-pub(crate) fn fold_page(
+///
+/// The page is returned borrowed unless a record key has to be renamed
+/// (p3-L22), so the common case of a page already in the table's spelling
+/// copies nothing.
+pub(crate) fn fold_page<'a>(
     mapping: &OracleColumnMapping,
     names: &[String],
-    records: &[Value],
+    records: &'a [Value],
     spec: &faucet_core::WriteSpec,
-) -> (Vec<Value>, faucet_core::WriteSpec) {
+) -> (std::borrow::Cow<'a, [Value]>, faucet_core::WriteSpec) {
     let mut spec = spec.clone();
     if !matches!(mapping, OracleColumnMapping::AutoColumns { .. }) || records.is_empty() {
-        return (records.to_vec(), spec);
+        return (std::borrow::Cow::Borrowed(records), spec);
     }
     spec.key = fold_names(&spec.key, names);
-    (fold_to_columns(records, names).into_owned(), spec)
+    (fold_to_columns(records, names), spec)
 }
 
 /// The upsert groups of a plan: each chunk's records folded onto the table's
@@ -1130,6 +1155,35 @@ mod tests {
             "DELETE FROM \"T\" WHERE \"A\" = :1 AND \"B\" = :2"
         );
         assert!(insert_sql("\"T\"", &["a\"".into()]).is_err());
+    }
+
+    #[test]
+    fn staging_names_are_bounded_on_the_table_identifier_only() {
+        let token = "67000000abcdef";
+        // A name that fits is byte-identical to the unbounded rendering.
+        assert_eq!(
+            staging_table_name("APP.ORDERS", Some(token)),
+            "APP.ORDERS__faucet_ovw_67000000abcdef"
+        );
+        let long = "T".repeat(120);
+        let target = format!("APP.{long}");
+        let staging = staging_table_name(&target, Some(token));
+        let (owner, name) = staging.split_once('.').unwrap();
+        assert_eq!(owner, "APP", "the owner is never cut");
+        assert!(name.len() <= ORACLE_MAX_IDENT, "{name}");
+        // The sweep recognises exactly the bounded name, and not the bare table.
+        let base = staging_base(&long);
+        assert_eq!(
+            faucet_core::idempotency::overwrite_staging_token(&base, name).as_deref(),
+            Some(token)
+        );
+        assert!(faucet_core::idempotency::overwrite_staging_token(&base, &long).is_none());
+        // The untokened (legacy) name is bounded too.
+        let legacy = staging_table_name(&target, None);
+        assert!(legacy.split_once('.').unwrap().1.len() <= ORACLE_MAX_IDENT);
+        // A different long table gets a different staging.
+        let other = staging_table_name(&format!("APP.{}U", "T".repeat(119)), Some(token));
+        assert_ne!(other, staging);
     }
 
     #[test]
@@ -1467,15 +1521,23 @@ mod tests {
         let auto = OracleColumnMapping::AutoColumns {
             on_unknown_field: OnUnknownField::Error,
         };
-        let (records, folded) = fold_page(&auto, &names, &[json!({"id": 1})], &spec);
+        let one = [json!({"id": 1})];
+        let (records, folded) = fold_page(&auto, &names, &one, &spec);
         assert_eq!(records, vec![json!({"ID": 1})]);
         assert_eq!(folded.key, vec!["ID"]);
-        let (records, same) = fold_page(&auto, &names, &[], &spec);
+        let none: [Value; 0] = [];
+        let (records, same) = fold_page(&auto, &names, &none, &spec);
         assert!(records.is_empty() && same.key == spec.key);
+        // Nothing to rename: the page itself comes back, not a copy.
+        let spelled = [json!({"ID": 1, "NAME": "a"})];
+        let (records, _) = fold_page(&auto, &names, &spelled, &spec);
+        assert!(matches!(records, std::borrow::Cow::Borrowed(_)));
+        let (records, _) = fold_page(&auto, &names, &one, &spec);
+        assert!(matches!(records, std::borrow::Cow::Owned(_)));
         let json_mode = OracleColumnMapping::JsonColumn {
             column: "DOC".into(),
         };
-        let (records, same) = fold_page(&json_mode, &names, &[json!({"id": 1})], &spec);
+        let (records, same) = fold_page(&json_mode, &names, &one, &spec);
         assert_eq!(
             (records[0].clone(), same.key),
             (json!({"id": 1}), spec.key.clone())

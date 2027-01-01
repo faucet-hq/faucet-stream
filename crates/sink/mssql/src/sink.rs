@@ -144,11 +144,7 @@ impl MssqlDriver {
             ));
         }
         let table_quoted = quote_table(&config.table)?;
-        let staging_table_quoted = quote_table(&format!(
-            "{}{}",
-            config.table,
-            faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
-        ))?;
+        let staging_table_quoted = quote_table(&staging_object(&config.table, None))?;
         let pool = build_tracked_pool(&config.connection, config.max_connections).await?;
         let statement_timeout_secs = config.statement_timeout_secs;
 
@@ -423,11 +419,7 @@ impl MssqlDriver {
 
     /// Bare (un-quoted) staging table literal, for `OBJECT_ID(N'…')` lookups.
     fn staging_literal(&self) -> String {
-        format!(
-            "{}{}",
-            self.config.table,
-            faucet_core::idempotency::overwrite_staging_suffix(self.overwrite_run.as_deref())
-        )
+        staging_object(&self.config.table, self.overwrite_run.as_deref())
     }
 
     /// Join overwrite run `token`: stage under its own name.
@@ -448,7 +440,8 @@ impl MssqlDriver {
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<Vec<String>, FaucetError> {
         let (schema, table) = split_table(&self.config.table);
-        let list = staging_sweep_query(schema, table);
+        let table = staging_base(table);
+        let list = staging_sweep_query(schema, &table);
         let rows = self
             .on_conn(conn, "query", true, async |c| {
                 c.simple_query(list.as_str())
@@ -462,7 +455,7 @@ impl MssqlDriver {
         Ok(rows
             .iter()
             .filter_map(|row| row.try_get::<&str, _>(0).ok().flatten().map(str::to_string))
-            .filter(|name| faucet_core::idempotency::overwrite_staging_token(table, name).is_some())
+            .filter(|name| faucet_core::idempotency::overwrite_staging_token(&table, name).is_some())
             .collect())
     }
 
@@ -472,11 +465,7 @@ impl MssqlDriver {
         &self,
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<(), FaucetError> {
-        let legacy = format!(
-            "{}{}",
-            self.config.table,
-            faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
-        );
+        let legacy = staging_object(&self.config.table, None);
         self.control(
             conn,
             &format!(
@@ -493,13 +482,14 @@ impl MssqlDriver {
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<(), FaucetError> {
         let (schema, table) = split_table(&self.config.table);
+        let table = staging_base(table);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         for name in self.tokened_staging_names(conn).await? {
             if faucet_core::idempotency::abandoned_overwrite_staging(
-                table,
+                &table,
                 &name,
                 self.overwrite_run.as_deref(),
                 now,
@@ -1306,6 +1296,30 @@ fn split_table(table: &str) -> (Option<&str>, &str) {
         Some((before, name)) => (Some(before.rsplit('.').next().unwrap_or(before)), name),
         None => (None, table),
     }
+}
+
+/// SQL Server's identifier limit in bytes.
+const MSSQL_MAX_IDENT: usize = 128;
+
+/// The staging object of the overwrite of `table` (`[[db.]schema.]name`) for
+/// run `run`: `<name>__faucet_ovw[_<token>]` where only the last identifier is
+/// bounded to [`MSSQL_MAX_IDENT`] (a longer name is cut and given a hash of the
+/// full name), so the qualifier stays whole and a name that already fits is
+/// byte-identical to the unbounded rendering (staging an earlier release left
+/// is still recognised, p3-L14).
+fn staging_object(table: &str, run: Option<&str>) -> String {
+    match table.rsplit_once('.') {
+        Some((qualifier, name)) => format!(
+            "{qualifier}.{}",
+            faucet_common_sql::bounded_staging_table(name, run, MSSQL_MAX_IDENT)
+        ),
+        None => faucet_common_sql::bounded_staging_table(table, run, MSSQL_MAX_IDENT),
+    }
+}
+
+/// The identifier part every tokened staging of `table` shares, for the sweep.
+fn staging_base(table: &str) -> String {
+    faucet_common_sql::bounded_staging_base(table, MSSQL_MAX_IDENT)
 }
 
 /// The catalog query listing tables named like a tokened staging of `table`
@@ -2528,6 +2542,35 @@ mod tests {
         let cols = faucet_core::plan_columns(&[serde_json::json!({ "a": 1 })]).unwrap();
         let sql = build_create_table_sql("t", "[t]", &cols, &[]).unwrap();
         assert!(!sql.contains("PRIMARY KEY"), "{sql}");
+    }
+
+    /// p3-L14: a staging name that fits is the unbounded rendering; a long
+    /// table bounds only its last identifier, stays recognisable to the sweep
+    /// and distinct from the target and from other long names.
+    #[test]
+    fn staging_names_are_bounded_on_the_last_identifier_only() {
+        let token = "67000000abcdef";
+        assert_eq!(
+            staging_object("dbo.orders", Some(token)),
+            "dbo.orders__faucet_ovw_67000000abcdef"
+        );
+        assert_eq!(staging_object("orders", None), "orders__faucet_ovw");
+        let long = "t".repeat(120);
+        let staged = staging_object(&format!("db.dbo.{long}"), Some(token));
+        let (qualifier, name) = staged.rsplit_once('.').unwrap();
+        assert_eq!(qualifier, "db.dbo", "the qualifier is never cut");
+        assert!(name.len() <= MSSQL_MAX_IDENT, "{name}");
+        let base = staging_base(&long);
+        assert_eq!(
+            faucet_core::idempotency::overwrite_staging_token(&base, name).as_deref(),
+            Some(token)
+        );
+        assert_ne!(
+            staged,
+            staging_object(&format!("db.dbo.{}u", "t".repeat(119)), Some(token))
+        );
+        // The sweep query matches the bounded base, not the table name.
+        assert!(staging_sweep_query(Some("dbo"), &base).contains(&base));
     }
 
     #[test]
