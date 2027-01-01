@@ -468,7 +468,7 @@ The crate exports `DESCRIPTOR` (RFC 0013). It declares no optional source capabi
 ## Timeouts, cancellation and redirects
 
 Every request runs through the pipeline's `CallContext` (#880): each attempt is
-bounded by `timeout` (300 s when unset), the run's cancel token stops an
+bounded by `timeout` (no per-attempt limit when it is `null`; a `timeout` above 300 s is honoured), the run's cancel token stops an
 in-flight request or backoff, and the retry policy is unchanged. Responses are
 read with a 1 GiB cap.
 Redirects are followed by `faucet_core::http::Client`: a hop to another
