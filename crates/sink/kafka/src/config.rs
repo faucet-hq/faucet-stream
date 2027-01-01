@@ -488,11 +488,23 @@ impl KafkaSinkConfig {
                 "kafka sink: brokers must not be empty".into(),
             ));
         }
+        if self.message_timeout.is_zero() {
+            return Err(FaucetError::Config(
+                "kafka sink: message_timeout must be greater than 0".into(),
+            ));
+        }
         match &self.topic {
             KafkaSinkTopic::Fixed { name } if name.trim().is_empty() => {
                 return Err(FaucetError::Config(
                     "kafka sink: topic.name must not be empty".into(),
                 ));
+            }
+            KafkaSinkTopic::Fixed { name } if *name == self.exactly_once_spec().commit_token_topic => {
+                return Err(FaucetError::Config(format!(
+                    "kafka sink: topic.name `{name}` is the exactly-once commit-token topic; \
+                     data records on that compacted watermark topic would collide with the \
+                     watermark keys"
+                )));
             }
             KafkaSinkTopic::FromPath { path, .. } if path.trim().is_empty() => {
                 return Err(FaucetError::Config(
@@ -750,6 +762,18 @@ mod tests {
             commit_token_topic_replication: -1,
             extra_client_config: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_zero_message_timeout_and_the_commit_token_topic_are_refused() {
+        let mut c = minimal();
+        c.message_timeout = Duration::ZERO;
+        assert!(c.validate().unwrap_err().to_string().contains("message_timeout"));
+        let mut c = minimal();
+        c.topic = KafkaSinkTopic::Fixed {
+            name: c.exactly_once_spec().commit_token_topic.clone(),
+        };
+        assert!(c.validate().unwrap_err().to_string().contains("commit-token"));
     }
 
     #[test]

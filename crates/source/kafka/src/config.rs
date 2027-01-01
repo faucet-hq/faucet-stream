@@ -213,6 +213,21 @@ impl KafkaSourceConfig {
                 "kafka source: at least one of max_messages or idle_timeout must be set".into(),
             ));
         }
+        if self.max_messages == Some(0) {
+            return Err(FaucetError::Config(
+                "kafka source: max_messages must be greater than 0".into(),
+            ));
+        }
+        if self.idle_timeout.is_some_and(|d| d.is_zero()) {
+            return Err(FaucetError::Config(
+                "kafka source: idle_timeout must be greater than 0".into(),
+            ));
+        }
+        if self.poll_timeout.is_zero() {
+            return Err(FaucetError::Config(
+                "kafka source: poll_timeout must be greater than 0".into(),
+            ));
+        }
         if self.start_offset_lookup_secs > MAX_START_OFFSET_LOOKUP {
             return Err(FaucetError::Config(format!(
                 "kafka source: start_offset_lookup_secs must be at most {} (the lookups hold \
@@ -388,6 +403,19 @@ mod tests {
         let round: KafkaSourceConfig =
             serde_json::from_value(serde_json::to_value(minimal_config()).unwrap()).unwrap();
         assert_eq!(round.start_offset_lookup_secs, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn zero_limits_and_intervals_are_refused() {
+        let mut c = minimal_config();
+        c.max_messages = Some(0);
+        assert!(c.validate().unwrap_err().to_string().contains("max_messages"));
+        let mut c = minimal_config();
+        c.idle_timeout = Some(Duration::ZERO);
+        assert!(c.validate().unwrap_err().to_string().contains("idle_timeout"));
+        let mut c = minimal_config();
+        c.poll_timeout = Duration::ZERO;
+        assert!(c.validate().unwrap_err().to_string().contains("poll_timeout"));
     }
 
     #[test]

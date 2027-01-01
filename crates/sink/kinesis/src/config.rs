@@ -261,7 +261,7 @@ impl KinesisSinkConfig {
             ));
         }
         if let PartitionKey::Static { value } = &self.partition_key
-            && (value.is_empty() || value.len() > 256)
+            && (value.is_empty() || value.chars().count() > 256)
         {
             return Err(FaucetError::Config(
                 "kinesis sink: partition_key.value must be 1..=256 characters".into(),
@@ -281,6 +281,19 @@ impl KinesisSinkConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_static_partition_key_is_measured_in_characters() {
+        let mut c = KinesisSinkConfig::new("events");
+        c.partition_key = PartitionKey::Static {
+            value: "é".repeat(200),
+        };
+        assert!(c.validate().is_ok());
+        c.partition_key = PartitionKey::Static {
+            value: "é".repeat(257),
+        };
+        assert!(c.validate().is_err());
+    }
 
     #[test]
     fn defaults_are_the_api_limits() {

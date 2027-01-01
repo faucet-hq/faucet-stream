@@ -64,7 +64,7 @@ pub(crate) fn derive_ordering_key(
                     "pubsub: record has no top-level field '{name}' for the ordering key"
                 ))
             })?;
-            Ok(Some(scalar_to_string(v, &format!("field '{name}'"))?))
+            non_empty_key(scalar_to_string(v, &format!("field '{name}'"))?)
         }
         OrderingKey::Jsonpath { path } => {
             let v = resolve_path(record, path).ok_or_else(|| {
@@ -72,9 +72,20 @@ pub(crate) fn derive_ordering_key(
                     "pubsub: path '{path}' matched nothing for the ordering key"
                 ))
             })?;
-            Ok(Some(scalar_to_string(v, &format!("path '{path}'"))?))
+            non_empty_key(scalar_to_string(v, &format!("path '{path}'"))?)
         }
     }
+}
+
+/// An ordering key that resolved to `""` would publish unordered; a configured
+/// ordering guarantee must not silently vanish, so the row fails instead.
+fn non_empty_key(key: String) -> Result<Option<String>, FaucetError> {
+    if key.is_empty() {
+        return Err(FaucetError::Sink(
+            "pubsub: the ordering key resolved to an empty string".into(),
+        ));
+    }
+    Ok(Some(key))
 }
 
 /// Encode one record's payload bytes per the configured format. Pure.
@@ -179,6 +190,9 @@ pub(crate) fn check_limits(p: &Prepared) -> Result<(), FaucetError> {
         ));
     }
     for (k, v) in &p.attributes {
+        if k.is_empty() {
+            return refuse("attribute key must not be empty".into());
+        }
         if k.len() > MAX_ATTRIBUTE_KEY_BYTES {
             return refuse(format!(
                 "attribute key of {} bytes exceeds {MAX_ATTRIBUTE_KEY_BYTES}",
@@ -209,6 +223,21 @@ pub(crate) fn check_limits(p: &Prepared) -> Result<(), FaucetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_attribute_key_or_ordering_key_fails_the_row() {
+        let empty_key = Prepared {
+            data: b"x".to_vec(),
+            attributes: [(String::new(), "v".to_string())].into(),
+            ordering_key: String::new(),
+        };
+        assert!(check_limits(&empty_key).is_err());
+        let record = serde_json::json!({"k": ""});
+        let err = derive_ordering_key(&record, &OrderingKey::Field { name: "k".into() })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty"), "{err}");
+    }
     /// The value-fidelity corpus (#885): every record this sink encodes reads
     /// back unchanged.
     #[test]

@@ -210,6 +210,30 @@ impl WebsocketSourceConfig {
                 "websocket source: at least one of max_messages or idle_timeout must be set".into(),
             ));
         }
+        if self.max_messages == Some(0) {
+            return Err(FaucetError::Config(
+                "websocket source: max_messages must be greater than 0".into(),
+            ));
+        }
+        if self.idle_timeout.is_some_and(|d| d.is_zero()) {
+            return Err(FaucetError::Config(
+                "websocket source: idle_timeout must be greater than 0".into(),
+            ));
+        }
+        if self.ping_interval.is_some_and(|d| d.is_zero()) {
+            return Err(FaucetError::Config(
+                "websocket source: ping_interval must be greater than 0 (omit it to send no \
+                 pings)"
+                    .into(),
+            ));
+        }
+        if self.reconnect && self.reconnect_backoff.is_zero() {
+            return Err(FaucetError::Config(
+                "websocket source: reconnect_backoff must be greater than 0 when reconnect is \
+                 on"
+                .into(),
+            ));
+        }
         faucet_core::validate_batch_size(self.batch_size)?;
         if self.connect_timeout.is_zero() {
             return Err(FaucetError::Config(
@@ -321,6 +345,25 @@ mod config_tests {
             batch_size: DEFAULT_BATCH_SIZE,
             connect_timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn zero_limits_and_intervals_are_refused() {
+        let mut c = minimal();
+        c.max_messages = Some(0);
+        assert!(c.validate().unwrap_err().to_string().contains("max_messages"));
+        let mut c = minimal();
+        c.idle_timeout = Some(Duration::ZERO);
+        assert!(c.validate().unwrap_err().to_string().contains("idle_timeout"));
+        let mut c = minimal();
+        c.ping_interval = Some(Duration::ZERO);
+        assert!(c.validate().unwrap_err().to_string().contains("ping_interval"));
+        let mut c = minimal();
+        c.reconnect = true;
+        c.reconnect_backoff = Duration::ZERO;
+        assert!(c.validate().unwrap_err().to_string().contains("reconnect_backoff"));
+        c.reconnect = false;
+        assert!(c.validate().is_ok(), "an unused zero backoff keeps loading");
     }
 
     #[test]

@@ -299,6 +299,21 @@ impl WebhookSourceConfig {
                     .into(),
             ));
         }
+        if self.max_payloads == Some(0) {
+            return Err(faucet_core::FaucetError::Config(
+                "webhook source: `max_payloads` must be greater than 0".into(),
+            ));
+        }
+        if self.timeout_secs == 0 {
+            return Err(faucet_core::FaucetError::Config(
+                "webhook source: `timeout_secs` must be greater than 0".into(),
+            ));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(faucet_core::FaucetError::Config(
+                "webhook source: `max_body_bytes` must be greater than 0".into(),
+            ));
+        }
         if !(1..=MAX_HOLD_SECS).contains(&self.max_hold_secs) {
             return Err(faucet_core::FaucetError::Config(format!(
                 "webhook source: `max_hold_secs` must be between 1 and {MAX_HOLD_SECS}, got {}",
@@ -390,6 +405,19 @@ impl WebhookSourceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_limits_are_refused() {
+        let mut c = WebhookSourceConfig::new();
+        c.max_payloads = Some(0);
+        assert!(c.validate_settings().unwrap_err().to_string().contains("max_payloads"));
+        let mut c = WebhookSourceConfig::new();
+        c.timeout_secs = 0;
+        assert!(c.validate_settings().unwrap_err().to_string().contains("timeout_secs"));
+        let mut c = WebhookSourceConfig::new();
+        c.max_body_bytes = 0;
+        assert!(c.validate_settings().unwrap_err().to_string().contains("max_body_bytes"));
+    }
 
     #[tokio::test]
     async fn a_listener_is_held_to_the_runs_reference_policy() {

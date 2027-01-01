@@ -11,7 +11,7 @@ fn reserved(subject: &str) -> bool {
 
 /// What makes `subject` unpublishable, if anything: whitespace or control
 /// characters, an empty token, or a wildcard token.
-fn syntax_problem(subject: &str) -> Option<&'static str> {
+pub(crate) fn syntax_problem(subject: &str) -> Option<&'static str> {
     if subject.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Some("it contains whitespace or a control character");
     }
