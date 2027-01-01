@@ -67,6 +67,9 @@ exactly that (`examples/infra/grafana/`).
 | `FaucetFeedIngestErrors` | >5% of a feed's ingest requests answered 5xx for 5 m | warning |
 | `FaucetFeedIngestRefusals` | >20% of a feed's ingest requests refused for one sender-side reason for 15 m | warning |
 | `FaucetServeDatasetTriggerBacklog` | a `dataset_updated` trigger has had qualifying updates waiting ≥30 m (#1184) | warning |
+| `FaucetServeHistoryUnreadableRows` | a stored schedule or feed row does not decode on this server (#1190) | warning |
+| `FaucetServeDatasetTriggerLoopSuspected` | the catalog suggests a `dataset_updated` trigger sits on a loop (#1190) | warning |
+| `FaucetServeTriggerWatcherPanicked` | a trigger poll panicked and was turned into a failed poll (#1190) | warning |
 | `FaucetServeDatasetEventsLost` | a sharded run finalized by an older release left no dataset events in 1 h (#1184) | warning |
 | `FaucetServeTemplateSyncFailing` | a template sync origin failed in 1 h | warning |
 | `FaucetNotificationsFailing` | notification deliveries failed in 1 h | warning |

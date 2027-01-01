@@ -181,6 +181,13 @@ pub fn maintenance_behind(feed: &str, behind: bool) {
     });
 }
 
+/// Stored rows of one source (`feed`, `feed_token`, `tenant`) the last
+/// refresh could not decode. Each source has its own series, so a later
+/// read in the same refresh never overwrites an earlier one's count.
+pub fn unreadable_rows(kind: &'static str, n: usize) {
+    crate::serve::metrics::history_unreadable(kind, n);
+}
+
 pub fn store_moved(feed: &str, moved: bool) {
     gauge!("faucet_feed_store_moved", "feed" => feed.to_string()).set(if moved {
         1.0
@@ -282,6 +289,10 @@ pub fn forget_feed(feed: &str, deliveries: &[String]) {
     depth(feed, 0);
     undelivered_ratio(feed, 0.0);
     held(feed, 0);
+    // The flags too, or a deleted feed keeps a standing alert (#1190,
+    // SERVE-AUTO-L16).
+    store_moved(feed, false);
+    maintenance_behind(feed, false);
     for d in deliveries {
         forget_delivery(feed, d);
     }

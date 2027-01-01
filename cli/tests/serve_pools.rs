@@ -84,6 +84,7 @@ fn args(port: u16, history: String, cluster: bool, pools: &[&str]) -> faucet_cli
             pool: pools.iter().map(|p| p.to_string()).collect(),
             pool_wait_timeout_secs: None,
         },
+        limits: Default::default(),
     }
 }
 

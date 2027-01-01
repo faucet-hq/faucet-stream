@@ -722,7 +722,23 @@ const GLOB_CHECK_LIMIT: usize = 10_000;
 /// Whether reading or writing `path` — a file, a directory, or a glob (a
 /// `${…}` token counts as `*`) — would reach a system tree or a protected
 /// file.
+#[cfg(test)]
 fn data_path_is_protected(path: &str, access: Access) -> bool {
+    path_protected(path, access, false)
+}
+
+/// [`data_path_is_protected`] for a body of `caller` origin, whose glob too
+/// wide to walk is refused rather than left to the per-file guard.
+fn path_protected(path: &str, access: Access, caller: bool) -> bool {
+    if let Some(known) = screen_memo_get(path, access, caller) {
+        return known;
+    }
+    let answer = data_path_is_protected_uncached(path, access, caller);
+    screen_memo_put(path, access, caller, answer);
+    answer
+}
+
+fn data_path_is_protected_uncached(path: &str, access: Access, caller: bool) -> bool {
     let pattern = match access {
         Access::Read { .. } => replace_tokens(path),
         Access::Write => replace_templates(&replace_tokens(path)),
@@ -751,10 +767,10 @@ fn data_path_is_protected(path: &str, access: Access) -> bool {
             }
         };
     }
-    glob_is_protected(&pattern, access)
+    glob_is_protected(&pattern, access, caller)
 }
 
-fn glob_is_protected(pattern: &str, access: Access) -> bool {
+fn glob_is_protected(pattern: &str, access: Access, caller: bool) -> bool {
     let glob_at = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
     let (dir, rest) = match pattern[..glob_at].rfind('/') {
         Some(slash) => (&pattern[..slash.max(1)], &pattern[slash + 1..]),
@@ -784,7 +800,7 @@ fn glob_is_protected(pattern: &str, access: Access) -> bool {
         .iter()
         .any(|d| dir.starts_with(d) || d.starts_with(&dir))
         || glob_reaches_env_file(&r, &full);
-    hit || (matches!(access, Access::Read { .. }) && glob_match_escapes(&r, &full))
+    hit || (matches!(access, Access::Read { .. }) && glob_match_escapes(&r, &full, caller))
 }
 
 /// Whether an absolute glob pattern could match a path in a system tree,
@@ -811,17 +827,234 @@ fn segments_can_reach(pattern: &[&str], target: &[&str]) -> bool {
     matches && segments_can_reach(rest, tail)
 }
 
-/// Whether an existing match of `pattern` resolves (through a symlink) into a
-/// system tree or onto a protected file.
-fn glob_match_escapes(r: &Resolved, pattern: &str) -> bool {
-    let Ok(matches) = glob::glob(pattern) else {
-        return false;
+/// Directory entries a glob screen reads before it gives up.
+const GLOB_WALK_ENTRY_LIMIT: usize = 200_000;
+
+/// How long a glob screen may walk the filesystem.
+const GLOB_WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How a bounded glob walk ended.
+enum Walked {
+    /// A match resolves into a system tree or onto a protected file.
+    Escapes,
+    /// Every match (up to [`GLOB_CHECK_LIMIT`]) was checked; none escapes.
+    Clear,
+    /// The walk read [`GLOB_WALK_ENTRY_LIMIT`] entries or ran
+    /// [`GLOB_WALK_BUDGET`] before it finished.
+    Exhausted,
+}
+
+struct GlobWalk<'a> {
+    r: &'a Resolved,
+    started: std::time::Instant,
+    entries: usize,
+    matches: usize,
+    exhausted: bool,
+}
+
+impl GlobWalk<'_> {
+    /// Count one directory entry read; false once a budget is spent.
+    fn tick(&mut self) -> bool {
+        self.entries += 1;
+        if self.entries > GLOB_WALK_ENTRY_LIMIT
+            || (self.entries.is_multiple_of(256) && self.started.elapsed() > GLOB_WALK_BUDGET)
+        {
+            self.exhausted = true;
+        }
+        !self.exhausted
+    }
+
+    /// Walk `segments` below `base`; `true` as soon as a match escapes.
+    fn walk(&mut self, base: &std::path::Path, segments: &[&str]) -> bool {
+        if self.exhausted || self.matches >= GLOB_CHECK_LIMIT {
+            return false;
+        }
+        let Some((seg, rest)) = segments.split_first() else {
+            self.matches += 1;
+            return std::fs::canonicalize(base)
+                .is_ok_and(|real| in_system_dir(&real) || self.r.holds(&real));
+        };
+        if *seg == "**" {
+            // Zero directories, then each child directory with `**` kept.
+            if self.walk(base, rest) {
+                return true;
+            }
+            let Ok(dir) = std::fs::read_dir(base) else {
+                return false;
+            };
+            for entry in dir.flatten() {
+                if !self.tick() {
+                    return false;
+                }
+                let path = entry.path();
+                if path.is_dir() && self.walk(&path, segments) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if !seg.contains(['*', '?', '[']) {
+            let child = base.join(seg);
+            return std::fs::symlink_metadata(&child).is_ok() && self.walk(&child, rest);
+        }
+        let Ok(pattern) = glob::Pattern::new(seg) else {
+            return false;
+        };
+        let Ok(dir) = std::fs::read_dir(base) else {
+            return false;
+        };
+        for entry in dir.flatten() {
+            if !self.tick() {
+                return false;
+            }
+            if pattern.matches_with(&entry.file_name().to_string_lossy(), glob_options())
+                && self.walk(&entry.path(), rest)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Walk the existing matches of an absolute `pattern`, within
+/// [`GLOB_WALK_ENTRY_LIMIT`] entries and [`GLOB_WALK_BUDGET`].
+fn bounded_glob(r: &Resolved, pattern: &str) -> Walked {
+    let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    // Inside a screening pass the entry and time budgets are the pass's, so
+    // many distinct wide globs of one submission cannot each spend a full one.
+    let pass = pass_budget();
+    let mut walk = GlobWalk {
+        r,
+        started: pass.map_or_else(std::time::Instant::now, |(started, _)| started),
+        entries: pass.map_or(0, |(_, entries)| entries),
+        matches: 0,
+        exhausted: false,
     };
-    matches
-        .take(GLOB_CHECK_LIMIT)
-        .filter_map(Result::ok)
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .any(|real| in_system_dir(&real) || r.holds(&real))
+    if walk.entries >= GLOB_WALK_ENTRY_LIMIT || walk.started.elapsed() > GLOB_WALK_BUDGET {
+        walk.exhausted = true;
+    }
+    let searched = std::time::Instant::now();
+    let found = !walk.exhausted && walk.walk(std::path::Path::new("/"), &segments);
+    spend_pass_budget(walk.entries);
+    crate::serve::metrics::path_screen_seconds(searched.elapsed());
+    if found {
+        Walked::Escapes
+    } else if walk.exhausted {
+        Walked::Exhausted
+    } else {
+        Walked::Clear
+    }
+}
+
+/// Whether an existing match of `pattern` resolves (through a symlink) into a
+/// system tree or onto a protected file. A glob too wide to walk within the
+/// budget is refused for a `caller` body ("narrow it"); a trusted body goes
+/// on, because [`faucet_core::path_guard`] checks every file actually listed
+/// (#1190, SERVE-CORE-L28).
+fn glob_match_escapes(r: &Resolved, pattern: &str, caller: bool) -> bool {
+    match bounded_glob(r, pattern) {
+        Walked::Escapes => true,
+        Walked::Clear => false,
+        Walked::Exhausted => {
+            crate::serve::metrics::path_screen_exhausted(if caller { "caller" } else { "trusted" });
+            tracing::warn!(
+                pattern = %pattern,
+                "a path glob is too wide to screen within its budget{}",
+                if caller { "; refused (narrow it)" } else { "; the per-file guard checks what is listed" }
+            );
+            caller
+        }
+    }
+}
+
+/// The start and entries read of the screening pass running on this thread,
+/// shared by every glob walk of the pass.
+type PassBudget = (std::time::Instant, usize);
+
+thread_local! {
+    static PASS_BUDGET: std::cell::Cell<Option<PassBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn pass_budget() -> Option<PassBudget> {
+    PASS_BUDGET.with(std::cell::Cell::get)
+}
+
+fn spend_pass_budget(entries: usize) {
+    PASS_BUDGET.with(|b| {
+        if let Some((started, _)) = b.get() {
+            b.set(Some((started, entries)));
+        }
+    });
+}
+
+/// Ends a screening pass's memo and budget, on a panic too.
+struct PassGuard;
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        SCREEN_MEMO.with(|m| *m.borrow_mut() = None);
+        PASS_BUDGET.with(|b| b.set(None));
+    }
+}
+
+/// Memo of one screening call: (path, access, caller) to the answer.
+type ScreenMemo = std::collections::HashMap<(String, u8, bool), bool>;
+
+thread_local! {
+    /// The answers of one screening call, so a path repeated across matrix
+    /// rows is resolved once.
+    static SCREEN_MEMO: std::cell::RefCell<Option<ScreenMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn access_key(access: Access) -> u8 {
+    match access {
+        Access::Read { recursive: false } => 0,
+        Access::Read { recursive: true } => 1,
+        Access::Write => 2,
+    }
+}
+
+fn screen_memo_get(path: &str, access: Access, caller: bool) -> Option<bool> {
+    SCREEN_MEMO.with(|m| {
+        m.borrow().as_ref().and_then(|m| {
+            m.get(&(path.to_string(), access_key(access), caller))
+                .copied()
+        })
+    })
+}
+
+fn screen_memo_put(path: &str, access: Access, caller: bool, answer: bool) {
+    SCREEN_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.insert((path.to_string(), access_key(access), caller), answer);
+        }
+    });
+}
+
+/// Run a synchronous screening pass with its path answers memoized.
+fn with_screen_memo<T>(f: impl FnOnce() -> T) -> T {
+    let outer = SCREEN_MEMO.with(|m| m.borrow().is_some());
+    let _guard = (!outer).then(|| {
+        SCREEN_MEMO.with(|m| *m.borrow_mut() = Some(Default::default()));
+        PASS_BUDGET.with(|b| b.set(Some((std::time::Instant::now(), 0))));
+        PassGuard
+    });
+    f()
+}
+
+/// Run blocking filesystem work off the async worker: on a multi-thread
+/// runtime the worker hands its other tasks away first, on a current-thread
+/// one (tests) it runs in place.
+pub(crate) fn offload<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 /// Whether a glob could reach an environment file (or a directory named like
@@ -1378,7 +1611,7 @@ fn check_path_value(
             Why::RecordPath,
             format!("{s} {RECORD_PATH}"),
         );
-    } else if data_path_is_protected(path, access) {
+    } else if path_protected(path, access, scope.caller) {
         found.add(scope, base, ptr, s, Why::Protected, s.to_string());
     } else if let Some(Err(e)) = scope.policy.map(|p| p.check_path(path)) {
         let text = format!("{s} ({})", e.reason);
@@ -1540,7 +1773,7 @@ fn check_typed(
                 found.add(scope, base, ptr, &r.value, Why::RecordPath, text);
                 continue;
             }
-            if data_path_is_protected(path, access) {
+            if path_protected(path, access, scope.caller) {
                 found.add(scope, base, ptr, &r.value, Why::Protected, r.value.clone());
                 continue;
             }
@@ -2200,8 +2433,8 @@ pub fn refuse_request_path_with(
 ) -> Result<(), ServeError> {
     let local = local_path(path).unwrap_or(std::borrow::Cow::Borrowed(path));
     let local = local.as_ref();
-    let protected = data_path_is_protected(local, Access::Read { recursive: true })
-        || (write && data_path_is_protected(local, Access::Write));
+    let protected = path_protected(local, Access::Read { recursive: true }, true)
+        || (write && path_protected(local, Access::Write, true));
     if protected {
         return Err(ServeError::Forbidden(format!(
             "`{field}` ({path}) reaches a location a request to `faucet serve` may not touch — \
@@ -2240,6 +2473,17 @@ pub fn refuse_server_paths(
 /// path, URL and command a connector names through an annotated schema field
 /// must also be allowed by `policy`.
 pub fn refuse_server_paths_with(
+    cfg: &PipelineConfig,
+    nodes: &[ExpandedNode],
+    origin: BodyOrigin,
+    policy: &ReferencePolicy,
+) -> Result<(), ServeError> {
+    // Screening reads the filesystem: off the async worker, and each distinct
+    // path once for the whole pass (#1190, SERVE-CORE-L28).
+    offload(|| with_screen_memo(|| refuse_server_paths_inner(cfg, nodes, origin, policy)))
+}
+
+fn refuse_server_paths_inner(
     cfg: &PipelineConfig,
     nodes: &[ExpandedNode],
     origin: BodyOrigin,
@@ -2643,7 +2887,7 @@ fn provider_findings(spec: &Value, at: (&str, &str), scope: &Scope<'_>, found: &
                 if scope.caller {
                     let text = format!("{at}: {}", r.value);
                     found.add(scope, base, ptr, &r.value, Why::ProviderFile, text);
-                } else if data_path_is_protected(path, access) {
+                } else if path_protected(path, access, scope.caller) {
                     let text = format!(
                         "{at}: {} (a system tree or a server credential file)",
                         r.value
@@ -2801,6 +3045,11 @@ pub enum ConfigFormat {
 /// A loaded submission: the merged/resolved config and its expanded nodes.
 #[derive(Debug)]
 pub struct LoadedSubmission {
+    /// The `--default-config` base this submission was merged onto and its
+    /// digest, read once at admission (#1190, SERVE-CORE-L22); `None` when no
+    /// base was read (stored-run reloads and tests).
+    pub default_base: Option<std::sync::Arc<Value>>,
+    pub default_base_digest: Option<String>,
     pub cfg: PipelineConfig,
     pub nodes: Vec<ExpandedNode>,
     /// The tenant this submission runs for (#709), with what it needs at run
@@ -3252,6 +3501,8 @@ pub async fn load_submission_inputs(
             crate::serve::caller_limits::screen(&cfg, &[])?;
         }
         return Ok(LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes: Vec::new(),
             tenant,
@@ -3282,6 +3533,8 @@ pub async fn load_submission_inputs(
     }
 
     Ok(LoadedSubmission {
+        default_base: None,
+        default_base_digest: None,
         cfg,
         nodes,
         tenant,

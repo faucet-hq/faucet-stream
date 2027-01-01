@@ -165,6 +165,14 @@ impl ServeReferencePolicy {
         self.tenant_root.as_deref()
     }
 
+    /// The policy every run of `tenant` executes under, whatever the origin
+    /// of its body (a template's params are the tenant's): private and
+    /// loopback hosts, by literal, by DNS answer and by redirect hop, are
+    /// refused unless `--tenant-allow-internal-host` lists them.
+    pub fn tenant_runtime(&self) -> ReferencePolicy {
+        ReferencePolicy::open().with_local_hosts_refused(self.tenant_allow_hosts.clone())
+    }
+
     /// The policy a body of `origin` loads under, for `tenant` when the run is
     /// one.
     pub fn for_origin(&self, origin: BodyOrigin, tenant: Option<&str>) -> ReferencePolicy {
@@ -395,7 +403,22 @@ mod tests {
             "10/8 is allowed for tenants and listed"
         );
         assert!(tenant.check_url("https://api.example.com/").is_ok());
-        assert!(tenant.check_url("http://billing.internal/x").is_ok());
+        // `--tenant-allow-internal-host` only lifts the private-network
+        // refusal; the operator's `--allow-url-host` list still decides which
+        // hosts a caller may name, and `billing.internal` is not on it.
+        assert!(tenant.check_url("http://billing.internal/x").is_err());
+        let args = ReferenceArgs {
+            tenant_allow_internal_host: vec!["billing.internal".into()],
+            allow_url_host: vec!["billing.internal".into()],
+            ..Default::default()
+        };
+        let listed = ServeReferencePolicy::from_args(&args).unwrap();
+        assert!(
+            listed
+                .for_origin(caller, Some("acme"))
+                .check_url("http://billing.internal/x")
+                .is_ok()
+        );
 
         for bad in ["*.internal", "10.0.0.0/40", ""] {
             let args = ReferenceArgs {

@@ -99,6 +99,7 @@ fn serve_args_with_retention(
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

@@ -156,7 +156,10 @@ pub fn seal_signature(
             "ingest.auth.signature.secret is stored sealed with the server's vault key, and {e}"
         )
     })?;
-    crate::secrets::registry::register_server(&sig.secret);
+    // A secret an API caller supplied lives in the caller set: however many
+    // feeds are created or updated, none registered for the server's own
+    // values is evicted for it (#1190, SERVE-AUTO-L15).
+    crate::secrets::registry::register_caller(&sig.secret);
     sig.secret = format!("{SEALED_TEXT}:{sealed}");
     Ok(())
 }
@@ -180,7 +183,9 @@ pub fn open_signature(state: &ServerState, spec: &mut FeedSpec, feed: &str) -> R
     };
     let opened = open_text(state, sealed, &scope.hmac())
         .map_err(|e| format!("the feed's signature secret could not be opened: {e}"))?;
-    crate::secrets::registry::register_server(&opened);
+    // Only an API-supplied secret is ever stored sealed (a `--feeds` file keeps
+    // its own in the file), so an opened one is a caller's value.
+    crate::secrets::registry::register_caller(&opened);
     sig.secret = opened;
     Ok(())
 }

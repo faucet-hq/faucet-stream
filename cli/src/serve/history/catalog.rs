@@ -23,6 +23,12 @@ use std::collections::BTreeMap;
 /// How many volume points a dataset keeps (older ones are pruned on write).
 pub const STATS_RETAIN: usize = 500;
 
+/// How many of the newest schema versions a dataset's timeline keeps. Older
+/// ones are deleted when a newer one is recorded; the dataset's `schema_versions`
+/// count keeps counting, and a lookup of a pruned version finds nothing
+/// (#1190, SERVE-HIST-L12).
+pub const SCHEMA_VERSION_RETAIN: usize = 200;
+
 /// How many of the most recent volume points a detail read returns.
 pub const STATS_DETAIL_LIMIT: usize = 50;
 

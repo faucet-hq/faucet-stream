@@ -530,10 +530,53 @@ pub(crate) const RELOAD_RETRY_BASE: Duration = Duration::from_secs(5);
 /// The longest wait between reload attempts.
 pub(crate) const RELOAD_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// The longest `timeout_secs` a run may ask for: 30 days. A run that needs
+/// more is not bounded by a timeout at all; the knob is a runaway guard
+/// (#1190, SERVE-CORE-M4).
+pub const MAX_RUN_TIMEOUT_SECS: u64 = 2_592_000;
+
+/// Refuse a `timeout_secs` outside `1..=`[`MAX_RUN_TIMEOUT_SECS`]. `None` (no
+/// timeout) is valid. Every entry that accepts a run's timeout calls this, so
+/// the bound is the same over HTTP, schedules, triggers, feeds and backfill.
+pub fn check_run_timeout(timeout_secs: Option<u64>) -> Result<(), String> {
+    match timeout_secs {
+        Some(s) if !(1..=MAX_RUN_TIMEOUT_SECS).contains(&s) => Err(format!(
+            "timeout_secs must be between 1 and {MAX_RUN_TIMEOUT_SECS} (omit it for no timeout)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `now + secs`, or `None` when it does not fit: a stored record written by
+/// an older release may hold any value, and the run then has no practical
+/// deadline instead of panicking the claim task.
+fn deadline_after(secs: u64) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(Duration::from_secs(secs))
+}
+
+/// How long a shard may still run under the run's `timeout_secs` (#1190,
+/// SERVE-CORE-M3). When the coordinator stamped the parent's `started_at`
+/// (`run_started`), the timeout is one wall-clock for every wave of shards
+/// (what is left of it, zero when it has passed, so the shard ends at once);
+/// a run split by a release that does not stamp it keeps the per-shard timer.
+/// `None` is no timeout. Saturating: a stored value of any size never panics.
+/// The time a shard spent queued for a slot counts, because the run's clock
+/// started at the split.
+fn shard_timeout(
+    timeout_secs: Option<u64>,
+    run_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let secs = timeout_secs?;
+    let elapsed = run_started
+        .map(|s| u64::try_from(now.signed_duration_since(s).num_seconds()).unwrap_or(0))
+        .unwrap_or(0);
+    Some(Duration::from_secs(secs.saturating_sub(elapsed)))
+}
+
 /// The instant a claimed run's own timeout ends its retries, if it has one.
 fn retry_deadline(rec: &RunRecord) -> Option<tokio::time::Instant> {
-    rec.timeout_secs
-        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s))
+    rec.timeout_secs.and_then(deadline_after)
 }
 
 /// End a claimed run that stopped before it executed: a hand-back (the
@@ -667,10 +710,14 @@ async fn shard_with_retry(
         if cancel.is_cancelled() {
             return Err(Terminal::cancelled());
         }
-        match coordinate_sharded_run(state, rec, loaded, count, cancel).await {
+        match coordinate_sharded_run_until(state, rec, loaded, count, cancel, deadline).await {
             Ok(Coordinated::Whole) => return Ok(false),
             Ok(Coordinated::Sharded | Coordinated::Lost) => return Ok(true),
             Ok(Coordinated::Cancelled) => return Err(Terminal::cancelled()),
+            Ok(Coordinated::Shutdown) => return Err(Terminal::shutdown_failed()),
+            Ok(Coordinated::TimedOut) => {
+                return Err(Terminal::timeout(rec.timeout_secs.unwrap_or(0)));
+            }
             Err(crate::error::CliError::HistoryUnavailable(m)) => {
                 metrics::record_run_reload_retry();
                 tracing::warn!(run_id = %rec.run_id, error = %m, "sharding a claimed run waits for the run history");
@@ -699,6 +746,10 @@ enum Coordinated {
     Lost,
     /// A cancel was requested before the split.
     Cancelled,
+    /// The server began shutting down while the plan was computed.
+    Shutdown,
+    /// The run's own timeout ended while the plan was computed.
+    TimedOut,
 }
 
 /// Coordinator step (Mode B): split a sharded run into `faucet_serve_shards`
@@ -717,12 +768,32 @@ enum Coordinated {
 /// rolling upgrade.)
 ///
 /// [`RunHistory::coordinate_shards`]: crate::serve::history::RunHistory::coordinate_shards
+#[cfg(test)]
 async fn coordinate_sharded_run(
     state: &ServerState,
     rec: &RunRecord,
     loaded: &LoadedSubmission,
     count: usize,
     cancel: &CancellationToken,
+) -> crate::error::CliResult<Coordinated> {
+    coordinate_sharded_run_until(state, rec, loaded, count, cancel, None).await
+}
+
+/// [`coordinate_sharded_run`] with the run's own `deadline`. Building the
+/// source and asking it for its shard bounds may scan a large table or hang
+/// on a backend, so that step is raced against a cancel, a shutdown and the
+/// deadline; dropping it closes the source's connection. The history write
+/// that follows is one fenced transaction and is **not** raced: dropping it
+/// mid-commit could leave a `sharded` run this instance believes cancelled
+/// (#1190, SERVE-CORE-L27).
+#[allow(clippy::disallowed_methods)] // races a deadline timer, not a connector call
+async fn coordinate_sharded_run_until(
+    state: &ServerState,
+    rec: &RunRecord,
+    loaded: &LoadedSubmission,
+    count: usize,
+    cancel: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> crate::error::CliResult<Coordinated> {
     use crate::error::CliError;
     use crate::serve::history::CoordinateOutcome;
@@ -742,20 +813,40 @@ async fn coordinate_sharded_run(
     let auth = loaded
         .auth_catalog()
         .map_err(|e| CliError::Internal(format!("auth catalog: {e}")))?;
-    let source = build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
-    if !source.is_shardable() {
-        tracing::warn!(
-            run_id,
-            kind = %node.source.kind,
-            "source is not shardable; running the run whole"
-        );
+    let plan = async {
+        let source =
+            build_source(&node.source.kind, node.source.config.clone(), &auth, None).await?;
+        if !source.is_shardable() {
+            tracing::warn!(
+                run_id,
+                kind = %node.source.kind,
+                "source is not shardable; running the run whole"
+            );
+            return Ok(None);
+        }
+        source
+            .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
+            .await
+            .map(Some)
+            .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))
+    };
+    let shutdown = state.shutdown_token();
+    let timed_out = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let planned = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Coordinated::Cancelled),
+        _ = shutdown.cancelled() => return Ok(Coordinated::Shutdown),
+        _ = timed_out => return Ok(Coordinated::TimedOut),
+        planned = plan => planned?,
+    };
+    let Some(shards) = planned else {
         return Ok(Coordinated::Whole);
-    }
-
-    let shards = source
-        .enumerate_shards(count.min(faucet_core::shard::MAX_SHARDS))
-        .await
-        .map_err(|e| CliError::Internal(format!("enumerate_shards: {e}")))?;
+    };
     if cancel.is_cancelled() {
         return Ok(Coordinated::Cancelled);
     }
@@ -772,6 +863,18 @@ async fn coordinate_sharded_run(
     // owner- and claim-fenced, so nothing a peer could have changed is lost.
     let mut sharded = rec.clone();
     sharded.status = RunStatus::Sharded;
+    // The split is the run's start: its timeout and duration budget count
+    // from here, across every wave of shards (#1190, SERVE-CORE-M3). Stamped
+    // only once every live member reads it as the anchor, so a replica from
+    // before this change never takes the parent's `started_at` as a budget
+    // anchor while it still runs a per-shard timer.
+    if sharded.started_at.is_none()
+        && crate::runtime::server::members_have(state, crate::serve::history::CAP_SHARD_START)
+            .await
+            .unwrap_or(false)
+    {
+        sharded.started_at = Some(Utc::now());
+    }
     let outcome = state
         .history()
         .coordinate_shards(&sharded, &inserts)
@@ -942,6 +1045,10 @@ pub fn resume_claimed_shard(
             }
         }
 
+        // A shard claimed after an earlier shard of this run finished here
+        // (which closed the run's log buffer) logs normally again, and its
+        // writer watermark is registered before it can log.
+        state.log_hub().open_run(&run_id).await;
         let shard = faucet_core::ShardSpec {
             id: shard_id.clone(),
             descriptor,
@@ -1159,8 +1266,8 @@ async fn execute_shard(
     .instrument(span);
     tokio::pin!(work);
     let timeout_fut = async {
-        match timeout_secs {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+        match shard_timeout(timeout_secs, run_started_at, Utc::now()) {
+            Some(d) => tokio::time::sleep(d).await,
             None => std::future::pending::<()>().await,
         }
     };
@@ -1498,9 +1605,9 @@ pub(crate) async fn enqueue(
     // `0` would cancel the run the moment it starts; schedules and feeds
     // already refuse it. This is the one place every submit passes through
     // (#1190, SERVE-AUTO-L5).
-    if req.timeout_secs == Some(0) {
+    if let Err(message) = check_run_timeout(req.timeout_secs) {
         return Err(ServeError::Unprocessable {
-            message: "timeout_secs must be >= 1 (omit it for no timeout)".into(),
+            message,
             details: None,
         });
     }
@@ -1532,7 +1639,7 @@ pub(crate) async fn enqueue(
     // Config fingerprint (sha256) — the idempotency identity AND the value
     // recorded on the `run.submit` audit entry (#205).
     let fp_config = idempotency::fingerprint(
-        &submitted_document(&req, state.default_base().as_ref())?,
+        &submitted_document(&req, loaded.default_base.as_deref())?,
         loaded.cfg.name.as_deref(),
     );
 
@@ -1673,6 +1780,12 @@ pub(crate) async fn enqueue(
     // The pipeline a run belongs to, whatever the run is named — what
     // `faucet status` / `/v1/state` look runs up by (#732, #735).
     let mut labels = req.labels.clone();
+    // The stored label is bounded; the idempotency fingerprint above read the
+    // whole value, so keys stored before this bound still match (#1190,
+    // SERVE-CORE-L21).
+    if let Some(v) = labels.get_mut(crate::select::LABEL_SELECTION) {
+        *v = crate::serve::history::labels::bounded_value(v);
+    }
     labels.entry(LABEL_PIPELINE.to_string()).or_insert_with(|| {
         loaded
             .cfg
@@ -1693,7 +1806,7 @@ pub(crate) async fn enqueue(
     rec.selection = req.selection.clone();
     rec.dynamic_rows_digest = dynamic_rows_digest;
     if state.cluster().enabled() {
-        rec.default_base_digest = state.default_base_digest();
+        rec.default_base_digest = loaded.default_base_digest.clone();
     }
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
@@ -2056,6 +2169,48 @@ pub(crate) fn refuse_reserved_idempotency_key(key: Option<&str>) -> Result<(), S
 
 /// The key an idempotency claim is stored under: a tenant's keys live in
 /// their own namespace, so two tenants sending the same key never meet.
+/// The longest idempotency key (as stored, with a tenant's prefix) a submit
+/// accepts (#1190, SERVE-CORE-L25).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 2048;
+/// The longest run `name`, in characters.
+pub const MAX_RUN_NAME_CHARS: usize = 256;
+/// The longest change-request or run `reason`, in characters.
+pub const MAX_REASON_CHARS: usize = 1024;
+
+/// Refuse what a run's `idempotency_key`, `name` and `reason` may not hold:
+/// a scoped key over 2,048 bytes or with a NUL (Postgres TEXT cannot store
+/// one), a name over 256 characters, a reason over 1,024.
+pub fn check_request_text(
+    tenant: Option<&str>,
+    idempotency_key: Option<&str>,
+    name: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    if let Some(key) = idempotency_key {
+        if key.contains('\0') {
+            return Err("idempotency_key must not contain a NUL character".into());
+        }
+        let scoped = idempotency_scope(tenant, key).len();
+        if scoped > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(format!(
+                "idempotency_key is too long ({scoped} bytes including its scope; at most \
+                 {MAX_IDEMPOTENCY_KEY_BYTES})"
+            ));
+        }
+    }
+    if name.is_some_and(|n| n.chars().count() > MAX_RUN_NAME_CHARS) {
+        return Err(format!(
+            "name is longer than {MAX_RUN_NAME_CHARS} characters"
+        ));
+    }
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON_CHARS) {
+        return Err(format!(
+            "reason is longer than {MAX_REASON_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn idempotency_scope(tenant: Option<&str>, key: &str) -> String {
     match tenant {
         Some(t) => format!("tenant:{t}:{key}"),
@@ -2391,8 +2546,16 @@ async fn audit_runtime_policy_denials(
 /// counted: the whole list is stored in the run record, and everything that
 /// reads a run (dataset events, the overview, feed checks, rollback) derives
 /// from it, so it cannot be truncated without those readers (#1190,
-/// SERVE-CORE-L14 — the bound itself is parked in #1104).
+/// SERVE-CORE-L14). Past it each invocation is compacted (`InvocationRecord::compact`).
 pub(crate) const LARGE_INVOCATION_LIST: usize = 50_000;
+
+/// Warn about, and compact, an oversized invocation list.
+fn compact_if_large(invs: &mut [InvocationRecord]) {
+    note_large_invocation_list(invs.len());
+    if invs.len() > LARGE_INVOCATION_LIST {
+        invs.iter_mut().for_each(InvocationRecord::compact);
+    }
+}
 
 fn note_large_invocation_list(n: usize) {
     if n > LARGE_INVOCATION_LIST {
@@ -2418,12 +2581,12 @@ fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
                 .iter()
                 .map(|i| i.records_written as u64)
                 .sum();
-            let invs: Vec<InvocationRecord> = summary
+            let mut invs: Vec<InvocationRecord> = summary
                 .invocations
                 .iter()
                 .map(InvocationRecord::from)
                 .collect();
-            note_large_invocation_list(invs.len());
+            compact_if_large(&mut invs);
             if summary.had_failures() {
                 Terminal::Failed {
                     reason: format!("{} invocation(s) failed", summary.failure_count()),
@@ -3592,6 +3755,34 @@ mod tests {
         note_large_invocation_list(LARGE_INVOCATION_LIST + 2);
     }
 
+    /// PR #1194 review (CORE-L14): an oversized list is compacted, a normal
+    /// one is left whole.
+    #[test]
+    fn only_an_oversized_invocation_list_is_compacted() {
+        let with_batches = || InvocationRecord {
+            row_id: "a".into(),
+            parent_record_key: None,
+            run_id: None,
+            records_written: 1,
+            duration_ms: 0,
+            error: None,
+            usage: None,
+            batches: Some(faucet_core::BatchOutcomes::default()),
+            source_lag: None,
+            rows: None,
+            skipped: false,
+            status: None,
+            feed_error: None,
+            dataset: None,
+        };
+        let mut small = vec![with_batches(); 3];
+        compact_if_large(&mut small);
+        assert!(small.iter().all(|i| i.batches.is_some()));
+        let mut large = vec![with_batches(); LARGE_INVOCATION_LIST + 1];
+        compact_if_large(&mut large);
+        assert!(large.iter().all(|i| i.batches.is_none()));
+    }
+
     /// #1190 SERVE-AUTO-L5: a zero timeout is refused at the one place every
     /// submit passes through.
     #[tokio::test]
@@ -4616,6 +4807,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4747,6 +4943,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4850,6 +5051,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5159,6 +5365,11 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            http: Default::default(),
+            callback_limits: Default::default(),
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5301,6 +5512,11 @@ mod tests {
                 auth: AuthMode::None,
                 max_concurrent_runs: slots,
                 max_queued_runs: 4,
+                max_run_concurrency: 1024,
+                run_log_level: None,
+                http: Default::default(),
+                callback_limits: Default::default(),
+                refuse_trigger_loops: false,
                 default_config_path: None,
                 history: HistoryBackendSpec::Memory,
                 cors_origins: vec![],
@@ -6149,6 +6365,58 @@ mod tests {
             assert!(output.exists(), "shard wrote its output");
         }
 
+        /// PR #1194 review (D-3): every claimed shard reopens its run's log
+        /// buffer, so a shard claimed after an earlier shard of the same run
+        /// finished on this instance (which closed the run's logs) logs
+        /// normally again.
+        #[tokio::test]
+        async fn every_claimed_shard_reopens_its_runs_log_buffer() {
+            use crate::serve::history::ShardInsert;
+            let dir = tempfile::tempdir().unwrap();
+            let state = sqlite_state(dir.path()).await;
+            let input = dir.path().join("in.csv");
+            std::fs::write(&input, "id,name\n1,alice\n").unwrap();
+            let yaml = format!(
+                "version: 1\npipeline:\n  \
+                 source: {{ type: csv, config: {{ path: \"{}\" }} }}\n  \
+                 sink: {{ type: jsonl, config: {{ path: \"{}\", append: true }} }}\n",
+                input.display(),
+                dir.path().join("out.jsonl").display()
+            );
+            let mut rec = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+            rec.status = RunStatus::Sharded;
+            rec.config_body = Some(yaml);
+            state.history().upsert(&rec).await.unwrap();
+            let shard = |id: &str| ShardInsert {
+                shard_id: id.into(),
+                descriptor: serde_json::Value::Null,
+                size_estimate: None,
+            };
+            state
+                .history()
+                .insert_shards("r", &[shard("0"), shard("1")])
+                .await
+                .unwrap();
+            for expected_opens in [1, 2] {
+                let claimed = state
+                    .history()
+                    .claim_shards(1, &crate::serve::pools::default_only())
+                    .await
+                    .unwrap();
+                assert_eq!(claimed.len(), 1);
+                resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if state.log_hub().opens() >= expected_opens
+                        && !state.registry().has_run_shards("r")
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(state.log_hub().opens(), expected_opens);
+            }
+        }
+
         #[cfg(feature = "source-webhook")]
         fn waiting_yaml(dir: &std::path::Path) -> String {
             format!(
@@ -6770,6 +7038,207 @@ mod tests {
                 0,
                 "already-terminal parent is not re-finalized"
             );
+        }
+
+        /// A cluster state on SQLite whose only live member advertises `caps`.
+        async fn member_with(state: &ServerState, caps: Vec<String>) {
+            state
+                .history()
+                .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                    started_at: Utc::now(),
+                    listen: None,
+                    max_concurrent: 4,
+                    in_flight: 0,
+                    state_format: faucet_core::state_version::STATE_FORMAT,
+                    pools: crate::serve::pools::default_only(),
+                    capabilities: caps,
+                    clock_offset_ms: None,
+                })
+                .await
+                .unwrap();
+            state.cluster().set_live_members(
+                state
+                    .history()
+                    .live_instances(state.cluster().member_ttl())
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        fn keyed_request(
+            key: &str,
+            callback: Option<&str>,
+            config: &str,
+            doctor_first: bool,
+        ) -> SubmitRequest {
+            let mut body = serde_json::json!({
+                "config": config,
+                "idempotency_key": key,
+                "doctor_first": doctor_first,
+            });
+            if let Some(url) = callback {
+                body["callback"] = serde_json::json!({ "url": url });
+            }
+            let mut req: SubmitRequest = serde_json::from_value(body).unwrap();
+            req.trusted_config = true;
+            req
+        }
+
+        const CSV_TO_JSONL: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: x.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n";
+
+        /// PR #1194 review (D-9, SERVE-CORE-L9 upgrade directions): while a
+        /// live member lacks `idem_callback` the callback is not folded (an
+        /// old replica could not reproduce it); a claim stored that way still
+        /// replays after every member upgraded, and claims made after the
+        /// upgrade are folded, so a changed callback is a conflict.
+        #[tokio::test]
+        async fn claims_made_before_the_callback_fold_keep_replaying_after_the_upgrade() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+
+            // A member without the capability: claims are stored unfolded.
+            member_with(&state, Vec::new()).await;
+            let a = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let other = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                other.run_id, a.run_id,
+                "unfolded: the callback is not part of the claim yet"
+            );
+
+            // Every member upgraded.
+            member_with(
+                &state,
+                crate::serve::history::INSTANCE_CAPABILITIES
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+            )
+            .await;
+            let again = submit(
+                state.clone(),
+                keyed_request("old", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(again.run_id, a.run_id, "the unfolded claim still replays");
+
+            // A claim made now is folded: another callback is a conflict,
+            // the same one (and none at all, for a key without one) replays.
+            let fresh = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let changed = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/b"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(changed, ServeError::Conflict(_)), "{changed:?}");
+            let same = submit(
+                state.clone(),
+                keyed_request("new", Some("http://localhost:9/a"), CSV_TO_JSONL, false),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(same.run_id, fresh.run_id);
+        }
+
+        /// PR #1194 review (D-10, SERVE-CORE-L13): a replay never probes, and a
+        /// failed probe releases the claim so the same key probes again once
+        /// the config is fixed.
+        #[cfg(feature = "source-rest")]
+        #[tokio::test]
+        async fn a_replay_does_not_probe_and_a_failed_probe_releases_its_claim() {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let yaml = format!(
+                "version: 1\npipeline:\n  source: {{ type: rest, config: {{ base_url: \"{}\", path: /rows }} }}\n  sink: {{ type: jsonl, config: {{ path: out.jsonl }} }}\n",
+                server.uri()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            let actor = || AuthContext::system("t");
+            let probes = || async { server.received_requests().await.unwrap().len() };
+
+            let first = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            let after_first = probes().await;
+            assert!(after_first >= 1, "the fresh request probed");
+            let replay = submit(
+                state.clone(),
+                keyed_request("k", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay.run_id, first.run_id);
+            assert_eq!(probes().await, after_first, "a replay never probes");
+
+            // A failing probe is a 422 that gives the key back.
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            let refused = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, ServeError::Unprocessable { .. }),
+                "{refused:?}"
+            );
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let retried = submit(
+                state.clone(),
+                keyed_request("k2", None, &yaml, true),
+                actor(),
+            )
+            .await
+            .expect("the released key probes again and is accepted");
+            assert_ne!(retried.run_id, first.run_id);
+            assert!(probes().await >= 1, "the retry probed again");
         }
 
         #[tokio::test]
@@ -7930,5 +8399,96 @@ mod tests {
         let now = state.history().get("ro").await.unwrap().unwrap();
         assert_eq!(now.status, RunStatus::Pending);
         eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_timeout_is_bounded_to_thirty_days() {
+        assert!(check_run_timeout(None).is_ok());
+        assert!(check_run_timeout(Some(1)).is_ok());
+        assert!(check_run_timeout(Some(MAX_RUN_TIMEOUT_SECS)).is_ok());
+        for bad in [0, MAX_RUN_TIMEOUT_SECS + 1, u64::MAX] {
+            let e = check_run_timeout(Some(bad)).unwrap_err();
+            assert!(e.contains("between 1 and 2592000"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_stored_timeout_of_any_size_never_panics_the_claim() {
+        let mut rec = RunRecord::queued(
+            "t".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.timeout_secs = Some(u64::MAX);
+        assert!(retry_deadline(&rec).is_none(), "no practical deadline");
+        rec.timeout_secs = Some(30);
+        assert!(retry_deadline(&rec).is_some());
+        rec.timeout_secs = None;
+        assert!(retry_deadline(&rec).is_none());
+    }
+
+    #[test]
+    fn a_shard_timeout_is_what_is_left_of_the_runs_clock() {
+        let now = Utc::now();
+        let secs = |s: i64| chrono::TimeDelta::try_seconds(s).unwrap();
+        assert_eq!(shard_timeout(None, Some(now), now), None);
+        // No stamped start: the per-shard timer of an older coordinator.
+        assert_eq!(
+            shard_timeout(Some(60), None, now),
+            Some(Duration::from_secs(60))
+        );
+        // Stamped: one wall-clock across every wave.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(45)), now),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            shard_timeout(Some(60), Some(now - secs(600)), now),
+            Some(Duration::ZERO),
+            "an elapsed deadline ends the shard at once"
+        );
+        // A start in the future (clock step) is not negative time.
+        assert_eq!(
+            shard_timeout(Some(60), Some(now + secs(30)), now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            shard_timeout(Some(u64::MAX), Some(now), now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn request_text_is_bounded() {
+        assert!(check_request_text(None, Some("k"), Some("n"), Some("r")).is_ok());
+        let long = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        assert!(check_request_text(None, Some(&long), None, None).is_ok());
+        // A tenant's scope counts toward the cap.
+        assert!(check_request_text(Some("acme"), Some(&long), None, None).is_err());
+        assert!(
+            check_request_text(None, Some(&format!("{long}x")), None, None)
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(
+            check_request_text(None, Some("a\0b"), None, None)
+                .unwrap_err()
+                .contains("NUL")
+        );
+        assert!(check_request_text(None, None, Some(&"n".repeat(257)), None).is_err());
+        assert!(check_request_text(None, None, Some(&"n".repeat(256)), None).is_ok());
+        assert!(check_request_text(None, None, None, Some(&"r".repeat(1025))).is_err());
     }
 }

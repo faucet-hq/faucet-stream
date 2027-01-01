@@ -1,0 +1,23 @@
+{
+  "_comment": "Frozen forms of idempotency::fold_callback. A later change to the fold would turn every retry of an in-flight request into a 409: change these only with a migration (a new capability gate).",
+  "base": "abc",
+  "none": "abc|cb=140bedbf9c3f6d56a9846d2ba7088798683f4da0c248231336e6a05679e4fdfe",
+  "callback": {
+    "url": "https://h.example/x",
+    "headers": {
+      "A": "1",
+      "b": "2"
+    },
+    "extra_fields": {
+      "z": 1,
+      "y": {
+        "q": 2
+      }
+    },
+    "on": [
+      "failed",
+      "completed"
+    ]
+  },
+  "with_callback": "abc|cb=b12437099ef0af401b017692c12d6aef871fa8329836086c036fdc9da7e654fd"
+}

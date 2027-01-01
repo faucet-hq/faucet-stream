@@ -530,7 +530,7 @@ schedule = ["dep:croner"]
 # it in; the feature-isolation CI matrix builds `serve` alone.
 # `sqlx/sqlite`: the run history is a SQLite file by default (#1049), so every
 # server build can persist it.
-serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:subtle", "dep:dashmap", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
+serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:subtle", "dep:dashmap", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
 serve-history-postgres = ["serve", "dep:sqlx", "sqlx/postgres", "faucet-common-feed?/postgres"]
 # Kept for builds that name it: `serve` now includes the SQLite history.
 serve-history-sqlite = ["serve"]
@@ -728,6 +728,9 @@ chrono = { workspace = true }
 croner = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
+hyper = { version = "1", optional = true }
+hyper-util = { workspace = true, optional = true, features = ["server-auto", "server-graceful", "service", "tokio", "http1"] }
+tower = { version = "0.5", optional = true }
 # `CancellationToken` for cooperative run cancellation in the executor + serve
 # runner (flush-on-cancel, #146 H16). Non-optional: the executor is used by
 # `faucet run`/`schedule`, not just `serve`.

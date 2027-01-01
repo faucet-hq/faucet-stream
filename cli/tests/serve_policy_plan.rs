@@ -103,6 +103,7 @@ fn serve_args(
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

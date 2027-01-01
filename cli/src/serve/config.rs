@@ -91,7 +91,43 @@ pub enum HistoryBackendSpec {
     Sqlite(String),
 }
 
+/// Whether a `sqlite:` URL names an in-memory database (`:memory:`,
+/// `mode=memory`, in any spelling sqlx accepts; case-insensitive, with
+/// percent-encoding decoded). A pooled in-memory SQLite database is lost
+/// whenever its last connection is recycled, and is private to one
+/// connection unless it is a named shared-cache one.
+pub fn sqlite_url_is_in_memory(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
+    decoded.contains(":memory:") || decoded.contains("mode=memory")
+}
+
 impl HistoryBackendSpec {
+    /// Whether the history is lost when the process stops: `--history memory`
+    /// or an in-memory SQLite URL (#1190, SERVE-HIST-L10).
+    pub fn is_volatile(&self) -> bool {
+        match self {
+            HistoryBackendSpec::Memory => true,
+            HistoryBackendSpec::Postgres(_) => false,
+            HistoryBackendSpec::Sqlite(url) => sqlite_url_is_in_memory(url),
+        }
+    }
+
     /// `memory`, `sqlite` or `postgres`.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -202,6 +238,18 @@ pub fn claim_default_history(history: &HistoryBackendSpec) -> CliResult<Option<s
     }
 }
 
+/// The default for `--max-run-concurrency`.
+pub const DEFAULT_MAX_RUN_CONCURRENCY: usize = 1024;
+
+/// Read a `--run-log-level`: `error|warn|info|debug|trace|off`.
+pub fn parse_run_log_level(level: &str) -> Result<tracing::level_filters::LevelFilter, String> {
+    level
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<tracing::level_filters::LevelFilter>()
+        .map_err(|_| format!("'{level}' is not one of error, warn, info, debug, trace, off"))
+}
+
 /// Validated server configuration.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -209,6 +257,22 @@ pub struct ServeConfig {
     pub auth: AuthMode,
     pub max_concurrent_runs: usize,
     pub max_queued_runs: usize,
+    /// The most concurrent connections or fetches one run may ask for
+    /// (`--max-run-concurrency`).
+    pub max_run_concurrency: usize,
+    /// The level per-run logs are captured at (`--run-log-level`); `None`
+    /// follows the server's own `log_level`.
+    pub run_log_level: Option<String>,
+    /// Refuse to start on a trigger loop only the catalog suggests
+    /// (`--refuse-trigger-loops`).
+    pub refuse_trigger_loops: bool,
+    /// HTTP listener bounds (`--header-read-timeout-secs`,
+    /// `--request-body-idle-timeout-secs`, `--max-connections`,
+    /// `--shutdown-connection-grace-secs`).
+    pub http: crate::serve::listen_loop::HttpLimits,
+    /// Completion-callback delivery concurrency (`--callback-concurrency`,
+    /// `--callback-host-concurrency`).
+    pub callback_limits: crate::serve::callback::CallbackLimits,
     pub default_config_path: Option<PathBuf>,
     pub history: HistoryBackendSpec,
     pub cors_origins: Vec<String>,
@@ -857,11 +921,78 @@ impl ServeConfig {
             ));
         }
 
+        let max_run_concurrency = args
+            .limits
+            .max_run_concurrency
+            .unwrap_or(DEFAULT_MAX_RUN_CONCURRENCY);
+        if max_run_concurrency == 0 {
+            return Err(CliError::Serve("--max-run-concurrency must be >= 1".into()));
+        }
+        if let Some(level) = args.limits.run_log_level.as_deref() {
+            parse_run_log_level(level)
+                .map_err(|m| CliError::Serve(format!("--run-log-level: {m}")))?;
+        }
+        let mut http = crate::serve::listen_loop::HttpLimits::default();
+        for (flag, value, slot) in [
+            (
+                "--header-read-timeout-secs",
+                args.limits.header_read_timeout_secs,
+                &mut http.header_read,
+            ),
+            (
+                "--request-body-idle-timeout-secs",
+                args.limits.request_body_idle_timeout_secs,
+                &mut http.body_idle,
+            ),
+            (
+                "--shutdown-connection-grace-secs",
+                args.limits.shutdown_connection_grace_secs,
+                &mut http.shutdown_connection_grace,
+            ),
+        ] {
+            match value {
+                Some(0) if flag != "--shutdown-connection-grace-secs" => {
+                    return Err(CliError::Serve(format!("{flag} must be > 0")));
+                }
+                Some(secs) => *slot = Duration::from_secs(secs),
+                None => {}
+            }
+        }
+        if let Some(n) = args.limits.max_connections {
+            if n == 0 {
+                return Err(CliError::Serve("--max-connections must be >= 1".into()));
+            }
+            http.max_connections = n;
+        }
+        let mut callback_limits = crate::serve::callback::CallbackLimits::default();
+        for (flag, value, slot) in [
+            (
+                "--callback-concurrency",
+                args.limits.callback_concurrency,
+                &mut callback_limits.overall,
+            ),
+            (
+                "--callback-host-concurrency",
+                args.limits.callback_host_concurrency,
+                &mut callback_limits.per_host,
+            ),
+        ] {
+            match value {
+                Some(0) => return Err(CliError::Serve(format!("{flag} must be >= 1"))),
+                Some(n) => *slot = n,
+                None => {}
+            }
+        }
         Ok(Self {
             listen,
             auth,
             max_concurrent_runs,
             max_queued_runs,
+            max_run_concurrency,
+            http,
+            callback_limits,
+            run_log_level: args.limits.run_log_level.clone(),
+            refuse_trigger_loops: args.limits.refuse_trigger_loops,
             default_config_path: args.default_config,
             history,
             cors_origins: args.cors_origin,
@@ -993,6 +1124,35 @@ pub(crate) fn is_loopback(ip: std::net::IpAddr) -> bool {
 #[cfg(test)]
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
+    /// #1190 SERVE-HIST-L10: every in-memory SQLite spelling is volatile.
+    #[test]
+    fn in_memory_sqlite_urls_are_volatile() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite://:memory:",
+            "sqlite:file::memory:?cache=shared",
+            "SQLITE::MEMORY:",
+            "sqlite:file:memdb1?mode=memory&cache=shared",
+            "sqlite:x.db?mode%3Dmemory",
+            "sqlite:%3Amemory%3A",
+        ] {
+            assert!(sqlite_url_is_in_memory(url), "{url}");
+            assert!(
+                HistoryBackendSpec::Sqlite(url.into()).is_volatile(),
+                "{url}"
+            );
+        }
+        for url in [
+            "sqlite:runs.db",
+            "sqlite:/var/lib/faucet/history.db",
+            "sqlite://memory.db",
+        ] {
+            assert!(!sqlite_url_is_in_memory(url), "{url}");
+        }
+        assert!(HistoryBackendSpec::Memory.is_volatile());
+        assert!(!HistoryBackendSpec::Postgres("postgres://h/d".into()).is_volatile());
+    }
+
     use super::*;
 
     #[test]
@@ -1182,6 +1342,7 @@ mod tests {
             grafana_url: None,
             references: Default::default(),
             pools: Default::default(),
+            limits: Default::default(),
         }
     }
 

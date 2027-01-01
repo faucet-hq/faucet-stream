@@ -9,6 +9,9 @@ pub const MAX_LABEL_FILTERS: usize = 10;
 pub const MAX_LABEL_KEY_LEN: usize = 63;
 /// Longest label value a run may carry, in characters.
 pub const MAX_LABEL_VALUE_LEN: usize = 256;
+/// The most labels a caller may put on one run (server-stamped provenance
+/// labels are not counted) (#1190, SERVE-HIST-L11).
+pub const MAX_LABELS_PER_RUN: usize = 64;
 
 /// Provenance labels only the server stamps (a template-triggered run's
 /// template, version, overlay, selection): filterable, never settable.
@@ -145,6 +148,15 @@ pub fn parse_cli_filters(raw: &[String]) -> Result<Vec<LabelFilter>, String> {
 /// Refuse a label set a run may not carry: an empty, over-long or `:`-holding
 /// key, or an over-long value. Keys in `exempt` (server-stamped provenance) are skipped.
 pub fn validate(labels: &BTreeMap<String, String>, exempt: &[&str]) -> Result<(), String> {
+    let counted = labels
+        .keys()
+        .filter(|k| !exempt.contains(&k.as_str()))
+        .count();
+    if counted > MAX_LABELS_PER_RUN {
+        return Err(format!(
+            "a run may carry at most {MAX_LABELS_PER_RUN} labels; this one has {counted}"
+        ));
+    }
     for (k, v) in labels {
         if exempt.contains(&k.as_str()) {
             continue;
@@ -178,9 +190,53 @@ pub fn clamp_value(value: &str) -> String {
     value.chars().take(MAX_LABEL_VALUE_LEN).collect()
 }
 
+/// A label value for a long text the server derives (a run selection): the
+/// text itself up to [`MAX_LABEL_VALUE_LEN`] characters, else its first 230
+/// characters, `~`, and 16 hex characters of the SHA-256 of the whole text, so
+/// two long values sharing a prefix still differ.
+pub fn bounded_value(value: &str) -> String {
+    if value.chars().count() <= MAX_LABEL_VALUE_LEN {
+        return value.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let head: String = value.chars().take(230).collect();
+    format!("{head}~{hex}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_count_is_bounded_but_provenance_is_not_counted() {
+        let many: BTreeMap<String, String> = (0..MAX_LABELS_PER_RUN)
+            .map(|i| (format!("k{i}"), "v".into()))
+            .collect();
+        assert!(validate(&many, &[]).is_ok());
+        let mut over = many.clone();
+        over.insert("extra".into(), "v".into());
+        let e = validate(&over, &[]).unwrap_err();
+        assert!(e.contains("at most 64"), "{e}");
+        // Server-stamped labels are exempt and not counted.
+        let mut stamped = many;
+        stamped.insert("schedule".into(), "s".into());
+        assert!(validate(&stamped, RESERVED_LABELS).is_ok());
+    }
+
+    #[test]
+    fn a_long_value_is_bounded_and_keeps_its_identity() {
+        assert_eq!(bounded_value("short"), "short");
+        let exact = "x".repeat(MAX_LABEL_VALUE_LEN);
+        assert_eq!(bounded_value(&exact), exact);
+        let a = format!("{}a", "p".repeat(400));
+        let b = format!("{}b", "p".repeat(400));
+        let (ba, bb) = (bounded_value(&a), bounded_value(&b));
+        assert_eq!(ba.chars().count(), 230 + 1 + 16);
+        assert_ne!(ba, bb, "one shared 400-character prefix, two identities");
+        assert_eq!(ba, bounded_value(&a), "deterministic");
+    }
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

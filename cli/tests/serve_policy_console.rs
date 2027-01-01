@@ -73,6 +73,8 @@ fn serve_args(
     policy_store: PolicyStore,
     history: Option<String>,
 ) -> faucet_cli::cli::ServeArgs {
+    // A tenant is confined to `<root>/<tenant id>` (next to the auth file).
+    let tenant_root = auth_config.parent().map(|p| p.join("tenants"));
     faucet_cli::cli::ServeArgs {
         listen: format!("127.0.0.1:{port}"),
         auth_token: None,
@@ -129,9 +131,11 @@ fn serve_args(
         grafana_url: None,
         references: faucet_cli::cli::ReferenceArgs {
             policy_trust_caller_attributes: true,
+            tenant_path_root: tenant_root,
             ..Default::default()
         },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -634,7 +638,9 @@ async fn tenant_policies_only_add_and_apply_to_that_tenants_runs() {
     assert_eq!(tp["versions"].as_array().unwrap().len(), 1);
 
     // The tenant layer applies to acme's runs only.
-    let cfg = config(dir.path(), "partner", "eu");
+    let acme_dir = dir.path().join("tenants").join("acme");
+    std::fs::create_dir_all(&acme_dir).unwrap();
+    let cfg = config(&acme_dir, "partner", "eu");
     let (s, b) = api
         .post(
             "alice-tok",

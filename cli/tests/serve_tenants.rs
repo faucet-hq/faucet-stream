@@ -97,8 +97,16 @@ fn serve_args(
         connect_providers: Some(providers),
         allow_subprocess_connectors: false,
         grafana_url: None,
-        references: Default::default(),
+        references: faucet_cli::cli::ReferenceArgs {
+            // A tenant is confined to `<root>/<tenant id>`: tests put their
+            // tenants' files there.
+            tenant_path_root: Some(dir.join("tenants")),
+            // The tests' mock servers listen on loopback.
+            tenant_allow_internal_host: vec!["127.0.0.1".into()],
+            ..Default::default()
+        },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -239,9 +247,22 @@ async fn spawn_tuned(
 
 fn template(api_base: &str, out_dir: &std::path::Path, state_dir: &std::path::Path) -> String {
     format!(
-        "version: 1\nkind: pipeline\nname: tenant-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: {api_base}\n      path: /items\n      records_path: \"$.items[*]\"\n      auth: {{ ref: api }}\n  sink:\n    type: jsonl\n    config:\n      path: \"{}/out-${{tenant.id}}.jsonl\"\n  state:\n    type: file\n    config:\n      path: {}\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
+        "version: 1\nkind: pipeline\nname: tenant-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: {api_base}\n      path: /items\n      records_path: \"$.items[*]\"\n      auth: {{ ref: api }}\n  sink:\n    type: jsonl\n    config:\n      path: \"{}/${{tenant.id}}/out-${{tenant.id}}.jsonl\"\n  state:\n    type: file\n    config:\n      path: {}\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
         out_dir.display(),
         state_dir.display()
+    )
+}
+
+/// A config a tenant caller submits itself is held to the tenant's directory
+/// for every path, its state file included.
+fn caller_state(
+    config: String,
+    state_dir: &std::path::Path,
+    tenant_dir: &std::path::Path,
+) -> String {
+    config.replace(
+        &state_dir.display().to_string(),
+        &tenant_dir.join("state").display().to_string(),
     )
 }
 
@@ -288,7 +309,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
         .await;
 
     let api = spawn(dir.path(), history(dir.path()), &idp.uri()).await;
-    let out = dir.path().join("out");
+    let out = dir.path().join("tenants");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&out).unwrap();
 
@@ -423,10 +444,10 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
     assert_eq!(rec["status"], "completed", "{rec}");
     assert_eq!(rec["tenant"], "acme");
     assert_eq!(
-        lines(&out.join("out-acme.jsonl")),
+        lines(&out.join("acme").join("out-acme.jsonl")),
         2,
         "{}",
-        std::fs::read_to_string(out.join("out-acme.jsonl")).unwrap_or_default()
+        std::fs::read_to_string(out.join("acme").join("out-acme.jsonl")).unwrap_or_default()
     );
 
     // A run for a tenant never runs an untested version (#856).
@@ -474,7 +495,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
         assert_eq!(rec["status"], "completed", "{rec}");
         assert_eq!(rec["labels"]["fanout"], fan["fanout_id"]);
     }
-    assert_eq!(lines(&out.join("out-globex.jsonl")), 1);
+    assert_eq!(lines(&out.join("globex").join("out-globex.jsonl")), 1);
     let (_, fan) = api
         .post(
             "op-tok",
@@ -599,7 +620,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
     assert_eq!(code, 403);
     // A scoped principal may not submit a config of its own, through any
     // route: it runs registered templates only.
-    let raw = json!({"config": template(&data.uri(), &out, &state_dir).replace("name: tenant-sync", "name: scoped")});
+    let raw = json!({"config": caller_state(template(&data.uri(), &out, &state_dir), &state_dir, &out.join("acme")).replace("name: tenant-sync", "name: scoped")});
     for route in ["/v1/runs", "/v1/tenants/acme/runs"] {
         let (code, err) = api.post("acme-tok", route, raw.clone()).await;
         assert_eq!(code, 403, "{route}: {err}");
@@ -772,9 +793,13 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
     );
 
     // ── Re-auth: the refresh is refused, the connection is flagged ─────────
-    let crm_config = template(&data.uri(), &out, &state_dir)
-        .replace("name: tenant-sync", "name: crm-sync")
-        .replace("ref: api", "ref: crm");
+    let crm_config = caller_state(
+        template(&data.uri(), &out, &state_dir),
+        &state_dir,
+        &out.join("acme"),
+    )
+    .replace("name: tenant-sync", "name: crm-sync")
+    .replace("ref: api", "ref: crm");
     let (code, r) = api
         .post(
             "op-tok",
@@ -823,7 +848,9 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
         .post(
             "op-tok",
             "/v1/tenants/globex/runs",
-            json!({"config": crm_config.replace("ref: crm", "ref: nothing")}),
+            json!({"config": crm_config
+                .replace("ref: crm", "ref: nothing")
+                .replace("tenants/acme", "tenants/globex")}),
         )
         .await;
     assert_eq!(code, 409, "{err}");
@@ -1112,7 +1139,7 @@ async fn a_schedule_fans_a_template_out_to_every_tenant() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [{"id": 1}]})))
         .mount(&data)
         .await;
-    let out = dir.path().join("out");
+    let out = dir.path().join("tenants");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&out).unwrap();
     let api = spawn_with(dir.path(), None, "http://127.0.0.1:9", None).await;
@@ -1159,7 +1186,7 @@ async fn a_schedule_fans_a_template_out_to_every_tenant() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(done, "no scheduled run completed for {t}");
-        assert!(lines(&out.join(format!("out-{t}.jsonl"))) >= 1);
+        assert!(lines(&out.join(t).join(format!("out-{t}.jsonl"))) >= 1);
     }
 }
 
@@ -1176,7 +1203,7 @@ async fn a_failing_tenant_does_not_stop_a_scheduled_fan_out() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [{"id": 1}]})))
         .mount(&data)
         .await;
-    let out = dir.path().join("out");
+    let out = dir.path().join("tenants");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&out).unwrap();
     let api = spawn_with(dir.path(), None, "http://127.0.0.1:9", None).await;
@@ -1271,7 +1298,7 @@ async fn a_tenant_over_its_concurrency_limit_is_refused_with_429() {
     let config = format!(
         "version: 1\nname: busy-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /slow\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n",
         slow.uri(),
-        dir.path().join("busy.jsonl").display()
+        dir.path().join("tenants/busy/busy.jsonl").display()
     );
     let (code, first) = api
         .post("op-tok", "/v1/tenants/busy/runs", json!({"config": config}))
@@ -1310,7 +1337,7 @@ async fn an_unscoped_principals_gated_tenant_route_run_executes_once_approved() 
         .post("admin-tok", "/v1/tenants", json!({"id": "acme"}))
         .await;
     assert_eq!(code, 201, "{t}");
-    let out = dir.path().join("routed.jsonl");
+    let out = dir.path().join("tenants/acme/routed.jsonl");
     let config = format!(
         "version: 1\nname: routed-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n",
         api_mock.uri(),
@@ -1405,7 +1432,7 @@ async fn tenant_notification_secrets_are_sealed_and_masked_and_run_credentials_a
         pool.close().await;
     }
     let cfg = format!(
-        "version: 1\nname: linkfail\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: http://127.0.0.1:9\n      path: /x\n  sink:\n    type: jsonl\n    config:\n      path: {}/l.jsonl\n",
+        "version: 1\nname: linkfail\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: http://127.0.0.1:9\n      path: /x\n  sink:\n    type: jsonl\n    config:\n      path: {}/tenants/acme/l.jsonl\n",
         dir.path().display()
     );
     let (code, r) = api
@@ -1496,7 +1523,7 @@ async fn a_tenant_run_sends_an_escaped_auth_value_unescaped() {
         .post("admin-tok", "/v1/tenants", json!({"id": "esc"}))
         .await;
     assert_eq!(code, 201, "{t}");
-    let out = dir.path().join("esc.jsonl");
+    let out = dir.path().join("tenants/esc/esc.jsonl");
     let config = format!(
         "version: 1\nname: esc-sync\nauth:\n  idp: {{ type: static, config: {{ token: \"abc$${{x}}\" }} }}\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /items\n      auth: {{ ref: idp }}\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n",
         api_server.uri(),
@@ -2106,7 +2133,7 @@ async fn a_webhook_trigger_fans_a_template_out_to_every_tenant() {
         assert_eq!(code, 201, "{body}");
     }
     let body = format!(
-        "version: 1\nkind: pipeline\nname: fan-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}/fan-${{tenant.id}}.jsonl\"\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
+        "version: 1\nkind: pipeline\nname: fan-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}/tenants/${{tenant.id}}/fan-${{tenant.id}}.jsonl\"\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
         rows.uri(),
         dir.path().display()
     );
@@ -2136,8 +2163,11 @@ async fn a_webhook_trigger_fans_a_template_out_to_every_tenant() {
     }
     tenants.sort();
     assert_eq!(tenants, ["acme", "globex"]);
-    assert_eq!(lines(&dir.path().join("fan-acme.jsonl")), 1);
-    assert_eq!(lines(&dir.path().join("fan-globex.jsonl")), 1);
+    assert_eq!(lines(&dir.path().join("tenants/acme/fan-acme.jsonl")), 1);
+    assert_eq!(
+        lines(&dir.path().join("tenants/globex/fan-globex.jsonl")),
+        1
+    );
 }
 
 /// #1044: a `type: schedule` trigger is refused with a pointer to
@@ -2294,7 +2324,7 @@ async fn a_tenant_sees_only_its_own_errors_of_a_fan_out() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [{"id": 1}]})))
         .mount(&data)
         .await;
-    let out = dir.path().join("out");
+    let out = dir.path().join("tenants");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&out).unwrap();
     let api = spawn_with(dir.path(), None, "http://127.0.0.1:9", None).await;
@@ -2700,7 +2730,7 @@ async fn a_connect_callback_survives_a_token_rotation_during_the_flow() {
     for history in fence_histories(dir.path()) {
         let run = tempfile::tempdir().unwrap();
         let api = fence_server(run.path(), history.clone(), &idp.uri()).await;
-        let out = run.path().join("out");
+        let out = run.path().join("tenants");
         let state_dir = run.path().join("state");
         std::fs::create_dir_all(&out).unwrap();
 
@@ -2714,7 +2744,12 @@ async fn a_connect_callback_survives_a_token_rotation_during_the_flow() {
             .await;
 
         let st = start_connect_flow(&api, "crm").await;
-        let config = template(&data.uri(), &out, &state_dir).replace("ref: api", "ref: crm");
+        let config = caller_state(
+            template(&data.uri(), &out, &state_dir),
+            &state_dir,
+            &out.join("acme"),
+        )
+        .replace("ref: api", "ref: crm");
         let (code, r) = api
             .post("op-tok", "/v1/tenants/acme/runs", json!({"config": config}))
             .await;
@@ -2772,7 +2807,7 @@ async fn a_connect_callback_from_a_connection_without_a_generation_survives_a_ro
         &idp.uri(),
     )
     .await;
-    let out = run.path().join("out");
+    let out = run.path().join("tenants");
     let state_dir = run.path().join("state");
     std::fs::create_dir_all(&out).unwrap();
 
@@ -2797,7 +2832,12 @@ async fn a_connect_callback_from_a_connection_without_a_generation_survives_a_ro
     drop(conn);
 
     let st = start_connect_flow(&api, "crm").await;
-    let config = template(&data.uri(), &out, &state_dir).replace("ref: api", "ref: crm");
+    let config = caller_state(
+        template(&data.uri(), &out, &state_dir),
+        &state_dir,
+        &out.join("acme"),
+    )
+    .replace("ref: api", "ref: crm");
     let (code, r) = api
         .post("op-tok", "/v1/tenants/acme/runs", json!({"config": config}))
         .await;

@@ -65,6 +65,7 @@ fn test_config_with(listen: &str, concurrent: usize, queued: usize) -> ServeConf
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     ServeConfig::from_args(args).unwrap()
 }

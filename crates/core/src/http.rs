@@ -535,7 +535,8 @@ impl ClientBuilder {
         // client built under a scoped policy therefore carries it with the
         // resolver (#1190).
         let resolver = GuardedResolver {
-            policy: self.policy.clone().or_else(current_reference_policy),
+            policy: self.policy.clone(),
+            captured: current_reference_policy(),
             lookup: self.lookup.clone(),
         };
         Ok(Client {
@@ -579,7 +580,14 @@ fn system_lookup() -> Lookup {
 /// no name may reach a metadata address.
 #[derive(Clone)]
 struct GuardedResolver {
+    /// The policy the builder was given: always wins.
     policy: Option<Arc<ReferencePolicy>>,
+    /// The scope the client was built under: used only when neither the
+    /// builder nor the resolving task has a policy (a connect continued on a
+    /// task of its own). The live scope wins over it, so a client built under
+    /// a weaker scope and reused under a stricter one is held to the
+    /// stricter.
+    captured: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
 }
 
@@ -610,7 +618,11 @@ fn metadata_refusal(e: &reqwest::Error) -> Option<String> {
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
-        let policy = self.policy.clone().or_else(current_reference_policy);
+        let policy = self
+            .policy
+            .clone()
+            .or_else(current_reference_policy)
+            .or_else(|| self.captured.clone());
         let lookup = self.lookup.clone();
         Box::pin(async move {
             let addrs = lookup(host.clone()).await?;
@@ -1997,6 +2009,7 @@ mod tests {
         let listed = Arc::new(ReferencePolicy::open().with_url_hosts(["meta.test", "127.0.0.1"]));
         let resolver = GuardedResolver {
             policy: None,
+            captured: None,
             lookup: fake_lookup(),
         };
         let name = |h: &str| h.parse::<reqwest::dns::Name>().unwrap();
@@ -2009,6 +2022,7 @@ mod tests {
         assert_eq!(addrs, vec!["169.254.169.254:0".parse().unwrap()]);
         let own = GuardedResolver {
             policy: Some(Arc::new(ReferencePolicy::open().with_url_hosts(["*"]))),
+            captured: None,
             lookup: fake_lookup(),
         };
         assert!(
@@ -2023,6 +2037,7 @@ mod tests {
         assert!(none.is_empty());
         let system = GuardedResolver {
             policy: None,
+            captured: None,
             lookup: system_lookup(),
         };
         let local: Vec<_> = reqwest::dns::Resolve::resolve(&system, name("localhost"))
@@ -2057,6 +2072,36 @@ mod tests {
             .await
             .unwrap();
         assert!(ok.status().is_success());
+    }
+
+    /// PR #1194 review (D-7): a client built under a weaker scope and used
+    /// under a stricter one is held to the stricter; off any scope the build
+    /// scope still applies.
+    #[tokio::test]
+    async fn a_reused_client_is_held_to_the_stricter_live_scope() {
+        let land = serve(Router::new().route("/land", get(|| async { "landed" }))).await;
+        let port = land.rsplit(':').next().unwrap().to_string();
+        let weak = Arc::new(ReferencePolicy::open());
+        let strict = Arc::new(ReferencePolicy::open().with_local_hosts_refused([]));
+        let client = with_reference_policy(weak, async {
+            Client::builder().lookup(fake_lookup()).build().unwrap()
+        })
+        .await;
+        // Off any scope the weak build scope applies: the local host connects.
+        let ok = client
+            .send(client.get(format!("http://name.test:{port}/land")))
+            .await
+            .unwrap();
+        assert!(ok.status().is_success());
+        // Reused under the stricter scope: refused.
+        let err = with_reference_policy(strict, async {
+            client
+                .send(client.get(format!("http://name.test:{port}/land")))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("private-network"), "{err}");
     }
 
     #[tokio::test]

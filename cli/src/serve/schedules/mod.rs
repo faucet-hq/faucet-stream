@@ -112,6 +112,17 @@ pub struct SchedulesRuntime {
     file: Vec<ScheduleSpec>,
     tenant_min_interval: Duration,
     changed: Arc<tokio::sync::Notify>,
+    /// The last stored-schedule list read, with the change stamps it was read
+    /// under: while the stamps are unchanged the list is not read again
+    /// (#1190, SERVE-AUTO-L11).
+    stored: std::sync::Mutex<Option<StoredList>>,
+}
+
+/// A stored-schedule read and the stamps that vouch for it.
+#[derive(Clone)]
+pub struct StoredList {
+    pub stamps: Vec<(String, String)>,
+    pub list: crate::serve::history::Lenient<crate::serve::history::schedules::ScheduleRecord>,
 }
 
 impl Default for SchedulesRuntime {
@@ -129,7 +140,24 @@ impl SchedulesRuntime {
             file,
             tenant_min_interval,
             changed: Arc::new(tokio::sync::Notify::new()),
+            stored: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The cached stored-schedule list, when `stamps` are the ones it was
+    /// read under.
+    pub fn stored_if(&self, stamps: &[(String, String)]) -> Option<StoredList> {
+        self.stored
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.stamps == stamps)
+            .cloned()
+    }
+
+    /// Remember a stored-schedule read and its stamps.
+    pub fn remember_stored(&self, cache: Option<StoredList>) {
+        *self.stored.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
 
     /// The `--schedules` file's schedules.

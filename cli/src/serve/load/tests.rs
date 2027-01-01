@@ -2796,3 +2796,121 @@ fn a_caller_clickhouse_password_is_not_sent_over_plain_http_to_a_public_host() {
     screen_plaintext_credentials(&public, &trusted)
         .expect("an operator's config is only warned about");
 }
+
+// ── #1190 SERVE-CORE-L28: a glob screen is bounded, memoized and off-worker ──
+
+#[cfg(unix)]
+#[test]
+fn a_glob_wider_than_its_budget_is_refused_for_a_caller_and_left_to_the_guard_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    // More entries than a walk may read, in one directory.
+    let wide = dir.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let d = dir.path().display().to_string();
+    // A tiny tree is walked to the end.
+    std::fs::write(wide.join("a.csv"), "x").unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/*.csv")),
+        Walked::Clear
+    ));
+    // A symlink escape is found well inside the budget.
+    std::os::unix::fs::symlink("/dev/zero", wide.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/e*")),
+        Walked::Escapes
+    ));
+    // The entry budget: walk with a budget of zero entries by making the
+    // counter start spent.
+    let mut walk = GlobWalk {
+        r: &r,
+        started: std::time::Instant::now(),
+        entries: GLOB_WALK_ENTRY_LIMIT,
+        matches: 0,
+        exhausted: false,
+    };
+    assert!(
+        !walk.walk(
+            std::path::Path::new("/"),
+            &d.split('/')
+                .filter(|s| !s.is_empty())
+                .chain(["wide", "*.csv"])
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(walk.exhausted, "reading past the entry limit ends the walk");
+}
+
+/// PR #1194 review: the glob walk budget belongs to the whole screening pass,
+/// so a second wide glob of one submission meets what the first left.
+#[cfg(unix)]
+#[test]
+fn glob_walks_of_one_pass_share_one_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    for i in 0..3 {
+        let sub = dir.path().join(format!("s{i}"));
+        std::fs::create_dir(&sub).unwrap();
+        for j in 0..5 {
+            std::fs::write(sub.join(format!("f{j}.csv")), "x").unwrap();
+        }
+    }
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*/*.csv");
+    with_screen_memo(|| {
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+        let (_, spent) = pass_budget().expect("inside a pass");
+        assert!(spent > 0, "the walk's entries are charged to the pass");
+        // A spent pass budget makes the next glob give up at once.
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Exhausted));
+    });
+    assert!(pass_budget().is_none(), "the budget ends with the pass");
+    // Outside a pass every walk has a budget of its own.
+    assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+}
+
+/// PR #1194 review: a panic inside a pass does not leave its memo behind.
+#[test]
+fn a_panicking_screening_pass_clears_its_memo() {
+    let caught = std::panic::catch_unwind(|| with_screen_memo(|| panic!("boom")));
+    assert!(caught.is_err());
+    assert!(screen_memo_get("/x", Access::Write, true).is_none());
+    assert!(pass_budget().is_none());
+    let outer = with_screen_memo(|| 1);
+    assert_eq!(outer, 1);
+}
+
+#[test]
+fn screening_memoizes_a_repeated_path_within_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv").display().to_string();
+    std::fs::write(&path, "x").unwrap();
+    with_screen_memo(|| {
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, true).is_none());
+        let first = path_protected(&path, Access::Read { recursive: false }, true);
+        assert_eq!(
+            screen_memo_get(&path, Access::Read { recursive: false }, true),
+            Some(first)
+        );
+        // Another access or origin is its own answer.
+        assert!(screen_memo_get(&path, Access::Write, true).is_none());
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, false).is_none());
+    });
+    assert!(
+        screen_memo_get(&path, Access::Read { recursive: false }, true).is_none(),
+        "the memo ends with the pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_screens_run_off_the_async_worker_on_a_multi_thread_runtime() {
+    // block_in_place panics on a current-thread runtime, so reaching here
+    // and returning the value proves the flavor guard and the offload.
+    assert_eq!(offload(|| 7), 7);
+}
+
+#[tokio::test]
+async fn blocking_screens_run_in_place_on_a_current_thread_runtime() {
+    assert_eq!(offload(|| 7), 7);
+}

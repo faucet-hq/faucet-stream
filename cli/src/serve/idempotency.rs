@@ -167,6 +167,25 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// PR #1194 review (D-9): the folded forms are frozen. A claim stored
+    /// under one of them is matched by every later release, so a change to
+    /// `fold_callback` that moved them would turn each retry of an in-flight
+    /// request into a 409.
+    #[test]
+    fn the_folded_fingerprint_forms_are_frozen() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/idempotency/callback-fold-v1.json"
+        ))
+        .unwrap();
+        let base = fixture["base"].as_str().unwrap();
+        assert_eq!(fold_callback(base, None), fixture["none"].as_str().unwrap());
+        let cb = callback(fixture["callback"].clone());
+        assert_eq!(
+            fold_callback(base, Some(&cb)),
+            fixture["with_callback"].as_str().unwrap()
+        );
+    }
+
     /// #1190 SERVE-CORE-L9: the callback is part of the request's identity.
     #[test]
     fn the_callback_is_folded_into_the_fingerprint() {

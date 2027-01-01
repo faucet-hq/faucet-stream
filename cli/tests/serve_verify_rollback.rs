@@ -24,7 +24,14 @@ const AUTH_CONFIG: &str = "principals:\n\
     \x20   token: op-tok\n\
     \x20   role: operator\n";
 
+fn tenant_root() -> std::path::PathBuf {
+    std::env::temp_dir().join("faucet-verify-rollback-tenants")
+}
+
 fn serve_args(port: u16, auth_config: std::path::PathBuf) -> faucet_cli::cli::ServeArgs {
+    // A tenant is confined to `<root>/<tenant id>`. The inline routers read
+    // the process-installed policy, so the root is one fixed directory.
+    let tenant_root = Some(tenant_root());
     faucet_cli::cli::ServeArgs {
         listen: format!("127.0.0.1:{port}"),
         auth_token: None,
@@ -79,8 +86,12 @@ fn serve_args(port: u16, auth_config: std::path::PathBuf) -> faucet_cli::cli::Se
         connect_providers: None,
         allow_subprocess_connectors: false,
         grafana_url: None,
-        references: Default::default(),
+        references: faucet_cli::cli::ReferenceArgs {
+            tenant_path_root: tenant_root,
+            ..Default::default()
+        },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -543,6 +554,7 @@ fn inline_router(dir: &std::path::Path, require_approval: Vec<String>) -> axum::
     let mut args = serve_args(0, auth_path);
     args.require_approval = require_approval;
     let config = serve::ServeConfig::from_args(args).unwrap();
+    serve::references::install(config.references.clone());
     let state = ServerState::new(
         &config,
         None,
@@ -633,13 +645,19 @@ async fn tenant_dlq_replay_shares_its_original_server_lease() {
 
 async fn test_server_derived_write_lease(tenant: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
-    let src = format!("sqlite://{}?mode=rwc", dir.path().join("src.db").display());
-    let dst = format!("sqlite://{}?mode=rwc", dir.path().join("dst.db").display());
+    // A tenant's databases, state and DLQ all live in its own directory.
+    let base = match tenant {
+        Some(t) => tenant_root().join(t).join(dir.path().file_name().unwrap()),
+        None => dir.path().to_path_buf(),
+    };
+    std::fs::create_dir_all(&base).unwrap();
+    let src = format!("sqlite://{}?mode=rwc", base.join("src.db").display());
+    let dst = format!("sqlite://{}?mode=rwc", base.join("dst.db").display());
     exec(&src, "CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT)").await;
     exec(&src, "INSERT INTO src VALUES (1, 'one')").await;
     exec(&dst, "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT)").await;
-    let state = dir.path().join("state");
-    let dlq = dir.path().join("replay.jsonl");
+    let state = base.join("state");
+    let dlq = base.join("replay.jsonl");
     std::fs::write(
         &dlq,
         format!(

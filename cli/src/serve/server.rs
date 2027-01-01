@@ -13,7 +13,6 @@ use crate::serve::{auth, metrics};
 use axum::Router;
 use axum::routing::{get, post};
 use serde_json::Value;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -409,6 +408,9 @@ pub fn build_router(
         // `--body-limit-bytes`.
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(config.body_limit_bytes))
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            config.http.body_idle,
+        ))
         .layer(axum::middleware::from_fn(metrics::track_metrics))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
@@ -492,7 +494,7 @@ fn spawn_metrics_upkeep(
 
 /// Load the optional `--default-config` once at startup, fully resolved, as a
 /// merge base `Value`.
-async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
+async fn load_default_base(config: &ServeConfig) -> CliResult<Option<(Value, Option<String>)>> {
     match &config.default_config_path {
         None => Ok(None),
         Some(path) => {
@@ -515,18 +517,38 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
 pub(crate) async fn load_default_base_protected(
     path: &std::path::Path,
     profile: Option<&str>,
-) -> CliResult<Value> {
+) -> CliResult<(Value, Option<String>)> {
     crate::serve::load::protect_file(path);
     if let Ok(text) = std::fs::read_to_string(path)
         && let Ok(doc) = crate::yaml::from_str::<Value>(&text)
     {
         crate::serve::load::protect_references(&doc);
     }
-    let cfg = crate::config::PipelineConfig::from_path_async(path, profile).await?;
+    // Compose once (off the async worker): the digest and the value come from
+    // the same text, so an edit between two reads cannot give a digest of one
+    // document for the base of another (#1190, SERVE-CORE-L22).
+    let (p, prof) = (path.to_path_buf(), profile.map(str::to_string));
+    let composed =
+        tokio::task::spawn_blocking(move || crate::compose::compose(&p, prof.as_deref()))
+            .await
+            .map_err(|e| CliError::Serve(format!("composing --default-config: {e}")))??;
+    let digest = digest_of_composed(&composed);
+    let cfg = crate::config::PipelineConfig::from_text_async_with(
+        &composed,
+        path,
+        &crate::config::RunInputs::default(),
+    )
+    .await?;
     let base = serde_json::to_value(&cfg)
         .map_err(|e| CliError::Serve(format!("serializing --default-config: {e}")))?;
     crate::serve::load::protect_default_state(&base);
-    Ok(base)
+    Ok((base, digest))
+}
+
+/// The digest of an already composed default-config text.
+fn digest_of_composed(composed: &str) -> Option<String> {
+    let doc: Value = crate::yaml::from_str(composed).ok()?;
+    Some(crate::serve::idempotency::fingerprint(&doc, None))
 }
 
 /// The digest of the default config document as composed (`extends:`,
@@ -535,10 +557,10 @@ pub(crate) async fn load_default_base_protected(
 /// and a rotated secret value or an unrelated environment change must not
 /// make replicas disagree. Nothing resolved goes into it, so nothing resolved
 /// is stored (#1168, R300).
+#[cfg(test)]
 pub(crate) fn default_base_digest(path: &std::path::Path, profile: Option<&str>) -> Option<String> {
     let text = crate::compose::compose(path, profile).ok()?;
-    let doc: Value = crate::yaml::from_str(&text).ok()?;
-    Some(crate::serve::idempotency::fingerprint(&doc, None))
+    digest_of_composed(&text)
 }
 
 /// How often the background maintenance task purges expired history.
@@ -1030,6 +1052,11 @@ fn fence(state: &ServerState, fence_after: Duration) -> usize {
 /// The part of a lease tick that renews nothing: the policy seed and feed
 /// check (bounded), then the pending terminal writes (never cut).
 async fn lease_upkeep(state: &ServerState) {
+    // No history call: bounds the default-config mismatch clocks (#1190).
+    crate::runtime::server::prune_default_base_mismatches(
+        crate::runtime::server::DEFAULT_BASE_MISMATCH_MAX_AGE,
+        &state.registry().live_run_ids(),
+    );
     let bound = crate::serve::history::sql::lease_call_bound(state.lease_ttl());
     crate::serve::history::fallback::with_call_bound(bound, async {
         #[cfg(feature = "policy")]
@@ -1123,6 +1150,10 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+/// How long the lease loop may take to finish its in-flight pass once the
+/// shutdown has drained, before it is aborted.
+pub(crate) const LEASE_STOP_GRACE: Duration = Duration::from_secs(5);
 
 pub(crate) async fn lease_loop(state: ServerState, period: Duration, shutdown: CancellationToken) {
     // Member-liveness window ≈ the real lease TTL (period == lease_ttl/3), so a
@@ -1426,6 +1457,7 @@ pub async fn retry_policy_seed(state: &ServerState) -> Result<(), crate::serve::
 /// Boot the server: install observability, build state + router, bind, serve
 /// until SIGTERM/SIGINT, then drain in-flight runs up to the grace window.
 pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> CliResult<()> {
+    crate::serve::observability::set_run_log_level(config.run_log_level.as_deref());
     let (prom, log_hub) = crate::serve::observability::install_with(
         &config.log_level,
         config.log_format,
@@ -1439,6 +1471,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         ));
     }
     crate::serve::callback::set_allow_hosts(config.callback_allow_hosts.clone());
+    crate::serve::callback::set_limits(config.callback_limits);
     let short = crate::serve::auth::short_tokens(&config.auth);
     if short > 0 {
         tracing::warn!(
@@ -1499,6 +1532,16 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         tracing::warn!(
             "--history memory: the run history is kept in this process only; on restart it \
              loses {}",
+            crate::serve::config::MEMORY_HISTORY_LOSES
+        );
+    }
+    if let crate::serve::config::HistoryBackendSpec::Sqlite(url) = &config.history
+        && crate::serve::config::sqlite_url_is_in_memory(url)
+    {
+        tracing::warn!(
+            "--history names an in-memory SQLite database: it is lost when its last pooled \
+             connection is recycled or the process stops, exactly like --history memory \
+             (it loses {}); use sqlite:<path> or postgres://…",
             crate::serve::config::MEMORY_HISTORY_LOSES
         );
     }
@@ -1579,7 +1622,10 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         );
     }
 
-    let default_base = load_default_base(&config).await?;
+    let (default_base, default_base_digest) = match load_default_base(&config).await? {
+        Some((base, digest)) => (Some(base), digest),
+        None => (None, None),
+    };
 
     // Event-driven triggers (#196): load + validate the file (fail-fast), then
     // build the shared handle (webhook table + health rows).
@@ -1593,13 +1639,44 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         }
         None => None,
     };
+    // State of dataset triggers the file no longer names, and windows longer
+    // than the run retention (#1190, DSTRIG-L9 / L7).
+    #[cfg(feature = "triggers")]
+    if let Some(c) = &triggers {
+        let pruned =
+            crate::serve::triggers::prune_dataset_state(&*history, c, config.retain_terminal_runs)
+                .await;
+        if pruned > 0 {
+            tracing::info!(pruned, "pruned dataset trigger state of removed triggers");
+        }
+        for (trigger, problem) in
+            crate::serve::triggers::window_retention_problems(c, config.retain_terminal_runs)
+        {
+            tracing::warn!(trigger = %trigger, "{problem}");
+        }
+    }
     // A loop between `dataset_updated` triggers, seen through what each
     // target pipeline last wrote (#1184).
     #[cfg(all(feature = "triggers", feature = "catalog"))]
     if let Some(c) = &triggers {
-        crate::serve::triggers::cycles::check(&*history, c)
-            .await
-            .map_err(CliError::Serve)?;
+        match crate::serve::triggers::cycles::check(&*history, c).await {
+            Ok(None) => {}
+            Ok(Some(cycle)) => {
+                let message = crate::serve::triggers::cycles::loop_message(&cycle);
+                if config.refuse_trigger_loops {
+                    return Err(CliError::Serve(message));
+                }
+                // The catalog's edges are history, not proof: the server
+                // starts, the gauge and the log say so, and the run-time
+                // chain-depth and fire-rate guards enforce.
+                tracing::warn!("{message}; starting anyway (--refuse-trigger-loops refuses)");
+                for name in cycle.iter().take(cycle.len().saturating_sub(1)) {
+                    crate::serve::triggers::metrics::loop_suspected(name, true);
+                }
+            }
+            Err(e) if config.refuse_trigger_loops => return Err(CliError::Serve(e)),
+            Err(e) => tracing::warn!("{e}; the trigger-loop check was skipped"),
+        }
     }
     #[cfg(feature = "triggers")]
     let triggers_handle = match &triggers {
@@ -1733,12 +1810,8 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         #[cfg(feature = "triggers")]
         triggers_handle,
     );
-    if let Some(path) = &config.default_config_path {
-        state.set_default_base_digest(default_base_digest(
-            path,
-            std::env::var("FAUCET_PROFILE").ok().as_deref(),
-        ));
-    }
+    state.set_default_base_digest(default_base_digest);
+    state.set_instance_id(&instance_id);
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]
@@ -1961,7 +2034,11 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // instance's run leases and reclaims runs whose owning instance's lease has
     // expired. A no-op for the in-memory backend.
     let lease_period = lease_interval(config.lease_ttl);
-    let leases = tokio::spawn(lease_loop(state.clone(), lease_period, shutdown.clone()));
+    // Its own stop token, not the server's: `shutdown` fires when the drain
+    // grace expires, and the runs then flush (and terminal writes drain) under
+    // leases that must keep renewing (#1190, SERVE-CORE-M5).
+    let lease_stop = CancellationToken::new();
+    let mut leases = tokio::spawn(lease_loop(state.clone(), lease_period, lease_stop.clone()));
 
     // Change-request expiry sweep (#703): a pending request past its window
     // lapses even if nobody looks at it.
@@ -2056,12 +2133,16 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     let ingest_server = feeds_listener.map(|(listener, local)| {
         let app = crate::serve::feeds::ingest::listener_router(state.clone(), &config.feeds, local);
         let stop = ingest_stop.clone();
+        let http_limits = config.http;
         tokio::spawn(async move {
-            let served = axum::serve(
+            let served = crate::serve::listen_loop::serve_hardened(
                 listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                app.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+                    http_limits.body_idle,
+                )),
+                stop.cancelled_owned(),
+                http_limits,
             )
-            .with_graceful_shutdown(stop.cancelled_owned())
             .await;
             if let Err(e) = served {
                 tracing::error!(error = %e, "the feed ingest listener stopped");
@@ -2076,29 +2157,30 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // The claim loop is aborted at the first signal; its handle stays here so
     // the shutdown can wait for it to be gone (#1168, R24/R29).
     let claim_abort = claim.as_ref().map(|handle| handle.abort_handle());
-    axum::serve(
+    crate::serve::listen_loop::serve_hardened(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app,
+        async move {
+            wait_for_signal().await;
+            tracing::info!("shutdown signal received; draining in-flight runs");
+            drain_state.set_draining();
+            // Stop pulling NEW work the moment we begin draining.
+            if let Some(claim) = claim_abort {
+                claim.abort();
+            }
+            // Grace for in-flight runs to finish naturally, then cooperatively
+            // cancel any still running so their sinks flush at the next page
+            // boundary AND their SSE streams close.
+            let drained =
+                tokio::time::timeout(drain_grace, drain_state.registry().wait_drained()).await;
+            if drained.is_err() {
+                let remaining = drain_state.registry().in_flight();
+                tracing::warn!(remaining, "grace window expired; cancelling in-flight runs");
+                drain_shutdown.cancel();
+            }
+        },
+        config.http,
     )
-    .with_graceful_shutdown(async move {
-        wait_for_signal().await;
-        tracing::info!("shutdown signal received; draining in-flight runs");
-        drain_state.set_draining();
-        // Stop pulling NEW work the moment we begin draining.
-        if let Some(claim) = claim_abort {
-            claim.abort();
-        }
-        // Grace for in-flight runs to finish naturally, then cooperatively
-        // cancel any still running so their sinks flush at the next page
-        // boundary AND their SSE streams close.
-        let drained =
-            tokio::time::timeout(drain_grace, drain_state.registry().wait_drained()).await;
-        if drained.is_err() {
-            let remaining = drain_state.registry().in_flight();
-            tracing::warn!(remaining, "grace window expired; cancelling in-flight runs");
-            drain_shutdown.cancel();
-        }
-    })
     .await
     .map_err(|e| CliError::Serve(format!("server error: {e}")))?;
     // Let ingest requests admitted before the drain get their answer.
@@ -2140,7 +2222,13 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     if let Some(worker) = callback_worker {
         worker.abort();
     }
-    leases.abort();
+    lease_stop.cancel();
+    if tokio::time::timeout(LEASE_STOP_GRACE, &mut leases)
+        .await
+        .is_err()
+    {
+        leases.abort();
+    }
     change_expiry.abort();
     #[cfg(feature = "catalog")]
     if let Some(gc) = local_output_gc {

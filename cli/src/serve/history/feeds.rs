@@ -964,6 +964,19 @@ impl FeedRecord {
     }
 }
 
+/// What [`RunHistory::feed_insert_limited`](super::RunHistory::feed_insert_limited)
+/// did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedInsert {
+    /// The record was stored.
+    Inserted,
+    /// A feed with its key already exists; nothing was stored.
+    Exists,
+    /// The tenant already has this many feeds, its limit or more; nothing was
+    /// stored.
+    Limit(u64),
+}
+
 /// The top-level fields that differ between two specs, one line each;
 /// deliveries are compared by name.
 pub fn spec_diff(before: &FeedSpec, after: &FeedSpec) -> Vec<String> {

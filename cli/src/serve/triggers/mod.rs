@@ -231,6 +231,12 @@ pub fn spawn_watchers(
             spec::TriggerKind::DatasetUpdated { .. } => {
                 match dataset_updated::DatasetUpdatedWatcher::new(Arc::new(t.clone())) {
                     Some(w) => {
+                        let w = w.with_config_problem(
+                            window_retention_problems(compiled, state.retain_terminal_runs())
+                                .into_iter()
+                                .find(|(name, _)| name == t.name())
+                                .map(|(_, p)| p),
+                        );
                         handles.push(tokio::spawn(watcher::run_supervised(
                             w,
                             state.clone(),
@@ -255,7 +261,111 @@ pub fn spawn_watchers(
         }
     }
     metrics::active(active);
+    // The catalog learns edges as pipelines run, so a loop it did not show at
+    // startup can appear later.
+    #[cfg(feature = "catalog")]
+    {
+        let nodes = cycles::nodes_of(compiled);
+        if !nodes.is_empty() {
+            handles.push(tokio::spawn(cycles::recheck_loop(
+                state.history(),
+                nodes,
+                shutdown.clone(),
+            )));
+        }
+    }
     handles
+}
+
+/// A removed trigger's state is kept this long before it is pruned.
+pub const REMOVED_STATE_KEEP: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// Delete the stored state of dataset triggers the loaded file no longer
+/// names (#1190, DSTRIG-L9). Only settled state goes (no pending fire), and
+/// only after it has sat untouched for longer than both
+/// [`REMOVED_STATE_KEEP`] and the run retention: by then the events it had
+/// consumed are purged too, so a trigger added back later cannot re-read old
+/// history through `start_at: beginning`. A failure is logged and skipped;
+/// it never blocks startup. Returns how many states were deleted.
+pub async fn prune_dataset_state(
+    history: &dyn crate::serve::history::RunHistory,
+    compiled: &CompiledTriggers,
+    retain: std::time::Duration,
+) -> usize {
+    let prefix = dataset_state::STATE_PREFIX;
+    let keep = chrono::TimeDelta::from_std(retain)
+        .ok()
+        .and_then(|r| r.checked_add(&chrono::TimeDelta::days(1)))
+        .map_or(REMOVED_STATE_KEEP, |r| r.max(REMOVED_STATE_KEEP));
+    let known: std::collections::HashSet<&str> =
+        compiled.triggers.iter().map(|t| t.name()).collect();
+    let keys = match history.meta_list(prefix).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list dataset trigger state to prune it");
+            return 0;
+        }
+    };
+    let now = chrono::Utc::now();
+    let mut pruned = 0;
+    for (key, at) in keys {
+        // `trigger_dataset:<trigger>` or `trigger_dataset:<trigger>:<tenant>`;
+        // a trigger name never holds `:`.
+        let name = key[prefix.len()..].split(':').next().unwrap_or("");
+        if name.is_empty() || known.contains(name) || now.signed_duration_since(at) < keep {
+            continue;
+        }
+        let settled = match history.meta_get(&key).await {
+            Ok(Some(text)) => serde_json::from_str::<dataset_state::State>(&text)
+                .map(|s| s.pending.is_none())
+                .unwrap_or(true),
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "could not read dataset trigger state to prune it");
+                continue;
+            }
+        };
+        if !settled {
+            continue;
+        }
+        match history.meta_delete(&key).await {
+            Ok(()) => {
+                pruned += 1;
+                tracing::info!(key = %key, "pruned the dataset state of a trigger that was removed");
+            }
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "could not prune dataset trigger state")
+            }
+        }
+    }
+    pruned
+}
+
+/// The dataset triggers whose join window or wait is longer than the run
+/// retention: updates older than retention are purged before the join can
+/// complete (#1190, DSTRIG-L7). Returns `(trigger, message)` per trigger.
+pub fn window_retention_problems(
+    compiled: &CompiledTriggers,
+    retain: std::time::Duration,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for t in compiled.triggers.iter().filter(|t| t.spec.enabled) {
+        let Some(p) = dataset_state::Params::from_kind(&t.spec.kind) else {
+            continue;
+        };
+        let longest = p.within_secs.max(p.max_wait_secs);
+        if longest > retain.as_secs() {
+            out.push((
+                t.name().to_string(),
+                format!(
+                    "within_secs / max_wait_secs ({longest} s) is longer than the run retention \
+                     ({} s): updates older than retention are purged before the join can complete",
+                    retain.as_secs()
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// A watcher that could not be built never polls, so it must not keep the
@@ -363,5 +473,104 @@ mod tests {
         std::fs::write(&json, r#"{"version": 1, "triggers": [{"name": 3}]}"#).unwrap();
         let msg = load_triggers(&json).await.unwrap_err().to_string();
         assert!(msg.contains("parsing triggers JSON"), "{msg}");
+    }
+
+    fn dataset_triggers(extra: &str) -> CompiledTriggers {
+        let file: spec::TriggersFile = crate::yaml::from_str(&format!(
+            "version: 1\ntriggers:\n  - name: keep\n    type: dataset_updated\n    datasets: [aaaaaaaaaaaaaaaa]\n    config: {{ version: 1, pipeline: {{ source: {{ type: csv, config: {{ path: a.csv }} }}, sink: {{ type: jsonl, config: {{ path: a.jsonl }} }} }} }}\n{extra}"
+        ))
+        .unwrap();
+        CompiledTriggers::compile(file).unwrap()
+    }
+
+    /// PR #1194 review (A-2, DSTRIG-L9): state of a trigger the file no longer
+    /// names is pruned only when it is settled and has sat untouched for the
+    /// keep window; state of a known trigger, a fresh one and one with a
+    /// pending fire stay; a tenant-suffixed key counts under its trigger name.
+    #[tokio::test]
+    async fn removed_trigger_state_is_pruned_only_when_old_and_settled() {
+        use crate::serve::history::RunHistory as _;
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::serve::history::sqlite::SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("h.db").display()),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(30),
+            "prune".into(),
+        )
+        .await
+        .unwrap();
+        let settled = serde_json::json!({
+            "spec": "s", "epoch": "e", "generation": 1, "cursor": 0, "used": {}, "pending": null
+        })
+        .to_string();
+        let pending = serde_json::json!({
+            "spec": "s", "epoch": "e", "generation": 1, "cursor": 0, "used": {},
+            "pending": {"key": "trig:gone:e:1", "events": [], "depth": 1}
+        })
+        .to_string();
+        let prefix = dataset_state::STATE_PREFIX;
+        for (name, value) in [
+            ("keep", &settled),
+            ("gone-old", &settled),
+            ("gone-old:acme", &settled),
+            ("gone-fresh", &settled),
+            ("gone-pending", &pending),
+        ] {
+            history
+                .meta_put(&format!("{prefix}{name}"), value)
+                .await
+                .unwrap();
+        }
+        // Age three of them past the keep window.
+        let old =
+            crate::serve::history::sql::fmt_ts(chrono::Utc::now() - chrono::TimeDelta::days(30));
+        for name in ["keep", "gone-old", "gone-old:acme", "gone-pending"] {
+            sqlx::query("UPDATE faucet_serve_meta SET updated_at = ? WHERE key = ?")
+                .bind(&old)
+                .bind(format!("{prefix}{name}"))
+                .execute(history.pool())
+                .await
+                .unwrap();
+        }
+        let compiled = dataset_triggers("");
+        let pruned =
+            prune_dataset_state(&history, &compiled, std::time::Duration::from_secs(86_400)).await;
+        assert_eq!(pruned, 2, "the settled, old, unnamed states");
+        let left: std::collections::BTreeSet<String> = history
+            .meta_list(prefix)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            left,
+            [
+                format!("{prefix}keep"),
+                format!("{prefix}gone-fresh"),
+                format!("{prefix}gone-pending"),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    /// PR #1194 review (A-2, DSTRIG-L7): a join window or wait longer than the
+    /// run retention is reported by trigger name; a shorter one, and a
+    /// disabled trigger, are not.
+    #[test]
+    fn a_window_longer_than_the_retention_is_reported() {
+        let compiled = dataset_triggers("    within_secs: 7200\n");
+        let retain = std::time::Duration::from_secs(3600);
+        let problems = window_retention_problems(&compiled, retain);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].0, "keep");
+        assert!(problems[0].1.contains("7200"), "{}", problems[0].1);
+        assert!(
+            window_retention_problems(&compiled, std::time::Duration::from_secs(86_400)).is_empty()
+        );
+        let mut disabled = dataset_triggers("    within_secs: 7200\n");
+        disabled.triggers[0].spec.enabled = false;
+        assert!(window_retention_problems(&disabled, retain).is_empty());
     }
 }

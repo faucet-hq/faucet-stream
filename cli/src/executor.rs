@@ -3042,8 +3042,11 @@ async fn build_usage_record(
 ) -> crate::usage::UsageRecord {
     // The dataset identity is filled in every serve build, not only the
     // `catalog` ones: a dataset-update event is derived from it (#1184).
+    // A sink that names no dataset (`<kind>://unknown`, the trait default) leaves
+    // no identity: one shared placeholder would merge every such pipeline into
+    // one dataset per connector kind (#1190, DSTRIG-L1).
     #[cfg(feature = "serve")]
-    let (dataset_id, dataset_uri) = match sink_dataset_uri {
+    let (dataset_id, dataset_uri) = match sink_dataset_uri.filter(|u| !u.ends_with("://unknown")) {
         Some(uri) => {
             let canonical =
                 crate::dataset_uri::canonicalize_uri(uri, &node.sink.config, opts.clock);

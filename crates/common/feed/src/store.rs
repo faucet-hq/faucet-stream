@@ -64,6 +64,21 @@ pub trait FeedStore: Send + Sync {
         events: Vec<NewEvent>,
     ) -> Result<AppendAck>;
 
+    /// [`append`](Self::append) for events the caller keeps: the group append
+    /// of a busy feed hands its requests' events in by reference, so it does
+    /// not copy every payload (up to 32 MiB) for each commit, and still owns
+    /// the events to try again one request at a time. Same contract as
+    /// `append`. The default copies the events and calls `append`.
+    async fn append_refs(
+        &self,
+        calls: &CallContext,
+        feed: &FeedUid,
+        events: &[&NewEvent],
+    ) -> Result<AppendAck> {
+        self.append(calls, feed, events.iter().map(|e| (*e).clone()).collect())
+            .await
+    }
+
     /// The committed state of every listed feed that exists, in one query
     /// (one per 10,000 feeds on the SQL backends).
     async fn heads(&self, calls: &CallContext, feeds: &[FeedUid]) -> Result<Vec<Head>>;

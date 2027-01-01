@@ -171,7 +171,9 @@ async fn my_store_conforms() {
 }
 ```
 
-The suite covers: durable, ordered, gap-free appends; concurrent appenders
+The suite covers: durable, ordered, gap-free appends (and `append_refs`, the
+same append for events the caller keeps, which the server's group append uses
+so it copies no payload); concurrent appenders
 with a reader following the watermark; dedupe inside the window, across an
 expired row and under concurrent retries; quota and undelivered-limit
 refusals; claim exclusivity; claim expiry; holder fencing; commit bounds;

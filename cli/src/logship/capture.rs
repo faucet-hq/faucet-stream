@@ -140,6 +140,8 @@ where
     let meta = event.metadata();
     let mut body = v.message;
     body.push_str(&v.fields);
+    // A NUL is unstorable in a Postgres TEXT column and breaks an OTLP string.
+    let body = crate::logship::no_nul(body);
     let redacted = match crate::secrets::registry::redact(&body) {
         std::borrow::Cow::Owned(redacted) => Some(redacted),
         std::borrow::Cow::Borrowed(_) => None,

@@ -244,8 +244,8 @@ pub fn validate(spec: &ScheduleSpec) -> Result<CompiledSchedule, String> {
     }
     crate::serve::history::labels::check_submitted(&spec.run.labels, false)
         .map_err(|e| format!("run.labels: {e}"))?;
-    if spec.run.timeout_secs == Some(0) {
-        return Err("run.timeout_secs must be >= 1 (omit it for no timeout)".into());
+    if let Err(e) = crate::serve::runner::check_run_timeout(spec.run.timeout_secs) {
+        return Err(format!("run.{e}"));
     }
     if let Some(name) = &spec.run.name {
         schedule_tokens(name).map_err(|e| format!("run.name: {e}"))?;

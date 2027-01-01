@@ -20,6 +20,7 @@ pub mod history;
 pub mod host_identity;
 pub mod idempotency;
 pub mod listen;
+pub mod listen_loop;
 pub mod load;
 pub mod log_export;
 pub mod logs;
