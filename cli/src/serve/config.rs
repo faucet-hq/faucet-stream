@@ -270,6 +270,9 @@ pub struct ServeConfig {
     /// `--request-body-idle-timeout-secs`, `--max-connections`,
     /// `--shutdown-connection-grace-secs`).
     pub http: crate::serve::listen_loop::HttpLimits,
+    /// Completion-callback delivery concurrency (`--callback-concurrency`,
+    /// `--callback-host-concurrency`).
+    pub callback_limits: crate::serve::callback::CallbackLimits,
     pub default_config_path: Option<PathBuf>,
     pub history: HistoryBackendSpec,
     pub cors_origins: Vec<String>,
@@ -961,6 +964,25 @@ impl ServeConfig {
             }
             http.max_connections = n;
         }
+        let mut callback_limits = crate::serve::callback::CallbackLimits::default();
+        for (flag, value, slot) in [
+            (
+                "--callback-concurrency",
+                args.limits.callback_concurrency,
+                &mut callback_limits.overall,
+            ),
+            (
+                "--callback-host-concurrency",
+                args.limits.callback_host_concurrency,
+                &mut callback_limits.per_host,
+            ),
+        ] {
+            match value {
+                Some(0) => return Err(CliError::Serve(format!("{flag} must be >= 1"))),
+                Some(n) => *slot = n,
+                None => {}
+            }
+        }
         Ok(Self {
             listen,
             auth,
@@ -968,6 +990,7 @@ impl ServeConfig {
             max_queued_runs,
             max_run_concurrency,
             http,
+            callback_limits,
             run_log_level: args.limits.run_log_level.clone(),
             refuse_trigger_loops: args.limits.refuse_trigger_loops,
             default_config_path: args.default_config,

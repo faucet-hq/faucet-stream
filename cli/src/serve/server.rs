@@ -1471,6 +1471,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         ));
     }
     crate::serve::callback::set_allow_hosts(config.callback_allow_hosts.clone());
+    crate::serve::callback::set_limits(config.callback_limits);
     let short = crate::serve::auth::short_tokens(&config.auth);
     if short > 0 {
         tracing::warn!(

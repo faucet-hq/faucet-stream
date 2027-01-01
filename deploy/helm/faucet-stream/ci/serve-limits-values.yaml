@@ -4,6 +4,8 @@ serve:
     requestBodyIdleTimeoutSecs: 45
     maxConnections: 2048
     shutdownConnectionGraceSecs: 5
+    callbackConcurrency: 4
+    callbackHostConcurrency: 2
   maxRunConcurrency: 256
   runLogLevel: warn
   refuseTriggerLoops: true

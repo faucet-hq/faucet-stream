@@ -215,6 +215,14 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- with .Values.serve.limits }}
+            {{- with .callbackConcurrency }}
+            - name: FAUCET_SERVE_CALLBACK_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .callbackHostConcurrency }}
+            - name: FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .headerReadTimeoutSecs }}
             - name: FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS
               value: {{ . | quote }}

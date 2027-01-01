@@ -2550,6 +2550,15 @@ pub struct LimitArgs {
         env = "FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS"
     )]
     pub shutdown_connection_grace_secs: Option<u64>,
+    /// Completion callbacks this replica delivers at once. Must be >= 1.
+    /// Default: 8.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_CONCURRENCY")]
+    pub callback_concurrency: Option<usize>,
+    /// Completion callbacks delivered at once to one receiver host. 1 keeps
+    /// the order a receiver is notified in; a higher value trades that order
+    /// for throughput. Must be >= 1. Default: 1.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY")]
+    pub callback_host_concurrency: Option<usize>,
 }
 
 /// Execution pools (#957): which runs this replica executes.

@@ -259,6 +259,10 @@ serve:
     requestBodyIdleTimeoutSecs: null
     maxConnections: null
     shutdownConnectionGraceSecs: null
+    # Completion callbacks delivered at once (default 8) and per receiver host
+    # (default 1: keeps the order a receiver is notified in).
+    callbackConcurrency: null
+    callbackHostConcurrency: null
   # The level per-run logs (live tail, durable store, OTLP shipping) are
   # captured at: error, warn, info, debug, trace or off (--run-log-level).
   # Unset: the server's own log level.

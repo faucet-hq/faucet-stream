@@ -1658,6 +1658,7 @@ impl CallbackStmts {
             settle: query(
                 "UPDATE faucet_serve_completion_callbacks \
                  SET state = $3, due_at = $4, error = $5, claim = NULL, lease_until = NULL, \
+                     attempts = attempts - $6, \
                      body = CASE WHEN $3 = 'pending' THEN body ELSE '' END \
                  WHERE run_id = $1 AND claim = $2",
             ),
@@ -8235,6 +8236,7 @@ macro_rules! impl_sql_history {
                     .bind(status)
                     .bind((now + delay).timestamp_micros())
                     .bind(error)
+                    .bind(outcome.attempts_returned())
                     .execute(&self.pool)
                     .await
                     .map_err(sql::classify_backend_error)?;

@@ -517,6 +517,12 @@ pub struct CompletionStatus {
 
 pub enum CompletionOutcome {
     Delivered,
+    /// The worker could not start the delivery (its receiver already has as
+    /// many in flight as the limit allows): the row goes back, its attempt is
+    /// given back, and it is due again after `delay`.
+    Defer {
+        delay: Duration,
+    },
     Retry {
         delay: Duration,
         reason: &'static str,
@@ -528,9 +534,17 @@ impl CompletionOutcome {
     pub(crate) fn fields(&self) -> (&'static str, Duration, Option<&'static str>) {
         match self {
             Self::Delivered => ("delivered", Duration::ZERO, None),
+            Self::Defer { delay } => ("pending", *delay, None),
             Self::Retry { delay, reason } => ("pending", *delay, Some(reason)),
             Self::Failed(reason) => ("failed", Duration::ZERO, Some(reason)),
         }
+    }
+}
+
+impl CompletionOutcome {
+    /// Attempts to hand back with this outcome (a deferral uses none).
+    pub(crate) fn attempts_returned(&self) -> i32 {
+        i32::from(matches!(self, Self::Defer { .. }))
     }
 }
 
@@ -540,13 +554,129 @@ const DELIVERY_DEADLINE: Duration = Duration::from_secs(20);
 const DELIVERY_POLL: Duration = Duration::from_secs(2);
 pub(crate) const DELIVERY_ATTEMPTS: i32 = 8;
 
+/// How many completion callbacks one replica delivers at once, and how many
+/// of those may go to one receiver (`--callback-concurrency`,
+/// `--callback-host-concurrency`).
+#[derive(Debug, Clone, Copy)]
+pub struct CallbackLimits {
+    /// Deliveries in flight on this replica.
+    pub overall: usize,
+    /// Deliveries in flight to one receiver host; 1 keeps the order in which
+    /// a receiver was notified.
+    pub per_host: usize,
+}
+
+impl Default for CallbackLimits {
+    fn default() -> Self {
+        Self {
+            overall: 8,
+            per_host: 1,
+        }
+    }
+}
+
+static LIMITS: std::sync::OnceLock<CallbackLimits> = std::sync::OnceLock::new();
+
+/// Record the server's delivery limits (once, at startup).
+pub fn set_limits(limits: CallbackLimits) {
+    let _ = LIMITS.set(limits);
+}
+
+/// Deliveries in flight per receiver host, on this replica.
+#[derive(Default)]
+pub(crate) struct HostLimiter {
+    in_flight: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+pub(crate) struct HostPermit {
+    limiter: std::sync::Arc<HostLimiter>,
+    host: String,
+}
+
+impl HostLimiter {
+    pub(crate) fn try_enter(
+        self: &std::sync::Arc<Self>,
+        host: &str,
+        limit: usize,
+    ) -> Option<HostPermit> {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(host.to_string()).or_insert(0);
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(HostPermit {
+            limiter: self.clone(),
+            host: host.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn hosts(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let mut map = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.host);
+            }
+        }
+    }
+}
+
+/// The receiver host a stored delivery goes to, canonical as the allow-list
+/// compares it.
+fn delivery_host(delivery: &CompletionDelivery) -> String {
+    delivery
+        .spec
+        .parse_url()
+        .ok()
+        .and_then(|u| u.host_str().map(canonical_url_host))
+        .unwrap_or_default()
+}
+
+const DEFER_DELAY: Duration = Duration::from_secs(2);
+
 pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     let shutdown = state.shutdown_token();
     let history = state.history();
+    let limits = LIMITS.get().copied().unwrap_or_default();
+    let limiter = std::sync::Arc::new(HostLimiter::default());
     let worker = async {
+        let mut set = tokio::task::JoinSet::new();
         loop {
-            if !deliver_next(&state, history.as_ref()).await {
+            let mut idle = false;
+            while set.len() < limits.overall.max(1) {
+                let Some(claim) = claim_next(history.as_ref()).await else {
+                    idle = true;
+                    break;
+                };
+                let (state, history, limiter) = (state.clone(), history.clone(), limiter.clone());
+                set.spawn(async move {
+                    deliver_claimed(&state, history.as_ref(), claim, &limiter, limits.per_host)
+                        .await;
+                });
+            }
+            metrics::gauge!("faucet_serve_callbacks_in_flight").set(set.len() as f64);
+            if set.is_empty() {
                 let _ = faucet_core::CallContext::new().wait(DELIVERY_POLL).await;
+            } else if idle {
+                let ctx = faucet_core::CallContext::new();
+                tokio::select! {
+                    _ = set.join_next() => {}
+                    _ = ctx.wait(DELIVERY_POLL) => {}
+                }
+            } else {
+                let _ = set.join_next().await;
             }
         }
     };
@@ -557,39 +687,72 @@ pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     };
 }
 
+/// Claim the next due completion callback, if any.
+async fn claim_next(history: &dyn crate::serve::history::RunHistory) -> Option<ClaimedCompletion> {
+    match callback_history(history.claim_completion_callback()).await {
+        Ok(claim) => claim,
+        Err(error) => {
+            tracing::warn!(%error, "could not claim a completion callback");
+            None
+        }
+    }
+}
+
+/// Claim one callback and deliver it with no per-host limit; `false` when
+/// nothing was delivered (nothing due, or the history failed).
+#[cfg(test)]
 pub(crate) async fn deliver_next(
     state: &crate::serve::state::ServerState,
     history: &dyn crate::serve::history::RunHistory,
 ) -> bool {
-    let claim = match callback_history(history.claim_completion_callback()).await {
-        Ok(Some(claim)) => claim,
-        Ok(None) => return false,
-        Err(error) => {
-            tracing::warn!(%error, "could not claim a completion callback");
-            return false;
-        }
+    let Some(claim) = claim_next(history).await else {
+        return false;
     };
+    let limiter = std::sync::Arc::new(HostLimiter::default());
+    deliver_claimed(state, history, claim, &limiter, usize::MAX).await
+}
+
+/// Deliver a claimed callback and settle it. Returns `false` when the history
+/// failed to settle it.
+async fn deliver_claimed(
+    state: &crate::serve::state::ServerState,
+    history: &dyn crate::serve::history::RunHistory,
+    claim: ClaimedCompletion,
+    limiter: &std::sync::Arc<HostLimiter>,
+    per_host: usize,
+) -> bool {
+    let _host_permit;
     let outcome = match claim.delivery {
         Err(_) => CompletionOutcome::Failed("stored delivery is unreadable"),
         Ok(ref delivery) if (1..=DELIVERY_ATTEMPTS).contains(&claim.attempts) => {
-            let result = tokio::time::timeout(
-                DELIVERY_DEADLINE,
-                deliver_persisted(state, delivery, &claim.run_id),
-            )
-            .await
-            .unwrap_or(Err(AttemptFailure::Retry("delivery timed out")));
-            match result {
-                Ok(()) => CompletionOutcome::Delivered,
-                Err(AttemptFailure::Permanent(reason)) => CompletionOutcome::Failed(reason),
-                Err(AttemptFailure::Retry(reason)) if claim.attempts == DELIVERY_ATTEMPTS => {
-                    CompletionOutcome::Failed(reason)
+            match limiter.try_enter(&delivery_host(delivery), per_host.max(1)) {
+                // The receiver already has as many deliveries in flight as the
+                // limit allows: hand the claim (and its attempt) back.
+                None => CompletionOutcome::Defer { delay: DEFER_DELAY },
+                Some(permit) => {
+                    _host_permit = permit;
+                    let result = tokio::time::timeout(
+                        DELIVERY_DEADLINE,
+                        deliver_persisted(state, delivery, &claim.run_id),
+                    )
+                    .await
+                    .unwrap_or(Err(AttemptFailure::Retry("delivery timed out")));
+                    match result {
+                        Ok(()) => CompletionOutcome::Delivered,
+                        Err(AttemptFailure::Permanent(reason)) => CompletionOutcome::Failed(reason),
+                        Err(AttemptFailure::Retry(reason))
+                            if claim.attempts == DELIVERY_ATTEMPTS =>
+                        {
+                            CompletionOutcome::Failed(reason)
+                        }
+                        Err(AttemptFailure::Retry(reason)) => CompletionOutcome::Retry {
+                            delay: Duration::from_secs(
+                                5 * 2_u64.pow(claim.attempts.saturating_sub(1) as u32),
+                            ),
+                            reason,
+                        },
+                    }
                 }
-                Err(AttemptFailure::Retry(reason)) => CompletionOutcome::Retry {
-                    delay: Duration::from_secs(
-                        5 * 2_u64.pow(claim.attempts.saturating_sub(1) as u32),
-                    ),
-                    reason,
-                },
             }
         }
         Ok(_) => CompletionOutcome::Failed("delivery attempts exhausted"),
@@ -611,6 +774,7 @@ pub(crate) async fn deliver_next(
     let label = match &outcome {
         CompletionOutcome::Delivered => "delivered",
         CompletionOutcome::Retry { .. } => "retry",
+        CompletionOutcome::Defer { .. } => "deferred",
         CompletionOutcome::Failed(reason) => {
             tracing::warn!(run_id = %claim.run_id, %reason, "completion callback delivery failed");
             "failed"
@@ -963,6 +1127,59 @@ mod tests {
         }
         assert!(!deliver_next(&state, history.as_ref()).await);
         receiver.verify().await;
+    }
+
+    #[test]
+    fn the_host_limiter_counts_per_host_and_forgets_idle_hosts() {
+        let limiter = std::sync::Arc::new(HostLimiter::default());
+        let a = limiter.try_enter("a.example", 1).expect("first");
+        assert!(limiter.try_enter("a.example", 1).is_none());
+        let b = limiter
+            .try_enter("b.example", 1)
+            .expect("another host is free");
+        let a2 = limiter
+            .try_enter("a.example", 2)
+            .expect("a higher limit admits");
+        assert_eq!(limiter.hosts(), 2);
+        drop((a, a2, b));
+        assert_eq!(limiter.hosts(), 0);
+    }
+
+    /// PR #1194 review (CORE-L10): a delivery whose receiver is at its limit is
+    /// handed back with its attempt, not burned, and the next receiver is
+    /// served.
+    #[tokio::test]
+    async fn a_delivery_to_a_busy_receiver_is_deferred_and_keeps_its_attempt() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: None,
+        };
+        sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('r', 'pending', 0, ?, 0)")
+            .bind(serde_json::to_string(&delivery).unwrap())
+            .execute(history.pool())
+            .await
+            .unwrap();
+        let limiter = std::sync::Arc::new(HostLimiter::default());
+        let _in_flight = limiter
+            .try_enter(&delivery_host(&delivery), 1)
+            .expect("the receiver is busy");
+        let claim = claim_next(history.as_ref()).await.expect("due");
+        assert_eq!(claim.attempts, 1);
+        assert!(deliver_claimed(&state, history.as_ref(), claim, &limiter, 1).await);
+        let status = history
+            .completion_callback_status("r")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "pending");
+        assert_eq!(status.attempts, 0, "the deferral gave its attempt back");
+        assert!(receiver.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

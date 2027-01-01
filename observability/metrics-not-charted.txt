@@ -81,3 +81,4 @@ faucet_serve_history_unreadable_rows_total: sightings of such rows (#1190); the 
 faucet_serve_connections: open HTTP connections of the control-plane listener (#1190); compare with --max-connections
 faucet_serve_connection_timeouts_total: connections closed for a slow request head (#1190); a slowloris or broken-client signal
 faucet_serve_connection_refused_total: connections answered 503 over --max-connections (#1190)
+faucet_serve_callbacks_in_flight: completion callbacks being delivered by this replica (#1190); compare with --callback-concurrency

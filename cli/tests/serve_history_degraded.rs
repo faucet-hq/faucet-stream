@@ -141,6 +141,7 @@ fn config() -> ServeConfig {
         max_run_concurrency: 1024,
         run_log_level: None,
         http: Default::default(),
+        callback_limits: Default::default(),
         refuse_trigger_loops: false,
         default_config_path: None,
         history: HistoryBackendSpec::Memory,
