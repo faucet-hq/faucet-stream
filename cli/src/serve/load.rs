@@ -921,15 +921,23 @@ impl GlobWalk<'_> {
 /// [`GLOB_WALK_ENTRY_LIMIT`] entries and [`GLOB_WALK_BUDGET`].
 fn bounded_glob(r: &Resolved, pattern: &str) -> Walked {
     let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    // Inside a screening pass the entry and time budgets are the pass's, so
+    // many distinct wide globs of one submission cannot each spend a full one.
+    let pass = pass_budget();
     let mut walk = GlobWalk {
         r,
-        started: std::time::Instant::now(),
-        entries: 0,
+        started: pass.map_or_else(std::time::Instant::now, |(started, _)| started),
+        entries: pass.map_or(0, |(_, entries)| entries),
         matches: 0,
         exhausted: false,
     };
-    let found = walk.walk(std::path::Path::new("/"), &segments);
-    crate::serve::metrics::path_screen_seconds(walk.started.elapsed());
+    if walk.entries >= GLOB_WALK_ENTRY_LIMIT || walk.started.elapsed() > GLOB_WALK_BUDGET {
+        walk.exhausted = true;
+    }
+    let searched = std::time::Instant::now();
+    let found = !walk.exhausted && walk.walk(std::path::Path::new("/"), &segments);
+    spend_pass_budget(walk.entries);
+    crate::serve::metrics::path_screen_seconds(searched.elapsed());
     if found {
         Walked::Escapes
     } else if walk.exhausted {
@@ -957,6 +965,37 @@ fn glob_match_escapes(r: &Resolved, pattern: &str, caller: bool) -> bool {
             );
             caller
         }
+    }
+}
+
+/// The start and entries read of the screening pass running on this thread,
+/// shared by every glob walk of the pass.
+type PassBudget = (std::time::Instant, usize);
+
+thread_local! {
+    static PASS_BUDGET: std::cell::Cell<Option<PassBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn pass_budget() -> Option<PassBudget> {
+    PASS_BUDGET.with(std::cell::Cell::get)
+}
+
+fn spend_pass_budget(entries: usize) {
+    PASS_BUDGET.with(|b| {
+        if let Some((started, _)) = b.get() {
+            b.set(Some((started, entries)));
+        }
+    });
+}
+
+/// Ends a screening pass's memo and budget, on a panic too.
+struct PassGuard;
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        SCREEN_MEMO.with(|m| *m.borrow_mut() = None);
+        PASS_BUDGET.with(|b| b.set(None));
     }
 }
 
@@ -998,14 +1037,12 @@ fn screen_memo_put(path: &str, access: Access, caller: bool, answer: bool) {
 /// Run a synchronous screening pass with its path answers memoized.
 fn with_screen_memo<T>(f: impl FnOnce() -> T) -> T {
     let outer = SCREEN_MEMO.with(|m| m.borrow().is_some());
-    if !outer {
+    let _guard = (!outer).then(|| {
         SCREEN_MEMO.with(|m| *m.borrow_mut() = Some(Default::default()));
-    }
-    let out = f();
-    if !outer {
-        SCREEN_MEMO.with(|m| *m.borrow_mut() = None);
-    }
-    out
+        PASS_BUDGET.with(|b| b.set(Some((std::time::Instant::now(), 0))));
+        PassGuard
+    });
+    f()
 }
 
 /// Run blocking filesystem work off the async worker: on a multi-thread

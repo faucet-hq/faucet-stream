@@ -2799,6 +2799,46 @@ fn a_glob_wider_than_its_budget_is_refused_for_a_caller_and_left_to_the_guard_ot
     assert!(walk.exhausted, "reading past the entry limit ends the walk");
 }
 
+/// PR #1194 review: the glob walk budget belongs to the whole screening pass,
+/// so a second wide glob of one submission meets what the first left.
+#[cfg(unix)]
+#[test]
+fn glob_walks_of_one_pass_share_one_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    for i in 0..3 {
+        let sub = dir.path().join(format!("s{i}"));
+        std::fs::create_dir(&sub).unwrap();
+        for j in 0..5 {
+            std::fs::write(sub.join(format!("f{j}.csv")), "x").unwrap();
+        }
+    }
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*/*.csv");
+    with_screen_memo(|| {
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+        let (_, spent) = pass_budget().expect("inside a pass");
+        assert!(spent > 0, "the walk's entries are charged to the pass");
+        // A spent pass budget makes the next glob give up at once.
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Exhausted));
+    });
+    assert!(pass_budget().is_none(), "the budget ends with the pass");
+    // Outside a pass every walk has a budget of its own.
+    assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+}
+
+/// PR #1194 review: a panic inside a pass does not leave its memo behind.
+#[test]
+fn a_panicking_screening_pass_clears_its_memo() {
+    let caught = std::panic::catch_unwind(|| with_screen_memo(|| panic!("boom")));
+    assert!(caught.is_err());
+    assert!(screen_memo_get("/x", Access::Write, true).is_none());
+    assert!(pass_budget().is_none());
+    let outer = with_screen_memo(|| 1);
+    assert_eq!(outer, 1);
+}
+
 #[test]
 fn screening_memoizes_a_repeated_path_within_one_pass() {
     let dir = tempfile::tempdir().unwrap();
