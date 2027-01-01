@@ -270,6 +270,16 @@ impl TapProcess {
         })
     }
 
+    /// The next stdout line if one is already waiting, without waiting:
+    /// `None` when the channel is empty. A disconnected channel is [`Recv::Eof`].
+    pub fn try_recv(&mut self) -> Option<Recv> {
+        match self.rx.try_recv() {
+            Ok(line) => Some(Recv::Line(line)),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => Some(Recv::Eof),
+        }
+    }
+
     /// Receive the next stdout line, honoring the optional idle timeout.
     pub async fn recv(&mut self, idle_timeout: Option<Duration>) -> Recv {
         match idle_timeout {
