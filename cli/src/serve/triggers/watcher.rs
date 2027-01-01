@@ -139,6 +139,9 @@ pub trait Watcher: Send + Sync {
     fn standing_problem(&self) -> Option<String> {
         None
     }
+    /// The watcher is stopping: store anything held back (a coalesced cursor
+    /// write). Best effort, bounded by the caller. Default: nothing.
+    async fn stopped(&mut self, _state: &ServerState) {}
 }
 
 /// Exponential backoff doubling from `base` (the poll interval) to `MAX_BACKOFF`.
@@ -168,6 +171,7 @@ pub async fn run_supervised<W: Watcher>(
             biased;
             _ = shutdown.cancelled() => {
                 tracing::info!(trigger = watcher.name(), "trigger watcher stopping");
+                stop_watcher(&mut watcher, &state).await;
                 break;
             }
             _ = tokio::time::sleep(wait) => {
@@ -179,6 +183,7 @@ pub async fn run_supervised<W: Watcher>(
                 let limit = watcher.poll_timeout();
                 let Some(outcome) = poll_bounded(&mut watcher, &state, limit, &shutdown).await else {
                     tracing::info!(trigger = watcher.name(), "trigger watcher stopping");
+                    stop_watcher(&mut watcher, &state).await;
                     break;
                 };
                 match outcome {
@@ -217,6 +222,12 @@ pub async fn run_supervised<W: Watcher>(
             }
         }
     }
+}
+
+/// Let a stopping watcher store what it held back, for at most two seconds.
+#[allow(clippy::disallowed_methods)] // a shutdown bound, not a backend call
+async fn stop_watcher<W: Watcher>(watcher: &mut W, state: &ServerState) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher.stopped(state)).await;
 }
 
 #[cfg(test)]

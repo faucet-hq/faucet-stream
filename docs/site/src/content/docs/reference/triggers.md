@@ -264,7 +264,10 @@ it fired within the look-back window) in the run-history settings store, keyed b
 and resumes from it after a restart: an object that landed while the server was down is fired,
 and an object already fired is not fired again. `start_at` applies only when no cursor is stored
 (or the trigger's bucket or prefix changed). With the in-memory history the cursor lasts as long
-as the process.
+as the process. In `per_object` mode the cursor is stored at most every 20 seconds (at once after
+a burst of more than 1,000 objects, after a problem, and when the watcher stops): a crash re-fires
+the objects fired since the last write, and the run idempotency keys answer each with the run it
+already started, so nothing runs twice. `batch` mode stores after every fire.
 
 **A fire that cannot start:** when an object's run is refused for a reason a
 retry cannot fix (its substituted config does not load, a policy or validation
