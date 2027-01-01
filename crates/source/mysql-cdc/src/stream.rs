@@ -76,7 +76,7 @@ impl MysqlCdcSource {
         if let Some(warning) = tls_warning(&opts) {
             tracing::warn!(server_id = config.server_id, "mysql-cdc: {warning}");
         }
-        let key = scoped_state_key(&opts.ip_or_hostname(), opts.tcp_port(), config.server_id);
+        let key = scoped_state_key(opts.ip_or_hostname(), opts.tcp_port(), config.server_id);
 
         // Preflight: open + query + drop a throwaway connection.
         let mut conn = Conn::new(opts.clone())
