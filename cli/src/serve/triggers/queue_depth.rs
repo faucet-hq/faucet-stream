@@ -685,6 +685,103 @@ mod tests {
         assert_eq!(stream.depth().await.unwrap(), 2);
     }
 
+    /// The kafka probe reads lag against a live broker: with nothing committed
+    /// the lag is the partition's whole log, a later commit lowers it, and the
+    /// second poll reuses the cached consumer and partition list. A dead broker
+    /// is an error that resets both caches.
+    #[cfg(feature = "triggers-kafka")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kafka_probe_reads_consumer_lag() {
+        use rdkafka::ClientConfig;
+        use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
+        use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+        use rdkafka::{Offset, TopicPartitionList};
+        use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
+
+        let container = faucet_conformance::containers::start(Kafka::default).await;
+        let port = container.get_host_port_ipv4(KAFKA_PORT).await.unwrap();
+        let brokers = format!("127.0.0.1:{port}");
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .set("message.timeout.ms", "10000")
+            .create()
+            .unwrap();
+        for i in 0..5 {
+            producer
+                .send(
+                    FutureRecord::<str, str>::to("lagtopic").payload(&format!("m{i}")),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let spec = QueueSpec::Kafka {
+            brokers: brokers.clone(),
+            topic: "lagtopic".into(),
+            group: "lag-group".into(),
+        };
+        let probe = build_probe(&spec, Duration::from_secs(40)).unwrap();
+        // The group coordinator takes a moment to elect on a fresh broker; a
+        // failed poll resets the probe and the next one tries again.
+        let mut first = probe.depth().await;
+        for _ in 0..30 {
+            if first.is_ok() {
+                break;
+            }
+            #[allow(clippy::disallowed_methods)] // test pacing while a broker elects a coordinator
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            first = probe.depth().await;
+        }
+        assert_eq!(first.unwrap(), 5, "nothing committed yet");
+        assert_eq!(
+            probe.depth().await.unwrap(),
+            5,
+            "cached consumer and partitions"
+        );
+
+        // Commit two of the five for the group: the lag falls to three.
+        let committer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .set("group.id", "lag-group")
+            .set("enable.auto.commit", "false")
+            .create()
+            .unwrap();
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset("lagtopic", 0, Offset::Offset(2))
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..30 {
+                if committer.commit(&tpl, CommitMode::Sync).is_ok() {
+                    return;
+                }
+                #[allow(clippy::disallowed_methods)]
+                // test pacing while the group coordinator elects
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            panic!("the offset commit never succeeded");
+        })
+        .await
+        .unwrap();
+        assert_eq!(probe.depth().await.unwrap(), 3);
+
+        // A broker that is not there fails within the budget.
+        let dead = build_probe(
+            &QueueSpec::Kafka {
+                brokers: "127.0.0.1:1".into(),
+                topic: "t".into(),
+                group: "g".into(),
+            },
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let err = dead.depth().await.unwrap_err();
+        assert!(err.contains("kafka"), "{err}");
+        // The failure leaves the probe usable: it tries again, not wedged.
+        assert!(dead.depth().await.is_err());
+    }
+
     #[tokio::test]
     async fn the_edge_fires_once_per_crossing_and_retracts_a_failed_fire() {
         use crate::serve::history::RunHistory;

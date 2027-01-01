@@ -1969,4 +1969,67 @@ mod tests {
         let err = ServeConfig::from_args(a).unwrap_err();
         assert!(err.to_string().contains("--approval-expiry-secs"), "{err}");
     }
+
+    #[test]
+    fn http_and_callback_limits_are_read_and_validated() {
+        let base = || {
+            let mut a = base_args();
+            a.no_auth = true;
+            a
+        };
+        let mut a = base();
+        a.limits.header_read_timeout_secs = Some(7);
+        a.limits.request_body_idle_timeout_secs = Some(8);
+        a.limits.request_body_total_timeout_secs = Some(9);
+        a.limits.write_timeout_secs = Some(10);
+        a.limits.shutdown_connection_grace_secs = Some(0);
+        a.limits.max_connections = Some(10);
+        a.limits.callback_concurrency = Some(5);
+        a.limits.callback_host_concurrency = Some(2);
+        let cfg = ServeConfig::from_args(a).unwrap();
+        assert_eq!(cfg.http.header_read, Duration::from_secs(7));
+        assert_eq!(cfg.http.body_idle, Duration::from_secs(8));
+        assert_eq!(cfg.http.body_total, Duration::from_secs(9));
+        assert_eq!(cfg.http.write_idle, Duration::from_secs(10));
+        assert_eq!(cfg.http.shutdown_connection_grace, Duration::ZERO);
+        assert_eq!(cfg.http.max_connections, 10);
+        assert_eq!(cfg.http.max_per_peer, 5, "follows half the total");
+        assert_eq!(cfg.callback_limits.overall, 5);
+        assert_eq!(cfg.callback_limits.per_host, 2);
+
+        let mut a = base();
+        a.limits.max_connections = Some(10);
+        a.limits.max_connections_per_peer = Some(3);
+        assert_eq!(ServeConfig::from_args(a).unwrap().http.max_per_peer, 3);
+
+        type Set = fn(&mut crate::cli::LimitArgs);
+        let refused: [(Set, &str); 5] = [
+            (
+                |l| l.header_read_timeout_secs = Some(0),
+                "--header-read-timeout-secs must be > 0",
+            ),
+            (
+                |l| l.write_timeout_secs = Some(0),
+                "--write-timeout-secs must be > 0",
+            ),
+            (
+                |l| l.max_connections = Some(0),
+                "--max-connections must be >= 1",
+            ),
+            (
+                |l| l.callback_concurrency = Some(0),
+                "--callback-concurrency must be >= 1",
+            ),
+            (
+                |l| l.callback_host_concurrency = Some(0),
+                "--callback-host-concurrency must be >= 1",
+            ),
+        ];
+        for (set, want) in refused {
+            let mut a = base();
+            set(&mut a.limits);
+            let err = ServeConfig::from_args(a).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+    }
 }

@@ -545,6 +545,15 @@ async fn a_staged_page_loads_whole_on_the_per_row_path() {
     assert!(!server.saw("INSERT INTO"));
 }
 
+/// Whether `request` (as the fake server records it: the batch's headers, the
+/// decoded text, a newline, then the same bytes decoded one byte off) is a
+/// batch holding exactly `sql`.
+fn is_batch(request: &str, sql: &str) -> bool {
+    request.split('\n').next().is_some_and(|text| {
+        text.trim_end().ends_with(sql) && !text.contains("INSERT") && !text.contains("MERGE")
+    })
+}
+
 /// `BEGIN TRAN` is a request of its own before the first statement (on a real
 /// server a `BEGIN TRAN` batched into an `sp_executesql` call fails with error
 /// 266), on the append path and on the keyed path; the commit is one too.
@@ -562,10 +571,10 @@ async fn begin_tran_is_its_own_request_before_the_first_statement() {
         .find(|r| r.contains("INSERT INTO"))
         .expect("the insert");
     assert!(!insert.contains("BEGIN TRAN"), "{insert}");
-    let begin = requests.iter().position(|r| r.trim() == "BEGIN TRAN");
+    let begin = requests.iter().position(|r| is_batch(r, "BEGIN TRAN"));
     let at = requests.iter().position(|r| r.contains("INSERT INTO"));
     assert!(begin.is_some() && begin < at, "{requests:?}");
-    assert!(requests.iter().any(|r| r.trim() == "COMMIT TRAN"));
+    assert!(requests.iter().any(|r| is_batch(r, "COMMIT TRAN")));
 
     let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
         .await
@@ -577,7 +586,7 @@ async fn begin_tran_is_its_own_request_before_the_first_statement() {
         .find(|r| r.contains("MERGE"))
         .expect("the merge");
     assert!(!merge.contains("BEGIN TRAN"), "{merge}");
-    assert!(requests.iter().any(|r| r.trim() == "BEGIN TRAN"));
+    assert!(requests.iter().any(|r| is_batch(r, "BEGIN TRAN")));
 }
 
 /// A page with nothing to write (every key unreadable) commits its empty

@@ -524,4 +524,47 @@ mod tests {
         super::record_shard_coordination("sharded");
         assert_eq!(super::INLINE_ABANDONED_KEY, "inline_abandoned_at");
     }
+
+    /// The connection gauge rises while a connection is open and falls back;
+    /// the ambiguity, path-screen and rejected-line counters record one event.
+    #[test]
+    fn connection_and_history_helpers_emit_their_series() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let open = OpenConnection::new();
+            let mid: f64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(k, _, _, v)| match v {
+                    DebugValue::Gauge(g) if k.key().name() == "faucet_serve_http_connections" => {
+                        Some(g.into_inner())
+                    }
+                    _ => None,
+                })
+                .expect("the gauge exists while open");
+            assert_eq!(mid, 1.0);
+            drop(open);
+            history_ambiguous("put");
+            path_screen_seconds(std::time::Duration::from_millis(5));
+            path_screen_exhausted("caller");
+            run_log_line_rejected("nul");
+        });
+        let seen: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(k, ..)| k.key().name().to_string())
+            .collect();
+        for name in [
+            "faucet_serve_history_ambiguous_total",
+            "faucet_serve_path_screen_seconds",
+            "faucet_serve_path_screen_budget_exceeded_total",
+            "faucet_serve_run_log_lines_rejected_total",
+        ] {
+            assert!(seen.iter().any(|n| n == name), "{name} missing in {seen:?}");
+        }
+    }
 }
