@@ -251,6 +251,14 @@ serve:
   # The most connections or fetches one run may ask for (`concurrency` on a
   # submit; --max-run-concurrency). Unset: 1024.
   maxRunConcurrency: null
+  # HTTP listener bounds. Unset: 15 s to send a request head, 30 s between
+  # reads of a request body, 4096 connections (more get a 503), 10 s for open
+  # connections to close after a shutdown signal.
+  limits:
+    headerReadTimeoutSecs: null
+    requestBodyIdleTimeoutSecs: null
+    maxConnections: null
+    shutdownConnectionGraceSecs: null
   # The level per-run logs (live tail, durable store, OTLP shipping) are
   # captured at: error, warn, info, debug, trace or off (--run-log-level).
   # Unset: the server's own log level.

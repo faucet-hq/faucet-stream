@@ -214,6 +214,24 @@ spec:
             - name: FAUCET_SERVE_MAX_RUN_CONCURRENCY
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.serve.limits }}
+            {{- with .headerReadTimeoutSecs }}
+            - name: FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .requestBodyIdleTimeoutSecs }}
+            - name: FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .maxConnections }}
+            - name: FAUCET_SERVE_MAX_CONNECTIONS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .shutdownConnectionGraceSecs }}
+            - name: FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.serve.runLogLevel }}
             # The level per-run logs are captured at.
             - name: FAUCET_SERVE_RUN_LOG_LEVEL

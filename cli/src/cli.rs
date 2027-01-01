@@ -2521,6 +2521,35 @@ pub struct LimitArgs {
     /// enforce.
     #[arg(long, env = "FAUCET_SERVE_REFUSE_TRIGGER_LOOPS")]
     pub refuse_trigger_loops: bool,
+    /// A client has this long, from the first byte of a request head, to send
+    /// all of it; a slower one is disconnected. Must be > 0. Default: 15.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS"
+    )]
+    pub header_read_timeout_secs: Option<u64>,
+    /// A request body may stall this long between reads before the request is
+    /// cut (responses such as the log tail are not affected). Must be > 0.
+    /// Default: 30.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS"
+    )]
+    pub request_body_idle_timeout_secs: Option<u64>,
+    /// Connections served at once; further ones are answered 503 and closed.
+    /// Must be >= 1. Default: 4096.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS")]
+    pub max_connections: Option<usize>,
+    /// After a shutdown signal, connections still open this long after the
+    /// runs drained are dropped. Default: 10.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS"
+    )]
+    pub shutdown_connection_grace_secs: Option<u64>,
 }
 
 /// Execution pools (#957): which runs this replica executes.

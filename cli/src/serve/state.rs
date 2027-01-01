@@ -807,6 +807,7 @@ mod tests {
             max_queued_runs: 32,
             max_run_concurrency: 1024,
             run_log_level: None,
+            http: Default::default(),
             refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,

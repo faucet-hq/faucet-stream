@@ -356,6 +356,39 @@ pub fn history_unreadable(kind: &'static str, n: usize) {
     }
 }
 
+/// A connection over `--max-connections` was answered 503 and closed
+/// (#1190, SERVE-CORE-L6).
+pub fn connection_refused() {
+    metrics::counter!("faucet_serve_connection_refused_total").increment(1);
+}
+
+/// A connection was closed by a deadline (`kind`: `header`).
+pub fn connection_timeout(kind: &'static str) {
+    metrics::counter!("faucet_serve_connection_timeouts_total", "kind" => kind).increment(1);
+}
+
+/// Holds `faucet_serve_connections{state="open"}` up while a connection lives.
+pub struct OpenConnection;
+
+impl Default for OpenConnection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenConnection {
+    pub fn new() -> Self {
+        metrics::gauge!("faucet_serve_connections", "state" => "open").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        metrics::gauge!("faucet_serve_connections", "state" => "open").decrement(1.0);
+    }
+}
+
 /// A non-idempotent history statement ended with a connectivity error that may
 /// have arrived after it committed; it was returned, not replayed (#1190,
 /// SERVE-HIST-L8).

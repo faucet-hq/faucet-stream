@@ -266,6 +266,10 @@ pub struct ServeConfig {
     /// Refuse to start on a trigger loop only the catalog suggests
     /// (`--refuse-trigger-loops`).
     pub refuse_trigger_loops: bool,
+    /// HTTP listener bounds (`--header-read-timeout-secs`,
+    /// `--request-body-idle-timeout-secs`, `--max-connections`,
+    /// `--shutdown-connection-grace-secs`).
+    pub http: crate::serve::listen_loop::HttpLimits,
     pub default_config_path: Option<PathBuf>,
     pub history: HistoryBackendSpec,
     pub cors_origins: Vec<String>,
@@ -925,12 +929,45 @@ impl ServeConfig {
             parse_run_log_level(level)
                 .map_err(|m| CliError::Serve(format!("--run-log-level: {m}")))?;
         }
+        let mut http = crate::serve::listen_loop::HttpLimits::default();
+        for (flag, value, slot) in [
+            (
+                "--header-read-timeout-secs",
+                args.limits.header_read_timeout_secs,
+                &mut http.header_read,
+            ),
+            (
+                "--request-body-idle-timeout-secs",
+                args.limits.request_body_idle_timeout_secs,
+                &mut http.body_idle,
+            ),
+            (
+                "--shutdown-connection-grace-secs",
+                args.limits.shutdown_connection_grace_secs,
+                &mut http.shutdown_connection_grace,
+            ),
+        ] {
+            match value {
+                Some(0) if flag != "--shutdown-connection-grace-secs" => {
+                    return Err(CliError::Serve(format!("{flag} must be > 0")));
+                }
+                Some(secs) => *slot = Duration::from_secs(secs),
+                None => {}
+            }
+        }
+        if let Some(n) = args.limits.max_connections {
+            if n == 0 {
+                return Err(CliError::Serve("--max-connections must be >= 1".into()));
+            }
+            http.max_connections = n;
+        }
         Ok(Self {
             listen,
             auth,
             max_concurrent_runs,
             max_queued_runs,
             max_run_concurrency,
+            http,
             run_log_level: args.limits.run_log_level.clone(),
             refuse_trigger_loops: args.limits.refuse_trigger_loops,
             default_config_path: args.default_config,

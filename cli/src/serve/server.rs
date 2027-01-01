@@ -13,7 +13,6 @@ use crate::serve::{auth, metrics};
 use axum::Router;
 use axum::routing::{get, post};
 use serde_json::Value;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -409,6 +408,9 @@ pub fn build_router(
         // `--body-limit-bytes`.
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(config.body_limit_bytes))
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            config.http.body_idle,
+        ))
         .layer(axum::middleware::from_fn(metrics::track_metrics))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
@@ -2130,12 +2132,16 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     let ingest_server = feeds_listener.map(|(listener, local)| {
         let app = crate::serve::feeds::ingest::listener_router(state.clone(), &config.feeds, local);
         let stop = ingest_stop.clone();
+        let http_limits = config.http;
         tokio::spawn(async move {
-            let served = axum::serve(
+            let served = crate::serve::listen_loop::serve_hardened(
                 listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                app.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+                    http_limits.body_idle,
+                )),
+                stop.cancelled_owned(),
+                http_limits,
             )
-            .with_graceful_shutdown(stop.cancelled_owned())
             .await;
             if let Err(e) = served {
                 tracing::error!(error = %e, "the feed ingest listener stopped");
@@ -2150,29 +2156,30 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // The claim loop is aborted at the first signal; its handle stays here so
     // the shutdown can wait for it to be gone (#1168, R24/R29).
     let claim_abort = claim.as_ref().map(|handle| handle.abort_handle());
-    axum::serve(
+    crate::serve::listen_loop::serve_hardened(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app,
+        async move {
+            wait_for_signal().await;
+            tracing::info!("shutdown signal received; draining in-flight runs");
+            drain_state.set_draining();
+            // Stop pulling NEW work the moment we begin draining.
+            if let Some(claim) = claim_abort {
+                claim.abort();
+            }
+            // Grace for in-flight runs to finish naturally, then cooperatively
+            // cancel any still running so their sinks flush at the next page
+            // boundary AND their SSE streams close.
+            let drained =
+                tokio::time::timeout(drain_grace, drain_state.registry().wait_drained()).await;
+            if drained.is_err() {
+                let remaining = drain_state.registry().in_flight();
+                tracing::warn!(remaining, "grace window expired; cancelling in-flight runs");
+                drain_shutdown.cancel();
+            }
+        },
+        config.http,
     )
-    .with_graceful_shutdown(async move {
-        wait_for_signal().await;
-        tracing::info!("shutdown signal received; draining in-flight runs");
-        drain_state.set_draining();
-        // Stop pulling NEW work the moment we begin draining.
-        if let Some(claim) = claim_abort {
-            claim.abort();
-        }
-        // Grace for in-flight runs to finish naturally, then cooperatively
-        // cancel any still running so their sinks flush at the next page
-        // boundary AND their SSE streams close.
-        let drained =
-            tokio::time::timeout(drain_grace, drain_state.registry().wait_drained()).await;
-        if drained.is_err() {
-            let remaining = drain_state.registry().in_flight();
-            tracing::warn!(remaining, "grace window expired; cancelling in-flight runs");
-            drain_shutdown.cancel();
-        }
-    })
     .await
     .map_err(|e| CliError::Serve(format!("server error: {e}")))?;
     // Let ingest requests admitted before the drain get their answer.
