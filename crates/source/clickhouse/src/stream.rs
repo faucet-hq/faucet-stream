@@ -372,7 +372,10 @@ impl ClickHouseSource {
 
     /// Build the POST request that runs `query` and returns typed compact JSON rows.
     fn request(&self, query: String) -> reqwest::RequestBuilder {
-        let params = query_params(&self.config.connection.database, crate::decode::SETTINGS);
+        let mut params = query_params(&self.config.connection.database, crate::decode::SETTINGS);
+        if self.config.http_compression {
+            params.push(("enable_http_compression".to_string(), "1".to_string()));
+        }
         let req = self.client.post(&self.base_url).query(&params).body(query);
         apply_auth(req, &self.config.connection)
     }
@@ -572,8 +575,10 @@ fn append_chunk(
     url: &str,
 ) -> Result<usize, FaucetError> {
     let before = buf.len();
-    // Where the line that was still open before this chunk began.
-    let open_from = buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+    // Callers drain every complete line, so `buf` holds only the open line
+    // and never a newline: it begins at 0. (Scanning the tail for the last
+    // newline on every chunk made one huge line quadratic.)
+    let open_from = 0;
     buf.extend_from_slice(bytes);
     let complete = bytes
         .iter()
@@ -1267,6 +1272,27 @@ mod tests {
         }
         assert_eq!(lines_in(b"").count(), 0);
         assert_eq!(lines_in(b"\n").collect::<Vec<_>>(), vec![b"" as &[u8]]);
+    }
+
+    /// A single line far larger than the chunk size is taken in linear time
+    /// and the limit still applies to it.
+    #[test]
+    fn a_huge_single_line_is_accumulated_and_limited() {
+        let line = vec![b'x'; 10 * 1024 * 1024];
+        let mut buf = Vec::new();
+        for chunk in line.chunks(16 * 1024) {
+            assert_eq!(
+                append_chunk(&mut buf, chunk, Some(64 * 1024 * 1024), "http://h").unwrap(),
+                0
+            );
+        }
+        assert_eq!(buf.len(), line.len());
+        let mut capped = Vec::new();
+        let err = line
+            .chunks(16 * 1024)
+            .map(|c| append_chunk(&mut capped, c, Some(1024 * 1024), "http://h"))
+            .find_map(Result::err);
+        assert!(err.is_some(), "the limit still bounds an open line");
     }
 
     /// R230: a line over the limit is refused whether its newline arrives with

@@ -158,7 +158,55 @@ impl ClickHouseConnection {
             (None, None) => Err(FaucetError::Config(
                 "ClickHouse config requires either `url` or `host`".into(),
             )),
-            _ => Ok(()),
+            (None, Some(host)) => {
+                if host.is_empty() || host.contains('/') || host.chars().any(char::is_whitespace) {
+                    return Err(FaucetError::Config(format!(
+                        "ClickHouse `host` {host:?} must be a bare host name or address \
+                         (no scheme, path or whitespace); use `url` for a full URL"
+                    )));
+                }
+                self.warn_if_plaintext_credentials();
+                Ok(())
+            }
+            _ => {
+                self.warn_if_plaintext_credentials();
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a password would travel over plain HTTP to a host outside
+    /// loopback and private networks: names the host, never the password.
+    pub fn sends_password_in_clear(&self) -> Option<String> {
+        self.password.as_ref()?;
+        let base = self.base_url().ok()?;
+        let url = url::Url::parse(&base).ok()?;
+        if url.scheme() != "http" {
+            return None;
+        }
+        let host = url.host_str()?.to_owned();
+        (!faucet_core::resolve::is_local_host(host.trim_matches(['[', ']']))).then_some(host)
+    }
+
+    /// WARN (once per host per process) when [`sends_password_in_clear`]
+    /// (Self::sends_password_in_clear) holds.
+    fn warn_if_plaintext_credentials(&self) {
+        let Some(host) = self.sends_password_in_clear() else {
+            return;
+        };
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let set = WARNED.get_or_init(Default::default);
+        if set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.clone())
+        {
+            tracing::warn!(
+                %host,
+                "ClickHouse credentials are sent over plain HTTP to a non-private host; use \
+                 `tls: true` or an `https://` URL so the password is not readable on the wire"
+            );
         }
     }
 
@@ -193,6 +241,12 @@ impl ClickHouseConnection {
         if let Some(host) = &self.host {
             let scheme = if self.tls { "https" } else { "http" };
             let port = self.http_port.unwrap_or(DEFAULT_HTTP_PORT);
+            // An IPv6 literal needs brackets in a URL authority.
+            let host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
             return Ok(format!("{scheme}://{host}:{port}"));
         }
         Err(FaucetError::Config(
@@ -467,6 +521,66 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(conn.base_url().unwrap(), "http://db.example.com:8123");
+    }
+
+    #[test]
+    fn an_ipv6_host_is_bracketed_in_the_base_url() {
+        let conn = ClickHouseConnection {
+            host: Some("::1".into()),
+            ..Default::default()
+        };
+        assert_eq!(conn.base_url().unwrap(), "http://[::1]:8123");
+        let bracketed = ClickHouseConnection {
+            host: Some("[::1]".into()),
+            http_port: Some(9000),
+            ..Default::default()
+        };
+        assert_eq!(bracketed.base_url().unwrap(), "http://[::1]:9000");
+    }
+
+    #[test]
+    fn a_host_with_a_path_or_whitespace_is_refused() {
+        for bad in ["db/x", "db host", "", "http://db"] {
+            let conn = ClickHouseConnection {
+                host: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(conn.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_password_over_plain_http_to_a_public_host_is_detected_without_naming_it() {
+        let mk = |url: &str, pw: Option<&str>| ClickHouseConnection {
+            password: pw.map(str::to_owned),
+            ..ClickHouseConnection::from_url(url)
+        };
+        assert_eq!(
+            mk("http://db.example.com:8123", Some("s3cret")).sends_password_in_clear(),
+            Some("db.example.com".to_string())
+        );
+        assert_eq!(
+            mk("http://localhost:8123", Some("x")).sends_password_in_clear(),
+            None
+        );
+        assert_eq!(
+            mk("http://10.0.0.5:8123", Some("x")).sends_password_in_clear(),
+            None
+        );
+        assert_eq!(
+            mk("https://db.example.com", Some("x")).sends_password_in_clear(),
+            None
+        );
+        assert_eq!(
+            mk("http://db.example.com", None).sends_password_in_clear(),
+            None
+        );
+        // validate() itself still succeeds: a visibility warning, not a refusal
+        assert!(
+            mk("http://db.example.com:8123", Some("s3cret"))
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

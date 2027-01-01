@@ -240,10 +240,47 @@ fn add_column_sql(table: &str, column: &faucet_core::PlannedColumn) -> String {
         .expect("clickhouse ADD COLUMN")
 }
 
+/// Lengths of the consecutive chunks of `rows` whose estimated serialized
+/// size stays within `max_bytes`; a row larger than the budget ships alone.
+fn chunk_lens_by_bytes(rows: &[Value], max_bytes: usize) -> Vec<usize> {
+    let mut lens = Vec::new();
+    let (mut count, mut bytes) = (0usize, 0usize);
+    for row in rows {
+        let size = faucet_core::usage::estimate_json_bytes(row) as usize;
+        if count > 0 && bytes + size > max_bytes {
+            lens.push(count);
+            count = 0;
+            bytes = 0;
+        }
+        count += 1;
+        bytes += size;
+    }
+    if count > 0 {
+        lens.push(count);
+    }
+    lens
+}
+
 impl ClickHouseDriver {
-    /// Insert one accumulated group, still re-chunked to `batch_size` so a
-    /// single HTTP request stays a reasonable size (#617).
+    /// Insert one accumulated group, split by estimated bytes
+    /// (`max_insert_bytes`) so a single HTTP request stays a reasonable size
+    /// without undoing the accumulator (#617). The per-page paths use
+    /// [`Self::commit_page`].
     async fn commit_group(
+        &self,
+        calls: &CallSlot,
+        rows: &[Value],
+    ) -> Result<(), (usize, FaucetError)> {
+        self.send_chunks(
+            calls,
+            rows,
+            chunk_lens_by_bytes(rows, self.config.max_insert_bytes),
+        )
+        .await
+    }
+
+    /// Insert one page, split at `batch_size` rows (`0` = one request).
+    async fn commit_page(
         &self,
         calls: &CallSlot,
         rows: &[Value],
@@ -253,13 +290,24 @@ impl ClickHouseDriver {
         } else {
             self.config.batch_size
         };
+        let lens: Vec<usize> = rows.chunks(chunk_len).map(<[Value]>::len).collect();
+        self.send_chunks(calls, rows, lens).await
+    }
+
+    async fn send_chunks(
+        &self,
+        calls: &CallSlot,
+        rows: &[Value],
+        lens: Vec<usize>,
+    ) -> Result<(), (usize, FaucetError)> {
         let mut done = 0;
-        for chunk in rows.chunks(chunk_len) {
+        for len in lens {
+            let chunk = &rows[done..done + len];
             self.send_insert(calls, chunk)
                 .await
                 .map_err(|e| (done, e))?;
-            done += chunk.len();
-            tracing::debug!(records = chunk.len(), "ClickHouse insert chunk written");
+            done += len;
+            tracing::debug!(records = len, "ClickHouse insert chunk written");
         }
         Ok(())
     }
@@ -341,6 +389,8 @@ impl ClickHouseDriver {
         };
         let sql = build_create_table_sql(&self.config.table, &columns);
         self.execute_statement(calls, &sql).await?;
+        // The cached column list (possibly "none") predates this table.
+        *self.known_columns.lock().await = None;
         self.table_ready.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -374,7 +424,10 @@ impl ClickHouseDriver {
     /// without it the write fails naming the fields.
     async fn ensure_columns(&self, calls: &CallSlot, records: &[Value]) -> Result<(), FaucetError> {
         let mut known = self.known_columns.lock().await;
-        if known.is_none() {
+        // A table that described as having no columns is read again: it may
+        // have been created (or altered) since, and caching "no columns" would
+        // leave every later field unchecked.
+        if !matches!(*known, Some(Some(_))) {
             let body = self
                 .query_text(calls, &columns_query(&self.config.table))
                 .await?;
@@ -617,7 +670,7 @@ impl ClickHouseDriver {
             self.write_page(calls, records).await?;
             return Ok(records.iter().map(|_| Ok(())).collect());
         }
-        match self.commit_group(calls, records).await {
+        match self.commit_page(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
             Err((_, e)) if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown => {
                 // The INSERT may have been applied (a read timeout or a reset
@@ -1158,5 +1211,16 @@ mod tests {
         let cfg = ClickHouseSinkConfig::new("http://localhost:8123", "t");
         assert!(cfg.create_table);
         assert!(!cfg.with_create_table(false).create_table);
+    }
+
+    #[test]
+    fn groups_split_by_estimated_bytes_and_a_large_row_ships_alone() {
+        let row = |n: usize| json!({"v": "x".repeat(n)});
+        let rows = vec![row(10), row(10), row(10), row(500), row(10)];
+        let one = faucet_core::usage::estimate_json_bytes(&rows[0]) as usize;
+        assert_eq!(chunk_lens_by_bytes(&rows, usize::MAX), vec![5]);
+        assert_eq!(chunk_lens_by_bytes(&rows, one * 2), vec![2, 1, 1, 1]);
+        assert_eq!(chunk_lens_by_bytes(&[], 10), Vec::<usize>::new());
+        assert_eq!(chunk_lens_by_bytes(&rows[3..4], 1), vec![1]);
     }
 }
