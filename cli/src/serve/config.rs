@@ -633,6 +633,27 @@ impl ServeConfig {
                 .map_err(CliError::Serve)?;
         }
 
+        let callback_allow_hosts = args
+            .callback_allow_host
+            .iter()
+            .map(|h| crate::serve::callback::canonical_allow_host(h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CliError::Serve)?;
+        // An empty key is a mistake, never "no vault": running without a vault
+        // stores sealed values in clear, so an unset key and an empty one must
+        // not look alike (#1190, SERVE-CORE-L2).
+        if args
+            .vault_key
+            .iter()
+            .chain(args.vault_previous_key.iter())
+            .any(|k| k.trim().is_empty())
+        {
+            return Err(CliError::Serve(
+                "--vault-key / FAUCET_VAULT_KEY (or --vault-previous-key) is set but empty; \
+                 unset it to run without a vault, or supply a key of at least 32 bytes"
+                    .into(),
+            ));
+        }
         let request_guard = crate::serve::guard::GuardSettings::from_args(
             &args.origins.allowed_host,
             &args.origins.allowed_origin,
@@ -696,6 +717,13 @@ impl ServeConfig {
                 "--lease-ttl-secs must be > 0 (it gates multi-instance orphan recovery; \
                  0 would immediately expire every run's lease and let a maintenance tick \
                  fail in-flight runs)"
+                    .into(),
+            ));
+        }
+        if args.lease_ttl_secs < 3 {
+            return Err(CliError::Serve(
+                "--lease-ttl-secs must be >= 3 (the lease is renewed every ttl/3, and a \
+                 shorter TTL leaves no room for one missed beat)"
                     .into(),
             ));
         }
@@ -871,11 +899,11 @@ impl ServeConfig {
             policy_path: args.policy,
             policy_store: args.policy_store,
             otel,
-            callback_allow_hosts: args.callback_allow_host,
+            callback_allow_hosts,
             request_guard,
             require_approval,
             approval_expiry: Duration::from_secs(args.approval_expiry_secs),
-            vault: args.vault_key.filter(|k| !k.is_empty()).map(|key| {
+            vault: args.vault_key.map(|key| {
                 crate::secrets::registry::register_pinned(&key);
                 for k in &args.vault_previous_key {
                     crate::secrets::registry::register_pinned(k);
@@ -1032,10 +1060,50 @@ mod tests {
             cfg.connect_providers_path.as_deref(),
             Some(std::path::Path::new("p.yaml"))
         );
+        // #1190 SERVE-CORE-L2: an empty key is refused (the test used to assert
+        // the defect: an empty key silently meant no vault); absent = no vault.
         let mut empty = base_args();
         empty.no_auth = true;
         empty.vault_key = Some(String::new());
-        assert!(ServeConfig::from_args(empty).unwrap().vault.is_none());
+        assert!(ServeConfig::from_args(empty).is_err());
+        let mut prev = base_args();
+        prev.no_auth = true;
+        prev.vault_key = Some("k".repeat(32));
+        prev.vault_previous_key = vec![String::new()];
+        assert!(ServeConfig::from_args(prev).is_err());
+        let mut absent = base_args();
+        absent.no_auth = true;
+        assert!(ServeConfig::from_args(absent).unwrap().vault.is_none());
+    }
+
+    #[test]
+    fn callback_allow_hosts_are_canonicalised_or_refused() {
+        let mut a = base_args();
+        a.no_auth = true;
+        a.callback_allow_host = vec!["Hooks.Example.COM.".into(), "[::1]".into()];
+        let cfg = ServeConfig::from_args(a).unwrap();
+        assert_eq!(cfg.callback_allow_hosts, vec!["hooks.example.com", "::1"]);
+        for bad in ["host:8080", "https://x", "", "a/b"] {
+            let mut a = base_args();
+            a.no_auth = true;
+            a.callback_allow_host = vec![bad.into()];
+            assert!(ServeConfig::from_args(a).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn short_lease_ttls_are_rejected() {
+        for ttl in [1u64, 2] {
+            let mut a = base_args();
+            a.no_auth = true;
+            a.lease_ttl_secs = ttl;
+            let err = ServeConfig::from_args(a).unwrap_err();
+            assert!(err.to_string().contains(">= 3"), "{err}");
+        }
+        let mut a = base_args();
+        a.no_auth = true;
+        a.lease_ttl_secs = 3;
+        assert!(ServeConfig::from_args(a).is_ok());
     }
 
     #[test]

@@ -35,11 +35,8 @@ pub async fn reload(
 
     // `serve` has no --profile flag; honour FAUCET_PROFILE like startup loading.
     let profile = std::env::var("FAUCET_PROFILE").ok();
-    match crate::config::PipelineConfig::from_path_async(&path, profile.as_deref()).await {
-        Ok(cfg) => {
-            let value = serde_json::to_value(&cfg).map_err(|e| {
-                ServeError::Internal(format!("serializing reloaded --default-config: {e}"))
-            })?;
+    match crate::serve::server::load_default_base_protected(&path, profile.as_deref()).await {
+        Ok(value) => {
             state.set_default_base(Some(value));
             state.set_default_base_digest(crate::serve::server::default_base_digest(
                 &path,

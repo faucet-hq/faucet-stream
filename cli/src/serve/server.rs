@@ -4,8 +4,8 @@ use crate::error::{CliError, CliResult};
 use crate::serve::config::ServeConfig;
 use crate::serve::handlers::state as state_h;
 use crate::serve::handlers::{
-    audit, backfill, changes, dlq, doctor, health, logs, overview, plan, reload, runs, schemas,
-    verify, whoami,
+    audit, backfill, changes, cluster_members, dlq, doctor, health, logs, overview, plan, reload,
+    runs, schemas, verify, whoami,
 };
 use crate::serve::history::RunHistory;
 use crate::serve::state::ServerState;
@@ -58,6 +58,7 @@ pub fn build_router(
         .route("/v1/runs/{id}/logs", get(logs::stream_logs))
         .route("/v1/runs/{id}/config", get(runs::get_run_config))
         .route("/v1/overview", get(overview::overview))
+        .route("/v1/cluster", get(cluster_members::cluster_members))
         .route("/v1/schemas", get(schemas::list_schemas))
         .route("/v1/schemas/{kind}/{name}", get(schemas::get_schema))
         .route("/v1/doctor", post(doctor::doctor))
@@ -495,22 +496,37 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
     match &config.default_config_path {
         None => Ok(None),
         Some(path) => {
-            crate::serve::load::protect_file(path);
             // `serve` has no --profile flag; honour FAUCET_PROFILE from the environment directly.
             let profile = std::env::var("FAUCET_PROFILE").ok();
-            if let Ok(text) = std::fs::read_to_string(path)
-                && let Ok(doc) = crate::yaml::from_str::<Value>(&text)
-            {
-                crate::serve::load::protect_references(&doc);
-            }
-            let cfg =
-                crate::config::PipelineConfig::from_path_async(path, profile.as_deref()).await?;
-            let base = serde_json::to_value(&cfg)
-                .map_err(|e| CliError::Serve(format!("serializing --default-config: {e}")))?;
-            crate::serve::load::protect_default_state(&base);
-            Ok(Some(base))
+            load_default_base_protected(path, profile.as_deref())
+                .await
+                .map(Some)
         }
     }
+}
+
+/// Load the `--default-config` file as a merge base and protect what it names
+/// from caller configs: the file itself, the environment variables and files
+/// its raw text references (before resolution, so a reference introduced by an
+/// edit is protected before the loader reads it), and its state directory.
+/// Startup and `POST /v1/reload` both go through here, so a reload cannot
+/// introduce a credential a caller may then read (#1190, SERVE-CORE-L4).
+/// Protections only grow, so a rejected reload leaves harmless extra entries.
+pub(crate) async fn load_default_base_protected(
+    path: &std::path::Path,
+    profile: Option<&str>,
+) -> CliResult<Value> {
+    crate::serve::load::protect_file(path);
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(doc) = crate::yaml::from_str::<Value>(&text)
+    {
+        crate::serve::load::protect_references(&doc);
+    }
+    let cfg = crate::config::PipelineConfig::from_path_async(path, profile).await?;
+    let base = serde_json::to_value(&cfg)
+        .map_err(|e| CliError::Serve(format!("serializing --default-config: {e}")))?;
+    crate::serve::load::protect_default_state(&base);
+    Ok(base)
 }
 
 /// The digest of the default config document as composed (`extends:`,
@@ -818,6 +834,9 @@ pub(crate) async fn finish_shutdown(
     claim: Option<tokio::task::JoinHandle<()>>,
 ) {
     let _ = tokio::time::timeout(flush_grace, state.registry().wait_drained()).await;
+    // Callbacks of runs that just finished are delivered off the run's task;
+    // give them a bounded moment (#1190, SERVE-CORE-L16).
+    crate::serve::callback::drain_detached(Duration::from_secs(10)).await;
     // Rollback, verify-repair and DLQ-replay operations run inside a request
     // with no cancel signal and must finish their rewind, so wait for them
     // for their own bounded window (#1168, R407).

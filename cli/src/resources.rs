@@ -35,10 +35,21 @@ pub(crate) fn schemas(kind: &str) -> Arc<Vec<Value>> {
     .flatten()
     .collect();
     let found = Arc::new(found);
-    if let Ok(mut cache) = schema_cache().lock() {
+    // Only a kind this build knows is remembered: the name comes from a
+    // submitted config, so caching every miss would let a caller grow the
+    // cache without bound (#1190, SERVE-CORE-L1).
+    if !found.is_empty()
+        && let Ok(mut cache) = schema_cache().lock()
+    {
         cache.insert(kind.to_string(), found.clone());
     }
     found
+}
+
+/// Entries in the connector schema cache (tests).
+#[cfg(test)]
+pub(crate) fn schema_cache_len() -> usize {
+    schema_cache().lock().map(|c| c.len()).unwrap_or(0)
 }
 
 /// The resources a `kind` connector's `config` names through annotated
@@ -66,7 +77,9 @@ pub fn state_resources(kind: &str, config: &Value) -> Vec<ResourceRef> {
                     .into_iter()
                     .collect::<Vec<_>>(),
             );
-            if let Ok(mut c) = cache.lock() {
+            if !found.is_empty()
+                && let Ok(mut c) = cache.lock()
+            {
                 c.insert(kind.to_string(), found.clone());
             }
             found
@@ -325,6 +338,35 @@ fn referenced_kind(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #1190 SERVE-CORE-L1: a kind chosen by a caller is not remembered.
+    #[test]
+    fn unknown_kinds_do_not_grow_the_schema_cache() {
+        let before = schema_cache_len();
+        for i in 0..2_000 {
+            assert!(schemas(&format!("no-such-kind-{i}")).is_empty());
+        }
+        assert_eq!(schema_cache_len(), before);
+        let _ = crate::registry::cached_schema(
+            crate::sql_bind::ConfigRole::Source,
+            "no-such-kind-registry",
+        );
+        assert!(
+            crate::registry::cached_schema(
+                crate::sql_bind::ConfigRole::Source,
+                "no-such-kind-registry"
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(feature = "source-rest")]
+    #[test]
+    fn a_known_kind_is_cached_once() {
+        let a = schemas("rest");
+        let b = schemas("rest");
+        assert!(!a.is_empty() && Arc::ptr_eq(&a, &b));
+    }
 
     #[test]
     fn param_values_screen_only_what_the_author_wrote() {

@@ -1390,6 +1390,27 @@ fn warn_if_cluster_at_least_once(loaded: &LoadedSubmission, clustered: bool, sha
 /// Best-effort release of an idempotency claim whose paired run-record upsert
 /// failed (F21). No-op when the request carried no key; the release itself is
 /// scoped by `run_id` (a newer run that re-claimed the key keeps its claim).
+/// Release the claim of a request that failed after claiming, retrying the
+/// release: a claim left behind would hold the key in doubt for a minute.
+#[allow(clippy::disallowed_methods)] // a runtime backoff timer, not a connector call
+async fn release_claim_with_retry(state: &ServerState, req: &SubmitRequest, run_id: &str) {
+    if req.idempotency_key.is_none() {
+        return;
+    }
+    for attempt in 0..3u32 {
+        match state.history().release_idempotency(run_id).await {
+            Ok(_) => return,
+            Err(e) if attempt == 2 => tracing::warn!(
+                run_id,
+                error = %e,
+                "failed to release the idempotency claim of a request that failed its preflight; \
+                 the key stays in doubt until the claim ages out"
+            ),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100 << attempt)).await,
+        }
+    }
+}
+
 async fn release_orphaned_claim(state: &ServerState, req: &SubmitRequest, run_id: &str) {
     if req.idempotency_key.is_some()
         && let Err(e) = state.history().release_idempotency(run_id).await
@@ -1474,6 +1495,15 @@ pub(crate) async fn enqueue(
     // A malformed `clock` is the submission's error, not a run that fails
     // once it is queued or claimed.
     resolve_clock(req.clock.as_deref(), Utc::now())?;
+    // `0` would cancel the run the moment it starts; schedules and feeds
+    // already refuse it. This is the one place every submit passes through
+    // (#1190, SERVE-AUTO-L5).
+    if req.timeout_secs == Some(0) {
+        return Err(ServeError::Unprocessable {
+            message: "timeout_secs must be >= 1 (omit it for no timeout)".into(),
+            details: None,
+        });
+    }
 
     // Reserve a queue slot first, so a Fresh idempotency claim is always followed
     // by a spawned run (no orphaned claims — spec §20.2).
@@ -1490,16 +1520,12 @@ pub(crate) async fn enqueue(
     // history may have become unreachable after the admission gates.
     crate::runtime::server::refuse_while_unavailable(&state)?;
 
-    // doctor_first preflight — run BEHIND the reservation so concurrent preflight
-    // probing is bounded by `max_queued_runs` rather than running unthrottled
-    // before any limit applies (#146 R). On failure the guard releases the slot
-    // via the early `?`. The (redacted) report is stored on the run record below
-    // so `GET /v1/runs/{id}` exposes it (#146 R: doctor_report was never set).
-    let doctor_report = if req.doctor_first {
-        Some(crate::runtime::under(principal, run_doctor_first(&state, &loaded)).await?)
-    } else {
-        None
-    };
+    // doctor_first preflight: run BEHIND the reservation so concurrent preflight
+    // probing is bounded by `max_queued_runs` (#146 R), and AFTER the
+    // idempotency claim, so a replay or a conflict never probes (#1190,
+    // SERVE-CORE-L13). The (redacted) report is stored on the run record so
+    // `GET /v1/runs/{id}` exposes it.
+    let mut doctor_report = None;
 
     let run_id = uuid::Uuid::now_v7().to_string();
 
@@ -1530,6 +1556,20 @@ pub(crate) async fn enqueue(
             &req.labels,
         );
         let fp = crate::serve::pools::fold_fingerprint(fp, req.pool.as_deref());
+        // The callback is part of the request's identity once every member
+        // can compute the fold (#1190, SERVE-CORE-L9). A claim made before
+        // the upgrade, or by an older member, holds the unfolded value and is
+        // matched below.
+        let fold_callback =
+            crate::runtime::server::members_have(&state, crate::serve::history::CAP_IDEM_CALLBACK)
+                .await
+                .map_err(ServeError::from)?;
+        let unfolded = fp.clone();
+        let fp = if fold_callback {
+            idempotency::fold_callback(&fp, req.callback.as_ref())
+        } else {
+            fp
+        };
         let key = idempotency_scope(principal.tenant(), key);
         // A claim whose run was never recorded is in doubt until it is old
         // enough that its submitter cannot still be alive, and is taken over
@@ -1562,6 +1602,9 @@ pub(crate) async fn enqueue(
             }
         };
         let mut outcome = claim(fp).await?;
+        if matches!(outcome, Claim::Conflict) && fold_callback {
+            outcome = claim(unfolded).await?;
+        }
         if matches!(outcome, Claim::Conflict) && req.sealed_params.is_none() {
             // A claim stored by an earlier release (or by an older peer during
             // a rolling upgrade) holds the fingerprint of the resolved config.
@@ -1576,6 +1619,7 @@ pub(crate) async fn enqueue(
                 return replay_response(&state, &actor, &existing).await;
             }
             Claim::Conflict => {
+                metrics::record_idempotency_conflict();
                 return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
             }
             Claim::InDoubt(_) => {
@@ -1596,6 +1640,33 @@ pub(crate) async fn enqueue(
         // backend's `upsert` is infallible, but a SQL backend's can fail — so if
         // the upsert fails, `release_orphaned_claim` drops the claim (F21) rather
         // than leaving a replay 404-ing until the claim self-expires.
+    }
+    if req.doctor_first {
+        // The probe must end well inside the window in which the claim is in
+        // doubt, or a concurrent retry could take the claim over while this
+        // request still probes (#1190, SERVE-CORE-L13).
+        let bound = idem_in_doubt(state.lease_ttl()) / 2;
+        let probed = tokio::time::timeout(
+            bound,
+            crate::runtime::under(principal, run_doctor_first(&state, &loaded)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ServeError::Unprocessable {
+                message: format!(
+                    "the doctor_first preflight did not finish within {} s",
+                    bound.as_secs()
+                ),
+                details: None,
+            })
+        });
+        match probed {
+            Ok(report) => doctor_report = Some(report),
+            Err(e) => {
+                release_claim_with_retry(&state, &req, &run_id).await;
+                return Err(e);
+            }
+        }
     }
 
     let submitted_at = Utc::now();
@@ -2316,6 +2387,28 @@ async fn audit_runtime_policy_denials(
     }
 }
 
+/// A finished run with more invocations than this is warned about once and
+/// counted: the whole list is stored in the run record, and everything that
+/// reads a run (dataset events, the overview, feed checks, rollback) derives
+/// from it, so it cannot be truncated without those readers (#1190,
+/// SERVE-CORE-L14 — the bound itself is parked in #1104).
+pub(crate) const LARGE_INVOCATION_LIST: usize = 50_000;
+
+fn note_large_invocation_list(n: usize) {
+    if n > LARGE_INVOCATION_LIST {
+        metrics::record_large_invocation_list();
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                invocations = n,
+                "a finished run has more than {LARGE_INVOCATION_LIST} invocations; its record \
+                 stores every one and the write can be large enough to strain the history \
+                 (execution.max_fan_out_records bounds a fan-out)"
+            );
+        }
+    }
+}
+
 /// Classify a finished `run_expanded` result into a `Terminal`.
 fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
     match result {
@@ -2330,6 +2423,7 @@ fn classify_run(result: crate::error::CliResult<RunSummary>) -> Terminal {
                 .iter()
                 .map(InvocationRecord::from)
                 .collect();
+            note_large_invocation_list(invs.len());
             if summary.had_failures() {
                 Terminal::Failed {
                     reason: format!("{} invocation(s) failed", summary.failure_count()),
@@ -3158,7 +3252,7 @@ async fn completed(state: &ServerState, rec: &RunRecord, reason: &'static str) {
     metrics::record_run_finished(rec.status, reason);
     record_tenant_run(rec);
     if !state.history().durable_completion_callbacks() {
-        crate::serve::callback::fire(rec).await;
+        crate::serve::callback::fire_detached(rec).await;
     }
 }
 
@@ -3394,7 +3488,7 @@ pub(crate) async fn sweep_sharded_parents(
 pub(crate) async fn finalized_elsewhere(state: &ServerState, rec: &RunRecord) {
     record_tenant_run(rec);
     if !state.history().durable_completion_callbacks() {
-        crate::serve::callback::fire(rec).await;
+        crate::serve::callback::fire_detached(rec).await;
     }
 }
 
@@ -3486,6 +3580,36 @@ fn recount_refusal(
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
     use super::*;
+
+    /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is
+    /// reported; the list itself is never truncated.
+    #[test]
+    fn an_oversized_invocation_list_is_reported_not_truncated() {
+        let _log = log_everything();
+        note_large_invocation_list(0);
+        note_large_invocation_list(LARGE_INVOCATION_LIST);
+        note_large_invocation_list(LARGE_INVOCATION_LIST + 1);
+        note_large_invocation_list(LARGE_INVOCATION_LIST + 2);
+    }
+
+    /// #1190 SERVE-AUTO-L5: a zero timeout is refused at the one place every
+    /// submit passes through.
+    #[tokio::test]
+    async fn a_zero_timeout_is_a_422() {
+        let state = crate::serve::test_support::test_state();
+        let req: SubmitRequest = serde_json::from_value(serde_json::json!({
+            "config": "version: 1\npipeline:\n  source: { type: csv, config: { path: a.csv } }\n  sink: { type: jsonl, config: { path: a.jsonl } }\n",
+            "timeout_secs": 0
+        }))
+        .unwrap();
+        let err = submit(state, req, AuthContext::system("t"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unprocessable { message, .. } if message.contains("timeout_secs")),
+            "{err:?}"
+        );
+    }
 
     /// Records every event, so the fields of logged branches are evaluated.
     fn log_everything() -> tracing::subscriber::DefaultGuard {

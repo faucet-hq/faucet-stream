@@ -131,6 +131,12 @@ impl CompiledTriggers {
             }
             crate::serve::history::labels::check_submitted(&t.run.labels, false)
                 .map_err(|e| format!("triggers: '{}' run.labels: {e}", t.name))?;
+            if t.run.timeout_secs == Some(0) {
+                return Err(format!(
+                    "triggers: '{}' run.timeout_secs must be >= 1 (omit it for no timeout)",
+                    t.name
+                ));
+            }
             if let Some(sel) = &t.tenants {
                 require_feature(&t.name, "tenants")?;
                 sel.validate()
@@ -502,6 +508,15 @@ mod tests {
             err.contains("threshold must be >= 1") || err.contains("triggers-redis"),
             "{err}"
         );
+    }
+
+    /// #1190 SERVE-AUTO-L5: a zero run timeout would cancel every run at once.
+    #[test]
+    fn rejects_a_zero_run_timeout() {
+        let err = compile_err(
+            "version: 1\ntriggers:\n  - name: w\n    type: webhook\n    config: ./x.yaml\n    run:\n      timeout_secs: 0\n",
+        );
+        assert!(err.contains("run.timeout_secs must be >= 1"), "{err}");
     }
 
     #[test]

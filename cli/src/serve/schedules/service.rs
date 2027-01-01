@@ -329,6 +329,45 @@ async fn shown_found(state: &ServerState, f: &Found) -> Found {
     out
 }
 
+/// The secret params each distinct (template, version) of the file schedules
+/// in `shown` declares, resolved once per template and several at a time, not
+/// once per schedule in sequence (#1190, SERVE-AUTO-L12). `None` for a
+/// template that cannot be read (every param is then masked).
+async fn declared_secrets_of(
+    state: &ServerState,
+    shown: &[Found],
+) -> std::collections::HashMap<(String, Option<String>), Option<Vec<String>>> {
+    let wanted: std::collections::BTreeSet<(String, Option<String>)> = shown
+        .iter()
+        .filter(|f| f.source == Source::File && !f.spec.template.params.is_empty())
+        .map(|f| (f.spec.template.id.clone(), f.spec.template.version.clone()))
+        .collect();
+    futures::stream::iter(wanted)
+        .map(|key| async move {
+            let secret = secrets::declared_secret_params(state, &key.0, key.1.as_deref())
+                .await
+                .ok();
+            (key, secret)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await
+}
+
+/// [`shown_found`] over secrets resolved by [`declared_secrets_of`].
+fn masked_found(
+    f: &Found,
+    declared: &std::collections::HashMap<(String, Option<String>), Option<Vec<String>>>,
+) -> Found {
+    let mut out = f.clone();
+    if f.source == Source::File && !out.spec.template.params.is_empty() {
+        let key = (f.spec.template.id.clone(), f.spec.template.version.clone());
+        let secret = declared.get(&key).cloned().flatten();
+        secrets::mask_declared(&mut out.spec.template.params, secret.as_deref());
+    }
+    out
+}
+
 fn view(actor: &AuthContext, f: &Found, st: &ScheduleStatus, now: DateTime<Utc>) -> ScheduleView {
     let scoped;
     let st = match outsider(actor, f) {
@@ -481,8 +520,9 @@ pub async fn list(
         .buffered(STATUS_READS)
         .collect()
         .await;
+    let declared = declared_secrets_of(state, &shown).await;
     for (f, st) in shown.iter().zip(&statuses) {
-        out.push(view(actor, &shown_found(state, f).await, st, now));
+        out.push(view(actor, &masked_found(f, &declared), st, now));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     let max_schedules = match &scope {

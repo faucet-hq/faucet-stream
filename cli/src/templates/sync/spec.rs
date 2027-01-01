@@ -13,11 +13,47 @@ use std::collections::HashMap;
 
 use crate::error::{CliError, CliResult};
 
+/// A whole number written as a number or as a string of digits (a resolved
+/// `${env:...}` directive is always a string). The error names the field and
+/// never the value, which may be a secret.
+fn whole_number<'de, D>(d: D, field: &'static str) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        N(u64),
+        S(String),
+    }
+    match Option::<NumOrStr>::deserialize(d)? {
+        None => Ok(None),
+        Some(NumOrStr::N(n)) => Ok(Some(n)),
+        Some(NumOrStr::S(s)) => s.trim().parse::<u64>().map(Some).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "`{field}` must be a whole number (a number, or a directive that resolves to digits)"
+            ))
+        }),
+    }
+}
+
+fn de_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let n = whole_number(d, "version")?
+        .ok_or_else(|| serde::de::Error::custom("`version` is required"))?;
+    u32::try_from(n).map_err(|_| serde::de::Error::custom("`version` is too large"))
+}
+
+fn de_interval_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    whole_number(d, "interval_secs")
+}
+
 /// Top-level sync file. `version` must be `1`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SyncFile {
     /// Schema version; must be `1`.
+    #[serde(deserialize_with = "de_version")]
+    #[schemars(with = "u32")]
     pub version: u32,
     /// Remote origins to pull from. Each owns the id namespace named by its
     /// `prefix`; prefixes must not overlap.
@@ -50,8 +86,12 @@ pub struct Origin {
     pub prune: PrunePolicy,
     /// Re-pull every this many seconds. `None` (default) = pull on start and on
     /// demand only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_interval_secs"
+    )]
+    #[schemars(with = "Option<u64>", extend("x-faucet-unit" = "seconds"))]
     pub interval_secs: Option<u64>,
     /// Template namespaces (`<owner>`), ids (`<owner>/<name>`) or `"*"`
     /// whose templates may read this server's environment, files or secrets,

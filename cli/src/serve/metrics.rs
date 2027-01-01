@@ -16,10 +16,35 @@ pub fn matched_path_label(req: &Request) -> String {
         .unwrap_or_else(|| "<unmatched>".to_string())
 }
 
+/// Bounded `method` label: the seven standard methods, everything else
+/// (`CONNECT`, `TRACE`, extension methods) as `other`. The method is chosen by
+/// the client and the middleware runs before authentication, so the raw value
+/// would make one series per invented method (#1190, SERVE-CORE-M1).
+pub fn method_label(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    if method == Method::GET {
+        "GET"
+    } else if method == Method::POST {
+        "POST"
+    } else if method == Method::PUT {
+        "PUT"
+    } else if method == Method::PATCH {
+        "PATCH"
+    } else if method == Method::DELETE {
+        "DELETE"
+    } else if method == Method::HEAD {
+        "HEAD"
+    } else if method == Method::OPTIONS {
+        "OPTIONS"
+    } else {
+        "other"
+    }
+}
+
 /// Middleware: count every request + record its duration, labelled by method,
 /// matched-path template, and response status.
 pub async fn track_metrics(req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_owned();
+    let method = method_label(req.method());
     let path = matched_path_label(&req);
     let start = Instant::now();
     let resp = next.run(req).await;
@@ -27,7 +52,7 @@ pub async fn track_metrics(req: Request, next: Next) -> Response {
 
     metrics::counter!(
         "faucet_serve_requests_total",
-        "method" => method.clone(), "path" => path.clone(), "status" => status
+        "method" => method, "path" => path.clone(), "status" => status
     )
     .increment(1);
     // `status` is intentionally omitted from the histogram to cap series count
@@ -86,6 +111,28 @@ pub fn record_edge_writers_evicted(reason: &'static str, n: u64) {
 /// version's recomputed diff is empty, R553).
 pub fn record_catalog_schema_version(kind: &'static str) {
     metrics::counter!("faucet_catalog_schema_versions_total", "kind" => kind).increment(1);
+}
+
+/// A finished run stored more invocations than
+/// [`crate::serve::runner::LARGE_INVOCATION_LIST`] (#1190).
+pub fn record_large_invocation_list() {
+    metrics::counter!("faucet_serve_run_invocations_large_total").increment(1);
+}
+
+/// Run notifiers the log exporter holds (#1190).
+pub fn set_log_export_notifiers(n: usize) {
+    metrics::gauge!("faucet_serve_log_export_notifiers").set(n as f64);
+}
+
+/// Non-durable completion callbacks being delivered now (#1190).
+pub fn set_callbacks_in_flight(n: usize) {
+    metrics::gauge!("faucet_serve_callbacks_in_flight").set(n as f64);
+}
+
+/// A same-key submit whose payload (config, clock, labels, pool, completion
+/// callback) differs from the claim's was refused with 409.
+pub fn record_idempotency_conflict() {
+    metrics::counter!("faucet_serve_idempotency_conflicts_total").increment(1);
 }
 
 /// Count an idempotency-key replay hit.
@@ -302,6 +349,19 @@ pub fn inc_run_logs_purged(n: usize) {
 mod tests {
     use super::*;
     use axum::extract::Request;
+
+    #[test]
+    fn method_labels_are_a_closed_set() {
+        use axum::http::Method;
+        for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            assert_eq!(method_label(&method), m);
+        }
+        for m in ["BREW", "GET1", "CONNECT", "TRACE"] {
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            assert_eq!(method_label(&method), "other", "{m}");
+        }
+    }
 
     #[test]
     fn unmatched_path_falls_back_to_sentinel() {

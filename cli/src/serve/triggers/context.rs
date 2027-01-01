@@ -294,7 +294,10 @@ fn kind_fields(kind: &str) -> std::sync::Arc<KindFields> {
         );
     }
     let fields = std::sync::Arc::new(fields);
-    if let Ok(mut c) = cache.write() {
+    // An unknown kind (a name a sender chose) is not cached (#1190, SERVE-CORE-L1).
+    if schemas.iter().any(Option::is_some)
+        && let Ok(mut c) = cache.write()
+    {
         c.insert(kind.to_string(), std::sync::Arc::clone(&fields));
     }
     fields

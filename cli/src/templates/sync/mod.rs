@@ -200,20 +200,16 @@ pub async fn load_sync_file(path: &Path) -> CliResult<SyncFile> {
     Ok(file)
 }
 
-/// Resolve directives inside each string. A string that is exactly one
-/// directive may resolve to a number or boolean (`interval_secs:
-/// ${env:SYNC_EVERY}`); anything else stays a string.
+/// Resolve directives inside each string. A resolved directive always stays a
+/// string (a bucket or account name of digits, or `true`, must not turn into
+/// a number); the two numeric fields, `version` and `interval_secs`, read a
+/// string of digits themselves (#1190, GAP5-L2).
 fn interpolate_scalars(v: &mut serde_json::Value) -> CliResult<()> {
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let t = s.trim();
-            let whole = t.starts_with("${") && t.ends_with('}') && t.matches("${").count() == 1;
             let out = crate::interpolate::interpolate(s)?;
-            *v = match crate::yaml::from_str::<Value>(&out) {
-                Ok(typed @ (Value::Number(_) | Value::Bool(_))) if whole => typed,
-                _ => Value::String(crate::interpolate::unescape(&out)),
-            };
+            *v = Value::String(crate::interpolate::unescape(&out));
         }
         Value::Array(items) => {
             for i in items {
@@ -1573,6 +1569,48 @@ mod tests {
             OriginSource::Github(g) => assert!(g.token.as_deref().unwrap().contains("evil-")),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #1190 GAP5-L2: a resolved directive is always a string, so a name made
+    /// of digits (or `true`) loads as text; the numeric fields read digits.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_digit_only_setting_stays_a_string_and_numeric_fields_read_digits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sync.yaml");
+        // SAFETY (test): unique variable names, read only by this test.
+        unsafe {
+            std::env::set_var("FAUCET_TEST_SYNC_BUCKET", "12345");
+            std::env::set_var("FAUCET_TEST_SYNC_PREFIX", "true");
+            std::env::set_var("FAUCET_TEST_SYNC_N", "300");
+            std::env::set_var("FAUCET_TEST_SYNC_BAD", "abc");
+        }
+        let file = |n: &str, version: &str| {
+            format!(
+                "version: {version}\norigins:\n  - name: gh\n    source:\n      type: github\n      config: {{repo: a/b, path: \"${{env:FAUCET_TEST_SYNC_BUCKET}}\"}}\n    prefix: ${{env:FAUCET_TEST_SYNC_PREFIX}}\n    interval_secs: {n}\n"
+            )
+        };
+        std::fs::write(
+            &p,
+            file("${env:FAUCET_TEST_SYNC_N}", "${env:FAUCET_TEST_SYNC_N}"),
+        )
+        .unwrap();
+        let err = load_sync_file(&p).await.unwrap_err().to_string();
+        assert!(err.contains("version") || err.contains("must be"), "{err}");
+        std::fs::write(&p, file("${env:FAUCET_TEST_SYNC_N}", "1")).unwrap();
+        let f = load_sync_file(&p).await.unwrap();
+        assert_eq!(f.origins[0].prefix, "true");
+        assert_eq!(f.origins[0].interval_secs, Some(300));
+        match &f.origins[0].source {
+            OriginSource::Github(g) => assert_eq!(g.path, "12345"),
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(&p, file("${env:FAUCET_TEST_SYNC_BAD}", "1")).unwrap();
+        let err = load_sync_file(&p).await.unwrap_err().to_string();
+        assert!(
+            err.contains("interval_secs") && !err.contains("abc"),
+            "{err}"
+        );
     }
 
     /// A file that cannot be read this pull is skipped, never deprecated as

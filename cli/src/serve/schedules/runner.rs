@@ -523,8 +523,12 @@ pub async fn wanted(state: &ServerState) -> Result<Vec<Wanted>, String> {
         .schedule_list()
         .await
         .map_err(|e| e.to_string())?;
+    // A set, not a scan of the file's schedules per stored one (#1190,
+    // SERVE-AUTO-L11).
+    let mut taken: std::collections::HashSet<String> =
+        out.iter().map(|(s, _, _, _)| s.name.clone()).collect();
     for r in stored {
-        if out.iter().any(|(s, _, _, _)| s.name == r.spec.name) {
+        if !taken.insert(r.spec.name.clone()) {
             continue;
         }
         let r = if r.id.is_empty() {
