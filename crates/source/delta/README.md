@@ -106,3 +106,7 @@ Local tables use none. The same check runs when a table is opened or created.
 ## Validation
 
 `timestamp` (time travel) must be an RFC 3339 instant and is checked when the config is validated.
+
+## Overlapped file opens
+
+`file_concurrency` (default `1`, `1` to `16`) opens that many data files ahead of the one being read (footer read and reader built). Only the open overlaps: rows are read strictly in file order, so output order, page boundaries and per-file error attribution equal the sequential read. Each file opened ahead holds its footer metadata; raise it for a table of many small files on a high-latency object store.

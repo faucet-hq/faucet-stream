@@ -137,6 +137,24 @@ impl DeltaSource {
     /// The projection over the *data* file columns: the requested columns minus
     /// any partition columns (which are not stored in the file). `None` (read
     /// all file columns) when no projection is configured.
+    /// Open one data file: read its footer and return its reader builder.
+    /// Several of these run ahead of the reader (`file_concurrency`).
+    async fn open_file(
+        &self,
+        reader: ParquetObjectReader,
+        path: String,
+    ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, FaucetError> {
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .within(&self.calls, "get")
+            .await?
+            .map_err(|e| {
+                FaucetError::Source(format!(
+                    "delta: could not open data file '{path}': {e}"
+                ))
+            })?;
+        Ok(builder)
+    }
+
     fn data_projection(&self, partition_cols: &[String]) -> Option<Vec<String>> {
         if self.config.columns.is_empty() {
             return None;
@@ -322,17 +340,20 @@ impl faucet_core::Source for DeltaSource {
             );
 
             let mut whole_file: Vec<Value> = Vec::new();
-            for file in &files {
-                let reader = file.reader(store.clone());
-                let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
-                    .within(&self.calls, "get")
-                    .await?
-                    .map_err(|e| {
-                        FaucetError::Source(format!(
-                            "delta: could not open data file '{}': {e}",
-                            file.path
-                        ))
-                    })?;
+            // Footers are read `file_concurrency` files ahead, in file order.
+            let mut opened = futures::stream::iter(
+                files
+                    .iter()
+                    .map(|file| (file.reader(store.clone()), file.path.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(reader, path)| self.open_file(reader, path))
+                .buffered(self.config.file_concurrency.max(1));
+            // `buffered` keeps the order, so the n-th footer belongs to the n-th file.
+            let mut in_order = files.iter();
+            while let Some(next) = opened.next().await {
+                let mut builder = next?;
+                let Some(file) = in_order.next() else { break };
 
                 let file_rows = builder.metadata().file_metadata().num_rows();
                 builder = builder.with_batch_size(read_batch_size(self.config.batch_size, file_rows));
@@ -402,17 +423,19 @@ impl faucet_core::Source for DeltaSource {
                 if self.config.columns.is_empty() { None } else { Some(&self.config.columns) };
 
             let mut file_batches: Vec<arrow::array::RecordBatch> = Vec::new();
-            for file in &files {
-                let reader = file.reader(store.clone());
-                let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
-                    .within(&self.calls, "get")
-                    .await?
-                    .map_err(|e| {
-                        FaucetError::Source(format!(
-                            "delta: could not open data file '{}': {e}",
-                            file.path
-                        ))
-                    })?;
+            let mut opened = futures::stream::iter(
+                files
+                    .iter()
+                    .map(|file| (file.reader(store.clone()), file.path.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(reader, path)| self.open_file(reader, path))
+                .buffered(self.config.file_concurrency.max(1));
+            // `buffered` keeps the order, so the n-th footer belongs to the n-th file.
+            let mut in_order = files.iter();
+            while let Some(next) = opened.next().await {
+                let mut builder = next?;
+                let Some(file) = in_order.next() else { break };
                 let file_rows = builder.metadata().file_metadata().num_rows();
                 builder = builder.with_batch_size(read_batch_size(self.config.batch_size, file_rows));
                 if let Some(cols) = &data_projection {
