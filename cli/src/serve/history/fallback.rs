@@ -717,6 +717,13 @@ impl RunHistory for FallbackHistory {
         strict!(self, p => p.claim_completion_callback(), f => f.claim_completion_callback())
     }
 
+    async fn claim_completion_callback_excluding(
+        &self,
+        busy_hosts: &[String],
+    ) -> Result<Option<crate::serve::callback::ClaimedCompletion>, HistoryError> {
+        strict!(self, p => p.claim_completion_callback_excluding(busy_hosts), f => f.claim_completion_callback_excluding(busy_hosts))
+    }
+
     async fn settle_completion_callback(
         &self,
         id: &str,

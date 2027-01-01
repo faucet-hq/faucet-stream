@@ -994,7 +994,9 @@ feeds:
       const d = { ...(ing.dedupe || {}), on_duplicate: form.onDup === "409" ? "conflict" : "accept" };
       delete d.header;
       delete d.body_path;
-      if (key.startsWith("$") || key.startsWith("/")) d.body_path = key; else d.header = key;
+      // A body path is stored in its plain dotted form (`event.id`); the
+      // server reads `$.event.id` and `/event/id` too.
+      if (key.startsWith("$") || key.startsWith("/")) d.body_path = key.replace(/^\$\.?/, "").replace(/^\//, "").split("/").join("."); else d.header = key;
       ing.dedupe = d;
     } else delete ing.dedupe;
     s.ingest = ing;

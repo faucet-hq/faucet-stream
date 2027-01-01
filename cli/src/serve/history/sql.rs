@@ -131,6 +131,11 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     // binary never writes it, and its takeover changes the run id, which
     // orphans the tag.
     (14, "faucet_serve_idem", "request_digest"),
+    // The receiver host of a completion callback (canonical, as the host
+    // limiter compares it), so the claim can leave out a host at its limit
+    // (#1194 round 4, R4-4). Nullable: an older binary never writes it and a
+    // NULL row is claimed like any other.
+    (14, "faucet_serve_completion_callbacks", "host"),
 ];
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
@@ -233,6 +238,17 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_terminal_finished_idx \
         ON faucet_serve_runs (finished_at) \
         WHERE status IN ('completed', 'failed', 'cancelled')",
+    // The completion-callback claim skips rows of receivers at their limit by
+    // `host` and of leased rows by `lease_until`: both sit in the index so a
+    // hung receiver's backlog is rejected from the index, not the table
+    // (#1190, PR #1194 review R5-1; measured on Postgres 17 with 100k rows of
+    // one excluded host: an index-only scan with no heap fetches, 820 buffers
+    // against 7,640 through `due_idx`). Plain trailing columns, because
+    // SQLite has no INCLUDE. `lease_until` in the key means a claim and a
+    // settle also write this index (no HOT update); accepted for a table that
+    // holds only pending callbacks.
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_claim_idx \
+        ON faucet_serve_completion_callbacks (state, due_at, run_id, lease_until, host)",
     // The catalog dataset listing orders by `last_seen DESC, id DESC`, alone
     // or within a kind (#1190, SERVE-HIST-L2).
     "CREATE INDEX IF NOT EXISTS faucet_catalog_datasets_seen_idx \
@@ -731,9 +747,8 @@ macro_rules! migrate {
                     .acquire()
                     .await
                     .map_err(|e| ctx("creating run-history schema", e))?;
-                sqlx::query(&format!(
-                    "SET lock_timeout = '{}ms'",
-                    $crate::serve::history::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS
+                sqlx::query(&$crate::serve::history::sql::set_lock_timeout_sql(
+                    $crate::serve::history::sql::CONCURRENT_INDEX_LOCK_TIMEOUT_MS,
                 ))
                 .execute(&mut *conn)
                 .await
@@ -776,6 +791,10 @@ macro_rules! migrate {
                         },
                     }
                 }
+                sqlx::query(&$crate::serve::history::sql::restore_lock_timeout_sql())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| ctx("creating run-history schema", e))?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -987,6 +1006,18 @@ pub fn migration_lock_timeout_ms() -> u64 {
 /// in milliseconds: far above the migration pool's, because the build waits
 /// for every older transaction and a timeout leaves an invalid index.
 pub const CONCURRENT_INDEX_LOCK_TIMEOUT_MS: u64 = 600_000;
+
+/// `SET lock_timeout` for a `lock_timeout` in milliseconds.
+pub fn set_lock_timeout_sql(ms: u64) -> String {
+    format!("SET lock_timeout = '{ms}ms'")
+}
+
+/// Puts a migration connection back on the migration's own short
+/// `lock_timeout`, so the long one a concurrent index build used does not
+/// follow the connection into the version stamps that reuse the pool.
+pub fn restore_lock_timeout_sql() -> String {
+    set_lock_timeout_sql(migration_lock_timeout_ms())
+}
 
 /// Whether a driver error is Postgres's `lock_not_available` (55P03).
 pub fn is_lock_timeout(e: &sqlx::Error) -> bool {
@@ -1652,17 +1683,22 @@ impl CallbackStmts {
             Dialect::Postgres => sql.to_owned(),
             Dialect::Sqlite => sql.replace('$', "?"),
         };
-        let (lock, now) = match dialect {
+        let (lock, now, pos) = match dialect {
             Dialect::Postgres => (
                 " FOR KEY SHARE",
                 "CAST(extract(epoch FROM clock_timestamp()) * 1000000 AS BIGINT)",
+                "strpos",
             ),
-            Dialect::Sqlite => ("", "CAST(unixepoch('subsec') * 1000000 AS INTEGER)"),
+            Dialect::Sqlite => (
+                "",
+                "CAST(unixepoch('subsec') * 1000000 AS INTEGER)",
+                "instr",
+            ),
         };
         Self {
             insert: query(&format!(
-                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body) \
-                 VALUES ($1, $2, 'pending', {now}, $3) ON CONFLICT (run_id) DO NOTHING",
+                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body, host) \
+                 VALUES ($1, $2, 'pending', {now}, $3, $4) ON CONFLICT (run_id) DO NOTHING",
             )),
             claim: query(&format!(
                 "UPDATE faucet_serve_completion_callbacks \
@@ -1671,6 +1707,7 @@ impl CallbackStmts {
                  WHERE run_id = (SELECT run_id FROM faucet_serve_completion_callbacks \
                      WHERE state = 'pending' AND due_at <= {now} \
                        AND (lease_until IS NULL OR lease_until <= {now}) \
+                       AND (host IS NULL OR {pos}($4, ',' || host || ',') = 0) \
                      ORDER BY due_at, run_id LIMIT 1) \
                    AND state = 'pending' AND due_at <= {now} \
                    AND (lease_until IS NULL OR lease_until <= {now}) \
@@ -5851,6 +5888,7 @@ macro_rules! impl_sql_history {
                         .bind(&rec.run_id)
                         .bind(&rec.tenant)
                         .bind(sql::encode_json(&delivery, "completion callback")?)
+                        .bind($crate::serve::callback::delivery_host_column(&delivery))
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
@@ -8286,6 +8324,13 @@ macro_rules! impl_sql_history {
             async fn claim_completion_callback(
                 &self,
             ) -> Result<Option<$crate::serve::callback::ClaimedCompletion>, $crate::serve::history::HistoryError> {
+                self.claim_completion_callback_excluding(&[]).await
+            }
+
+            async fn claim_completion_callback_excluding(
+                &self,
+                busy_hosts: &[String],
+            ) -> Result<Option<$crate::serve::callback::ClaimedCompletion>, $crate::serve::history::HistoryError> {
                 use sqlx::Row as _;
                 use $crate::serve::{callback, history::sql};
                 let backend = sql::classify_backend_error;
@@ -8294,6 +8339,7 @@ macro_rules! impl_sql_history {
                     .bind(&claim)
                     .bind(callback::CLAIM_LEASE_MICROS)
                     .bind(callback::DELIVERY_ATTEMPTS)
+                    .bind($crate::serve::pools::bind_list(busy_hosts))
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(backend)?;
@@ -10912,7 +10958,10 @@ macro_rules! impl_sql_history {
                 }
                 // The row's `updated_at` moves with every replace (a replace that
                 // keeps the record's own time still advances it by a tick), so
-                // the change stamp `schedule_stamps` reads never repeats.
+                // the change stamp `schedule_stamps` reads (that time plus the
+                // body length) never repeats. The stored time can therefore
+                // differ from the record's own by one tick; the replace
+                // compares body text (`stored_matches`), never the two.
                 let stamped_at = if new.updated_at > expected.updated_at {
                     new.updated_at
                 } else {
@@ -13578,6 +13627,22 @@ mod tests {
         assert!(super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS > super::migration_lock_timeout_ms() * 10);
     }
 
+    /// PR #1194 round 2 (R2C4): the connection a concurrent index build used
+    /// goes back on the migration's short `lock_timeout`, not the long one.
+    #[test]
+    fn a_migration_connection_is_restored_to_the_short_lock_timeout() {
+        let short = super::restore_lock_timeout_sql();
+        let long = super::set_lock_timeout_sql(super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS);
+        assert_ne!(short, long);
+        assert_eq!(
+            short,
+            format!(
+                "SET lock_timeout = '{}ms'",
+                super::migration_lock_timeout_ms()
+            )
+        );
+    }
+
     #[test]
     fn indexes_build_concurrently_on_postgres_only() {
         let pg = super::post_migration_statements(super::Dialect::Postgres);
@@ -13598,6 +13663,7 @@ mod tests {
         assert!(names.contains(&"faucet_serve_audit_principal_idx"));
         assert!(names.contains(&"faucet_serve_runs_terminal_finished_idx"));
         assert!(names.contains(&"faucet_serve_dataset_events_finished_idx"));
+        assert!(names.contains(&"faucet_serve_completion_callbacks_claim_idx"));
         assert_eq!(names.len(), pg.len());
     }
 

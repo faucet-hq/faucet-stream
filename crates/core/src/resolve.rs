@@ -685,6 +685,7 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
         let o = v4.octets();
         v4.is_loopback()
             || v4.is_unspecified()
+            || v4.is_broadcast()
             || v4.is_private()
             || (o[0] == 100 && (o[1] & 0xc0) == 64)
             || is_metadata_ip(std::net::IpAddr::V4(v4))
@@ -700,6 +701,14 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
                 || embedded_ipv4(v6).is_some_and(v4_local)
         }
     }
+}
+
+/// How a host name becomes addresses for a resolving check
+/// ([`ReferencePolicy::check_url_resolved_with`]).
+pub type HostLookup<'a> = dyn Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> + 'a;
+
+fn system_lookup(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)).map(|a| a.collect())
 }
 
 /// The IPv4 address carried in an IPv4-compatible (`::a.b.c.d`) or NAT64
@@ -2765,6 +2774,19 @@ impl ReferencePolicy {
         value: &str,
         syntax: Option<UrlSyntax>,
     ) -> Result<(), Refusal> {
+        self.check_url_resolved_with(value, syntax, &system_lookup)
+    }
+
+    /// [`check_url_resolved_as`](Self::check_url_resolved_as) resolving names
+    /// with `lookup` instead of the system resolver (an error from it is a
+    /// name that does not resolve, which passes). For a caller that resolves
+    /// through its own cache, and for tests.
+    pub fn check_url_resolved_with(
+        &self,
+        value: &str,
+        syntax: Option<UrlSyntax>,
+        lookup: &HostLookup<'_>,
+    ) -> Result<(), Refusal> {
         self.check_url_as(value, syntax)?;
         if syntax.is_none()
             && scheme_of(&whatwg_preprocess(value)).is_some_and(|s| s == "file" || s == "sqlite")
@@ -2776,7 +2798,7 @@ impl ReferencePolicy {
             if host.contains("${") || bare.parse::<std::net::IpAddr>().is_ok() {
                 continue;
             }
-            let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(bare, 0)) else {
+            let Ok(addrs) = lookup(bare) else {
                 continue;
             };
             screen_resolved(&host, addrs, Some(self))
@@ -2787,10 +2809,20 @@ impl ReferencePolicy {
 
     /// [`check`](Self::check), resolving URL hosts ([`check_url_resolved`](Self::check_url_resolved)).
     pub fn check_resolved(&self, r: &ResourceRef) -> Result<(), Refusal> {
+        self.check_resolved_with(r, &system_lookup)
+    }
+
+    /// [`check_resolved`](Self::check_resolved) resolving names with `lookup`
+    /// ([`check_url_resolved_with`](Self::check_url_resolved_with)).
+    pub fn check_resolved_with(
+        &self,
+        r: &ResourceRef,
+        lookup: &HostLookup<'_>,
+    ) -> Result<(), Refusal> {
         match r.kind {
-            ResourceKind::Url => self.check_url_resolved_as(&r.value, r.syntax),
+            ResourceKind::Url => self.check_url_resolved_with(&r.value, r.syntax, lookup),
             ResourceKind::Path if matches!(locate(&r.value), Location::Remote) => {
-                self.check_url_resolved(&r.value)
+                self.check_url_resolved_with(&r.value, None, lookup)
             }
             _ => self.check(r),
         }
@@ -3428,6 +3460,11 @@ mod tests {
             "fd12::1",
             "fe80::1%eth0",
             "::ffff:10.0.0.1",
+            // The broadcast address, in every embedded form (PR #1194 R3-5).
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "::255.255.255.255",
+            "64:ff9b::ffff:ffff",
             "metadata.google.internal",
         ] {
             assert!(super::is_local_host(local), "{local}");

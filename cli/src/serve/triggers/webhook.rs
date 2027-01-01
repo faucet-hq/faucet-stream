@@ -216,18 +216,31 @@ fn window_key(name: &str) -> String {
     format!("trigger_debounce:{name}")
 }
 
-/// The key marking a shared-window fire that is still being submitted. Kept
-/// apart from the stamp itself, which older replicas parse as a bare number.
-fn pending_key(name: &str) -> String {
-    format!("trigger_debounce_pending:{name}")
+/// How long a claim marked in flight is believed. A fire is submitted in
+/// well under this; past it the claim is abandoned (its replica died, or the
+/// store refused the settling write) and another request may take over.
+const IN_FLIGHT_GRACE_MS: i64 = 60_000;
+
+/// What a stored stamp says: when (database clock, ms) and whether that fire
+/// is still being submitted. The state lives in the value itself
+/// (`<ms>:p` in flight, `<ms>:c` committed, a bare `<ms>` committed), so
+/// claiming the window is ONE compare-and-set and no second write can fail
+/// and leave a claim that looks committed.
+fn parse_stamp(stored: &str) -> Option<(i64, bool)> {
+    match stored.split_once(':') {
+        None => stored.parse().ok().map(|ms| (ms, false)),
+        Some((ms, "p")) => ms.parse().ok().map(|ms| (ms, true)),
+        Some((ms, "c")) => ms.parse().ok().map(|ms| (ms, false)),
+        Some(_) => None,
+    }
 }
 
 /// What the cluster-wide window said about a request the local window let through.
 enum SharedWindow {
     /// The history is not shared: the local window is the whole answer.
     NotShared,
-    /// This request's stamp (database clock, ms) was stored; `previous` is what
-    /// it replaced.
+    /// This request's stamp (database clock, ms) was stored, marked in
+    /// flight; `previous` is what it replaced.
     Mine {
         stamp: i64,
         previous: Option<String>,
@@ -242,6 +255,11 @@ enum SharedWindow {
 /// learn that another replica holds it. The window is measured on the
 /// database's clock, so replicas with skewed clocks agree on it. A history
 /// error answers 503: nothing is admitted that the cluster cannot arbitrate.
+///
+/// The claim writes `<ms>:p` (in flight). If the settling write later fails,
+/// the stamp stays in flight: requests inside the window get a retry (503),
+/// never a coalesce into a fire that did not happen, and after
+/// [`IN_FLIGHT_GRACE_MS`] the claim is taken over.
 async fn claim_shared_window(
     state: &ServerState,
     name: &str,
@@ -264,34 +282,22 @@ async fn claim_shared_window(
     let offset = now_ms.saturating_sub(local_now_ms);
     for _ in 0..3 {
         let stored = state.history().meta_get(&key).await.map_err(unavailable)?;
-        if let Some(stamp) = stored.as_deref().and_then(|s| s.parse::<i64>().ok())
+        if let Some((stamp, pending)) = stored.as_deref().and_then(parse_stamp)
             && now_ms.saturating_sub(stamp) < window_ms
             && stamp <= now_ms.saturating_add(window_ms)
+            && !(pending && now_ms.saturating_sub(stamp) >= IN_FLIGHT_GRACE_MS)
         {
-            let pending = state
-                .history()
-                .meta_get(&pending_key(name))
-                .await
-                .map_err(unavailable)?;
             return Ok(SharedWindow::Held {
                 local_stamp: stamp.saturating_sub(offset),
-                in_flight: pending.as_deref() == Some(stamp.to_string().as_str()),
+                in_flight: pending,
             });
         }
         if state
             .history()
-            .meta_compare_and_set(&key, stored.as_deref(), &now_ms.to_string())
+            .meta_compare_and_set(&key, stored.as_deref(), &format!("{now_ms}:p"))
             .await
             .map_err(unavailable)?
         {
-            // Marked in flight until the fire settles. A failure to mark is a
-            // 503: without the marker another replica could coalesce into a
-            // fire that fails.
-            state
-                .history()
-                .meta_put(&pending_key(name), &now_ms.to_string())
-                .await
-                .map_err(unavailable)?;
             return Ok(SharedWindow::Mine {
                 stamp: now_ms,
                 previous: stored,
@@ -303,9 +309,11 @@ async fn claim_shared_window(
     )))
 }
 
-/// End a fire that held the shared window: clear its in-flight marker and, when
+/// End a fire that held the shared window: mark its stamp committed, or, when
 /// the fire did not go through, give the window back (the stamp returns to
-/// what it replaced, but only while it is still ours).
+/// what it replaced, but only while it is still ours). A failed write here is
+/// logged and leaves the stamp in flight, which fails safe (see
+/// [`claim_shared_window`]).
 async fn settle_shared_window(
     state: &ServerState,
     name: &str,
@@ -313,18 +321,21 @@ async fn settle_shared_window(
     previous: Option<String>,
     committed: bool,
 ) {
-    if !committed {
-        let restored = previous.unwrap_or_else(|| i64::MIN.to_string());
-        let _ = state
-            .history()
-            .meta_compare_and_set(&window_key(name), Some(&stamp.to_string()), &restored)
-            .await;
-    }
-    // Only this fire's marker is cleared; a later one's is left alone.
-    let _ = state
+    let next = if committed {
+        format!("{stamp}:c")
+    } else {
+        previous.unwrap_or_else(|| i64::MIN.to_string())
+    };
+    let settled = state
         .history()
-        .meta_compare_and_set(&pending_key(name), Some(&stamp.to_string()), "0")
+        .meta_compare_and_set(&window_key(name), Some(&format!("{stamp}:p")), &next)
         .await;
+    if let Err(error) = settled {
+        tracing::warn!(
+            trigger = %name, %error,
+            "could not settle the shared debounce window; it stays in flight until its grace passes"
+        );
+    }
 }
 
 /// A debounce window this request armed; settled when its fire ends — kept
@@ -440,6 +451,129 @@ mod tests {
         }
     }
 
+    /// PR #1194 round 3 (R3-4, closing R2C1): the claim is ONE write, so there
+    /// is no second write whose failure leaves a stamp that looks committed.
+    /// When the settling write also fails the stamp stays in flight: a retry
+    /// inside the window is told to retry, never coalesced.
+    #[tokio::test]
+    async fn a_failed_commit_write_leaves_the_claim_in_flight() {
+        let (state, writes_down) = crate::serve::test_support::flaky_state_with_writes();
+        let now = chrono::Utc::now().timestamp_millis();
+        let SharedWindow::Mine { stamp, previous } =
+            claim_shared_window(&state, "hook", 60, now).await.unwrap()
+        else {
+            panic!("the first request takes the window");
+        };
+        writes_down.store(true, std::sync::atomic::Ordering::Release);
+        settle_shared_window(&state, "hook", stamp, previous, true).await;
+        writes_down.store(false, std::sync::atomic::Ordering::Release);
+        match claim_shared_window(&state, "hook", 60, now).await.unwrap() {
+            SharedWindow::Held { in_flight, .. } => assert!(
+                in_flight,
+                "an unsettled claim must be retried, not coalesced into"
+            ),
+            _ => panic!("the window is still held"),
+        }
+    }
+
+    /// The same for a fire that failed: its release write failing keeps the
+    /// claim in flight rather than committed.
+    #[tokio::test]
+    async fn a_failed_release_write_leaves_the_claim_in_flight() {
+        let (state, writes_down) = crate::serve::test_support::flaky_state_with_writes();
+        let now = chrono::Utc::now().timestamp_millis();
+        let SharedWindow::Mine { stamp, previous } =
+            claim_shared_window(&state, "hook", 60, now).await.unwrap()
+        else {
+            panic!("the first request takes the window");
+        };
+        writes_down.store(true, std::sync::atomic::Ordering::Release);
+        settle_shared_window(&state, "hook", stamp, previous, false).await;
+        writes_down.store(false, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 60, now).await.unwrap(),
+            SharedWindow::Held {
+                in_flight: true,
+                ..
+            }
+        ));
+    }
+
+    /// A claim nobody settled (its replica died) is taken over once the
+    /// in-flight grace has passed, though the window is still open.
+    #[tokio::test]
+    async fn an_abandoned_claim_is_taken_over_after_the_grace() {
+        let state = crate::serve::test_support::test_state_clustered();
+        let db_now = state.history().db_now().await.unwrap().timestamp_millis();
+        let key = window_key("hook");
+        // Inside the grace: held and in flight.
+        state
+            .history()
+            .meta_put(&key, &format!("{}:p", db_now - 1_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 600, db_now)
+                .await
+                .unwrap(),
+            SharedWindow::Held {
+                in_flight: true,
+                ..
+            }
+        ));
+        // Past the grace, still inside the window: taken over.
+        let abandoned = format!("{}:p", db_now - IN_FLIGHT_GRACE_MS - 1_000);
+        state.history().meta_put(&key, &abandoned).await.unwrap();
+        match claim_shared_window(&state, "hook", 600, db_now)
+            .await
+            .unwrap()
+        {
+            SharedWindow::Mine { previous, .. } => assert_eq!(previous, Some(abandoned)),
+            _ => panic!("an abandoned claim is taken over"),
+        }
+        // A committed stamp is never taken over inside its window, however old.
+        state
+            .history()
+            .meta_put(&key, &format!("{}:c", db_now - IN_FLIGHT_GRACE_MS - 1_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 600, db_now)
+                .await
+                .unwrap(),
+            SharedWindow::Held {
+                in_flight: false,
+                ..
+            }
+        ));
+    }
+
+    /// A stamp in the bare form an earlier build wrote reads as committed.
+    #[tokio::test]
+    async fn a_plain_stamp_reads_as_committed() {
+        let state = crate::serve::test_support::test_state_clustered();
+        let db_now = state.history().db_now().await.unwrap().timestamp_millis();
+        state
+            .history()
+            .meta_put(&window_key("hook"), &(db_now - 1_000).to_string())
+            .await
+            .unwrap();
+        assert!(matches!(
+            claim_shared_window(&state, "hook", 600, db_now)
+                .await
+                .unwrap(),
+            SharedWindow::Held {
+                in_flight: false,
+                ..
+            }
+        ));
+        assert_eq!(parse_stamp("12:p"), Some((12, true)));
+        assert_eq!(parse_stamp("12:c"), Some((12, false)));
+        assert_eq!(parse_stamp("12"), Some((12, false)));
+        assert_eq!(parse_stamp("12:x"), None);
+        assert_eq!(parse_stamp("x:p"), None);
+    }
+
     #[tokio::test]
     async fn a_failed_fire_gives_the_shared_window_back() {
         let state = crate::serve::test_support::test_state_clustered();
@@ -456,15 +590,6 @@ mod tests {
                 SharedWindow::Mine { .. }
             ),
             "a failed fire leaves the window free"
-        );
-        // A later fire's marker is not cleared by an earlier fire's settle.
-        assert!(
-            state
-                .history()
-                .meta_get(&pending_key("hook"))
-                .await
-                .unwrap()
-                .is_some()
         );
     }
 

@@ -1497,6 +1497,62 @@ async fn postgres_claim_scans_and_completion_delivery() {
 /// start, and every fenced write compares them NULL-safely (`IS NOT DISTINCT
 /// FROM`): a token never matches another claim, and an unclaimed write fails
 /// closed against a claimed row. Runs and shards.
+/// PR #1194 round 4 (R4-4): the Postgres claim leaves a busy host's rows out
+/// of the statement itself and still reaches a row stored without a host.
+#[tokio::test]
+async fn postgres_callback_claim_excludes_busy_hosts() {
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "busy-hosts".into(),
+    )
+    .await
+    .unwrap();
+    for i in 0..50 {
+        exec(
+            &url,
+            &format!("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('a{i}', 'pending', 0, 'x', 0, 'hung.test')"),
+        )
+        .await;
+    }
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('b', 'pending', 1, 'x', 0, 'other.test')").await;
+    exec(&url, "INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts, host) VALUES ('legacy', 'pending', 2, 'x', 0, NULL)").await;
+    let busy = ["hung.test".to_string()];
+    let first = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.run_id, "b");
+    let second = h
+        .claim_completion_callback_excluding(&busy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.run_id, "legacy");
+    assert!(
+        h.claim_completion_callback_excluding(&busy)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        text(
+            &url,
+            "SELECT COUNT(*)::text FROM faucet_serve_completion_callbacks WHERE run_id LIKE 'a%' AND (attempts <> 0 OR claim IS NOT NULL)"
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn postgres_claim_fence_is_null_safe_for_runs_and_shards() {
     use sqlx::Row as _;
@@ -2463,5 +2519,108 @@ async fn postgres_feed_settings_lenient_and_retention_statements() {
         detail.schema_timeline.last().map(|v| v.version),
         Some((SCHEMA_VERSION_RETAIN + 3) as u32),
         "the newest version survives pruning"
+    );
+}
+
+/// PR #1194 round 2 (R2F2): a stored schedule's change stamp moves with every
+/// replace on PostgreSQL too (`updated_at || '~' || length(body)`), and a
+/// deleted schedule leaves the list.
+#[tokio::test]
+async fn postgres_schedule_stamps_move_with_every_replace() {
+    use faucet_cli::serve::history::schedules::{ScheduleRecord, ScheduleSpec};
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "stamps".into(),
+    )
+    .await
+    .expect("connect postgres history");
+    let spec: ScheduleSpec = serde_json::from_value(serde_json::json!({
+        "name": "nightly", "cron": "0 2 * * *", "template": {"id": "t"}
+    }))
+    .unwrap();
+    let rec = ScheduleRecord::new(spec, None, "alice", Utc::now());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+    assert!(h.schedule_insert(&rec).await.unwrap());
+    let first = h.schedule_stamps().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "nightly");
+    assert_eq!(h.schedule_stamps().await.unwrap().unwrap(), first);
+
+    // Same record time, a longer body: still a different stamp.
+    let mut with_id = rec.clone();
+    with_id.id = uuid::Uuid::new_v4().to_string();
+    with_id.revision += 1;
+    assert!(h.schedule_replace(&rec, &with_id).await.unwrap());
+    let second = h.schedule_stamps().await.unwrap().unwrap();
+    assert_ne!(second, first);
+
+    assert!(h.schedule_delete("nightly").await.unwrap());
+    assert_eq!(h.schedule_stamps().await.unwrap(), Some(vec![]));
+}
+
+/// PR #1194 round 2 (R2F2): the slim edge statement itself runs on
+/// PostgreSQL. The readers fall back to the plain statement on any error, so
+/// reading through them would pass even with broken slim SQL; this executes the
+/// statement directly and checks what it returns.
+#[tokio::test]
+async fn postgres_slim_edge_statement_runs_and_strips_writer_facets() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    use sqlx::Row as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "slim".into(),
+    )
+    .await
+    .expect("connect postgres history");
+    let obs = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    for (i, pipeline) in ["pa", "pb"].into_iter().enumerate() {
+        h.catalog_record(&CatalogUpdate {
+            run_id: format!("r{i}"),
+            pipeline: pipeline.into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://slim/src", DatasetRole::Source)],
+            sink: obs("csv://slim/dst", DatasetRole::Sink),
+            column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+        })
+        .await
+        .unwrap();
+    }
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let slim = faucet_cli::serve::history::sql::slim_edge_body(&pool);
+    let rows = sqlx::query(&format!("SELECT {slim} AS body FROM faucet_catalog_edges"))
+        .fetch_all(&pool)
+        .await
+        .expect("the slim statement is valid PostgreSQL");
+    assert_eq!(rows.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_str(&rows[0].try_get::<String, _>("body").unwrap()).unwrap();
+    let writers = body["writers"].as_array().expect("writers stay an array");
+    assert_eq!(writers.len(), 2, "{body}");
+    assert!(
+        writers.iter().all(|w| w.get("column_lineage").is_none()),
+        "{body}"
+    );
+    assert!(
+        writers.iter().all(|w| w.get("pipeline").is_some()),
+        "the rest of each writer is kept: {body}"
     );
 }

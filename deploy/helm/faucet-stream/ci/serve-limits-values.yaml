@@ -2,6 +2,9 @@ serve:
   limits:
     headerReadTimeoutSecs: 20
     requestBodyIdleTimeoutSecs: 45
+    requestBodyTotalTimeoutSecs: 600
+    writeTimeoutSecs: 20
+    maxConnectionsPerPeer: 0
     maxConnections: 2048
     shutdownConnectionGraceSecs: 5
     callbackConcurrency: 4

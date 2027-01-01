@@ -1089,6 +1089,18 @@ pub async fn submit(
         )
         .await?;
     }
+    // A tenant's run of an operator's template is confined at run time by the
+    // host list stored with it: a member that does not know the list would
+    // run it unconfined, or (reading a missing list as empty) refuse the
+    // operator's own hosts.
+    if needs_tenant_runtime_policy(principal) {
+        require_member_capability(
+            state,
+            crate::serve::history::CAP_TENANT_RUNTIME_POLICY,
+            TENANT_RUNTIME_POLICY_REFUSAL,
+        )
+        .await?;
+    }
     // A caller's listener needs every member to enforce `--allow-listen`.
     if principal.caller_body() {
         let topology = admitted
@@ -1173,6 +1185,17 @@ pub const RUN_BUDGET_REFUSAL: &str = "run budget unavailable: a cluster member c
      sharded run's budget per shard; finish the rolling upgrade, then retry";
 
 /// The refusal while a cluster member does not enforce policy pins (#1051).
+/// The refusal while a cluster member does not confine a tenant's runs.
+pub const TENANT_RUNTIME_POLICY_REFUSAL: &str = "tenant runs unavailable: a cluster member does not \
+     confine a tenant's run to the hosts its template names; finish the rolling upgrade, then retry";
+
+/// Whether `principal`'s run carries the tenant runtime confinement
+/// ([`crate::serve::history::RunRecord::operator_hosts`]): a tenant's run of
+/// an operator's body.
+fn needs_tenant_runtime_policy(principal: &Principal) -> bool {
+    principal.tenant().is_some() && !principal.caller_body() && principal.operator_hosts().is_some()
+}
+
 pub const POLICY_PIN_REFUSAL: &str = "policy unavailable: a cluster member does not enforce the \
      policy versions a run is admitted under; finish the rolling upgrade, then retry";
 
@@ -3259,6 +3282,29 @@ partition: { kind: offset, total: 0, chunk_size: 10 }
         assert!(matches!(&err, ServeError::Unavailable(m) if m.contains("--policy")));
         state.set_policy_seed_pending(false);
         assert!(refuse_while_unavailable(&state).is_ok());
+    }
+
+    /// PR #1194 round 2 (R2S2): a tenant's run of an operator's template needs
+    /// every member to confine it; other runs do not, and this build
+    /// advertises the capability.
+    #[test]
+    fn a_tenant_run_needs_members_that_confine_it() {
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = Principal::new(actor, crate::runtime::Origin::Trusted);
+        assert!(needs_tenant_runtime_policy(&tenant));
+        assert!(!needs_tenant_runtime_policy(&Principal::local()));
+        let caller = Principal::new(
+            tenant.actor(),
+            crate::runtime::Origin::Caller {
+                allow_subprocess: false,
+            },
+        );
+        assert!(!needs_tenant_runtime_policy(&caller));
+        assert!(
+            crate::serve::history::INSTANCE_CAPABILITIES
+                .contains(&crate::serve::history::CAP_TENANT_RUNTIME_POLICY)
+        );
     }
 
     /// A pinned run waits until every cluster member enforces pins (#1051);

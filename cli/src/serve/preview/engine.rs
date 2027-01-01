@@ -142,8 +142,8 @@ impl PagePlan {
     }
 
     /// `config` with the source's own page size and line limit lowered to the
-    /// plan, for the keys the connector declares. A key the config leaves out
-    /// keeps its default; a `batch_size` of `0` ("do not batch") is left
+    /// plan, for the keys the connector declares. A `batch_size` the config
+    /// leaves out is set to the plan's page size; a `batch_size` of `0` ("do not batch") is left
     /// alone, it is the caller's choice and never sent by the handler.
     pub fn apply(&self, kind: &str, mut config: Value) -> Value {
         let declared = |key: &str| {
@@ -154,11 +154,18 @@ impl PagePlan {
         let Some(obj) = config.as_object_mut() else {
             return config;
         };
-        if declared("batch_size")
-            && let Some(n) = obj.get("batch_size").and_then(Value::as_u64)
-            && n > self.page_rows as u64
-        {
-            obj.insert("batch_size".into(), Value::from(self.page_rows as u64));
+        if declared("batch_size") {
+            // A page arrives whole, so a key the config leaves out would page
+            // at the source's own default (often 1000 rows of up to
+            // `max_line` each): the plan's page size is inserted instead.
+            let lowered = match obj.get("batch_size").and_then(Value::as_u64) {
+                Some(0) => None,
+                Some(n) if n <= self.page_rows as u64 => None,
+                _ => Some(self.page_rows as u64),
+            };
+            if let Some(n) = lowered {
+                obj.insert("batch_size".into(), Value::from(n));
+            }
         }
         if declared("max_line_bytes") {
             let lowered = match obj.get("max_line_bytes").and_then(Value::as_u64) {
@@ -699,6 +706,12 @@ mod tests {
         assert_eq!(kept["max_line_bytes"], 4 * 1024 * 1024);
         let zero = default.apply("jsonl", serde_json::json!({"path": "p", "batch_size": 0}));
         assert_eq!(zero["batch_size"], 0);
+        // A declared `batch_size` the config omits is set to the plan's page
+        // size (R2C2), for a real connector as well as the built-in kind.
+        let omitted = default.apply("file", serde_json::json!({"path": "p"}));
+        assert_eq!(omitted["batch_size"], 32);
+        let null = default.apply("file", serde_json::json!({"path": "p", "batch_size": null}));
+        assert_eq!(null["batch_size"], 32);
         // A kind that declares neither key is left as it was.
         let other = default.apply(
             "no-such-kind",

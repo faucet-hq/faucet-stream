@@ -510,10 +510,13 @@ pub struct RunRecord {
     /// For a tenant's run of an operator's template: the hosts the operator
     /// wrote literally into the stored body, which the run may reach although
     /// they are private ([`crate::serve::load::operator_written_hosts`]).
-    /// A claim, a shard or a re-load on a peer applies the same list. Records
-    /// without it (older releases, non-tenant runs) allow none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub operator_hosts: Vec<String>,
+    /// A claim, a shard or a re-load on a peer applies the same list. `None`
+    /// is a record stored before the field existed, or one that is not a
+    /// tenant's run of an operator's template: it runs unconfined, as such
+    /// runs did before the list. `Some(vec![])` is a confined run with no
+    /// private host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_hosts: Option<Vec<String>>,
     /// The execution pool the run belongs to (#957): only a replica serving
     /// it claims the run, its shards and its re-claims. Records written before
     /// pools existed read as `default`.
@@ -713,7 +716,7 @@ impl RunRecord {
             depends_on: None,
             host_access: false,
             caller_config: false,
-            operator_hosts: Vec::new(),
+            operator_hosts: None,
             caller_params: Default::default(),
             pool: crate::serve::pools::default_pool(),
             submitted_by: None,
@@ -863,6 +866,11 @@ pub const CAP_CONNECTION_GENERATION: &str = "connection_generation";
 /// A member checks, when it builds a connector for a caller's run, whether
 /// the connector would use the server's own identity.
 pub const CAP_HOST_CREDENTIALS: &str = "host_credentials";
+/// A member confines a tenant's run of an operator's template to the
+/// private hosts the operator wrote into it (`RunRecord.operator_hosts`). A
+/// member without it would run such a run unconfined, or read a stored one's
+/// missing list as "no host allowed".
+pub const CAP_TENANT_RUNTIME_POLICY: &str = "tenant_runtime_policy";
 /// A member holds a caller's config to the reference kinds added after
 /// `x-faucet-resource: path | url | command` (a listener's address).
 pub const CAP_REFERENCE_KINDS_V2: &str = "reference_kinds_v2";
@@ -943,6 +951,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_IDEM_REQUEST_DIGEST,
     CAP_CONNECTION_GENERATION,
     CAP_HOST_CREDENTIALS,
+    CAP_TENANT_RUNTIME_POLICY,
     CAP_REFERENCE_KINDS_V2,
     CAP_DYNAMIC_ROWS_PIN,
     CAP_SHARD_START,
@@ -1970,6 +1979,20 @@ pub trait RunHistory: Send + Sync {
         &self,
     ) -> Result<Option<super::callback::ClaimedCompletion>, HistoryError> {
         Ok(None)
+    }
+
+    /// [`claim_completion_callback`](Self::claim_completion_callback) skipping
+    /// every row whose receiver host is in `busy_hosts` (a host this replica
+    /// already delivers to at its limit), so a backlog of one hung receiver
+    /// is never claimed and handed back row by row (#1194 round 4, R4-4).
+    /// A row stored without a host (an older release) is never skipped.
+    /// Default: the unfiltered claim.
+    async fn claim_completion_callback_excluding(
+        &self,
+        busy_hosts: &[String],
+    ) -> Result<Option<super::callback::ClaimedCompletion>, HistoryError> {
+        let _ = busy_hosts;
+        self.claim_completion_callback().await
     }
 
     async fn settle_completion_callback(
