@@ -1817,7 +1817,7 @@ pub(crate) async fn enqueue(
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();
-    rec.operator_hosts = principal.operator_hosts().to_vec();
+    rec.operator_hosts = principal.operator_hosts().map(<[String]>::to_vec);
     rec.caller_params = req.caller_fields.clone();
     rec.pool = req
         .pool
@@ -2787,6 +2787,29 @@ fn spawn_run(
 /// and `false` for a cluster claim-path run that never reserved one (#228).
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
+/// Screen a tenant run's config again under its run-time reference policy:
+/// the hosts its connectors dial with their own drivers are resolved now, so a
+/// name re-pointed while the run waited (queue, approval) is refused. Not
+/// address pinning: a driver resolves the name itself when it connects, so a
+/// re-pointing in the seconds between this check and the dial remains.
+pub(crate) fn rescreen_tenant_hosts(
+    principal: &crate::runtime::Principal,
+    cfg: &crate::config::PipelineConfig,
+    nodes: &[crate::expand::ExpandedNode],
+) -> Result<(), String> {
+    if principal.tenant().is_none() {
+        return Ok(());
+    }
+    let Some(policy) = principal.reference_policy() else {
+        return Ok(());
+    };
+    if !policy.refuses_local_hosts() {
+        return Ok(());
+    }
+    crate::serve::load::refuse_server_paths_with(cfg, nodes, principal.body_origin(), &policy)
+        .map_err(|e| format!("a host the run connects to no longer passes the tenant network policy: {e}"))
+}
+
 async fn execute_run(
     state: ServerState,
     principal: crate::runtime::Principal,
@@ -2898,6 +2921,25 @@ async fn execute_run(
             return;
         }
     };
+    // A run admitted on this server is executed as admitted, so a host a
+    // tenant's connector dials with its own driver was last resolved when the
+    // run was submitted. Resolve it again right before the run starts, as a
+    // cluster claim does by reloading the config (#1194 round 2, R2S4).
+    if !claim_path && let Err(reason) = rescreen_tenant_hosts(&principal, &cfg, &nodes) {
+        finalize(
+            &state,
+            Some(own.clone()),
+            &run_id,
+            started,
+            Terminal::Failed {
+                reason,
+                records: 0,
+                invs: Vec::new(),
+            },
+        )
+        .await;
+        return;
+    }
 
     // Cooperative-cancel token the pipeline observes so it flushes buffered
     // output (e.g. a Parquet footer, an S3 multipart upload) at its next
@@ -3805,6 +3847,38 @@ fn recount_refusal(
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
     use super::*;
+
+    /// PR #1194 round 2 (R2S4): a tenant run's hosts are screened again right
+    /// before it starts, so a private host that appeared while it queued is
+    /// refused; an operator's run, and a tenant run whose host is public, are
+    /// not.
+    #[cfg(all(feature = "source-rest", feature = "sink-stdout"))]
+    #[test]
+    fn a_tenant_run_is_screened_again_before_it_starts() {
+        let cfg = |base: &str| {
+            crate::config::PipelineConfig::from_value(serde_json::json!({
+                "version": 1,
+                "pipeline": {
+                    "source": {"type": "rest", "config": {"base_url": base}},
+                    "sink": {"type": "stdout", "config": {}}
+                }
+            }))
+            .unwrap()
+        };
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let tenant = crate::runtime::Principal::new(actor, crate::runtime::Origin::Trusted);
+        let err = rescreen_tenant_hosts(&tenant, &cfg("http://10.1.2.3/api"), &[]).unwrap_err();
+        assert!(err.contains("tenant network policy"), "{err}");
+        rescreen_tenant_hosts(&tenant, &cfg("https://api.example.com/v1"), &[]).unwrap();
+        // Not a tenant's run: nothing to screen again.
+        rescreen_tenant_hosts(
+            &crate::runtime::Principal::local(),
+            &cfg("http://10.1.2.3/api"),
+            &[],
+        )
+        .unwrap();
+    }
 
     /// #1190 SERVE-CORE-L14 (interim): only an oversized invocation list is
     /// reported; the list itself is never truncated.

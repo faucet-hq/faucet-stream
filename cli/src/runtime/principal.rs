@@ -27,7 +27,9 @@ pub struct Principal {
     caller_body: bool,
     /// Hosts the operator wrote literally into the stored template body of a
     /// tenant's run: reachable by that run although private (#1194 review).
-    operator_hosts: Vec<String>,
+    /// `None`: a stored run that never recorded them (see
+    /// [`crate::serve::history::RunRecord::operator_hosts`]).
+    operator_hosts: Option<Vec<String>>,
     #[cfg(feature = "serve")]
     actor: Option<crate::serve::rbac::AuthContext>,
 }
@@ -40,7 +42,7 @@ impl Principal {
             tenant: None,
             origin: Origin::Local,
             caller_body: false,
-            operator_hosts: Vec::new(),
+            operator_hosts: Some(Vec::new()),
             #[cfg(feature = "serve")]
             actor: None,
         }
@@ -87,14 +89,15 @@ impl Principal {
             self.caller_body,
             matches!(self.origin, Origin::ServerFile),
             self.tenant.as_deref(),
-            &self.operator_hosts,
+            self.operator_hosts.as_deref(),
         )
     }
 
     /// The hosts the operator wrote into the stored template body of this
-    /// tenant run ([`crate::serve::load::operator_written_hosts`]).
-    pub fn operator_hosts(&self) -> &[String] {
-        &self.operator_hosts
+    /// tenant run ([`crate::serve::load::operator_written_hosts`]); `None`
+    /// for a stored run that never recorded them.
+    pub fn operator_hosts(&self) -> Option<&[String]> {
+        self.operator_hosts.as_deref()
     }
 
     /// No runtime reference policy outside `faucet serve`.
@@ -115,7 +118,7 @@ fn scoped_policy(
     caller_body: bool,
     server_file: bool,
     tenant: Option<&str>,
-    operator_hosts: &[String],
+    operator_hosts: Option<&[String]>,
 ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
     if caller_body {
         return Some(std::sync::Arc::new(
@@ -130,10 +133,10 @@ fn scoped_policy(
     if server_file {
         return None;
     }
-    tenant.map(|_| {
-        std::sync::Arc::new(
-            crate::serve::references::installed().tenant_runtime_with(operator_hosts),
-        )
+    // A record without the list (an older release stored it) keeps the
+    // behaviour it was admitted under; an empty list confines the run.
+    tenant.zip(operator_hosts).map(|(_, hosts)| {
+        std::sync::Arc::new(crate::serve::references::installed().tenant_runtime_with(hosts))
     })
 }
 
@@ -148,7 +151,7 @@ pub fn record_reference_policy(
         rec.caller_config,
         rec.host_access,
         rec.tenant.as_deref(),
-        &rec.operator_hosts,
+        rec.operator_hosts.as_deref(),
     )
 }
 
@@ -162,7 +165,7 @@ impl Principal {
             tenant: actor.tenant.clone(),
             origin,
             caller_body: matches!(origin, Origin::Caller { .. }),
-            operator_hosts: Vec::new(),
+            operator_hosts: Some(Vec::new()),
             actor: Some(actor),
         }
     }
@@ -214,7 +217,7 @@ impl Principal {
     /// the hosts the operator wrote into the template body it runs.
     #[must_use]
     pub fn with_operator_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.operator_hosts = hosts;
+        self.operator_hosts = Some(hosts);
         self
     }
 
@@ -385,9 +388,9 @@ mod tests {
             chrono::Utc::now(),
         );
         rec.tenant = Some("acme".into());
-        rec.operator_hosts = vec!["billing.internal".into()];
+        rec.operator_hosts = Some(vec!["billing.internal".into()]);
         let stored = Principal::stored(&state, crate::serve::rbac::AuthContext::runtime(), &rec);
-        assert_eq!(stored.operator_hosts(), ["billing.internal"]);
+        assert_eq!(stored.operator_hosts(), Some(&["billing.internal".to_string()][..]));
         let policy = stored.reference_policy().unwrap();
         assert!(policy.check_url("http://billing.internal/x").is_ok());
         assert!(policy.check_url("http://10.9.9.9/x").is_err());
@@ -396,6 +399,18 @@ mod tests {
         assert!(outside.check_url("http://10.9.9.9/x").is_err());
         rec.host_access = true;
         assert!(record_reference_policy(&rec).is_none());
+        rec.host_access = false;
+
+        // PR #1194 round 2 (R2S2): a record an older release stored has no
+        // list, and runs as it did then: not confined to an empty one. A
+        // stored empty list does confine.
+        rec.operator_hosts = None;
+        assert!(record_reference_policy(&rec).is_none());
+        let old = Principal::stored(&state, crate::serve::rbac::AuthContext::runtime(), &rec);
+        assert!(old.operator_hosts().is_none() && old.reference_policy().is_none());
+        rec.operator_hosts = Some(Vec::new());
+        let policy = record_reference_policy(&rec).unwrap();
+        assert!(policy.check_url("http://10.9.9.9/x").is_err());
     }
 
     /// The operator's own body keeps the server's identity even when the run
