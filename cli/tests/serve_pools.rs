@@ -192,14 +192,14 @@ async fn wait_members(base: &str, n: usize) {
     let client = reqwest::Client::new();
     for _ in 0..400 {
         let v: Value = client
-            .get(format!("{base}/readyz"))
+            .get(format!("{base}/v1/cluster"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if v["cluster"]["members"].as_array().map_or(0, Vec::len) >= n {
+        if v["members"].as_array().map_or(0, Vec::len) >= n {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -274,7 +274,13 @@ async fn two_pools_share_one_history_and_never_run_each_others_work() {
         .await
         .unwrap();
     assert_eq!(ready["cluster"]["pools"], json!(["a"]));
-    let mut advertised: Vec<Value> = ready["cluster"]["members"]
+    let cluster: Value = reqwest::get(format!("{a}/v1/cluster"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut advertised: Vec<Value> = cluster["members"]
         .as_array()
         .unwrap()
         .iter()

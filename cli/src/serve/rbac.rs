@@ -713,6 +713,8 @@ pub fn required_permission(method: &Method, matched_path: &str) -> Option<Permis
         (&Method::GET, "/v1/runs/{id}/config") => Some(RunRead),
         // Fleet overview (#1006): aggregates of what `GET /v1/runs` lists.
         (&Method::GET, "/v1/overview") => Some(RunRead),
+        // The cluster's live members (#1190), moved off the anonymous `/readyz`.
+        (&Method::GET, "/v1/cluster") => Some(RunRead),
         (&Method::GET, "/v1/schemas") => Some(SchemaRead),
         (&Method::GET, "/v1/schemas/{kind}/{name}") => Some(SchemaRead),
         (&Method::POST, "/v1/doctor") => Some(Doctor),
@@ -971,6 +973,7 @@ pub fn audit_action(method: &Method, matched_path: &str) -> &'static str {
         (&Method::GET, "/v1/runs/{id}/logs") => "run.logs",
         (&Method::GET, "/v1/runs/{id}/config") => "run.config",
         (&Method::GET, "/v1/overview") => "overview.get",
+        (&Method::GET, "/v1/cluster") => "cluster.get",
         (&Method::GET, "/v1/schemas") => "schema.list",
         (&Method::GET, "/v1/schemas/{kind}/{name}") => "schema.get",
         (&Method::POST, "/v1/doctor") => "doctor",

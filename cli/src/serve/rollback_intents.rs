@@ -115,8 +115,33 @@ async fn update_index(
     Err(unavailable("the index kept changing; retry"))
 }
 
+/// The open count as this process last saw it (set with the gauge): what
+/// `/readyz` shows, so a probe costs no history read (#1190, SERVE-CORE-L3).
+static OPEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn gauge(open: usize) {
+    OPEN_COUNT.store(open, std::sync::atomic::Ordering::Relaxed);
     metrics::gauge!("faucet_serve_rollbacks_pending").set(open as f64);
+}
+
+/// The open count of the last read (no history read): at most one lease tick
+/// old.
+pub fn cached_count() -> usize {
+    OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Intents a server judged not finishable (their run stored no config, or
+/// they are past the automatic limit): not re-read every tick. Keyed by the
+/// history they belong to, so several servers in one process stay apart.
+fn settled() -> &'static std::sync::Mutex<std::collections::HashSet<(usize, String)>> {
+    static SETTLED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(usize, String)>>,
+    > = std::sync::OnceLock::new();
+    SETTLED.get_or_init(Default::default)
+}
+
+fn history_key(state: &ServerState) -> usize {
+    std::sync::Arc::as_ptr(&state.history()) as *const () as usize
 }
 
 /// Remember `intent` before its rollback runs. Refused (503) at
@@ -189,11 +214,38 @@ pub async fn report(state: &ServerState) -> usize {
 /// gone (a person finished it) is reaped once it is older than
 /// [`STALE_GRACE`]. A single server only reports.
 pub async fn resume_open(state: &ServerState) {
-    let open = open(state).await;
-    metrics::gauge!("faucet_serve_rollbacks_pending").set(open.len() as f64);
-    if open.is_empty() || !state.cluster().enabled() {
+    // One read of the index sets the gauge; a single server reads nothing
+    // more (it only reports), and a cluster member loads an intent's record
+    // only while it might still be finished here (#1190, SERVE-CORE-L12).
+    let ids = open_ids(state).await;
+    gauge(ids.len());
+    let me = history_key(state);
+    if let Ok(mut judged) = settled().lock() {
+        judged.retain(|(h, id)| *h != me || ids.contains(id));
+    }
+    if ids.is_empty() || !state.cluster().enabled() {
         return;
     }
+    let mut open = Vec::new();
+    for id in &ids {
+        if settled()
+            .lock()
+            .is_ok_and(|judged| judged.contains(&(me, id.clone())))
+        {
+            continue;
+        }
+        if let Ok(Some(text)) = state.history().meta_get(&intent_key(id)).await
+            && let Ok(intent) = serde_json::from_str::<RollbackIntent>(&text)
+        {
+            open.push(intent);
+        }
+    }
+    open.sort_by_key(|i| i.requested_at);
+    let judge = |intent: &RollbackIntent| {
+        if let Ok(mut judged) = settled().lock() {
+            judged.insert((me, intent_id(&intent.run_id, &intent.invocation_id)));
+        }
+    };
     for intent in open {
         let rec = match state.history().get(&intent.run_id).await {
             Ok(Some(rec)) => rec,
@@ -205,12 +257,14 @@ pub async fn resume_open(state: &ServerState) {
         };
         if rec.config_body.is_none() {
             tracing::warn!(run_id = %intent.run_id, "an interrupted rollback cannot be finished by the server: the run's config is not stored; use `faucet rollback --resume`");
+            judge(&intent);
             continue;
         }
         // The same rule as at run start: an undo requested long ago is not
         // finished automatically; a person checks it and resumes it.
         if Utc::now() - intent.requested_at > crate::rollback::MAX_AUTO_AGE {
             tracing::warn!(run_id = %intent.run_id, requested_at = %intent.requested_at, "an interrupted rollback is older than the automatic-completion limit; finish it with `faucet rollback --resume`");
+            judge(&intent);
             continue;
         }
         let principal = crate::runtime::Principal::new(

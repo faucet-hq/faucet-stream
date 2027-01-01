@@ -486,16 +486,14 @@ async fn two_process_pools_keep_runs_on_their_replicas() {
         let client = client.clone();
         async move {
             let v: serde_json::Value = match client
-                .get(format!("http://127.0.0.1:{port}/readyz"))
+                .get(format!("http://127.0.0.1:{port}/v1/cluster"))
                 .send()
                 .await
             {
                 Ok(r) => r.json().await.unwrap_or_default(),
                 Err(_) => return usize::MAX,
             };
-            v["cluster"]["members"]
-                .as_array()
-                .map_or(usize::MAX, Vec::len)
+            v["members"].as_array().map_or(usize::MAX, Vec::len)
         }
     };
     let wait_members = |port: u16, n: usize| async move {

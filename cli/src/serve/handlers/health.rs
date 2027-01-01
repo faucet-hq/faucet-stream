@@ -63,7 +63,7 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
     });
     // Interrupted rollbacks the server knows of (#1168 O3): informational, the
     // scope they fence is not the server's.
-    let rollbacks_pending = crate::serve::rollback_intents::report(&state).await;
+    let rollbacks_pending = crate::serve::rollback_intents::cached_count();
     let body = json!({
         "status": if code == StatusCode::OK { "ready" } else { "not_ready" },
         "rollbacks_pending": rollbacks_pending,
@@ -83,15 +83,11 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
             "enabled": state.cluster().enabled(),
             "instances": state.cluster().members(),
             "pools": state.cluster().pools(),
-            "members": state.cluster().live_members().iter().map(|m| json!({
-                "instance_id": m.instance_id,
-                "listen": m.listen,
-                "pools": m.pools,
-                "capabilities": m.capabilities,
-                "clock_offset_ms": m.clock_offset_ms,
-                "in_flight": m.in_flight,
-                "max_concurrent": m.max_concurrent,
-            })).collect::<Vec<_>>(),
+            // Only aggregates: each member's instance id, address and
+            // capabilities are read through `GET /v1/cluster`, behind the
+            // token (#1190, SERVE-CORE-L3).
+            "in_flight": state.cluster().live_members().iter().map(|m| m.in_flight).sum::<u32>(),
+            "max_concurrent": state.cluster().live_members().iter().map(|m| m.max_concurrent).sum::<u32>(),
         },
         "triggers": triggers,
         "feeds": feeds,
@@ -207,7 +203,9 @@ mod tests {
                 capabilities: Some(vec!["policy_pin".into()]),
                 clock_offset_ms: Some(12),
             }]);
-        let resp = readyz(axum::extract::State(st)).await.into_response();
+        let resp = readyz(axum::extract::State(st.clone()))
+            .await
+            .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
             .await
@@ -216,13 +214,20 @@ mod tests {
         assert_eq!(v["cluster"]["enabled"], true);
         assert_eq!(v["cluster"]["instances"], 3);
         assert_eq!(v["cluster"]["pools"], serde_json::json!(["default"]));
-        assert_eq!(
-            v["cluster"]["members"][0]["pools"],
-            serde_json::json!(["private"])
-        );
-        assert_eq!(v["cluster"]["members"][0]["listen"], "10.0.0.2:8080");
-        assert_eq!(v["cluster"]["members"][0]["capabilities"][0], "policy_pin");
-        assert_eq!(v["cluster"]["members"][0]["clock_offset_ms"], 12);
+        // #1190 SERVE-CORE-L3: the anonymous probe lists no member (instance
+        // id, address, capabilities), only aggregates.
+        assert!(v["cluster"].get("members").is_none(), "{v}");
+        assert_eq!(v["cluster"]["in_flight"], 1);
+        assert_eq!(v["cluster"]["max_concurrent"], 4);
+        let listed =
+            crate::serve::handlers::cluster_members::cluster_members(axum::extract::State(st))
+                .await;
+        let m = &listed.0["members"][0];
+        assert_eq!(m["pools"], serde_json::json!(["private"]));
+        assert_eq!(m["listen"], "10.0.0.2:8080");
+        assert_eq!(m["capabilities"][0], "policy_pin");
+        assert_eq!(m["clock_offset_ms"], 12);
+        assert_eq!(listed.0["instances"], 3);
         assert_eq!(v["pending_finalize"], 0);
         assert_eq!(v["rollbacks_pending"], 0);
         assert!(v["policy_seed"].is_null());
