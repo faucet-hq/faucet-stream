@@ -18,7 +18,7 @@ use faucet_core::FaucetError;
 use faucet_core::rollback::{
     JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, TOMBSTONE_TABLE,
     already_undone, key_json, parse_tombstone_image, plan_keys, plan_restore, tombstone_image,
-    tombstone_key, tombstone_undoing_key,
+    tombstone_key, tombstone_restored_key, tombstone_undoing_key,
 };
 use serde_json::Value;
 use sqlx::{MySqlConnection, Row};
@@ -32,6 +32,9 @@ struct Tombstones {
     undone: Option<(u64, u64)>,
     /// A non-transactional undo started and has not recorded its end.
     undoing: Option<(u64, u64)>,
+    /// An in-place undo replaced the rows (written in that transaction) and has
+    /// not recorded its end (G-SQL-L2).
+    restored: Option<(u64, u64)>,
 }
 
 /// The journal SQL of the MySQL dialect: InnoDB caps an index at 3072 bytes
@@ -488,6 +491,15 @@ impl MysqlDriver {
                     // The swap ran before the failure: finish what is left.
                     return self.finish_undoing(&mut conn, run_id, restored, opts).await;
                 }
+                if let Some((_, rows)) = tomb.restored {
+                    // The in-place restore committed (its marker is part of that
+                    // transaction) and only the kept table is left to drop. The
+                    // target now holds the restored rows, which the conflict
+                    // check would read as a later run's.
+                    return self
+                        .finish_restored(&mut conn, run_id, rows, opts)
+                        .await;
+                }
                 if opts.dry_run {
                     // The `undoing` marker is written before the undo's first
                     // statement, so an undo is in progress, possibly with its
@@ -546,9 +558,10 @@ impl MysqlDriver {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| sink_err("read tombstone", e))?;
-        let (undone, undoing) = (
+        let (undone, undoing, restored) = (
             tombstone_key(&self.config.table_name),
             tombstone_undoing_key(&self.config.table_name),
+            tombstone_restored_key(&self.config.table_name),
         );
         let mut out = Tombstones::default();
         for r in &rows {
@@ -559,6 +572,8 @@ impl MysqlDriver {
                 out.undone = Some(counts);
             } else if key == undoing {
                 out.undoing = Some(counts);
+            } else if key == restored {
+                out.restored = Some(counts);
             }
         }
         Ok(out)
@@ -625,7 +640,44 @@ impl MysqlDriver {
             run_id,
             &tombstone_undoing_key(&self.config.table_name),
         )
+        .await?;
+        // The in-place undo's marker (absent for every other undo).
+        self.delete_tombstone(
+            &mut *conn,
+            run_id,
+            &tombstone_restored_key(&self.config.table_name),
+        )
         .await
+    }
+
+    /// A retry that finds the in-place restore committed (the `restored`
+    /// marker) with the kept table still there: drop it and record the undo.
+    async fn finish_restored(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        run_id: &str,
+        restored: u64,
+        opts: &RollbackOptions,
+    ) -> Result<RollbackOutcome, FaucetError> {
+        if opts.dry_run {
+            return Ok(RollbackOutcome {
+                restored,
+                applied: false,
+                note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
+                ..Default::default()
+            });
+        }
+        let prev = quote_ident_mysql(&self.previous_table_name());
+        sqlx::query(&format!("DROP TABLE IF EXISTS {prev}"))
+            .execute(&mut **conn)
+            .await
+            .map_err(|e| sink_err("drop previous table", e))?;
+        self.complete_undo(conn, run_id, restored).await?;
+        Ok(RollbackOutcome {
+            restored,
+            applied: true,
+            ..Default::default()
+        })
     }
 
     /// A retry that finds the swap done (the kept table is gone, the `undoing`
@@ -844,10 +896,22 @@ impl MysqlDriver {
         // A target with foreign keys or triggers gets its rows back in place,
         // keeping its definition (#789 SQL-108).
         if !deps.pinned.is_empty() {
-            crate::sink::replace_rows_in_place(
+            // The `restored` marker commits with the rows, so a crash before the
+            // kept table is dropped never leaves the restored rows unmarked.
+            let marker = crate::sink::TxStatement {
+                sql: journal_sql().insert(1),
+                binds: vec![
+                    Some(run_id.to_string()),
+                    Some(TOMBSTONE_TABLE.to_string()),
+                    Some(tombstone_restored_key(&self.config.table_name)),
+                    Some(tombstone_image(0, restored as u64)),
+                ],
+            };
+            crate::sink::replace_rows_in_place_with(
                 conn,
                 &self.config.table_name,
                 &self.previous_table_name(),
+                &[marker],
             )
             .await?;
             sqlx::query(&format!("DROP TABLE IF EXISTS {prev}"))

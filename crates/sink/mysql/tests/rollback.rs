@@ -668,3 +668,119 @@ async fn a_long_table_name_keeps_and_restores_its_previous_copy() {
         .unwrap();
     assert!(out.applied && out.restored == 1, "{out:?}");
 }
+
+const PIN_USERS: &str =
+    "CREATE TRIGGER users_pin BEFORE INSERT ON users FOR EACH ROW SET NEW.name = NEW.name";
+
+/// G-SQL-L2: an in-place undo (a target with a trigger keeps its definition)
+/// completes normally: the rows come back, the kept table goes, a repeat is
+/// answered from the tombstone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_place_overwrite_undo_restores_the_rows() {
+    let (_c, url) = start_mysql().await;
+    exec(&url, CREATE_USERS).await;
+    exec(
+        &url,
+        "INSERT INTO users VALUES (1, 'old-1', 'r0'), (2, 'old-2', 'r0')",
+    )
+    .await;
+    overwrite_run(&url, "r1", true, &[user(9, "new-9", "r1")]).await;
+    exec(&url, PIN_USERS).await;
+    let sink = MysqlSink::new(config(&url, "users", WriteSpec::default()))
+        .await
+        .unwrap();
+    let out = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert_eq!((out.restored, out.applied, out.conflicts), (2, true, 0), "{out:?}");
+    assert_eq!(rows(&url).await.len(), 2);
+    assert!(!table_exists(&url, "users__faucet_prev").await);
+    let again = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert!(
+        again.note.as_deref().is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
+}
+
+/// G-SQL-L2: the crash window after the in-place restore committed and before
+/// the kept table was dropped. The restore wrote its `restored` marker in the
+/// same transaction, so the retry finishes without reading the restored rows
+/// as a later run's conflict (it used to answer `blocked` until `force`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_the_in_place_restore_finishes_without_a_false_conflict() {
+    let (_c, url) = start_mysql().await;
+    exec(&url, CREATE_USERS).await;
+    exec(
+        &url,
+        "INSERT INTO users VALUES (1, 'old-1', 'r0'), (2, 'old-2', 'r0')",
+    )
+    .await;
+    overwrite_run(&url, "r1", true, &[user(9, "new-9", "r1")]).await;
+    exec(&url, PIN_USERS).await;
+    // The state the crash leaves: the rows are back, the kept table remains,
+    // and the markers say so.
+    exec(&url, "DELETE FROM users").await;
+    exec(&url, "INSERT INTO users SELECT * FROM users__faucet_prev").await;
+    let journal =
+        faucet_common_sql::SqlDialect::journal_sql(&faucet_common_sql::dialects::Mysql).unwrap();
+    exec(&url, &journal.create()).await;
+    let pool = sqlx::MySqlPool::connect(&url).await.expect("pool");
+    let insert_sql = journal.insert(1);
+    let marker = |key: String| {
+        sqlx::query(&insert_sql)
+            .bind("r1")
+            .bind(faucet_core::rollback::TOMBSTONE_TABLE)
+            .bind(key)
+            .bind(Some(faucet_core::rollback::tombstone_image(0, 2)))
+    };
+    marker(faucet_core::rollback::tombstone_undoing_key("users"))
+        .execute(&pool)
+        .await
+        .expect("the undoing marker");
+    let sink = MysqlSink::new(config(&url, "users", WriteSpec::default()))
+        .await
+        .unwrap();
+
+    // Markers of an earlier release (no `restored`) behave as they did: the
+    // restored rows read as conflicts.
+    let old = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert_eq!((old.applied, old.conflicts), (false, 2), "{old:?}");
+
+    marker(faucet_core::rollback::tombstone_restored_key("users"))
+        .execute(&pool)
+        .await
+        .expect("the restored marker");
+    pool.close().await;
+    let mut dry = opts(RollbackMode::Overwrite);
+    dry.dry_run = true;
+    let out = sink.rollback_run("r1", &dry).await.unwrap();
+    assert_eq!((out.restored, out.applied), (2, false), "{out:?}");
+    assert_eq!(
+        out.note.as_deref(),
+        Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE)
+    );
+    assert!(table_exists(&url, "users__faucet_prev").await, "a dry run changes nothing");
+
+    let out = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert_eq!((out.restored, out.applied, out.conflicts), (2, true, 0), "{out:?}");
+    assert!(!table_exists(&url, "users__faucet_prev").await);
+    assert_eq!(rows(&url).await.len(), 2);
+    let again = sink
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert!(
+        again.note.as_deref().is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
+}

@@ -549,7 +549,11 @@ so a journaled page stays one transaction. Before-images keep binary columns as
 unwrapped base64 (any length), `BIT` as its integer and `DECIMAL` as exact text, and leave generated
 columns out, so a restore writes back exactly what was there. Rolling back an
 overwrite of a table with foreign keys or triggers puts the previous rows back
-in place rather than renaming.
+in place rather than renaming; that restore writes a `restored` row in the same
+transaction as the rows, so a retry after a crash between the restore and the
+drop of the kept table finishes the undo instead of reading the restored rows as
+a later run's conflict (an undo started by an earlier release has no such row and
+behaves as before).
 
 ## Value fidelity
 

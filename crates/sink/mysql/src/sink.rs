@@ -567,6 +567,25 @@ pub(crate) async fn replace_rows_in_place(
     target: &str,
     source: &str,
 ) -> Result<(), FaucetError> {
+    replace_rows_in_place_with(conn, target, source, &[]).await
+}
+
+/// A statement run inside the replace's transaction, so it commits with the
+/// rows or not at all.
+pub(crate) struct TxStatement {
+    pub sql: String,
+    pub binds: Vec<Option<String>>,
+}
+
+/// [`replace_rows_in_place`] that also runs `extra` in the same transaction,
+/// after the rows are in place and before the commit (G-SQL-L2: the rollback's
+/// "rows restored" marker lands atomically with the restore).
+pub(crate) async fn replace_rows_in_place_with(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+    target: &str,
+    source: &str,
+    extra: &[TxStatement],
+) -> Result<(), FaucetError> {
     let into = insertable_columns(conn, target).await?;
     let from = insertable_columns(conn, source).await?;
     let cols = into
@@ -610,6 +629,13 @@ pub(crate) async fn replace_rows_in_place(
                     )));
                 }
             }
+        }
+        for stmt in extra {
+            let mut q = sqlx::query(&stmt.sql);
+            for bind in &stmt.binds {
+                q = q.bind(bind.clone());
+            }
+            q.execute(&mut *tx).await.map_err(err)?;
         }
         tx.commit().await.map_err(err)
     }
