@@ -171,3 +171,7 @@ Every statement runs through the pipeline's `CallContext` (#880): the run's dead
 ## License
 
 Licensed under either of Apache-2.0 or MIT at your option.
+
+## Corrupt bookmarks
+
+An LSN that is not 20 ASCII hex digits (including non-ASCII text in a stored bookmark) is a typed `Source` error, never a panic.

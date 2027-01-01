@@ -500,3 +500,7 @@ For a caller's run the storage only signs with the S3 keys in the properties —
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+## Concurrent first writers and validation
+
+Two writers creating the same table at once both succeed: the one that loses the create loads the other's table (and likewise for the namespace). `bucket[N]` / `truncate[N]` widths are `u32`, and `parquet.compression` is checked when the config is validated, not on the first write.

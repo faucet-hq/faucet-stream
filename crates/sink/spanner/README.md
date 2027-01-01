@@ -193,3 +193,9 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 - **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
 - **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
 - `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.
+
+## Generated columns and commit size
+
+- A `GENERATED ALWAYS AS (...) STORED` column is never written: a record carrying its value is accepted and the value dropped with a warning (once per column). Generated columns stay in the reported schema, so a source that carries them causes no `ADD COLUMN`.
+- Append and upsert commits close a chunk at 50 MiB of estimated value bytes (as well as the row and 60,000-cell limits); a row larger than that ships alone.
+- An exactly-once page commits atomically with its token and cannot be split: it is refused with a non-retriable error (naming the limit and the source `batch_size` to lower) only when it certainly cannot fit one Spanner commit: more than 80,000 mutated cells or about 95 MiB estimated.

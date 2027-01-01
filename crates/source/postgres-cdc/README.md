@@ -396,3 +396,7 @@ The replication connect, the slot calls (create, advance, start, drop), the cata
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+## Read-ahead bounds
+
+`max_buffered_events` (1 to `usize::MAX >> 4`) and `max_buffered_bytes` (1 to `u32::MAX`) are validated. Under `faucet serve`, a caller-submitted config is held to 100,000 events and 256 MiB (`x-faucet-caller-max`).

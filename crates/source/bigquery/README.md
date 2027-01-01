@@ -317,3 +317,7 @@ The source reports its backend round trips (`query`, `poll`, `job`) and the
 `bytes_processed` cost signal (`totalBytesProcessed` of each query job) to
 faucet's usage meter, priced with `usage.pricing.warehouse.bigquery_per_tib_scanned`;
 see the [usage cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/usage/).
+
+## Job cancellation
+
+A query job the source no longer reads is cancelled: on `poll_timeout` (the error says whether the cancel was accepted), on an error or a spent call context (awaited, bounded at 10 s), and when the read is dropped (run cancel, shutdown, a consumer that stops early; sent from a detached task). A job that finished is never cancelled. `jobTimeoutMs` is not sent: the client library's `jobs.query` request has no such field.

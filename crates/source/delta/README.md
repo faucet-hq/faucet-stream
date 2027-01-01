@@ -102,3 +102,7 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 The table's object store is then built from those options alone: nothing is filled in from the server's environment (`AWS_SESSION_TOKEN`, `AZURE_STORAGE_ACCOUNT_KEY`, `GOOGLE_SERVICE_ACCOUNT`, …), as delta-rs does for an unchecked config.
 
 Local tables use none. The same check runs when a table is opened or created.
+
+## Validation
+
+`timestamp` (time travel) must be an RFC 3339 instant and is checked when the config is validated.
