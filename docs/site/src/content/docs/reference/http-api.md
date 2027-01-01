@@ -1054,6 +1054,12 @@ transform chain's input and output, the same view `faucet run --output json`
 prints — and, for a source with a head, `source_lag` at the end of the
 invocation (`bytes` / `events` / `seconds`, #733).
 
+A run with more than 50,000 invocations stores each one compacted: `batches`,
+`source_lag` and the priced `usage.cost` lines (`lines`, `not_reported`) are
+absent from its invocations in `GET /v1/runs/{id}`. The invocation list itself
+stays whole, and every other field (`records_written`, `rows`, `error`, `status`,
+`usage` totals) is kept; the priced estimate stays in `GET /v1/usage`.
+
 A DLQ replay that writes (`POST /v1/dlq/replay` without `dry_run`) is recorded
 as a run under its `id` while it runs, with the label `dlq_replay: "true"` and
 `replay_of` naming the DLQ location it read, so it appears in `GET /v1/runs`
