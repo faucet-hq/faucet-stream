@@ -166,7 +166,7 @@ enum Unpersisted {
 /// rotated `refresh_token` is written back after every refresh and re-read on
 /// startup — so a *second* scheduled run authenticates with the current token
 /// instead of the now-invalidated config seed.
-pub struct OAuth2RefreshProvider {
+struct RefreshCore {
     http: Client,
     token_url: String,
     client_id: String,
@@ -187,12 +187,20 @@ pub struct OAuth2RefreshProvider {
     /// The pre-#789 default key (`token_url` + `client_id` only), checked once
     /// when the default key holds nothing so the upgrade path can be named.
     legacy_key: Option<String>,
-    state: Mutex<RefreshState>,
+    state: Arc<Mutex<RefreshState>>,
+}
+
+/// A refresh-token grant: the access token is obtained by presenting a
+/// (rotating) refresh token. The rotation step (grant request and store write)
+/// runs to completion on its own task, so a caller that is dropped (a
+/// cancelled run) cannot lose the rotated token the IdP already issued.
+pub struct OAuth2RefreshProvider {
+    core: Arc<RefreshCore>,
 }
 
 // Hand-written so `{:?}` never prints the `client_secret` or the `refresh_token`
 // / cached access token held in `state`.
-impl std::fmt::Debug for OAuth2RefreshProvider {
+impl std::fmt::Debug for RefreshCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuth2RefreshProvider")
             .field("token_url", &self.token_url)
@@ -204,11 +212,45 @@ impl std::fmt::Debug for OAuth2RefreshProvider {
     }
 }
 
+impl std::fmt::Debug for OAuth2RefreshProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.core.fmt(f)
+    }
+}
+
 impl OAuth2RefreshProvider {
     /// Build from a config object with `token_url`, `client_id`,
     /// `client_secret`, `refresh_token`, and optional `scope` / `expiry_ratio` /
     /// `persist`.
     pub fn from_config(config: &Value) -> Result<Self, FaucetError> {
+        Ok(Self {
+            core: Arc::new(RefreshCore::from_config(config)?),
+        })
+    }
+
+    /// Attach a durable store for the rotated refresh token (used by tests and
+    /// library callers that supply their own [`StateStore`]). `key` must be
+    /// stable across runs for the same logical provider.
+    pub fn with_store(mut self, store: Arc<dyn StateStore>, key: impl Into<String>) -> Self {
+        if let Some(core) = Arc::get_mut(&mut self.core) {
+            core.store = Some(store);
+            core.store_key = key.into();
+            core.legacy_key = None;
+        }
+        self
+    }
+
+    /// See [`RefreshCore::unadopted_legacy_key`].
+    pub async fn unadopted_legacy_key(&self) -> Option<String> {
+        self.core.unadopted_legacy_key().await
+    }
+}
+
+impl RefreshCore {
+    /// Build from a config object with `token_url`, `client_id`,
+    /// `client_secret`, `refresh_token`, and optional `scope` / `expiry_ratio` /
+    /// `persist`.
+    fn from_config(config: &Value) -> Result<Self, FaucetError> {
         let refresh_token = required_str(config, "refresh_token")?;
         let token_url = required_str(config, "token_url")?;
         let client_id = required_str(config, "client_id")?;
@@ -225,21 +267,11 @@ impl OAuth2RefreshProvider {
             store_key,
             seed,
             legacy_key,
-            state: Mutex::new(RefreshState {
+            state: Arc::new(Mutex::new(RefreshState {
                 refresh_token,
                 ..Default::default()
-            }),
+            })),
         })
-    }
-
-    /// Attach a durable store for the rotated refresh token (used by tests and
-    /// library callers that supply their own [`StateStore`]). `key` must be
-    /// stable across runs for the same logical provider.
-    pub fn with_store(mut self, store: Arc<dyn StateStore>, key: impl Into<String>) -> Self {
-        self.store = Some(store);
-        self.store_key = key.into();
-        self.legacy_key = None;
-        self
     }
 
     /// The pre-#789 shared persist key, when this provider uses the default key,
@@ -576,34 +608,103 @@ pub(crate) fn fnv1a_64(s: &str) -> u64 {
     hash
 }
 
+/// Refreshes running detached from their callers (see [`wait_for_refreshes`]).
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DRAINED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Counts one detached refresh while it lives.
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            DRAINED.notify_waiters();
+        }
+    }
+}
+
+/// Wait until every refresh-token rotation running in the background has
+/// finished (its rotated token is stored), or `timeout` passes. Returns whether
+/// none is left. A process that cancels a run and then exits calls this so a
+/// rotation the IdP already issued is not lost.
+pub async fn wait_for_refreshes(timeout: std::time::Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let notified = DRAINED.notified();
+        if IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline.into(), notified)
+            .await
+            .is_err()
+        {
+            return IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0;
+        }
+    }
+}
+
+impl OAuth2RefreshProvider {
+    /// Run the rotation on its own task, holding the provider lock until the
+    /// grant and its store write finish even if the caller is dropped: the IdP
+    /// revokes the old refresh token as it issues the new one, so the new one
+    /// must not be lost with the caller's future.
+    async fn refresh_detached(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<RefreshState>,
+    ) -> Result<Credential, FaucetError> {
+        use tracing::Instrument as _;
+        let core = self.core.clone();
+        let inflight = InFlight::new();
+        let task = tokio::spawn(
+            faucet_core::http::inherit_reference_policy(async move {
+                let _inflight = inflight;
+                let mut guard = guard;
+                core.refresh(&mut guard).await
+            })
+            .instrument(tracing::Span::current()),
+        );
+        let token = task.await.map_err(|e| {
+            FaucetError::Auth(format!(
+                "oauth2_refresh: the refresh task ended abnormally: {e}"
+            ))
+        })??;
+        Ok(Credential::Bearer(token))
+    }
+}
+
 #[async_trait]
 impl AuthProvider for OAuth2RefreshProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
-        let mut state = self.state.lock().await;
+        let guard = self.core.state.clone().lock_owned().await;
         // A token without `expires_in` (optional in RFC 6749 §5.1) is reused
         // until a 401 invalidates it, like every other provider.
-        match (&state.access_token, state.expires_at) {
+        match (&guard.access_token, guard.expires_at) {
             (Some(tok), Some(exp)) if Instant::now() < exp => {
                 return Ok(Credential::Bearer(tok.clone()));
             }
             (Some(tok), None) => return Ok(Credential::Bearer(tok.clone())),
             _ => {}
         }
-        let token = self.refresh(&mut state).await?;
-        Ok(Credential::Bearer(token))
+        self.refresh_detached(guard).await
     }
 
     async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
-        let mut state = self.state.lock().await;
+        let guard = self.core.state.clone().lock_owned().await;
         // CAS: another connector may have already refreshed; if the cached token
         // no longer equals the stale one, hand back the fresh token.
-        if let (Some(cur), Credential::Bearer(stale_tok)) = (&state.access_token, stale)
+        if let (Some(cur), Credential::Bearer(stale_tok)) = (&guard.access_token, stale)
             && cur != stale_tok
         {
             return Ok(Credential::Bearer(cur.clone()));
         }
-        let token = self.refresh(&mut state).await?;
-        Ok(Credential::Bearer(token))
+        self.refresh_detached(guard).await
     }
 
     fn provider_name(&self) -> &'static str {
@@ -723,7 +824,7 @@ mod tests {
             "refresh_token": "rt0",
         }))
         .unwrap();
-        provider.http = faucet_core::http::Client::builder()
+        Arc::get_mut(&mut provider.core).unwrap().http = faucet_core::http::Client::builder()
             .timeout(std::time::Duration::from_millis(100))
             .build()
             .unwrap();
@@ -920,6 +1021,54 @@ mod tests {
         assert_eq!(
             store.get("k").await.unwrap().unwrap()["refresh_token"],
             "rt2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_lose_the_rotated_refresh_token() {
+        use faucet_core::MemoryStateStore;
+        use std::time::Duration;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({
+                        "access_token": "A1",
+                        "expires_in": 3600,
+                        "refresh_token": "rt1",
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let p = OAuth2RefreshProvider::from_config(&serde_json::json!({
+            "token_url": server.uri(),
+            "client_id": "id",
+            "client_secret": "secret",
+            "refresh_token": "rt0",
+        }))
+        .unwrap()
+        .with_store(store.clone(), "k");
+        // The caller is cancelled 50 ms in, long before the IdP answers.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), p.credential())
+                .await
+                .is_err()
+        );
+        assert!(wait_for_refreshes(Duration::from_secs(5)).await);
+        assert_eq!(
+            store.get("k").await.unwrap().unwrap()["refresh_token"],
+            "rt1",
+            "the rotation the IdP issued must be stored even though its caller was dropped"
+        );
+        // The next caller reuses the token: no second grant (which would send
+        // the revoked rt0 and fail `expect(1)`).
+        assert_eq!(
+            p.credential().await.unwrap(),
+            Credential::Bearer("A1".into())
         );
     }
 
@@ -1458,7 +1607,7 @@ mod tests {
         );
         store
             .put(
-                &default.store_key,
+                &default.core.store_key,
                 &serde_json::json!({"refresh_token": "new"}),
             )
             .await
@@ -1548,7 +1697,7 @@ mod tests {
             "scope": "",
         }))
         .unwrap();
-        assert!(p.scope.is_none());
+        assert!(p.core.scope.is_none());
         let s = format!("{p:?}");
         assert!(
             s.contains("scope"),
@@ -1762,7 +1911,7 @@ mod tests {
                 p.credential().await.unwrap(),
                 Credential::Bearer("T".into())
             );
-            let state = p.state.lock().await;
+            let state = p.core.state.lock().await;
             assert_eq!(state.expires_at.is_none(), cached_until_401, "{expires_in}");
             assert_eq!(state.refresh_token, "rt1");
         }

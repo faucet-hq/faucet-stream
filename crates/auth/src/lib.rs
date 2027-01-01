@@ -58,7 +58,7 @@ pub use flow::{FLOW_SESSION_KEY, FlowProvider};
 pub use google_sa::{GoogleServiceAccountProvider, JWT_BEARER_GRANT};
 #[cfg(feature = "oauth1")]
 pub use oauth1::OAuth1Provider;
-pub use oauth2::{OAuth2ClientCredentialsProvider, OAuth2RefreshProvider};
+pub use oauth2::{OAuth2ClientCredentialsProvider, OAuth2RefreshProvider, wait_for_refreshes};
 pub use static_provider::StaticProvider;
 pub use token_endpoint::TokenEndpointProvider;
 
