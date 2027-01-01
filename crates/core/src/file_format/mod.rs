@@ -671,6 +671,9 @@ impl std::error::Error for LineTooLong {}
 /// allocation the process cannot make.
 pub const MAX_SHEET_CELLS: u64 = 20_000_000;
 
+/// Bytes a spreadsheet reader holds per cell of a dense range.
+pub const CELL_BYTES: u64 = 32;
+
 /// The used range of a worksheet, gathered cell by cell before the sheet is
 /// read whole.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -696,8 +699,20 @@ impl SheetExtent {
 
     /// Refuse a range larger than [`MAX_SHEET_CELLS`].
     pub fn check(&self, what: &str) -> Result<(), FaucetError> {
+        self.check_within(what, u64::MAX)
+    }
+
+    /// [`check`](Self::check) with a lower cap when `max_decoded_bytes` is
+    /// small: the dense range costs about [`CELL_BYTES`] per cell, so a range
+    /// past `max_decoded_bytes / CELL_BYTES` cells is refused before it is
+    /// allocated.
+    pub fn check_within(&self, what: &str, max_decoded_bytes: u64) -> Result<(), FaucetError> {
         let cells = self.cells();
-        if cells > MAX_SHEET_CELLS {
+        let cap = MAX_SHEET_CELLS.min(max_decoded_bytes / CELL_BYTES);
+        if cells > cap {
+            if cells <= MAX_SHEET_CELLS {
+                return Err(budget::exceeded(what, max_decoded_bytes));
+            }
             return Err(FaucetError::Source(format!(
                 "{what}: the sheet's used range spans {cells} cells, more than the \
                  {MAX_SHEET_CELLS} a sheet may hold"
@@ -1029,6 +1044,17 @@ mod sheet_extent_tests {
         e.add((1_048_575, 16_383));
         let err = e.check("xlsx").unwrap_err().to_string();
         assert!(err.contains("used range spans"), "{err}");
+    }
+
+    #[test]
+    fn a_small_decoded_limit_lowers_the_cell_cap() {
+        let mut e = SheetExtent::default();
+        e.add((0, 0));
+        e.add((999, 999));
+        assert_eq!(e.cells(), 1_000_000);
+        e.check_within("xlsx", 1 << 30).unwrap();
+        let err = e.check_within("xlsx", 1 << 20).unwrap_err().to_string();
+        assert!(err.contains("max_decoded_bytes"), "{err}");
     }
 }
 

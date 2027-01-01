@@ -284,12 +284,14 @@ impl AzureBlobSource {
         let bytes = self.read_object_all(key).await?;
         let opts = self.config.parquet.clone();
         let display = key.to_string();
+        let limit = self.config.decoded_bytes_limit();
         tokio::task::spawn_blocking(move || {
-            faucet_core::file_format::parquet_io::read_bytes(
+            faucet_core::file_format::parquet_io::read_bytes_bounded(
                 bytes.into(),
                 &opts,
                 batch_size,
                 &display,
+                limit,
             )
         })
         .await

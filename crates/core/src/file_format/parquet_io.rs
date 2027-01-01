@@ -52,7 +52,7 @@ pub use bytes::Bytes;
 #[cfg(feature = "file-format-parquet")]
 pub use imp::{
     BatchStream, RangeRead, RangedParquetReader, open_ranged, projection_mask, range_stream,
-    read_bytes,
+    read_bytes, read_bytes_bounded,
 };
 
 #[cfg(feature = "file-format-parquet")]
@@ -295,6 +295,25 @@ mod imp {
         batch_size: usize,
         display: &str,
     ) -> Result<(SchemaRef, Vec<RecordBatch>), FaucetError> {
+        read_bytes_bounded(
+            data,
+            opts,
+            batch_size,
+            display,
+            crate::file_format::budget::MAX_DEFAULT_DECODED_BYTES,
+        )
+    }
+
+    /// [`read_bytes`] that refuses once the decoded batches hold more than
+    /// `max_decoded_bytes` (by their Arrow memory size, so dictionary / RLE
+    /// expansion counts): at most the limit plus one batch is ever resident.
+    pub fn read_bytes_bounded(
+        data: bytes::Bytes,
+        opts: &ParquetReadOptions,
+        batch_size: usize,
+        display: &str,
+        max_decoded_bytes: u64,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), FaucetError> {
         let src = |e: &dyn std::fmt::Display| {
             FaucetError::Source(format!("parquet: failed to read '{display}': {e}"))
         };
@@ -307,7 +326,16 @@ mod imp {
         }
         let reader = builder.build().map_err(|e| src(&e))?;
         let schema = arrow::array::RecordBatchReader::schema(&reader);
-        let batches = reader.collect::<Result<Vec<_>, _>>().map_err(|e| src(&e))?;
+        let mut budget = crate::file_format::budget::DecodeBudget::new(max_decoded_bytes);
+        let mut batches = Vec::new();
+        for batch in reader {
+            let batch = batch.map_err(|e| src(&e))?;
+            budget.charge(
+                batch.get_array_memory_size() as u64,
+                &format!("parquet '{display}'"),
+            )?;
+            batches.push(batch);
+        }
         Ok((schema, batches))
     }
 }
@@ -350,6 +378,15 @@ mod tests {
         w.write(&batch).unwrap();
         w.close().unwrap();
         buf.into()
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    #[test]
+    fn decoded_output_past_the_limit_is_refused() {
+        let opts = ParquetReadOptions::default();
+        assert!(read_bytes_bounded(object(), &opts, 0, "o", 1 << 20).is_ok());
+        let err = read_bytes_bounded(object(), &opts, 0, "o", 8).unwrap_err();
+        assert!(err.to_string().contains("max_decoded_bytes"), "{err}");
     }
 
     #[cfg(feature = "file-format-parquet")]
