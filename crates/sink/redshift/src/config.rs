@@ -224,6 +224,11 @@ impl RedshiftSinkConfig {
     /// Validate the config. Enforces that the `copy` strategy has a staging
     /// bucket and IAM role.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "redshift sink",
+            "max_connections",
+            self.max_connections,
+        )?;
         if self.table_name.trim().is_empty() {
             return Err(FaucetError::Config(
                 "redshift sink: `table_name` must not be empty".into(),

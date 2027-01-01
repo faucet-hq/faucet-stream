@@ -92,6 +92,11 @@ impl RedshiftSourceConfig {
             ));
         }
         faucet_core::validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size(
+            "redshift",
+            "max_connections",
+            self.max_connections,
+        )?;
         let RedshiftReplication::Incremental {
             column,
             initial_value,

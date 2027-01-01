@@ -138,6 +138,7 @@ impl OracleSourceConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
         validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size("oracle", "max_connections", self.max_connections)?;
         if self.query.trim().is_empty() {
             return Err(FaucetError::Config(
                 "oracle source requires a `query`".into(),

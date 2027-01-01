@@ -202,6 +202,11 @@ impl MssqlSinkConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
         validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size(
+            "mssql sink",
+            "max_connections",
+            self.max_connections,
+        )?;
         if self.table.trim().is_empty() {
             return Err(FaucetError::Config("MSSQL sink requires a `table`".into()));
         }

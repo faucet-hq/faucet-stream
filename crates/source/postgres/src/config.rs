@@ -186,6 +186,11 @@ impl PostgresSourceConfig {
     /// Validate the batch size and the replication settings.
     pub fn validate(&self) -> Result<(), FaucetError> {
         faucet_core::validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size(
+            "postgres",
+            "max_connections",
+            self.max_connections,
+        )?;
         if let PostgresReplication::Incremental {
             column,
             initial_value,

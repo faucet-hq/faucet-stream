@@ -172,6 +172,11 @@ impl OracleCdcSourceConfig {
     /// Validate the fail-fast invariants.
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
+        faucet_core::config::validate_pool_size(
+            "oracle-cdc",
+            "max_connections",
+            self.max_connections,
+        )?;
         if self.tables.is_empty() {
             return Err(FaucetError::Config(
                 "oracle-cdc: `tables` must list at least one OWNER.TABLE".into(),

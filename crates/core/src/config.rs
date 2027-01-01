@@ -68,6 +68,24 @@ pub fn load_env<T: DeserializeOwned>(prefix: &str) -> Result<T, FaucetError> {
         .map_err(|e| FaucetError::Config(format!("failed to load config from env vars: {e}")))
 }
 
+/// Refuse a connection-pool size of zero: a pool with no permits waits out
+/// its acquire timeout on every checkout, so the run would stall for 30 s
+/// before failing with an unhelpful error. Call it from the `validate()` of
+/// every pool-backed connector config, naming the connector and the field.
+///
+/// ```
+/// assert!(faucet_core::config::validate_pool_size("postgres", "max_connections", 0).is_err());
+/// assert!(faucet_core::config::validate_pool_size("postgres", "max_connections", 1).is_ok());
+/// ```
+pub fn validate_pool_size(connector: &str, field: &str, size: u32) -> Result<(), FaucetError> {
+    if size == 0 {
+        return Err(FaucetError::Config(format!(
+            "{connector}: `{field}` must be at least 1"
+        )));
+    }
+    Ok(())
+}
+
 /// Load a `.env` file into the process environment, then deserialize
 /// a config struct from environment variables with a prefix.
 ///
@@ -309,5 +327,60 @@ mod tests {
         assert_eq!(json, r#"{"timeout":null}"#);
         let parsed: D = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, none);
+    }
+
+    #[test]
+    fn a_pool_of_zero_is_refused_naming_the_field() {
+        let e = validate_pool_size("x", "max_connections", 0).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`max_connections` must be at least 1")
+        );
+        assert!(validate_pool_size("x", "max_connections", 1).is_ok());
+    }
+
+    /// Every connector config that declares a pool size validates it: a new
+    /// pool-backed source or sink cannot skip the check.
+    #[test]
+    fn every_pool_backed_connector_validates_its_pool_size() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut checked = 0;
+        for kind in ["source", "sink"] {
+            let Ok(dirs) = std::fs::read_dir(crates.join(kind)) else {
+                continue;
+            };
+            for dir in dirs.flatten() {
+                let config = dir.path().join("src/config.rs");
+                let Ok(text) = std::fs::read_to_string(&config) else {
+                    continue;
+                };
+                if !text.contains("pub max_connections: u32") {
+                    continue;
+                }
+                checked += 1;
+                let mut found = text.contains("validate_pool_size");
+                if !found {
+                    let mut stack = vec![dir.path().join("src")];
+                    while let Some(d) = stack.pop() {
+                        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                            let p = e.path();
+                            if p.is_dir() {
+                                stack.push(p);
+                            } else if std::fs::read_to_string(&p)
+                                .is_ok_and(|t| t.contains("validate_pool_size"))
+                            {
+                                found = true;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    found,
+                    "{} declares `max_connections` but never validates it",
+                    config.display()
+                );
+            }
+        }
+        assert!(checked >= 10, "the scan found only {checked} configs");
     }
 }

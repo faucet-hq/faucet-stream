@@ -54,6 +54,11 @@ impl SqliteSource {
     /// Create a new SQLite source. Establishes a connection pool.
     pub async fn new(config: SqliteSourceConfig) -> Result<Self, FaucetError> {
         faucet_core::validate_batch_size(config.batch_size)?;
+        faucet_core::config::validate_pool_size(
+            "sqlite",
+            "max_connections",
+            config.max_connections,
+        )?;
 
         let confine = config.sandbox;
         let pool = SqlitePoolOptions::new()
@@ -216,10 +221,8 @@ fn undecodable(row: &sqlx::sqlite::SqliteRow, idx: usize, e: &sqlx::Error) -> Fa
 /// Whether the result column is declared `BOOLEAN` / `BOOL`.
 fn declared_boolean(row: &sqlx::sqlite::SqliteRow, idx: usize) -> bool {
     row.columns().get(idx).is_some_and(|c| {
-        matches!(
-            c.type_info().name().to_ascii_uppercase().as_str(),
-            "BOOLEAN" | "BOOL"
-        )
+        let name = c.type_info().name();
+        name.eq_ignore_ascii_case("BOOLEAN") || name.eq_ignore_ascii_case("BOOL")
     })
 }
 
@@ -575,7 +578,7 @@ impl faucet_core::Source for SqliteSource {
             .call_once("discover", async {
                 sqlx::query(
                     "SELECT name FROM sqlite_master \
-              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+              WHERE type = 'table' AND lower(substr(name, 1, 7)) <> 'sqlite_' \
               ORDER BY name",
                 )
                 .fetch_all(&self.pool)

@@ -179,6 +179,7 @@ impl MssqlSourceConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
         validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size("mssql", "max_connections", self.max_connections)?;
         let MssqlReplication::Incremental {
             column,
             initial_value,

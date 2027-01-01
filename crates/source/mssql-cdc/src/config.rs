@@ -129,6 +129,11 @@ impl MssqlCdcSourceConfig {
     /// Validate fail-fast invariants. Called from [`MssqlCdcSource::new`](crate::MssqlCdcSource::new).
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
+        faucet_core::config::validate_pool_size(
+            "mssql-cdc",
+            "max_connections",
+            self.max_connections,
+        )?;
         if self.capture_instances.is_empty() {
             return Err(FaucetError::Config(
                 "mssql-cdc: `capture_instances` must list at least one CDC capture instance".into(),

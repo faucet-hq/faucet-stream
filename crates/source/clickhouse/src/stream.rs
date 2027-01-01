@@ -646,13 +646,31 @@ fn push_chunk(
 /// Derive a default state-store key from the connection host + a query
 /// fingerprint, stable across runs.
 fn default_state_key(config: &ClickHouseSourceConfig) -> String {
-    let host = config
+    let parsed = config
         .connection
         .base_url()
         .ok()
-        .and_then(|u| url::Url::parse(&u).ok())
+        .and_then(|u| url::Url::parse(&u).ok());
+    let host = parsed
+        .as_ref()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "clickhouse".to_string());
+    let port = parsed
+        .as_ref()
+        .and_then(url::Url::port_or_known_default)
+        .map_or_else(|| "0".to_string(), |p| p.to_string());
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let database = sanitize(&config.connection.database);
 
     // FNV-1a from core, NOT `DefaultHasher`: this value is part of a
     // **durable** state-store key, and `DefaultHasher`'s output is explicitly
@@ -660,17 +678,8 @@ fn default_state_key(config: &ClickHouseSourceConfig) -> String {
     // the bookmark, orphaning it and re-replicating the whole table on the
     // next run with a green exit code.
     let fingerprint = faucet_core::shard::shard_hash(&config.query);
-    let host: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("clickhouse:{host}:{fingerprint:016x}")
+    let host = sanitize(&host);
+    format!("clickhouse:{host}:{port}:{database}:{fingerprint:016x}")
 }
 
 #[async_trait]
@@ -1410,5 +1419,26 @@ mod tests {
         assert_eq!(a, mk("SELECT * FROM events"), "stable for one query");
         assert_ne!(a, mk("SELECT * FROM orders"), "scoped per query");
         assert!(a.contains("ch.example.com"), "host-scoped: {a}");
+    }
+
+    #[test]
+    fn default_state_key_names_the_port_and_database_and_offers_no_legacy_key() {
+        let mk = |url: &str, db: &str| {
+            let mut c = ClickHouseSourceConfig::new(url, "SELECT 1");
+            c.connection.database = db.into();
+            c.state_key = None;
+            default_state_key(&c)
+        };
+        let base = mk("http://ch:8123", "default");
+        assert_eq!(base, mk("http://ch:8123", "default"));
+        assert_ne!(base, mk("http://ch:9000", "default"), "port");
+        assert_ne!(base, mk("http://ch:8123", "analytics"), "database");
+        assert!(base.starts_with("clickhouse:ch:8123:default:"), "{base}");
+        faucet_core::state::validate_state_key(&base).unwrap();
+        // An orphaned old key re-reads from `initial_value` (duplicates);
+        // adopting it could resume a colliding source past rows (loss).
+        let src = ClickHouseSource::new(ClickHouseSourceConfig::new("http://ch:8123", "SELECT 1"))
+            .unwrap();
+        assert!(src.legacy_state_keys().is_empty());
     }
 }

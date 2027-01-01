@@ -535,6 +535,11 @@ impl SqliteSink {
     /// preserves the previous behaviour of creating the database file on first
     /// open. WAL on a `sqlite::memory:` database is a harmless no-op.
     pub async fn new(config: SqliteSinkConfig) -> Result<Self, FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "sqlite sink",
+            "max_connections",
+            config.max_connections,
+        )?;
         config.write.validate()?;
         if matches!(
             config.write.write_mode,

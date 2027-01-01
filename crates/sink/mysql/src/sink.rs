@@ -1133,6 +1133,11 @@ async fn strict_session(conn: &mut sqlx::MySqlConnection) -> Result<(), sqlx::Er
 impl MysqlSink {
     /// Create a new MySQL sink. Establishes a connection pool.
     pub async fn new(config: MysqlSinkConfig) -> Result<Self, FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "mysql sink",
+            "max_connections",
+            config.max_connections,
+        )?;
         config.write.validate()?;
         if matches!(
             config.write.write_mode,

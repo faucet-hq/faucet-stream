@@ -825,6 +825,11 @@ impl SqlExecutor for PgConn<'_> {
 impl PostgresSink {
     /// Create a new PostgreSQL sink. Establishes a connection pool.
     pub async fn new(config: PostgresSinkConfig) -> Result<Self, FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "postgres sink",
+            "max_connections",
+            config.max_connections,
+        )?;
         config.write.validate()?;
         if matches!(
             config.write.write_mode,
