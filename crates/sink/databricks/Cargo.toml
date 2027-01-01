@@ -25,8 +25,9 @@ serde_json.workspace = true
 schemars.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["time", "sync"] }
+tokio = { workspace = true, features = ["time", "sync", "rt", "rt-multi-thread"] }
 reqwest.workspace = true
+bytes.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 object_store = { workspace = true, optional = true, features = ["aws", "gcp", "azure"] }

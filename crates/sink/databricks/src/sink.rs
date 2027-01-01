@@ -538,7 +538,16 @@ impl DatabricksDriver {
             .as_ref()
             .expect("staging presence is validated at construction");
         let names: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
-        let body = stage::encode_parquet(&names, &m.rows)?;
+        // The encode is CPU work on a whole page: keep it off the async worker
+        // (`block_in_place` on a multi-thread runtime, inline on a current-thread one).
+        let body = if matches!(
+            tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        ) {
+            tokio::task::block_in_place(|| stage::encode_parquet(&names, &m.rows))?
+        } else {
+            stage::encode_parquet(&names, &m.rows)?
+        };
         let name = match eo {
             Some((scope, seq)) => stage::eo_name(&self.config.table, scope, seq),
             None => stage::run_name(

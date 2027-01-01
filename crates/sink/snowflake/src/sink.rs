@@ -625,6 +625,12 @@ impl SnowflakeDriver {
         faucet_core::http::refuse_followed_redirect(&url, &resp)?;
 
         let status = resp.status();
+        if status.as_u16() == 401
+            && let Ok(effective) = self.resolve_auth().await
+        {
+            // A rejected token is not reused: the next request signs a fresh one.
+            faucet_common_snowflake::invalidate_authorization(&effective, &self.config.account);
+        }
         if !status.is_success() {
             let body_text = faucet_core::http::bounded_error_text(
                 resp,
