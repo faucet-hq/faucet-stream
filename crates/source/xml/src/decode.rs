@@ -80,7 +80,11 @@ pub struct ParseSpec {
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// CSV delimiter byte (default `,`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "faucet_core::config::byte_char::deserialize_option"
+    )]
     pub delimiter: Option<u8>,
     /// Whether the first CSV row is a header (default `true`).
     #[serde(default = "default_has_headers")]

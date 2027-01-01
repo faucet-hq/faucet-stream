@@ -1127,7 +1127,7 @@ async fn build_sink_inner(
         #[cfg(feature = "sink-http")]
         "http" => {
             let cfg = decode::<faucet_sink_http::HttpSinkConfig>("sink", "http", config)?;
-            let mut s = faucet_sink_http::HttpSink::new(cfg);
+            let mut s = faucet_sink_http::HttpSink::try_new(cfg)?;
             if let Some(name) = &auth_ref {
                 s = s.with_auth_provider(auth_catalog::resolve(auth, name)?);
             }
@@ -2374,7 +2374,12 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
         #[cfg(feature = "source-s3")]
         "s3" => check::<faucet_source_s3::S3SourceConfig>("s3", name, config),
         #[cfg(feature = "source-mongodb")]
-        "mongodb" => check::<faucet_source_mongodb::MongoSourceConfig>("mongodb", name, config),
+        "mongodb" => check_with::<faucet_source_mongodb::MongoSourceConfig, _, _>(
+            "mongodb",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-mongodb-cdc")]
         "mongodb-cdc" => check_with::<faucet_source_mongodb_cdc::MongoCdcSourceConfig, _, _>(
             "mongodb-cdc",
@@ -2797,10 +2802,11 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
         #[cfg(feature = "sink-csv")]
         "csv" => check::<faucet_sink_csv::CsvSinkConfig>("csv", name, config),
         #[cfg(feature = "sink-elasticsearch")]
-        "elasticsearch" => check::<faucet_sink_elasticsearch::ElasticsearchSinkConfig>(
+        "elasticsearch" => check_with::<faucet_sink_elasticsearch::ElasticsearchSinkConfig, _, _>(
             "elasticsearch",
             name,
             config,
+            |c| c.validate(),
         ),
         #[cfg(feature = "sink-kafka")]
         "kafka" => {
@@ -2823,7 +2829,9 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             |c| c.validate(),
         ),
         #[cfg(feature = "sink-http")]
-        "http" => check::<faucet_sink_http::HttpSinkConfig>("http", name, config),
+        "http" => check_with::<faucet_sink_http::HttpSinkConfig, _, _>("http", name, config, |c| {
+            c.validate()
+        }),
         #[cfg(feature = "sink-stdout")]
         "stdout" => check::<faucet_sink_stdout::StdoutSinkConfig>("stdout", name, config),
         #[cfg(feature = "sink-parquet")]

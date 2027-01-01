@@ -12,10 +12,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Authentication for GraphQL endpoints.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum GraphqlAuth {
     /// No authentication.
+    #[default]
     None,
     /// Bearer token in the Authorization header.
     Bearer {
@@ -40,6 +41,7 @@ impl std::fmt::Debug for GraphqlAuth {
 /// Most GraphQL APIs use the Relay cursor specification with
 /// `pageInfo { hasNextPage, endCursor }`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct GraphqlPagination {
     /// JSONPath to the `hasNextPage` boolean in the response.
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
@@ -158,7 +160,7 @@ pub struct GraphqlOffsetPagination {
 /// disjoint (cursor requires `cursor_path` / `has_next_page_path`; offset
 /// requires `type` / `offset_variable` / `page_size`), so serde routes each
 /// config to exactly one variant. The cursor variant is tried first.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(extend("x-faucet-union" = "untagged:the cursor block has no type field; the offset block requires type"))]
 #[serde(untagged)]
 pub enum GraphqlPaginationSpec {
@@ -166,6 +168,40 @@ pub enum GraphqlPaginationSpec {
     Cursor(GraphqlPagination),
     /// Offset-into-variable pagination — selected by `type: Offset`.
     Offset(GraphqlOffsetPagination),
+}
+
+impl<'de> Deserialize<'de> for GraphqlPaginationSpec {
+    /// `type: Offset` selects offset paging; `type: Cursor` or no `type` is the
+    /// Relay cursor block (every field defaulted, so `{}` works); any other
+    /// `type`, or an unknown key, is an error that names it.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut v = serde_json::Value::deserialize(d)?;
+        let kind = match v.as_object().and_then(|m| m.get("type")) {
+            None => None,
+            Some(t) => Some(
+                t.as_str()
+                    .ok_or_else(|| D::Error::custom("pagination.type must be a string"))?
+                    .to_string(),
+            ),
+        };
+        match kind.as_deref() {
+            Some("Offset") => serde_json::from_value(v)
+                .map(Self::Offset)
+                .map_err(D::Error::custom),
+            None | Some("Cursor") => {
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("type");
+                }
+                serde_json::from_value(v)
+                    .map(Self::Cursor)
+                    .map_err(D::Error::custom)
+            }
+            Some(other) => Err(D::Error::custom(format!(
+                "pagination.type must be `Offset` or `Cursor` (or omitted), got `{other}`"
+            ))),
+        }
+    }
 }
 
 /// Binds the stored bookmark into a GraphQL **variable** (#751), so the server
@@ -226,6 +262,7 @@ pub struct GraphqlStreamConfig {
     pub variables: Value,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
+    #[serde(default)]
     pub auth: AuthSpec<GraphqlAuth>,
     /// Additional request headers.
     #[serde(skip, default)]
@@ -1031,5 +1068,62 @@ mod debug_redaction_tests {
         // A quote outside brackets hides what follows it.
         assert!(!selects_a_subset("$.'a:b'"));
         assert!(!selects_a_subset("$.'a\\'b:c'"));
+    }
+}
+
+#[cfg(test)]
+mod api_l_pagination_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(v: serde_json::Value) -> Result<GraphqlPaginationSpec, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
+    #[test]
+    fn an_empty_or_partial_cursor_block_uses_the_defaults() {
+        let GraphqlPaginationSpec::Cursor(c) = spec(json!({})).unwrap() else {
+            panic!("cursor");
+        };
+        assert_eq!(c.cursor_variable, "after");
+        let GraphqlPaginationSpec::Cursor(c) = spec(json!({"cursor_variable": "cur"})).unwrap()
+        else {
+            panic!("cursor");
+        };
+        assert_eq!(
+            (c.cursor_variable.as_str(), c.page_size_variable.as_str()),
+            ("cur", "first")
+        );
+        assert!(matches!(
+            spec(json!({"type": "Cursor"})).unwrap(),
+            GraphqlPaginationSpec::Cursor(_)
+        ));
+    }
+
+    #[test]
+    fn type_offset_still_selects_offset_and_reports_its_own_errors() {
+        let ok = spec(json!({"type": "Offset", "offset_variable": "o", "page_size": 10})).unwrap();
+        assert!(matches!(ok, GraphqlPaginationSpec::Offset(_)));
+        let err = spec(json!({"type": "Offset", "page_size": 10}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("offset_variable"), "{err}");
+    }
+
+    #[test]
+    fn a_typo_fails_at_load_instead_of_paging_wrong() {
+        let err = spec(json!({"type": "Offest"})).unwrap_err().to_string();
+        assert!(err.contains("Offest"), "{err}");
+        let err = spec(json!({"cursor_varable": "x"}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cursor_varable"), "{err}");
+    }
+
+    #[test]
+    fn auth_may_be_omitted() {
+        let c: GraphqlStreamConfig =
+            serde_json::from_value(json!({"endpoint": "http://x", "query": "{a}"})).unwrap();
+        assert!(matches!(c.auth, AuthSpec::Inline(GraphqlAuth::None)));
     }
 }

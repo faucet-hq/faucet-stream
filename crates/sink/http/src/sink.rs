@@ -121,6 +121,13 @@ fn classify_send_error(err: FaucetError, idempotent: bool) -> FaucetError {
 
 impl HttpSink {
     /// Create a new HTTP sink from the given configuration.
+    /// [`HttpSink::new`] after [`HttpSinkConfig::validate`].
+    pub fn try_new(config: HttpSinkConfig) -> Result<Self, FaucetError> {
+        config.validate()?;
+        Ok(Self::new(config))
+    }
+
+    /// Build without validating (prefer [`HttpSink::try_new`]).
     pub fn new(config: HttpSinkConfig) -> Self {
         // A write must not be carried through a redirect that drops its body
         // (a 302 turning the POST into a GET answers 200 without the rows).

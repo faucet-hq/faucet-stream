@@ -52,10 +52,11 @@ pub fn build_client(
 /// Serializes as `{ type: <method>, config: { … } }` (adjacent tagging,
 /// snake_case discriminators) — the consistent auth wire shape shared by
 /// every faucet connector.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum ElasticsearchAuth {
     /// No authentication.
+    #[default]
     None,
     /// HTTP Basic authentication.
     Basic {

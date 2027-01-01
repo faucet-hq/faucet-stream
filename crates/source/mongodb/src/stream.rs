@@ -48,7 +48,7 @@ impl MongoSource {
     /// This establishes the MongoDB client (with its internal connection pool)
     /// immediately.
     pub async fn new(config: MongoSourceConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
+        config.validate()?;
         if let Some(problem) = faucet_core::resolve::mongodb_uri_problem(&config.connection_uri) {
             return Err(FaucetError::Config(problem.to_string()));
         }

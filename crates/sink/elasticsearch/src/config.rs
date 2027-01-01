@@ -21,6 +21,7 @@ pub struct ElasticsearchSinkConfig {
     pub index: String,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
+    #[serde(default)]
     pub auth: AuthSpec<ElasticsearchAuth>,
     /// Maximum documents per `_bulk` HTTP request. Defaults to
     /// [`DEFAULT_BATCH_SIZE`].

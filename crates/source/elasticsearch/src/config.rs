@@ -27,6 +27,7 @@ pub struct ElasticsearchSourceConfig {
     pub scroll_timeout: String,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
+    #[serde(default)]
     pub auth: AuthSpec<ElasticsearchAuth>,
     /// Maximum number of scroll pages to fetch. `None` means no limit.
     pub max_pages: Option<usize>,
