@@ -936,6 +936,11 @@ pub async fn assert_source_forwards_every_hook(
         "legacy_state_keys",
         source.legacy_state_keys() == ["hook-old"],
     );
+    answer(
+        &mut wrong,
+        "legacy_state_keys_need_validation",
+        source.legacy_state_keys_need_validation(),
+    );
     let _ = source.apply_start_bookmark(json!(1)).await;
     answer(
         &mut wrong,
