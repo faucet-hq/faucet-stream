@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{DatabricksLoadMethod, DatabricksSinkConfig};
 use crate::sql::{
     self, Matrix, OP_COL, Relation, TableColumn, TableRef, build_matrix_writable, chunk_ranges,
-    missing_eo_columns,
+    generated_only_rows, missing_eo_columns,
 };
 use crate::stage::{self, FilesApiStager, StageLocation, StagedName, Stager};
 
@@ -855,6 +855,43 @@ impl DatabricksDriver {
         Ok(records.len())
     }
 
+    /// The append path's per-row outcomes for `records`: a later statement's
+    /// failure keeps the outcome of the statements that already landed.
+    async fn append_outcomes(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+    ) -> Result<Vec<RowOutcome>, FaucetError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut landed = 0usize;
+        match self
+            .write_rows_landed(calls, records, cols, None, &mut landed)
+            .await
+        {
+            Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
+            // Nothing settled: the page failed as a whole.
+            Err(e) if landed == 0 => Err(e),
+            // Earlier statements landed: they keep their outcome and only
+            // the rest fail (an INSERT is never retried, so the failed
+            // statement's rows may or may not have landed).
+            Err(e) => Ok((0..records.len())
+                .map(|i| {
+                    if i < landed {
+                        Ok(())
+                    } else {
+                        Err(FaucetError::Sink(format!(
+                            "databricks sink: a later statement failed ({e}); this row may \
+                                 or may not have landed"
+                        )))
+                    }
+                })
+                .collect()),
+        }
+    }
+
     async fn write_partial(
         &self,
         calls: &CallSlot,
@@ -867,30 +904,33 @@ impl DatabricksDriver {
             let Some(cols) = self.ensure_table(calls, records, false).await? else {
                 return Ok(records.iter().map(|_| Ok(())).collect());
             };
-            let mut landed = 0usize;
-            return match self
-                .write_rows_landed(calls, records, &cols, None, &mut landed)
-                .await
-            {
-                Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-                // Nothing settled: the page failed as a whole.
-                Err(e) if landed == 0 => Err(e),
-                // Earlier statements landed: they keep their outcome and only
-                // the rest fail (an INSERT is never retried, so the failed
-                // statement's rows may or may not have landed).
-                Err(e) => Ok((0..records.len())
+            // A record carrying only GENERATED ALWAYS columns fails its own row
+            // (DLQ-routable); the rest of the page is written.
+            let bad = generated_only_rows(records, &cols);
+            if !bad.is_empty() {
+                let kept: Vec<Value> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !bad.contains(i))
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let mut inner = self.append_outcomes(calls, &kept, &cols).await?.into_iter();
+                return Ok((0..records.len())
                     .map(|i| {
-                        if i < landed {
-                            Ok(())
+                        if bad.contains(&i) {
+                            Err(FaucetError::Sink(
+                                "databricks sink: a record carries only GENERATED ALWAYS \
+                                 columns, which the table computes, so nothing of it can be \
+                                 written"
+                                    .into(),
+                            ))
                         } else {
-                            Err(FaucetError::Sink(format!(
-                                "databricks sink: a later statement failed ({e}); this row may \
-                                 or may not have landed"
-                            )))
+                            inner.next().unwrap_or(Ok(()))
                         }
                     })
-                    .collect()),
-            };
+                    .collect());
+            }
+            return self.append_outcomes(calls, records, &cols).await;
         }
         if records.is_empty() {
             return Ok(Vec::new());

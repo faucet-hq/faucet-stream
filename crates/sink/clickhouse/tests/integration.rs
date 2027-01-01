@@ -584,3 +584,36 @@ async fn computed_columns_are_not_written_and_not_added() {
         .to_string();
     assert!(err.contains("computes"), "{err}");
 }
+
+/// A record carrying only computed columns fails its own row through the
+/// per-row path (DLQ-routable); the rest of the page lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_only_record_fails_its_own_row() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    http_exec(
+        &base,
+        "CREATE TABLE computed_rows (id Int64, a Int64, doubled Int64 MATERIALIZED a * 2) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    let sink =
+        ClickHouseSink::new(ClickHouseSinkConfig::new(&base, "computed_rows")).expect("sink");
+    let outcomes = sink
+        .write_batch_partial(&[
+            json!({"id": 1, "a": 5}),
+            json!({"doubled": 7}),
+            json!({"id": 3, "a": 6}),
+        ])
+        .await
+        .expect("the page itself succeeds");
+    assert!(outcomes[0].is_ok() && outcomes[2].is_ok());
+    assert!(
+        outcomes[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("computes"))
+    );
+    sink.flush().await.expect("flush");
+    let rows = read_rows(&base, "SELECT id FROM computed_rows ORDER BY id").await;
+    assert_eq!(rows.len(), 2);
+}

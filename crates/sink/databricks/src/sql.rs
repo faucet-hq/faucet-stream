@@ -403,6 +403,27 @@ pub fn build_matrix_writable(
     build_matrix_inner(records, table, Some(key))
 }
 
+/// Positions of the records that carry only `GENERATED ALWAYS` columns (nothing
+/// of them can be written), so the per-row path can fail those rows alone.
+pub fn generated_only_rows(records: &[Value], table: &[TableColumn]) -> Vec<usize> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.as_object().is_some_and(|o| {
+                !o.is_empty()
+                    && o.keys().all(|k| {
+                        table
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(k))
+                            .is_some_and(|c| c.generated_always)
+                    })
+            })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn build_matrix_inner(
     records: &[Value],
     table: &[TableColumn],
@@ -1492,6 +1513,19 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn generated_only_rows_are_found_by_position() {
+        let mut gen_col = TableColumn::new("seq", "bigint");
+        gen_col.generated_always = true;
+        let table = vec![TableColumn::new("id", "bigint"), gen_col];
+        let recs = vec![
+            json!({"id": 1, "seq": 2}),
+            json!({"SEQ": 3}),
+            json!({"id": 4}),
+        ];
+        assert_eq!(generated_only_rows(&recs, &table), vec![1]);
     }
 
     #[test]

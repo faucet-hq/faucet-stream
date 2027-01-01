@@ -1921,14 +1921,14 @@ impl SnowflakeDriver {
             };
             crate::bulk::encode_parquet(&one)
         })
-            .await
-            .map_err(|e| {
-                (
-                    false,
-                    FaucetError::Sink(format!("parquet encode task panicked: {e}")),
-                )
-            })?
-            .map_err(|e| (false, e))?;
+        .await
+        .map_err(|e| {
+            (
+                false,
+                FaucetError::Sink(format!("parquet encode task panicked: {e}")),
+            )
+        })?
+        .map_err(|e| (false, e))?;
 
         // Resolve (once) the stage's object store, then upload the file.
         let store = self
