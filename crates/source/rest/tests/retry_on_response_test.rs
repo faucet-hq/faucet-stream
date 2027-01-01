@@ -385,3 +385,19 @@ async fn async_job_fetch_retries_a_matching_success_response() {
     assert_eq!(records, vec![json!({"id": 1}), json!({"id": 2})]);
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
 }
+
+/// A hostile error body is read only up to the cap: the request ends with the
+/// ordinary status error and the run does not buffer the whole body.
+#[tokio::test]
+async fn an_oversized_error_body_is_cut_and_the_run_still_fails_with_the_status() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/insights"))
+        .respond_with(ResponseTemplate::new(400).set_body_bytes(vec![b'x'; 5 << 20]))
+        .mount(&server)
+        .await;
+    let src = RestStream::new(config(&server.uri())).unwrap();
+    let err = src.fetch_all().await.unwrap_err().to_string();
+    assert!(err.contains("400"), "{err}");
+    assert!(err.len() < 4096, "the error text is bounded: {}", err.len());
+}

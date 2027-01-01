@@ -768,6 +768,11 @@ struct Attempt {
 /// [`insert_header`] for a value that may carry a credential: it is marked
 /// sensitive, so it is redacted from debug output and dropped on a redirect to
 /// another origin.
+/// Most of a non-success response body read so a `retry_on_response` rule can
+/// match it. A larger body is cut; a rule that needs the missing tail does not
+/// match, which falls through to the ordinary error (the safe direction).
+const RETRY_RULE_BODY_MAX: usize = 1 << 20;
+
 fn insert_sensitive_header(
     headers: &mut HeaderMap,
     name: &str,
@@ -2731,7 +2736,7 @@ impl RestDriver {
         let status = resp.status();
         if !status.is_success() && !self.config.retry_on_response.is_empty() {
             let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+            let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
             if let Some(e) = self.classify_retry_response(status.as_u16(), url, &headers, &text) {
                 return Err(e);
             }
@@ -3604,7 +3609,7 @@ impl RestDriver {
         if !status.is_success() && !self.config.retry_on_response.is_empty() {
             let headers = resp.headers().clone();
             let resp_url = redact_error_url(resp.url(), &self.config.auth);
-            let text = resp.text().await.unwrap_or_default();
+            let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
             if let Some(e) =
                 self.classify_retry_response(status.as_u16(), &resp_url, &headers, &text)
             {
@@ -3651,7 +3656,11 @@ impl RestDriver {
             // sensitive like a Bearer/Basic header and would otherwise leak on
             // any 4xx/5xx (audit #321 L2).
             let resp_url = redact_error_url(resp.url(), &self.config.auth);
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = faucet_core::http::bounded_error_text(
+                resp,
+                faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+            )
+            .await;
             return Err(http_status_error(status.as_u16(), resp_url, body_text));
         }
         if !self.has_success_rules() {
@@ -4456,7 +4465,7 @@ impl RestDriver {
             let code = status.as_u16();
             let resp_headers = resp.headers().clone();
             if !self.config.retry_on_response.is_empty() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
                 if let Some(e) =
                     self.classify_retry_response(code, &final_url, &resp_headers, &text)
                 {
@@ -4480,8 +4489,9 @@ impl RestDriver {
             });
         }
         let resp_headers = resp.headers().clone();
-        let text = resp
-            .text()
+        let text = self
+            .client
+            .text(resp)
             .await
             .map_err(|e| FaucetError::Source(format!("rest: reading {what} failed: {e}")))?;
         if let Some(e) = self.classify_success_response(
