@@ -224,11 +224,112 @@ struct Txn {
     pieces: Vec<Piece>,
     lobs: Vec<PendingLob>,
     lob_changes: usize,
+    index: FoldIndex,
+}
+
+/// Finds the event an update folds into without scanning the whole
+/// transaction. Only insert / update events can be folded into. Events that
+/// carry a `ROW_ID` are found through `by_row_id` (the latest position for each
+/// `(owner, table, row id)`); events without one (`no_row_id`) are matched by
+/// their after image, as before. The result is exactly the latest matching
+/// event the linear scan found: the two candidates are compared by position.
+#[derive(Debug, Default)]
+struct FoldIndex {
+    /// Events `0..indexed` are reflected in the maps.
+    indexed: usize,
+    by_row_id: HashMap<(String, String, String), usize>,
+    no_row_id: Vec<usize>,
+    /// An event was removed: positions moved, rebuild before the next lookup.
+    stale: bool,
+}
+
+impl FoldIndex {
+    fn add(&mut self, pos: usize, e: &Event) {
+        if !matches!(e.op, EventOp::Insert | EventOp::Update) {
+            return;
+        }
+        match e.row_id.as_deref() {
+            Some(r) => {
+                let slot = self
+                    .by_row_id
+                    .entry((e.owner.clone(), e.table.clone(), r.to_string()))
+                    .or_insert(pos);
+                *slot = (*slot).max(pos);
+            }
+            None => self.no_row_id.push(pos),
+        }
+    }
+
+    fn sync(&mut self, events: &[Event]) {
+        if self.stale {
+            *self = Self::default();
+        }
+        for pos in self.indexed..events.len() {
+            self.add(pos, &events[pos]);
+        }
+        self.indexed = events.len();
+    }
+
+    /// `events[pos]` just got its `ROW_ID` (it had none).
+    fn adopted_row_id(&mut self, pos: usize, e: &Event) {
+        if self.stale || pos >= self.indexed {
+            return;
+        }
+        if let Ok(i) = self.no_row_id.binary_search(&pos) {
+            self.no_row_id.remove(i);
+        }
+        if let Some(r) = e.row_id.as_deref() {
+            let slot = self
+                .by_row_id
+                .entry((e.owner.clone(), e.table.clone(), r.to_string()))
+                .or_insert(pos);
+            *slot = (*slot).max(pos);
+        }
+    }
 }
 
 impl Txn {
     fn staged(&self) -> usize {
         self.events.len() + self.pieces.len() + self.lob_changes
+    }
+
+    /// The position of the latest insert / update event of `owner.table` that
+    /// [`same_row`] accepts for an update addressing `row_id` / `conditions`.
+    fn fold_target(
+        &mut self,
+        owner: &str,
+        table: &str,
+        row_id: Option<&str>,
+        conditions: &Image,
+    ) -> Option<usize> {
+        let accepts = |e: &Event| {
+            matches!(e.op, EventOp::Insert | EventOp::Update)
+                && e.owner == owner
+                && e.table == table
+                && same_row(e, row_id, conditions)
+        };
+        let Some(rid) = row_id else {
+            // No `ROW_ID` to look up: every candidate is judged by its image.
+            return self.events.iter().rposition(accepts);
+        };
+        self.index.sync(&self.events);
+        let by_rid = self
+            .index
+            .by_row_id
+            .get(&(owner.to_string(), table.to_string(), rid.to_string()))
+            .copied();
+        // Events without a `ROW_ID` are judged by their after image; an event
+        // that has one is only ever a candidate through the map above.
+        let by_image = self
+            .index
+            .no_row_id
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| accepts(&self.events[p]));
+        // An event with a different `ROW_ID` is never accepted, so the map
+        // entry is exact; the larger position is the latest match.
+        by_rid.into_iter().chain(by_image).max()
     }
 
     /// Revert the latest change of `original` kind on row `rid`.
@@ -257,6 +358,7 @@ impl Txn {
             PieceKind::Created(_) => {
                 self.events.retain(|e| e.id != piece.event_id);
                 self.pieces.retain(|p| p.event_id != piece.event_id);
+                self.index.stale = true;
             }
             PieceKind::Folded { prev_after } => {
                 if let Some(e) = self.events.iter_mut().find(|e| e.id == piece.event_id) {
@@ -511,21 +613,23 @@ impl Miner {
         let id = self.id();
         let txn = self.txn(&row.xid, row.scn);
         if dml.kind == DmlKind::Update
-            && let Some(prev) = txn.events.iter_mut().rev().find(|e| {
-                matches!(e.op, EventOp::Insert | EventOp::Update)
-                    && e.owner == dml.owner
-                    && e.table == dml.table
-                    && same_row(e, row_id.as_deref(), &dml.conditions)
-            })
+            && let Some(pos) = txn.fold_target(&dml.owner, &dml.table, row_id.as_deref(), &dml.conditions)
         {
+            let had_row_id = txn.events[pos].row_id.is_some();
+            let prev = &mut txn.events[pos];
             let after = prev.after.get_or_insert_with(Vec::new);
             let prev_after = after.clone();
             overlay(after, &dml.set);
             if prev.row_id.is_none() {
                 prev.row_id.clone_from(&row_id);
             }
+            let prev_id = prev.id;
+            if !had_row_id {
+                let e = txn.events[pos].clone();
+                txn.index.adopted_row_id(pos, &e);
+            }
             txn.pieces.push(Piece {
-                event_id: prev.id,
+                event_id: prev_id,
                 row_id,
                 kind: PieceKind::Folded { prev_after },
             });
@@ -642,6 +746,7 @@ impl Miner {
                         && let Some(t) = self.open.get_mut(xid)
                     {
                         t.events.retain(|e| e.id != p.event_id);
+                        t.index.stale = true;
                     }
                     continue;
                 }
@@ -752,6 +857,58 @@ mod tests {
     /// renders for each column family decodes back unchanged. An Oracle
     /// `NUMBER` carries no scale in its value, so `1.50` reads as `1.5`; a
     /// zero-length string is `NULL`; there is no negative zero.
+    #[test]
+    fn the_fold_index_finds_what_the_linear_scan_finds() {
+        // A deterministic pseudo-random mix of events with and without ROW_IDs,
+        // removals and later adopted ROW_IDs: every lookup must equal the scan.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut txn = Txn::default();
+        let img = |k: u64| -> Image { vec![("ID".to_string(), Resolved::Text(k.to_string()))] };
+        for step in 0..600u64 {
+            let key = next(40);
+            let rid = (next(3) > 0).then(|| format!("AAA{}", next(25)));
+            let table = if next(2) == 0 { "T1" } else { "T2" };
+            let want = txn.events.iter().rposition(|e| {
+                matches!(e.op, EventOp::Insert | EventOp::Update)
+                    && e.owner == "O"
+                    && e.table == table
+                    && same_row(e, rid.as_deref(), &img(key))
+            });
+            assert_eq!(
+                txn.fold_target("O", table, rid.as_deref(), &img(key)),
+                want,
+                "step {step}"
+            );
+            match next(10) {
+                0 if !txn.events.is_empty() => {
+                    let at = next(txn.events.len() as u64) as usize;
+                    txn.events.remove(at);
+                    txn.index.stale = true;
+                }
+                1 if !txn.events.is_empty() => {
+                    let at = next(txn.events.len() as u64) as usize;
+                    if txn.events[at].row_id.is_none() {
+                        txn.events[at].row_id = rid.clone();
+                        let e = txn.events[at].clone();
+                        txn.index.adopted_row_id(at, &e);
+                    }
+                }
+                _ => {
+                    let mut e = base_event(step, "O", table, rid.clone(), step);
+                    e.op = if next(4) == 0 { EventOp::Delete } else { EventOp::Insert };
+                    e.after = Some(img(next(40)));
+                    txn.events.push(e);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_fidelity_corpus_decodes_unchanged() {
         use faucet_conformance::fidelity;

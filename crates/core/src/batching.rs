@@ -374,6 +374,73 @@ pub(crate) fn check_output_limit(
     Ok(())
 }
 
+/// Collects the records of several small, already-closed units (CDC
+/// transactions) into one page.
+///
+/// A CDC source closes a transaction at a time; one page per transaction means
+/// one sink flush, DLQ flush and state write each. The coalescer holds closed
+/// transactions until the page is worth cutting: at least `batch_size` records
+/// are buffered, or the oldest buffered record has waited `max_wait`. A unit is
+/// never split, so a transaction larger than `batch_size` is one page. The
+/// caller reads the position **after** the last unit it pushed at cut time, so
+/// a bookmark never claims a position past records not yet handed over, and it
+/// must [`take`](Self::take) the buffer before any wait.
+#[derive(Debug, Default)]
+pub struct PageCoalescer {
+    buf: Vec<serde_json::Value>,
+    since: Option<std::time::Instant>,
+}
+
+impl PageCoalescer {
+    /// An empty coalescer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Buffer one closed unit. An empty unit buffers nothing (it only moves the
+    /// caller's position) and does not start the age timer.
+    pub fn push(&mut self, records: Vec<serde_json::Value>, now: std::time::Instant) {
+        if records.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() {
+            self.since = Some(now);
+        }
+        self.buf.extend(records);
+    }
+
+    /// Whether the buffered records should be cut into a page now.
+    /// `batch_size == 0` is the aggregate mode and never cuts early.
+    pub fn due(&self, batch_size: usize, max_wait: std::time::Duration, now: std::time::Instant) -> bool {
+        if batch_size == 0 || self.buf.is_empty() {
+            return false;
+        }
+        self.buf.len() >= batch_size
+            || self
+                .since
+                .is_some_and(|t| now.saturating_duration_since(t) >= max_wait)
+    }
+
+    /// The buffered record count.
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Whether nothing is buffered.
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Take everything buffered and reset the timer.
+    pub fn take(&mut self) -> Vec<serde_json::Value> {
+        self.since = None;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+/// How long a CDC source holds small transactions before cutting a page.
+pub const COALESCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +889,46 @@ mod tests {
             vec![2, 2, 2, 1]
         );
         assert!(chunks_bounded::<usize>(&[], 5, 5, |s| *s).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod coalescer_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_page_is_cut_by_size_never_splitting_a_unit() {
+        let t = Instant::now();
+        let mut c = PageCoalescer::new();
+        c.push(vec![json!(1), json!(2)], t);
+        assert!(!c.due(5, Duration::from_secs(1), t));
+        c.push(vec![json!(3), json!(4), json!(5), json!(6)], t);
+        assert!(c.due(5, Duration::from_secs(1), t));
+        assert_eq!(c.take().len(), 6, "a unit larger than the room is not split");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn a_page_is_cut_by_age_and_an_empty_unit_starts_no_timer() {
+        let t = Instant::now();
+        let mut c = PageCoalescer::new();
+        c.push(Vec::new(), t);
+        assert!(!c.due(10, Duration::from_secs(1), t + Duration::from_secs(9)));
+        c.push(vec![json!(1)], t);
+        assert!(!c.due(10, Duration::from_secs(1), t));
+        assert!(c.due(10, Duration::from_secs(1), t + Duration::from_secs(1)));
+        c.take();
+        assert!(!c.due(10, Duration::from_secs(1), t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_aggregate_mode_never_cuts_early() {
+        let t = Instant::now();
+        let mut c = PageCoalescer::new();
+        c.push(vec![json!(1)], t);
+        assert!(!c.due(0, Duration::ZERO, t + Duration::from_secs(60)));
+        assert_eq!(c.len(), 1);
     }
 }

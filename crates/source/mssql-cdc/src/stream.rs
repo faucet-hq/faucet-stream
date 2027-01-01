@@ -696,6 +696,11 @@ impl MssqlCdcSource {
             let mut agg: Vec<Value> = Vec::new();
             let mut agg_dirty = false;
 
+            // Small transactions are held until `batch_size` records are buffered or the
+            // oldest has waited COALESCE_MAX_WAIT; the buffer is always cut before the
+            // poll ends, so it is empty whenever the source waits.
+            let mut coalesce = faucet_core::batching::PageCoalescer::new();
+
             let mut last_activity = Instant::now();
 
             loop {
@@ -780,14 +785,23 @@ impl MssqlCdcSource {
                             if let Some((prev, recs)) = closed {
                                 advance_marks(&mut marks, &queries, prev);
                                 if per_transaction {
-                                    let bookmark = match self.note_emitted(&marks) {
-                                        Ok(b) => b,
-                                        Err(e) => break 'read Some(e),
-                                    };
-                                    yield StreamPage {
-                                        records: recs,
-                                        bookmark: Some(bookmark),
-                                    };
+                                    let now = Instant::now();
+                                    coalesce.push(recs, now);
+                                    if coalesce.due(
+                                        batch_size,
+                                        faucet_core::batching::COALESCE_MAX_WAIT,
+                                        now,
+                                    ) || coalesce.is_empty()
+                                    {
+                                        let bookmark = match self.note_emitted(&marks) {
+                                            Ok(b) => b,
+                                            Err(e) => break 'read Some(e),
+                                        };
+                                        yield StreamPage {
+                                            records: coalesce.take(),
+                                            bookmark: Some(bookmark),
+                                        };
+                                    }
                                 } else {
                                     agg.extend(recs);
                                     agg_dirty = true;
@@ -806,7 +820,8 @@ impl MssqlCdcSource {
                     drop(conns);
 
                     consume_all(&mut marks, &queries);
-                    let recs = tx.finish();
+                    let mut recs = coalesce.take();
+                    recs.extend(tx.finish());
                     if per_transaction {
                         yield StreamPage {
                             records: recs,

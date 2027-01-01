@@ -11,7 +11,7 @@ Oracle Database **change data capture** for the [faucet-stream](https://github.c
 
 ## Highlights
 
-- **Transactions emitted on commit only** — changes are buffered per transaction and released when its `COMMIT` is mined; rolled-back work and savepoint-rolled-back statements never appear. Each committed transaction is one page with its own bookmark.
+- **Transactions emitted on commit only** — changes are buffered per transaction and released when its `COMMIT` is mined; rolled-back work and savepoint-rolled-back statements never appear. Small committed transactions are coalesced into one page (up to `batch_size` records or one second of waiting, never splitting a transaction; the page is always cut before the source waits for more redo) whose bookmark is the position after its last transaction. Durability is per page, never a partial transaction.
 - **SCN bookmarks** — resume reaches back to the start of any transaction still open at the bookmark, so long transactions spanning log switches are captured whole.
 - **Exactly-once** — `supports_exactly_once() = true`; pair with an idempotent sink.
 - **Snapshot handoff** — `capture_resume_position()` returns the current SCN for `faucet mirror`.
@@ -55,7 +55,7 @@ Connection fields are documented in [`faucet-common-oracle`](https://crates.io/c
 | `max_scn_window` | `500000` | Largest SCN range per LogMiner session. |
 | `max_staged_records` | `1000000` | Abort when one open transaction buffers more changes (`null` = unbounded). In a config submitted to `faucet serve` it may be 1 to 1,000,000; `null` and `0` are refused. |
 | `max_staged_records_total` | unset (unbounded) | Abort when all open transactions together buffer more changes, counting LOB pieces and folded updates (`null` = unbounded). A config submitted to `faucet serve` must set it, to 1 to 1,000,000. |
-| `batch_size` | `1000` | `0` = transactions are aggregated into pages of up to 100,000 records (emitted at least every `idle_timeout`, each with its bookmark); otherwise a page per transaction. |
+| `batch_size` | `1000` | `0` = transactions are aggregated into pages of up to 100,000 records (emitted at least every `idle_timeout`, each with its bookmark); otherwise transactions are coalesced into pages of about `batch_size` records. |
 | `max_connections` | `2` | Pooled sessions. |
 | `statement_timeout_secs` | `600` | Per-round-trip call timeout (`0` disables). |
 | `flush_table` | `FAUCET_LOGMNR_FLUSH` | Table committed to before each window to force the log writer to flush redo up to the window's end. Created if missing. |
