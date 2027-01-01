@@ -513,7 +513,12 @@ mod tests {
         let err = compile_err(
             "version: 1\ntriggers:\n  - name: w\n    type: webhook\n    config: ./x.yaml\n    run:\n      timeout_secs: 0\n",
         );
-        assert!(err.contains("run.timeout_secs must be >= 1"), "{err}");
+        // The bound moved into `check_run_timeout` (one message for every
+        // entry that takes a run timeout): zero is still refused, with it.
+        assert!(
+            err.contains("run.timeout_secs must be between 1 and"),
+            "{err}"
+        );
     }
 
     #[test]
