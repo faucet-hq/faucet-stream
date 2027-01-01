@@ -1029,6 +1029,15 @@ impl Topology {
                             as NodeFut
                     }),
                 NodeKind::Merge => {
+                    let upstream: Vec<HashSet<String>> = node_ins
+                        .iter()
+                        .map(|ie| {
+                            let mut set =
+                                facts.ancestors.get(&ie.from).cloned().unwrap_or_default();
+                            set.insert(ie.from.clone());
+                            set
+                        })
+                        .collect();
                     let rxs: Vec<mpsc::Receiver<StreamPage>> =
                         node_ins.into_iter().map(|ie| ie.rx).collect();
                     let mode = facts
@@ -1043,6 +1052,10 @@ impl Topology {
                         node_outs,
                         cancel,
                         mode,
+                        MergeFailures {
+                            failed: Arc::clone(&failed),
+                            upstream,
+                        },
                     )) as NodeFut)
                 }
                 NodeKind::Join(j) => {
@@ -1487,10 +1500,16 @@ fn merge_mode(inputs: &[HashSet<String>]) -> MergeMode {
 /// bookmarked pages each input has delivered is therefore enough: position `k`
 /// is safe once every live input has delivered `k` pages. A closed input has
 /// delivered everything it ever will, so it no longer holds the others back.
+///
+/// An input that closed because the branch feeding it **failed** delivered only
+/// part of the stream. It is *frozen* instead of closed: it keeps holding the
+/// minimum at the position it reached, so nothing past what every branch
+/// delivered is ever released and the next run replays the rest.
 #[derive(Debug)]
 struct BookmarkGate {
     delivered: Vec<u64>,
     closed: Vec<bool>,
+    frozen: Vec<bool>,
     released: u64,
     /// Positions seen but not yet released; `pending[0]` is position
     /// `released + 1`.
@@ -1502,6 +1521,7 @@ impl BookmarkGate {
         Self {
             delivered: vec![0; inputs],
             closed: vec![false; inputs],
+            frozen: vec![false; inputs],
             released: 0,
             pending: std::collections::VecDeque::new(),
         }
@@ -1512,10 +1532,37 @@ impl BookmarkGate {
     fn arrive(&mut self, input: usize, bookmark: Value) -> Option<Value> {
         self.delivered[input] += 1;
         let seen = self.released + self.pending.len() as u64;
-        if self.delivered[input] > seen {
+        // A position past a frozen input's can never be released, so it is
+        // not kept (the queue stays bounded however long the other inputs run).
+        let beyond_freeze = self
+            .freeze_cap()
+            .is_some_and(|cap| self.delivered[input] > cap);
+        if self.delivered[input] > seen && !beyond_freeze {
             self.pending.push_back(bookmark);
         }
         self.release()
+    }
+
+    /// The highest position a frozen input reached, if any input is frozen.
+    fn freeze_cap(&self) -> Option<u64> {
+        self.delivered
+            .iter()
+            .zip(&self.frozen)
+            .filter(|(_, frozen)| **frozen)
+            .map(|(d, _)| *d)
+            .min()
+    }
+
+    /// `input` closed because its branch failed: it stays in the minimum at
+    /// what it delivered and releases nothing more.
+    fn close_failed(&mut self, input: usize) -> Option<Value> {
+        self.closed[input] = true;
+        self.frozen[input] = true;
+        if let Some(cap) = self.freeze_cap() {
+            let keep = cap.saturating_sub(self.released) as usize;
+            self.pending.truncate(keep);
+        }
+        None
     }
 
     /// `input` has closed. Returns a position released by its absence, if any.
@@ -1528,8 +1575,8 @@ impl BookmarkGate {
         let live_min = self
             .delivered
             .iter()
-            .zip(&self.closed)
-            .filter(|(_, closed)| !**closed)
+            .zip(self.closed.iter().zip(&self.frozen))
+            .filter(|(_, (closed, frozen))| !**closed || **frozen)
             .map(|(d, _)| *d)
             .min()
             .unwrap_or_else(|| self.released + self.pending.len() as u64);
@@ -2290,6 +2337,14 @@ async fn run_tee_node(
     Ok(NodeOutcome::Other)
 }
 
+/// What a gated merge needs to tell an input that finished from one cut short
+/// by a failure: the failed-node map and, per input (in input order), the
+/// nodes feeding it.
+struct MergeFailures {
+    failed: FailedNodes,
+    upstream: Vec<HashSet<String>>,
+}
+
 async fn run_merge_node(
     node_id: String,
     pipeline: String,
@@ -2297,7 +2352,9 @@ async fn run_merge_node(
     mut outs: Vec<mpsc::Sender<StreamPage>>,
     cancel: CancellationToken,
     mode: MergeMode,
+    failures: MergeFailures,
 ) -> Result<NodeOutcome, FaucetError> {
+    let MergeFailures { failed, upstream } = failures;
     let labels = node_labels(&pipeline, &node_id);
     if mode == MergeMode::Strip {
         tracing::warn!(
@@ -2325,7 +2382,21 @@ async fn run_merge_node(
         };
         let Some((input, page)) = next else { break };
         let out = match (mode, page) {
-            (MergeMode::Gated, None) => match gate.close(input) {
+            (MergeMode::Gated, None) => match if let Some((node, _)) = upstream
+                .get(input)
+                .and_then(|u| failed_upstream(&failed, u))
+            {
+                // The channel closed because a branch (or the shared source)
+                // failed, not because it finished: hold the position.
+                tracing::debug!(
+                    merge = %node_id,
+                    failed = %node,
+                    "topology: a gated merge froze an input whose branch failed"
+                );
+                gate.close_failed(input)
+            } else {
+                gate.close(input)
+            } {
                 Some(bm) => StreamPage {
                     records: Vec::new(),
                     bookmark: Some(bm),
@@ -5246,6 +5317,71 @@ mod graph_safety_tests {
     }
 
     #[test]
+    fn a_failed_input_holds_the_gate_at_what_it_delivered() {
+        let mut gate = BookmarkGate::new(2);
+        assert_eq!(gate.arrive(0, json!(1)), None);
+        assert_eq!(gate.arrive(1, json!(1)), Some(json!(1)));
+        assert_eq!(gate.arrive(1, json!(2)), None);
+        // Input 0's branch failed after page 1: nothing beyond position 1 is
+        // ever released, however far the other input runs or when it closes.
+        assert_eq!(gate.close_failed(0), None);
+        assert_eq!(gate.arrive(1, json!(3)), None);
+        assert_eq!(gate.arrive(1, json!(4)), None);
+        assert_eq!(gate.close(1), None);
+        assert_eq!(gate.released, 1);
+    }
+
+    #[test]
+    fn a_failure_before_any_page_releases_nothing() {
+        let mut gate = BookmarkGate::new(2);
+        assert_eq!(gate.close_failed(0), None);
+        assert_eq!(gate.arrive(1, json!(1)), None);
+        assert_eq!(gate.arrive(1, json!(2)), None);
+        assert_eq!(gate.close(1), None);
+        assert_eq!(gate.released, 0);
+        assert!(
+            gate.pending.is_empty(),
+            "positions past the freeze are not kept"
+        );
+    }
+
+    #[test]
+    fn every_input_failing_releases_nothing_more() {
+        let mut gate = BookmarkGate::new(2);
+        assert_eq!(gate.arrive(0, json!(1)), None);
+        assert_eq!(gate.arrive(0, json!(2)), None);
+        assert_eq!(gate.arrive(1, json!(1)), Some(json!(1)));
+        assert_eq!(gate.close_failed(0), None);
+        assert_eq!(gate.close_failed(1), None);
+        assert_eq!(gate.released, 1);
+        assert!(gate.pending.len() <= 1);
+    }
+
+    #[test]
+    fn the_pending_queue_stays_bounded_while_an_input_is_frozen() {
+        let mut gate = BookmarkGate::new(2);
+        gate.arrive(0, json!(1));
+        gate.arrive(0, json!(2));
+        assert_eq!(gate.close_failed(1), None);
+        for n in 3..10_000u64 {
+            gate.arrive(0, json!(n));
+        }
+        assert_eq!(gate.released, 0);
+        assert_eq!(gate.pending.len(), 0, "frozen at 0: nothing may be kept");
+        // Frozen at 2 keeps at most two positions.
+        let mut gate = BookmarkGate::new(2);
+        gate.arrive(0, json!(1));
+        gate.arrive(0, json!(2));
+        gate.arrive(1, json!(1));
+        gate.arrive(1, json!(2));
+        gate.close_failed(1);
+        for n in 3..1_000u64 {
+            gate.arrive(0, json!(n));
+        }
+        assert!(gate.pending.len() <= 2, "{}", gate.pending.len());
+    }
+
+    #[test]
     fn graph_facts_gate_a_merge_that_rejoins_one_source() {
         let (k, _) = CollectSink::new();
         let topo = Topology::builder()
@@ -5352,6 +5488,71 @@ mod graph_safety_tests {
         }
         assert_eq!(log.iter().filter(|e| e.starts_with("row")).count(), 12);
         assert!(log.iter().any(|e| e == "put 6"), "{log:?}");
+    }
+
+    /// CORE-PIPE-M1: when one branch of a tee → … → merge diamond fails, the
+    /// position that is persisted never passes what that branch delivered: the
+    /// failed branch's closed channel is not a clean end of its input.
+    #[tokio::test]
+    async fn a_failed_branch_never_lets_the_merge_persist_a_position_it_did_not_deliver() {
+        for on_error in [TopologyOnError::Continue, TopologyOnError::Propagate] {
+            for fail_at in [1usize, 3] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let store = Arc::new(LoggingStore {
+                    inner: MemoryStateStore::new(),
+                    log: log.clone(),
+                });
+                let calls = Arc::new(Mutex::new(0usize));
+                let c = calls.clone();
+                let flaky: crate::stage::PageFnBox = Arc::new(move |records: Vec<Value>| {
+                    let mut n = c.lock().unwrap();
+                    *n += 1;
+                    if *n >= fail_at {
+                        return Err(FaucetError::Transform("branch failed".into()));
+                    }
+                    Ok(records)
+                });
+                let (source, _) = LogSource::new(6, 1, false);
+                let topo = Topology::builder()
+                    .source("s", Box::new(source))
+                    .tee("t", 1, Some(2))
+                    .transform("x", Vec::new())
+                    .transform("y", vec![CompiledStage::PageFn(flaky)])
+                    .merge("m")
+                    .sink("k", Box::new(LoggingSink { log: log.clone() }))
+                    .edge("s", "t")
+                    .edge("t", "x")
+                    .edge("t", "y")
+                    .edge("x", "m")
+                    .edge("y", "m")
+                    .edge("m", "k")
+                    .build()
+                    .unwrap();
+                let run = topo
+                    .run_reported(
+                        TopologyOptions::new("p")
+                            .with_state_store(store)
+                            .with_on_error(on_error),
+                        TopologyGovernance::new(),
+                    )
+                    .await;
+                if on_error == TopologyOnError::Continue {
+                    assert!(!run.unwrap().result.errors.is_empty());
+                }
+                let delivered_by_failed_branch = (fail_at - 1) as u64;
+                let persisted: Vec<u64> = log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|e| e.strip_prefix("put ").and_then(|n| n.parse().ok()))
+                    .collect();
+                assert!(
+                    persisted.iter().all(|p| *p <= delivered_by_failed_branch),
+                    "{on_error:?} fail_at {fail_at}: persisted {persisted:?} past the failed \
+                     branch's {delivered_by_failed_branch}"
+                );
+            }
+        }
     }
 
     // ── CORE-14 ───────────────────────────────────────────────────────────────

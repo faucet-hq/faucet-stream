@@ -119,7 +119,10 @@ A merge can also join the branches of one source back together — a `tee` fans 
 source out, each branch transforms its copy, and the `merge` combines them. Then
 the merge forwards a source position (the bookmark the sink persists) only once
 **every** branch has delivered it, so a sink never records a position while
-another branch's copy of that page is still on its way. A merge that mixes such
+another branch's copy of that page is still on its way. When a branch (or the
+source) **fails**, its input is not treated as finished: the position stays at the
+last one every branch delivered, so the next run replays the rest instead of
+skipping it. A merge that mixes such
 branches with an unrelated source forwards no positions at all, and the next run
 replays rather than skips.
 
