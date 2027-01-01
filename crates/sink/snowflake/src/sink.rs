@@ -447,7 +447,10 @@ impl SnowflakeDriver {
                 && let Some(cols) = slot.as_mut()
             {
                 // Copy-on-write: a reader holding the old set keeps it.
-                Arc::make_mut(cols).names.insert(column.clone());
+                let cols = Arc::make_mut(cols);
+                cols.names.insert(column.clone());
+                // The fold index was built before this column existed.
+                cols.index.take();
             }
         }
         Ok(())
@@ -1825,7 +1828,12 @@ impl SnowflakeDriver {
                 .then(|| std::mem::take(&mut *g))
         };
         if let Some(old) = stale {
-            self.commit_group_or_restore(calls, old.batches, 0).await?;
+            // Every batch of the stale group was accepted by an earlier call, so
+            // a definitive failure puts all of them back: the retry commits
+            // this group first again instead of losing it.
+            let keep = old.batches.len();
+            self.commit_group_or_restore(calls, old.batches, keep)
+                .await?;
         }
         let full = {
             let mut g = self.columnar_pending.lock().await;
@@ -1900,19 +1908,19 @@ impl SnowflakeDriver {
             )
         })?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
-        let one = if batches.len() == 1 {
-            batches[0].clone()
-        } else {
-            arrow::compute::concat_batches(&batches[0].schema(), batches.iter()).map_err(|e| {
-                (
-                    false,
-                    FaucetError::Sink(format!("snowflake bulk load: {e}")),
-                )
-            })?
-        };
-
-        // Parquet encode is CPU-bound — keep it off the async runtime.
-        let bytes = tokio::task::spawn_blocking(move || crate::bulk::encode_parquet(&one))
+        // Concatenating a group copies all of it and the Parquet encode is
+        // CPU-bound: both stay off the async runtime (the batches are
+        // reference-counted, so moving them in is cheap).
+        let owned: Vec<arrow::array::RecordBatch> = batches.to_vec();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let one = if owned.len() == 1 {
+                owned[0].clone()
+            } else {
+                arrow::compute::concat_batches(&owned[0].schema(), owned.iter())
+                    .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?
+            };
+            crate::bulk::encode_parquet(&one)
+        })
             .await
             .map_err(|e| {
                 (

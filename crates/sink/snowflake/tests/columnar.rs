@@ -359,6 +359,12 @@ async fn a_refused_copy_keeps_the_earlier_batches_for_flush() {
         .respond_with(ResponseTemplate::new(200).set_body_json(loaded(3)))
         .mount(&server)
         .await;
+    // Any other statement (session setup) succeeds.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": "090001"})))
+        .mount(&server)
+        .await;
     let dir = tempfile::tempdir().unwrap();
     let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(6));
     sink.write_batch_columnar(&batch()).await.unwrap();
@@ -382,4 +388,58 @@ async fn a_short_copy_poisons_the_sink() {
     let again = sink.write_batch_columnar(&batch()).await.unwrap_err();
     assert!(again.to_string().contains("outcome is unknown"), "{again}");
     assert_eq!(copies(&server).await, 1, "nothing was re-sent");
+}
+
+/// A stale-schema group whose COPY the service refused changed nothing: all of
+/// its batches were accepted by earlier calls, so they go back into the open
+/// group and `flush` commits them (nothing accepted is lost).
+#[tokio::test]
+async fn a_refused_stale_group_is_kept_for_the_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("information_schema"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "090001",
+            "data": [["ID", "TEXT"], ["NAME", "TEXT"]]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("COPY INTO"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "000123", "message": "stage unreachable"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("COPY INTO"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(loaded(3)))
+        .mount(&server)
+        .await;
+    // Any other statement (session setup) succeeds.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": "090001"})))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = staged_sink_with(&server, dir.path(), |c| c.commit_rows = Some(1_000));
+    sink.write_batch_columnar(&batch()).await.unwrap();
+    let other = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![9, 8, 7]))],
+    )
+    .unwrap();
+    let err = sink.write_batch_columnar(&other).await.unwrap_err();
+    assert!(err.to_string().contains("stage unreachable"), "{err}");
+    sink.flush().await.unwrap();
+    assert_eq!(
+        copies(&server).await,
+        2,
+        "the accepted stale group was committed by the retry, not dropped"
+    );
 }
