@@ -48,7 +48,7 @@
       "default": 256
     },
     "max_buffered_write_mb": {
-      "description": "Bound on the Arrow bytes a partitioned table's open writers may hold\n(MiB, default `512`, `1` to `65536`). A wide partition fan-out keeps one\nParquet encoder per partition; past this bound the largest writer is\nclosed into a finished data file (committed with the rest at the next\nflush) and a later row of its partition opens a new file, so memory stays\nbounded at the cost of more, smaller files (a WARN and a counter say\nwhen that happens). An unpartitioned table has one writer and ignores it.",
+      "description": "Bound on the bytes a partitioned table's open writers may hold (MiB,\ndefault `512`, `1` to `65536`). The count is what the open data files\ncurrently hold (encoded row groups in progress plus bytes already handed\nto the object writer); it falls when a file rolls or a writer closes, so\na long multi-partition load whose resident total stays below the bound\nnever closes a file early. A wide partition fan-out keeps one\nParquet encoder per partition; past this bound the largest writer is\nclosed into a finished data file (committed with the rest at the next\nflush) and a later row of its partition opens a new file, so memory stays\nbounded at the cost of more, smaller files (a WARN and a counter say\nwhen that happens). An unpartitioned table has one writer and ignores it.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
