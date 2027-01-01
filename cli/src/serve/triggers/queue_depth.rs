@@ -562,30 +562,20 @@ mod kafka_probe {
                     let committed = consumer
                         .committed_offsets(tpl, remaining(deadline, budget, "committed offsets")?)
                         .map_err(|e| format!("kafka committed: {e}"))?;
-                    // Every partition's watermarks at once: the probe takes as
-                    // long as the slowest partition, not the sum.
-                    let timeout = remaining(deadline, budget, "partition watermarks")?;
-                    let marks: Vec<Result<(i64, i64), String>> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = parts
-                            .iter()
-                            .map(|p| {
-                                let consumer = &consumer;
-                                let topic = &topic;
-                                scope.spawn(move || {
-                                    consumer
-                                        .fetch_watermarks(topic, *p, timeout)
-                                        .map_err(|e| format!("kafka watermarks: {e}"))
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join()
-                                    .unwrap_or_else(|_| Err("kafka watermarks: task panicked".into()))
-                            })
-                            .collect()
-                    });
+                    // Watermarks in chunks of `WATERMARK_FANOUT` at once, each
+                    // chunk under what is left of the one shared deadline: the
+                    // probe is as slow as its slowest partition per chunk, and
+                    // never starts a thread per partition.
+                    let marks: Vec<Result<(i64, i64), String>> = super::watermark_chunks(
+                        &parts,
+                        super::WATERMARK_FANOUT,
+                        || remaining(deadline, budget, "partition watermarks"),
+                        |p, timeout| {
+                            consumer
+                                .fetch_watermarks(&topic, p, timeout)
+                                .map_err(|e| format!("kafka watermarks: {e}"))
+                        },
+                    )?;
                     let mut lag: i64 = 0;
                     for (p, mark) in parts.iter().zip(marks) {
                         let (low, high) = mark?;
@@ -611,6 +601,39 @@ mod kafka_probe {
             self.topic.clone()
         }
     }
+}
+
+/// Partitions whose watermarks are fetched at once (one thread each).
+#[cfg(feature = "triggers-kafka")]
+const WATERMARK_FANOUT: usize = 16;
+
+/// Run `fetch` for every partition, `chunk` at a time on scoped threads;
+/// `timeout` is asked before each chunk, so every chunk runs under what is left
+/// of one shared deadline (an error from it stops the probe). Results keep the
+/// order of `parts`.
+#[cfg(feature = "triggers-kafka")]
+fn watermark_chunks<T: Send>(
+    parts: &[i32],
+    chunk: usize,
+    mut timeout: impl FnMut() -> Result<Duration, String>,
+    fetch: impl Fn(i32, Duration) -> Result<T, String> + Sync,
+) -> Result<Vec<Result<T, String>>, String> {
+    let mut out = Vec::with_capacity(parts.len());
+    for group in parts.chunks(chunk.max(1)) {
+        let timeout = timeout()?;
+        let fetch = &fetch;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = group
+                .iter()
+                .map(|p| scope.spawn(move || fetch(*p, timeout)))
+                .collect();
+            out.extend(handles.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("kafka watermarks: task panicked".into()))
+            }));
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -829,5 +852,37 @@ mod tests {
             uncommitted_result(FireOutcome::Dropped("queue_full")),
             Ok(false)
         );
+    }
+
+    #[cfg(feature = "triggers-kafka")]
+    #[test]
+    fn watermarks_are_fetched_in_bounded_chunks_under_one_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let parts: Vec<i32> = (0..50).collect();
+        let mut asked = 0;
+        let out = watermark_chunks(
+            &parts,
+            16,
+            || {
+                asked += 1;
+                Ok(Duration::from_secs(1))
+            },
+            |p, _| {
+                let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(n, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(out.len(), 50);
+        assert_eq!(*out[49].as_ref().unwrap(), 49, "order is kept");
+        assert!(peak.load(Ordering::SeqCst) <= 16, "never a thread per partition");
+        assert_eq!(asked, 4, "the deadline is asked before each chunk");
+        let err = watermark_chunks(&parts, 16, || Err("deadline".into()), |p, _| Ok(p));
+        assert_eq!(err.err().as_deref(), Some("deadline"));
     }
 }
