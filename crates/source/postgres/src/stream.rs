@@ -71,7 +71,7 @@ fn note_fallback(
     detail: &str,
 ) {
     calls.scalar_fallback(reason.as_str());
-    faucet_core::columnar::scalar::log_fallback_once("postgres", reason, detail);
+    faucet_core::columnar::scalar::log_fallback_once(calls, "postgres", reason, detail);
 }
 
 /// Count and log the one demotion of a statement's read.

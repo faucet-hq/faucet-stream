@@ -357,6 +357,16 @@ impl CallContext {
         }
     }
 
+    /// The `(pipeline, row)` of the installed recorder, empty strings when
+    /// none is installed.
+    pub fn scope(&self) -> (String, String) {
+        self.inner
+            .recorder
+            .as_ref()
+            .map(|r| r.scope())
+            .unwrap_or_default()
+    }
+
     /// Count one scalar columnar read served on rows (see
     /// [`RoundtripRecorder::scalar_fallback`]).
     pub fn scalar_fallback(&self, reason: &'static str) {

@@ -166,8 +166,7 @@ only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
 sorted by name, exactly like the file the row path writes. Byte metering
 differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
 usage estimates move with the switch. The decoder is shared with the row read,
-so the saving is the per-row object map only; no speed claim is made until
-measured for your workload. The shared machinery is
+so the saving is the per-row object map only. Measured (median of 3, 2,000,000 rows to Parquet, ClickHouse 23.3.8 container, a table without Float or Decimal columns): 1.83x faster end to end than the row read, byte-identical output. A table with a Float or Decimal column (or any other type listed above as read on rows) is read on rows as a whole and has no speed-up. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is
 `faucet_core::columnar::scalar`, proven by `faucet-conformance`'s
 `assert_scalar_matches_rows`. See
 [the runnable example](../../../cli/examples/clickhouse_to_parquet.yaml).

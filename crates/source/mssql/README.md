@@ -455,7 +455,6 @@ The Arrow column order follows `serde_json::Map`, i.e. the query's column order
 only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
 sorted by name, exactly like the file the row path writes. Byte metering
 differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
-usage estimates move with the switch. No speed claim is made until measured
-for your workload. The shared machinery is `faucet_core::columnar::scalar`,
+usage estimates move with the switch. Measured (median of 3, 2,000,000 rows to Parquet, SQL Server 2022 container under amd64 emulation): 1.81x faster end to end than the row read, byte-identical output. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is `faucet_core::columnar::scalar`,
 proven by `faucet-conformance`'s `assert_scalar_matches_rows`. See
 [the runnable example](../../../cli/examples/mssql_to_parquet.yaml).

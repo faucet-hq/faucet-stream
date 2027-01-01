@@ -58,7 +58,10 @@ when `serde_json` has `preserve_order`, otherwise sorted by name, exactly
 like the file the row path writes. Byte metering differs by path (Arrow memory
 size on a batch, a JSON estimate on rows), so usage estimates move with the
 switch. The shared machinery is `faucet_core::columnar::scalar`, proven by
-`faucet-conformance`'s `assert_scalar_matches_rows`.
+`faucet-conformance`'s `assert_scalar_matches_rows`. Measured (median of 3,
+2,000,000 rows to Parquet, PostgreSQL 17 container): 2.23x faster end to end
+than the row read, byte-identical output; a statement read on rows (for
+example with a `json` column) has no speed-up. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md).
 See [the runnable example](../../../cli/examples/postgres_to_parquet.yaml).
 
 ## Quick start

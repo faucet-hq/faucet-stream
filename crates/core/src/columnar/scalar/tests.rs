@@ -75,8 +75,9 @@ fn reasons_are_a_closed_distinct_label_set() {
     ];
     let labels: HashSet<_> = all.iter().map(|r| r.as_str()).collect();
     assert_eq!(labels.len(), all.len());
-    log_fallback_once("test", Reason::Backend, "first");
-    log_fallback_once("test", Reason::Backend, "second is only counted");
+    let calls = crate::CallContext::new();
+    log_fallback_once(&calls, "test", Reason::Backend, "first");
+    log_fallback_once(&calls, "test", Reason::Backend, "second is only counted");
 }
 
 // ── schema ──────────────────────────────────────────────────────────────────
@@ -693,4 +694,63 @@ fn cells_convert_to_the_row_paths_values() {
     assert_eq!(Cell::Float(f64::NAN).to_value(), Value::Null);
     assert_eq!(Cell::Text("s").to_value(), json!("s"));
     assert_eq!(Cell::Value(json!({"a": 1})).to_value(), json!({"a": 1}));
+}
+
+#[test]
+fn demotion_conversion_equals_the_row_path_and_keeps_source_key_order() {
+    let mut p = ScalarPager::scalar(
+        schema(&[
+            ("z", ScalarKind::Int),
+            ("a", ScalarKind::Text),
+            ("m", ScalarKind::Float),
+        ]),
+        10,
+    );
+    for i in 0..3_i64 {
+        assert!(p.cell(0, Cell::Int(i)).unwrap().is_none());
+        assert!(p.cell(1, Cell::Text("x")).unwrap().is_none());
+        assert!(p.cell(2, Cell::Float(1.5)).unwrap().is_none());
+        p.end_row().unwrap();
+    }
+    let d = p
+        .demote_at_row_boundary(Reason::Backend)
+        .unwrap()
+        .expect("demotion");
+    assert_eq!(d.row, 3);
+    let rows = as_rows(p.finish().unwrap().unwrap());
+    let expected: Vec<Value> = (0..3)
+        .map(|i| json!({"z": i, "a": "x", "m": 1.5}))
+        .collect();
+    assert_eq!(rows, expected);
+    for (got, want) in rows.iter().zip(&expected) {
+        let g: Vec<_> = got.as_object().unwrap().keys().collect();
+        let w: Vec<_> = want.as_object().unwrap().keys().collect();
+        assert_eq!(g, w);
+    }
+}
+
+#[test]
+fn demoting_in_the_middle_of_a_row_is_an_error_not_a_panic() {
+    let mut p = ScalarPager::scalar(
+        schema(&[("a", ScalarKind::Int), ("b", ScalarKind::Int)]),
+        10,
+    );
+    assert!(p.cell(0, Cell::Int(1)).unwrap().is_none());
+    let err = p.demote_at_row_boundary(Reason::Backend).unwrap_err();
+    assert!(err.to_string().contains("middle of a row"), "{err}");
+}
+
+#[test]
+fn fallback_keys_are_per_pipeline_and_row_and_bounded() {
+    let key = |p: &str, r: &str| (p.to_owned(), r.to_owned(), "pg", "backend");
+    let mut seen = HashSet::new();
+    assert_eq!(sight(&mut seen, key("p1", "r"), 2), Sighting::First);
+    assert_eq!(sight(&mut seen, key("p1", "r"), 2), Sighting::Repeat);
+    // A later pipeline with the same connector and reason is its own first.
+    assert_eq!(sight(&mut seen, key("p2", "r"), 2), Sighting::First);
+    // Over the cap a new key is not remembered, and an old one still repeats.
+    assert_eq!(sight(&mut seen, key("p3", "r"), 2), Sighting::Full);
+    assert_eq!(sight(&mut seen, key("p3", "r"), 2), Sighting::Full);
+    assert_eq!(sight(&mut seen, key("p1", "r"), 2), Sighting::Repeat);
+    assert_eq!(seen.len(), 2);
 }

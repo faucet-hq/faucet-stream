@@ -71,7 +71,7 @@ pub(crate) fn start(names: &[String], types: &[String], batch_size: usize) -> St
 /// Count and log a scalar read served on rows.
 pub(crate) fn note_fallback(calls: &CallContext, reason: Reason, detail: &str) {
     calls.scalar_fallback(reason.as_str());
-    faucet_core::columnar::scalar::log_fallback_once("clickhouse", reason, detail);
+    faucet_core::columnar::scalar::log_fallback_once(calls, "clickhouse", reason, detail);
 }
 
 /// Count and log the one demotion of a statement's read.

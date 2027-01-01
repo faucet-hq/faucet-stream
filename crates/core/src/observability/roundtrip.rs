@@ -254,6 +254,18 @@ impl RoundtripRecorder {
         counter!("faucet_source_page_echo_stops_total", labels).increment(1);
     }
 
+    /// The `(pipeline, row)` label values this recorder carries.
+    pub fn scope(&self) -> (String, String) {
+        let get = |name: &str| {
+            self.base
+                .iter()
+                .find(|l| l.key() == name)
+                .map(|l| l.value().to_owned())
+                .unwrap_or_default()
+        };
+        (get("pipeline"), get("row"))
+    }
+
     /// Count one scalar columnar read that was served on the row path instead
     /// (#1191). Emits `faucet_source_scalar_fallback_total` with the closed
     /// `reason` set of the scalar columnar `Reason` (`columnar::scalar`, feature `arrow`).

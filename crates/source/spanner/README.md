@@ -201,8 +201,7 @@ The Arrow column order follows `serde_json::Map`, i.e. the query's column order
 only when `serde_json` has `preserve_order` (the `faucet` binary), otherwise
 sorted by name, exactly like the file the row path writes. Byte metering
 differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
-usage estimates move with the switch. No speed claim is made until measured
-for your workload. The shared machinery is `faucet_core::columnar::scalar`,
+usage estimates move with the switch. Measured on the official Cloud Spanner emulator (median of 3, 1,000,000 rows to Parquet): 1.38x faster end to end than the row read, byte-identical output. The emulator's server speed is not Spanner's, so a real instance's ratio can differ. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is `faucet_core::columnar::scalar`,
 proven by `faucet-conformance`'s `assert_scalar_matches_rows`; the tests run
 against the emulator. See
 [the runnable example](../../../cli/examples/spanner_to_parquet.yaml).

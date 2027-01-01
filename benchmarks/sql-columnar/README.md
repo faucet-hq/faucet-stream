@@ -58,7 +58,7 @@ Apple M4 Pro (14 cores, 48 GiB), macOS 26.x; Docker via OrbStack (14 CPUs,
 15.7 GiB). Release CLI `faucet 1.19.0` built from `640f841e` (Rust 1.100.1,
 features above). Medians of three timed runs.
 
-| Source | Backend | Rows | Rows path | Columnar | Speed-up | Peak RSS rows / columnar | Outputs match | Gate (>= 1.2x) |
+| Source | Backend | Rows | Rows path | Columnar | Speed-up | Peak RSS rows / columnar | Outputs match | Gate (>= 1.2x, measured on the database's own server software) |
 |---|---|---:|---:|---:|---:|---:|:---:|:---:|
 | postgres | PostgreSQL 17 container | 2,000,000 | 6.66 s | 2.99 s | 2.23x | 318 / 145 MiB | yes | pass |
 | mysql | MySQL 8.4 container | 2,000,000 | 7.11 s | 3.15 s | 2.26x | 347 / 140 MiB | yes | pass |
@@ -66,7 +66,7 @@ features above). Medians of three timed runs.
 | clickhouse | ClickHouse 23.3.8 container (no Decimal/Float columns) | 2,000,000 | 5.68 s | 3.11 s | 1.83x | 325 / 200 MiB | yes | pass |
 | duckdb | embedded database file | 2,000,000 | 4.80 s | 1.39 s | 3.46x | 1696 / 1026 MiB | yes | pass |
 | spanner | **emulator** 1.5.59 (the gRPC client is real, the server is not Spanner) | 1,000,000 | 7.12 s | 5.14 s | 1.38x | 599 / 415 MiB | yes | pass |
-| redshift | **proxy**: the Redshift wire path against a PostgreSQL 17 container | 2,000,000 | 6.29 s | 2.63 s | 2.39x | 312 / 179 MiB | yes | pass (proxy) |
+| redshift | **proxy**: the Redshift wire path against a PostgreSQL 17 container | 2,000,000 | 6.29 s | 2.63 s | 2.39x | 312 / 179 MiB | yes | **proxy: not a ship criterion, dropped** |
 | oracle | Oracle Free 23 container (arm64), Instant Client 23.3 (no decimal columns) | 2,000,000 | 11.01 s | 9.40 s | 1.17x | 821 / 338 MiB | yes | **fail** |
 | databricks | **mock** Statement Execution API on loopback | 2,000,000 | 6.98 s | 2.73 s | 2.56x | 499 / 365 MiB | yes | **unmeasured** |
 
@@ -76,15 +76,16 @@ Per-round samples are in `results/*.json` (not committed; regenerate).
 
 ### Reading the numbers
 
-- The oracle and databricks rows were measured before their columnar read was removed from
+- The oracle, databricks and redshift rows were measured before their columnar read was removed from
   this branch; `run.py` keeps their loaders so the numbers can be reproduced from the
   commit that carried them, and so a future attempt can be measured the same way.
 
-- Spanner and Redshift are labelled as they were measured. The Spanner emulator
-  runs the same client decode path but its server speed is not Spanner's, and the
-  Redshift source was exercised over the PostgreSQL wire protocol against
-  PostgreSQL 17, not a Redshift cluster. A real Redshift cluster's network and
-  leader-node latency will shrink the ratio.
+- The gate is applied uniformly: a source ships only when it is measured against
+  that database's own server software. The official Spanner emulator counts (the
+  gRPC client is real; its server speed is not Spanner's, so a real instance can
+  differ). The Redshift row is a proxy (the Redshift wire path against
+  PostgreSQL 17, not a Redshift cluster) and does not count, so Redshift is
+  dropped from #1193 like Oracle and Databricks; the loader stays in `run.py`.
 - Oracle misses the gate (1.17x on identical, repeatable timings: 11.01, 11.00,
   12.01 s against 9.39, 9.40, 9.48 s). It is dropped from #1193.
 - Databricks: the mock exercises the CLI's real HTTP, JSON and decode path end to

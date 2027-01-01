@@ -61,7 +61,7 @@ impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
 #[cfg(feature = "arrow")]
 fn note_fallback(calls: &CallContext, reason: faucet_core::columnar::scalar::Reason, detail: &str) {
     calls.scalar_fallback(reason.as_str());
-    faucet_core::columnar::scalar::log_fallback_once("mysql", reason, detail);
+    faucet_core::columnar::scalar::log_fallback_once(calls, "mysql", reason, detail);
 }
 
 /// Count and log the one demotion of a statement's read.

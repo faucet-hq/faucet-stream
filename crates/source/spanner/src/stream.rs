@@ -42,6 +42,17 @@ enum ReadPage {
     Batch(faucet_core::columnar::ColumnarPage),
 }
 
+impl ReadPage {
+    /// Rows the page carries, for the completion log's count.
+    fn rows(&self) -> usize {
+        match self {
+            Self::Rows(page) => page.records.len(),
+            #[cfg(feature = "arrow")]
+            Self::Batch(page) => page.batch.num_rows(),
+        }
+    }
+}
+
 #[cfg(feature = "arrow")]
 impl From<faucet_core::columnar::ScalarReadPage> for ReadPage {
     fn from(page: faucet_core::columnar::ScalarReadPage) -> Self {
@@ -237,7 +248,9 @@ impl SpannerSource {
                         crate::columnar::ScalarState::new(fields, batch_size, &self.calls.get())
                     });
                     if let Some(ready) = state.row(&row, fields, &self.calls.get())? {
-                        yield ReadPage::from(ready);
+                        let page = ReadPage::from(ready);
+                        total += page.rows();
+                        yield page;
                     }
                     continue;
                 }
@@ -264,7 +277,9 @@ impl SpannerSource {
             };
             #[cfg(feature = "arrow")]
             if let Some(ready) = last {
-                yield ReadPage::from(ready);
+                let page = ReadPage::from(ready);
+                total += page.rows();
+                yield page;
             }
 
             // In incremental mode every page carries the position after its
@@ -809,6 +824,32 @@ impl SpannerSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_counts_its_rows_whichever_shape_it_has() {
+        let rows = ReadPage::Rows(StreamPage {
+            records: vec![json!({"a": 1}), json!({"a": 2})],
+            bookmark: None,
+        });
+        assert_eq!(rows.rows(), 2);
+        #[cfg(feature = "arrow")]
+        {
+            use faucet_core::columnar::ScalarReadPage;
+            let page = ReadPage::from(ScalarReadPage::Rows(StreamPage {
+                records: vec![json!({"a": 1})],
+                bookmark: None,
+            }));
+            assert_eq!(page.rows(), 1);
+            let batch = faucet_core::columnar::values_to_record_batch_inferred(&[
+                json!({"a": 1}),
+                json!({"a": 2}),
+                json!({"a": 3}),
+            ])
+            .unwrap();
+            let page = ReadPage::Batch(faucet_core::columnar::ColumnarPage::new(batch, None));
+            assert_eq!(page.rows(), 3);
+        }
+    }
 
     #[test]
     fn a_float32_cursor_compares_with_the_exact_bound() {

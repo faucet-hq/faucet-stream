@@ -137,22 +137,66 @@ impl ScalarGate {
     }
 }
 
-/// Log a fallback once per (connector, reason) for the life of the process;
-/// later ones are only counted (`faucet_source_scalar_fallback_total`).
-pub fn log_fallback_once(connector: &'static str, reason: Reason, detail: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<(&'static str, &'static str)>>> = OnceLock::new();
+/// Most distinct fallback keys remembered; beyond it a new one is logged at
+/// debug (a long-lived server must not grow the set without bound).
+const MAX_FALLBACK_KEYS: usize = 10_000;
+
+type FallbackKey = (String, String, &'static str, &'static str);
+
+/// Whether a fallback key was seen before, bounded by `cap`.
+#[derive(Debug, PartialEq, Eq)]
+enum Sighting {
+    First,
+    Repeat,
+    Full,
+}
+
+fn sight(seen: &mut HashSet<FallbackKey>, key: FallbackKey, cap: usize) -> Sighting {
+    if seen.contains(&key) {
+        Sighting::Repeat
+    } else if seen.len() >= cap {
+        Sighting::Full
+    } else {
+        seen.insert(key);
+        Sighting::First
+    }
+}
+
+/// Log a fallback once per (pipeline, row, connector, reason) for the life of
+/// the process, so a later pipeline in `serve` / `schedule` still logs its
+/// own; repeats are only counted (`faucet_source_scalar_fallback_total`).
+pub fn log_fallback_once(
+    calls: &crate::CallContext,
+    connector: &'static str,
+    reason: Reason,
+    detail: &str,
+) {
+    static SEEN: OnceLock<Mutex<HashSet<FallbackKey>>> = OnceLock::new();
+    let (pipeline, row) = calls.scope();
+    let key = (pipeline.clone(), row.clone(), connector, reason.as_str());
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let first = seen
+    let verdict = seen
         .lock()
-        .map(|mut s| s.insert((connector, reason.as_str())))
-        .unwrap_or(false);
-    if first {
-        tracing::info!(
+        .map(|mut s| sight(&mut s, key, MAX_FALLBACK_KEYS))
+        .unwrap_or(Sighting::Repeat);
+    match verdict {
+        Sighting::First => tracing::info!(
+            pipeline = %pipeline,
+            row = %row,
             connector,
             reason = reason.as_str(),
             detail,
             "columnar: true is served on the row path"
-        );
+        ),
+        Sighting::Full => tracing::debug!(
+            pipeline = %pipeline,
+            row = %row,
+            connector,
+            reason = reason.as_str(),
+            detail,
+            "columnar: true is served on the row path"
+        ),
+        Sighting::Repeat => {}
     }
 }
 
@@ -482,9 +526,10 @@ impl Col {
 /// A text column holds at most `i32::MAX` bytes per page (Arrow `Utf8`). A cell
 /// that would pass it demotes the page to rows ([`Reason::TextTooLarge`]); the
 /// demotion converts the page in flight to records while its builders are still
-/// alive, so at that moment the page exists twice (about 2x the page's size,
-/// bounded by about 2 GiB of text plus its records). That is transient and
-/// bounded by the cap, and the rest of the statement continues as rows.
+/// alive. The conversion is column by column, each column dropped as soon as
+/// its values are in the records, so the peak is the records plus the column
+/// being converted (not two full copies of the page); text is bounded by the
+/// cap. The rest of the statement continues as rows.
 pub struct ScalarBatch {
     schema: Arc<ScalarSchema>,
     cols: Vec<Col>,
@@ -645,26 +690,27 @@ impl ScalarBatch {
         let Self {
             schema, cols, rows, ..
         } = self;
-        let mut columns: Vec<std::vec::IntoIter<Value>> = cols
-            .into_iter()
-            .map(|c| c.into_values().into_iter())
-            .collect::<Vec<_>>();
-        // Walk row by row, taking each column's next cell in source order.
-        let mut records = Vec::with_capacity(rows);
-        for _ in 0..rows {
-            let mut map = Map::new();
-            for (idx, name) in schema.names.iter().enumerate() {
-                let value = columns[schema.pos[idx]].next().unwrap_or(Value::Null);
-                map.insert(name.clone(), value);
-            }
-            records.push(Value::Object(map));
-        }
+        // Convert one column at a time, in source order, dropping each column
+        // as soon as its values are moved into the records: the peak is the
+        // records plus a single column, never two full copies of the page.
+        // Inserting column by column keeps every record's key order the
+        // source's, which is what the row path produces.
+        let mut slots: Vec<Option<Col>> = cols.into_iter().map(Some).collect();
+        let mut records: Vec<Map<String, Value>> = (0..rows).map(|_| Map::new()).collect();
         let mut partial = Map::new();
         for (idx, name) in schema.names.iter().enumerate() {
-            if let Some(value) = columns[schema.pos[idx]].next() {
+            let Some(col) = slots[schema.pos[idx]].take() else {
+                continue;
+            };
+            let mut values = col.into_values().into_iter();
+            for record in &mut records {
+                record.insert(name.clone(), values.next().unwrap_or(Value::Null));
+            }
+            if let Some(value) = values.next() {
                 partial.insert(name.clone(), value);
             }
         }
+        let records = records.into_iter().map(Value::Object).collect();
         (records, partial)
     }
 }
@@ -826,7 +872,13 @@ impl ScalarPager {
         match std::mem::replace(&mut self.state, placeholder) {
             State::Scalar(batch) => {
                 let (records, partial) = batch.into_parts();
-                debug_assert!(partial.is_empty(), "demoted in the middle of a row");
+                if !partial.is_empty() {
+                    return Err(FaucetError::Source(format!(
+                        "scalar pager: demoted in the middle of a row ({} cell(s) already read); \
+                         the page cannot be converted to records",
+                        partial.len()
+                    )));
+                }
                 let row = records.len();
                 self.state = State::Rows { records, partial };
                 Ok(Some(Demotion {
