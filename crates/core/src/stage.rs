@@ -1086,9 +1086,11 @@ pub struct UnpivotSpec {
     /// Fields copied verbatim onto every output row.
     #[serde(default)]
     pub id_fields: Vec<String>,
-    /// Name of the emitted key column (holds the column name / entry key).
+    /// Name of the emitted key column (holds the column name / entry key). Must
+    /// differ from `value_name` and from every `id_fields` entry.
     pub key_name: String,
-    /// Name of the emitted value column (holds the cell / entry value).
+    /// Name of the emitted value column (holds the cell / entry value). Must
+    /// differ from `key_name` and from every `id_fields` entry.
     pub value_name: String,
     /// Wide form: columns to unpivot. Empty = every field except `id_fields`.
     #[serde(default)]
@@ -1137,6 +1139,21 @@ impl CompiledUnpivot {
             return Err(FaucetError::Transform(
                 "unpivot: `key_name` and `value_name` must be non-empty".to_owned(),
             ));
+        }
+        if spec.key_name == spec.value_name {
+            return Err(FaucetError::Transform(format!(
+                "unpivot: key_name '{}' equals value_name; the label column would be \
+                 overwritten by the value. Give them different names",
+                spec.key_name
+            )));
+        }
+        for name in [&spec.key_name, &spec.value_name] {
+            if spec.id_fields.iter().any(|f| f == name) {
+                return Err(FaucetError::Transform(format!(
+                    "unpivot: '{name}' is also an id_field; the output column would overwrite \
+                     the id value. Rename key_name/value_name or drop it from id_fields"
+                )));
+            }
         }
         Ok(Self { spec: spec.clone() })
     }
@@ -3091,6 +3108,20 @@ mod tests {
         let mut spec2 = upspec(&[], None, &[]);
         spec2.key_name = String::new();
         assert!(spec2.compile().is_err());
+    }
+
+    #[cfg(feature = "transform-unpivot")]
+    #[test]
+    fn unpivot_refuses_name_collisions() {
+        let mut same = upspec(&[], None, &[]);
+        same.value_name = "k".into();
+        assert!(same.compile().unwrap_err().to_string().contains("equals value_name"));
+        let mut key_id = upspec(&["k"], None, &[]);
+        assert!(key_id.compile().unwrap_err().to_string().contains("also an id_field"));
+        key_id = upspec(&["v"], None, &[]);
+        assert!(key_id.compile().unwrap_err().to_string().contains("also an id_field"));
+        // An explicit column list that overlaps the ids is allowed: the id is kept.
+        assert!(upspec(&["a"], None, &["a", "b"]).compile().is_ok());
     }
 
     #[cfg(feature = "transform-unpivot")]
