@@ -774,7 +774,9 @@ pub fn governed_options(
         // Correlates notifications to the submitted run (#480).
         run_id: Some(run.run_id.clone()),
         execution: cfg.execution.clone(),
-        concurrency: run.concurrency,
+        // A stored run written before the ceiling (or by a peer with a higher
+        // one) never exceeds this server's (#1190, SERVE-CORE-L18).
+        concurrency: run.concurrency.map(|n| n.min(state.max_run_concurrency())),
         dry_run: false,
         limit: None,
         state_path_override: None,
@@ -836,6 +838,32 @@ pub enum Approval {
     Standing,
 }
 
+/// The prefix of a server-generated replay id.
+const REPLAY_ID_PREFIX: &str = "dlq-replay-";
+
+/// Refuse a caller-chosen replay id that is not `[A-Za-z0-9._-]{1,128}`, holds
+/// `::` (shard entries of the run registry are keyed `run::shard`), or
+/// imitates a generated id (`dlq-replay-` followed by anything but a UUID)
+/// (#1190, SERVE-CORE-L19).
+pub(crate) fn check_replay_id(id: &str) -> Result<(), String> {
+    let shape_ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !shape_ok {
+        return Err("id must be 1 to 128 characters of letters, digits, '.', '_' and '-'".into());
+    }
+    if let Some(rest) = id.strip_prefix(REPLAY_ID_PREFIX)
+        && uuid::Uuid::parse_str(rest).is_err()
+    {
+        return Err(format!(
+            "id must not start with '{REPLAY_ID_PREFIX}' unless it is a generated replay id"
+        ));
+    }
+    Ok(())
+}
+
 /// Submit a run: approval first (a change request instead, when one is
 /// required), then every stage, then the run is queued — or stored pending
 /// for a cluster peer — and executed through [`super::run`].
@@ -867,6 +895,27 @@ pub async fn submit(
             details: None,
         });
     }
+    let ceiling = state.max_run_concurrency();
+    if req.concurrency.is_some_and(|n| n > ceiling) {
+        return Err(ServeError::Unprocessable {
+            message: format!(
+                "concurrency {} is above this server's ceiling of {ceiling} \
+                 (--max-run-concurrency)",
+                req.concurrency.unwrap_or_default()
+            ),
+            details: None,
+        });
+    }
+    runner::check_request_text(
+        principal.tenant(),
+        req.idempotency_key.as_deref(),
+        req.name.as_deref(),
+        req.reason.as_deref(),
+    )
+    .map_err(|message| ServeError::Unprocessable {
+        message,
+        details: None,
+    })?;
     if let Some(p) = req.pool.as_deref() {
         crate::serve::pools::resolve(Some(p), None)?;
     }
@@ -1634,6 +1683,17 @@ pub async fn rollback(
     };
     let nodes = loaded.nodes.clone();
     let dry_run = req.dry_run;
+    // The datasets this rollback undoes: those the matching invocation(s)
+    // wrote. A run's other rows keep their events (a trigger on them still
+    // fires). An invocation that cannot be found (an old record) falls back
+    // to the whole run (#1190, DSTRIG-L2).
+    let undone_datasets: Vec<String> = rec
+        .invocations
+        .iter()
+        .filter(|i| i.run_id.as_deref() == Some(inputs.run_id.as_str()))
+        .filter(|i| inputs.row.as_deref().is_none_or(|r| i.row_id == r))
+        .filter_map(|i| i.dataset_write().map(|d| d.dataset_id))
+        .collect();
     // Remember the rollback before it starts, so a restart can find and finish
     // it (#1168 O3). Refused at the cap rather than dropping an older one.
     if !dry_run {
@@ -1679,7 +1739,15 @@ pub async fn rollback(
         let outcome = match outcome {
             Ok(mut report) => {
                 if !dry_run && report.outcome.applied {
-                    match audit_state.history().mark_run_rolled_back(&run_id).await {
+                    let marked = if undone_datasets.is_empty() {
+                        audit_state.history().mark_run_rolled_back(&run_id).await
+                    } else {
+                        audit_state
+                            .history()
+                            .mark_run_datasets_rolled_back(&run_id, &undone_datasets)
+                            .await
+                    };
+                    match marked {
                         Ok(n) if n > 0 => tracing::info!(
                             run = %run_id,
                             events = n,
@@ -1830,6 +1898,12 @@ pub async fn replay_dlq(
 ) -> Result<Value, ServeError> {
     use crate::dlq_replay::reader::DlqDecryptor;
     use crate::serve::load::refuse_request_path;
+    if let Some(id) = req.id.as_deref() {
+        check_replay_id(id).map_err(|message| ServeError::Unprocessable {
+            message,
+            details: None,
+        })?;
+    }
     let principal = match (principal.actor().tenant, &req.tenant) {
         (Some(own), Some(asked)) if &own != asked => return Err(ServeError::NotFound),
         _ => principal.clone().on_behalf_of(req.tenant.clone()),
@@ -2671,6 +2745,23 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_id_has_a_shape() {
+        assert!(check_replay_id("nightly-1").is_ok());
+        assert!(check_replay_id("a.b_c-d").is_ok());
+        assert!(check_replay_id(&format!("dlq-replay-{}", uuid::Uuid::now_v7())).is_ok());
+        for bad in [
+            "",
+            "a b",
+            "a::b",
+            "a/b",
+            "dlq-replay-mine",
+            &"x".repeat(129),
+        ] {
+            assert!(check_replay_id(bad).is_err(), "{bad:?}");
+        }
+    }
 
     /// #1190 SERVE-CORE-L20: a mismatch clock outlives its run by a bounded
     /// time; a live run's clock is kept.

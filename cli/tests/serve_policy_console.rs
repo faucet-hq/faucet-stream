@@ -132,6 +132,7 @@ fn serve_args(
             ..Default::default()
         },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

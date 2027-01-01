@@ -598,6 +598,7 @@ async fn server_with_sqlite_history_persists_runs() {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     let mut config = ServeConfig::from_args(args).unwrap();
     config.log_level = "warn".into();

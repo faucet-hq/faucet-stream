@@ -1776,6 +1776,12 @@ pub(crate) async fn enqueue(
     // The pipeline a run belongs to, whatever the run is named — what
     // `faucet status` / `/v1/state` look runs up by (#732, #735).
     let mut labels = req.labels.clone();
+    // The stored label is bounded; the idempotency fingerprint above read the
+    // whole value, so keys stored before this bound still match (#1190,
+    // SERVE-CORE-L21).
+    if let Some(v) = labels.get_mut(crate::select::LABEL_SELECTION) {
+        *v = crate::serve::history::labels::bounded_value(v);
+    }
     labels.entry(LABEL_PIPELINE.to_string()).or_insert_with(|| {
         loaded
             .cfg
@@ -2159,6 +2165,48 @@ pub(crate) fn refuse_reserved_idempotency_key(key: Option<&str>) -> Result<(), S
 
 /// The key an idempotency claim is stored under: a tenant's keys live in
 /// their own namespace, so two tenants sending the same key never meet.
+/// The longest idempotency key (as stored, with a tenant's prefix) a submit
+/// accepts (#1190, SERVE-CORE-L25).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 2048;
+/// The longest run `name`, in characters.
+pub const MAX_RUN_NAME_CHARS: usize = 256;
+/// The longest change-request or run `reason`, in characters.
+pub const MAX_REASON_CHARS: usize = 1024;
+
+/// Refuse what a run's `idempotency_key`, `name` and `reason` may not hold:
+/// a scoped key over 2,048 bytes or with a NUL (Postgres TEXT cannot store
+/// one), a name over 256 characters, a reason over 1,024.
+pub fn check_request_text(
+    tenant: Option<&str>,
+    idempotency_key: Option<&str>,
+    name: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    if let Some(key) = idempotency_key {
+        if key.contains('\0') {
+            return Err("idempotency_key must not contain a NUL character".into());
+        }
+        let scoped = idempotency_scope(tenant, key).len();
+        if scoped > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(format!(
+                "idempotency_key is too long ({scoped} bytes including its scope; at most \
+                 {MAX_IDEMPOTENCY_KEY_BYTES})"
+            ));
+        }
+    }
+    if name.is_some_and(|n| n.chars().count() > MAX_RUN_NAME_CHARS) {
+        return Err(format!(
+            "name is longer than {MAX_RUN_NAME_CHARS} characters"
+        ));
+    }
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON_CHARS) {
+        return Err(format!(
+            "reason is longer than {MAX_REASON_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn idempotency_scope(tenant: Option<&str>, key: &str) -> String {
     match tenant {
         Some(t) => format!("tenant:{t}:{key}"),
@@ -4719,6 +4767,9 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4850,6 +4901,9 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -4953,6 +5007,9 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5262,6 +5319,9 @@ mod tests {
             auth: AuthMode::None,
             max_concurrent_runs: 4,
             max_queued_runs: 4,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],
@@ -5404,6 +5464,9 @@ mod tests {
                 auth: AuthMode::None,
                 max_concurrent_runs: slots,
                 max_queued_runs: 4,
+                max_run_concurrency: 1024,
+                run_log_level: None,
+                refuse_trigger_loops: false,
                 default_config_path: None,
                 history: HistoryBackendSpec::Memory,
                 cors_origins: vec![],
@@ -8097,5 +8160,32 @@ mod batch_a2_timeout_tests {
             shard_timeout(Some(u64::MAX), Some(now), now),
             Some(Duration::from_secs(u64::MAX))
         );
+    }
+}
+
+#[cfg(test)]
+mod batch_a2_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn request_text_is_bounded() {
+        assert!(check_request_text(None, Some("k"), Some("n"), Some("r")).is_ok());
+        let long = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        assert!(check_request_text(None, Some(&long), None, None).is_ok());
+        // A tenant's scope counts toward the cap.
+        assert!(check_request_text(Some("acme"), Some(&long), None, None).is_err());
+        assert!(
+            check_request_text(None, Some(&format!("{long}x")), None, None)
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(
+            check_request_text(None, Some("a\0b"), None, None)
+                .unwrap_err()
+                .contains("NUL")
+        );
+        assert!(check_request_text(None, None, Some(&"n".repeat(257)), None).is_err());
+        assert!(check_request_text(None, None, Some(&"n".repeat(256)), None).is_ok());
+        assert!(check_request_text(None, None, None, Some(&"r".repeat(1025))).is_err());
     }
 }

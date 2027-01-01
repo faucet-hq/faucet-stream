@@ -1211,6 +1211,19 @@ pub async fn create(
     if let Some(b) = &new.budget {
         b.validate().map_err(ServeError::BadConfig)?;
     }
+    if new
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.chars().count() > crate::serve::runner::MAX_REASON_CHARS)
+    {
+        return Err(ServeError::Unprocessable {
+            message: format!(
+                "reason is longer than {} characters",
+                crate::serve::runner::MAX_REASON_CHARS
+            ),
+            details: None,
+        });
+    }
     let mut payload = new.payload;
     if new.kind == ChangeKind::Run {
         // The stored payload is the run as it will be submitted: the gate

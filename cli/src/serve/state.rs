@@ -61,6 +61,8 @@ struct Inner {
     /// Serializes hot reloads so the last one to start is the last one to land.
     reload_lock: tokio::sync::Mutex<()>,
     idempotency_retention: Duration,
+    /// `--max-run-concurrency`: the ceiling on a run's `concurrency`.
+    max_run_concurrency: usize,
     probe_timeout: Duration,
     /// Default retention window (days) for local sink outputs (#587), so the
     /// cleanup handlers and the console can honour and display it.
@@ -173,15 +175,13 @@ impl ServerState {
                 reload_lock: tokio::sync::Mutex::new(()),
                 default_config_path: config.default_config_path.clone(),
                 idempotency_retention: config.idempotency_retention,
+                max_run_concurrency: config.max_run_concurrency,
                 probe_timeout: config.probe_timeout,
                 local_output_retention_days: config.local_output_retention_days,
                 local_output_in_flight_grace: config.local_output_in_flight_grace,
                 preview: config.preview,
                 callback_allow_hosts: config.callback_allow_hosts.clone(),
-                persistent_history: !matches!(
-                    config.history,
-                    crate::serve::config::HistoryBackendSpec::Memory
-                ),
+                persistent_history: !config.history.is_volatile(),
                 history_kind: config.history.kind(),
                 cluster: crate::serve::cluster::ClusterHandle::from_config(config),
                 #[cfg(feature = "triggers")]
@@ -601,6 +601,11 @@ impl ServerState {
         self.inner.default_base.read().unwrap().loaded_at
     }
 
+    /// The most concurrent connections or fetches one run may use.
+    pub fn max_run_concurrency(&self) -> usize {
+        self.inner.max_run_concurrency
+    }
+
     pub fn idempotency_retention(&self) -> Duration {
         self.inner.idempotency_retention
     }
@@ -778,6 +783,9 @@ mod tests {
             auth,
             max_concurrent_runs: 4,
             max_queued_runs: 32,
+            max_run_concurrency: 1024,
+            run_log_level: None,
+            refuse_trigger_loops: false,
             default_config_path: None,
             history: HistoryBackendSpec::Memory,
             cors_origins: vec![],

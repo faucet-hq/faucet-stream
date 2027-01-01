@@ -22,6 +22,9 @@ fn test_config() -> ServeConfig {
         auth: AuthMode::None,
         max_concurrent_runs: 4,
         max_queued_runs: 16,
+        max_run_concurrency: 1024,
+        run_log_level: None,
+        refuse_trigger_loops: false,
         default_config_path: None,
         history: HistoryBackendSpec::Memory,
         cors_origins: vec![],
@@ -1254,6 +1257,7 @@ async fn spawn_serve_with_triggers(
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     let mut config = ServeConfig::from_args(args).unwrap();
     config.log_level = "warn".into();

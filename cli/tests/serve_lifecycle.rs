@@ -77,6 +77,7 @@ fn args_on(port: u16, token: Option<&str>) -> ServeArgs {
             ..Default::default()
         },
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
@@ -585,4 +586,86 @@ async fn run_detail_carries_the_row_account() {
     assert_eq!(rows["offered"], 3, "{rec:#}");
     assert_eq!(rows["accepted"], 3, "{rec:#}");
     assert_eq!(rows["unaccounted"], 0, "{rec:#}");
+}
+
+/// #1190 SERVE-CORE-M4 / L18 / L19 / L25 and SERVE-HIST-L11: a submission
+/// that asks for more than the server allows is refused (422) before any run
+/// is recorded.
+#[tokio::test]
+async fn a_submission_asking_for_too_much_is_refused_and_records_nothing() {
+    let port = free_port();
+    spawn_server(port, None).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.jsonl");
+    std::fs::write(&input, "name\nalice\n").unwrap();
+    let cfg = csv_to_jsonl_yaml(&input, &output);
+
+    let too_many_labels: serde_json::Map<String, serde_json::Value> = (0..65)
+        .map(|i| (format!("k{i}"), serde_json::json!("v")))
+        .collect();
+    let bodies = [
+        (
+            "timeout",
+            serde_json::json!({"config": cfg, "timeout_secs": 3_000_000u64}),
+        ),
+        (
+            "timeout zero",
+            serde_json::json!({"config": cfg, "timeout_secs": 0}),
+        ),
+        (
+            "concurrency",
+            serde_json::json!({"config": cfg, "concurrency": 4_000_000_000u64}),
+        ),
+        (
+            "key",
+            serde_json::json!({"config": cfg, "idempotency_key": "k".repeat(3000)}),
+        ),
+        (
+            "name",
+            serde_json::json!({"config": cfg, "name": "n".repeat(300)}),
+        ),
+        (
+            "reason",
+            serde_json::json!({"config": cfg, "reason": "r".repeat(2000)}),
+        ),
+        (
+            "labels",
+            serde_json::json!({"config": cfg, "labels": too_many_labels}),
+        ),
+    ];
+    for (what, body) in bodies {
+        let resp = client
+            .post(format!("{base}/v1/runs"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 422, "{what}: {:?}", resp.text().await);
+    }
+    let listed: serde_json::Value = client
+        .get(format!("{base}/v1/runs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let runs = listed["runs"].as_array().or_else(|| listed.as_array());
+    assert!(
+        runs.is_some_and(|r| r.is_empty()),
+        "a refused submission leaves no record: {listed}"
+    );
+    // The same config within every bound runs.
+    let ok = client
+        .post(format!("{base}/v1/runs"))
+        .json(&serde_json::json!({
+            "config": cfg, "timeout_secs": 60, "concurrency": 4, "idempotency_key": "ok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ok.status().is_success(), "{:?}", ok.status());
 }

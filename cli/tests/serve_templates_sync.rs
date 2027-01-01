@@ -79,6 +79,7 @@ fn args(port: u16, sync: Option<std::path::PathBuf>) -> ServeArgs {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 
