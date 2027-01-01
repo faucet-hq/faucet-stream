@@ -20,8 +20,10 @@ fn held_state(
         signature: None,
         hold,
         max_held,
+        max_body_bytes: 1 << 20,
         arrived: tokio::sync::Notify::new(),
         abort: faucet_core::CancellationToken::new(),
+        pre_auth: tokio::sync::Semaphore::new(super::PRE_AUTH_BODIES),
     })
 }
 
@@ -104,8 +106,7 @@ async fn requests_over_max_held_are_refused_and_not_stored() {
 async fn send_payload(state: std::sync::Arc<super::AppState>) -> axum::response::Response {
     super::webhook_handler(
         axum::extract::State(state),
-        axum::http::HeaderMap::new(),
-        axum::body::Bytes::from_static(b"{\"a\":1}"),
+        axum::http::Request::new(axum::body::Body::from("{\"a\":1}")),
     )
     .await
 }
@@ -270,16 +271,18 @@ async fn handler_never_exceeds_cap_under_concurrent_posts() {
         signature: None,
         hold: false,
         max_held: 0,
+        max_body_bytes: 1 << 20,
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
+        pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
     });
 
     let mut handles = Vec::new();
     for i in 0..50 {
         let st = Arc::clone(&state);
         handles.push(tokio::spawn(async move {
-            let body = axum::body::Bytes::from(format!("{{\"id\":{i}}}"));
-            webhook_handler(State(st), axum::http::HeaderMap::new(), body).await
+            let req = axum::http::Request::new(axum::body::Body::from(format!("{{\"id\":{i}}}")));
+            webhook_handler(State(st), req).await
         }));
     }
     // API-14: exactly `max` are stored and answered 200; every surplus
@@ -322,8 +325,10 @@ async fn webhook_collects_payloads() {
         signature: None,
         hold: false,
         max_held: 0,
+        max_body_bytes: 1 << 20,
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
+        pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
     });
 
     let server_state = Arc::clone(&state);
@@ -436,8 +441,10 @@ async fn webhook_handles_non_json_body() {
         signature: None,
         hold: false,
         max_held: 0,
+        max_body_bytes: 1 << 20,
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
+        pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
     });
 
     let server_state = Arc::clone(&state);
@@ -583,8 +590,10 @@ async fn on_commit_bounds_unacknowledged_bytes_and_keeps_the_window_open() {
         signature: None,
         hold: true,
         max_held: 0,
+        max_body_bytes: 1 << 20,
         arrived: tokio::sync::Notify::new(),
         abort: faucet_core::CancellationToken::new(),
+        pre_auth: tokio::sync::Semaphore::new(super::PRE_AUTH_BODIES),
     });
     let _first = tokio::spawn(send_payload(s.clone()));
     while s.inbox.lock().await.held.is_empty() {
@@ -651,4 +660,52 @@ fn a_page_never_takes_more_than_half_of_max_held() {
     assert_eq!(super::page_cap(0, 1), 1);
     assert_eq!(super::page_cap(0, 0), 0);
     assert_eq!(super::page_cap(7, 0), 7);
+}
+
+#[test]
+fn replay_cache_sweeps_at_most_once_a_second() {
+    let mut inbox = super::Inbox::default();
+    let t0 = std::time::Instant::now();
+    assert!(inbox.sweep_due(t0), "never swept: due");
+    inbox.swept_at = Some(t0);
+    assert!(!inbox.sweep_due(t0 + std::time::Duration::from_millis(500)));
+    assert!(inbox.sweep_due(t0 + std::time::Duration::from_secs(1)));
+}
+
+#[test]
+fn config_debug_never_prints_secrets() {
+    let cfg: crate::config::WebhookSourceConfig =
+        serde_json::from_value(serde_json::json!({"auth_token": "tok-secret-1"})).unwrap();
+    assert!(!format!("{cfg:?}").contains("tok-secret-1"));
+    let sig = crate::config::WebhookSignature {
+        header: "x-sig".into(),
+        secret: "hmac-secret-2".into(),
+        algorithm: Default::default(),
+        encoding: Default::default(),
+        prefix: None,
+        timestamp_header: None,
+        tolerance_secs: 300,
+    };
+    assert!(!format!("{sig:?}").contains("hmac-secret-2"));
+}
+
+#[tokio::test]
+async fn unauthenticated_token_request_is_refused_without_reading_its_body() {
+    let mut st = std::sync::Arc::try_unwrap(state(None, false)).ok().unwrap();
+    st.auth_token = Some("right".into());
+    let state = std::sync::Arc::new(st);
+    // A body that fails the test if it is polled.
+    let body = axum::body::Body::from_stream(faucet_core::async_stream::stream! {
+        if true {
+            panic!("body was read before authentication");
+        }
+        yield Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::new());
+    });
+    let mut req = axum::http::Request::new(body);
+    req.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        "Bearer wrong".parse().unwrap(),
+    );
+    let resp = super::webhook_handler(axum::extract::State(state), req).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
 }
