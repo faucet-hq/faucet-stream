@@ -209,6 +209,21 @@ spec:
             - name: FAUCET_SERVE_TENANT_ALLOW_INTERNAL_HOST
               value: {{ join "," . | quote }}
             {{- end }}
+            {{- with .Values.serve.maxRunConcurrency }}
+            # The ceiling on a run's `concurrency`.
+            - name: FAUCET_SERVE_MAX_RUN_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.serve.runLogLevel }}
+            # The level per-run logs are captured at.
+            - name: FAUCET_SERVE_RUN_LOG_LEVEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.serve.refuseTriggerLoops }}
+            # Refuse to start on a suspected dataset_updated trigger loop.
+            - name: FAUCET_SERVE_REFUSE_TRIGGER_LOOPS
+              value: "true"
+            {{- end }}
             {{- with .Values.serve.allowListen }}
             # Where a submitted config may open a listener.
             - name: FAUCET_SERVE_ALLOW_LISTEN

@@ -1,0 +1,4 @@
+serve:
+  maxRunConcurrency: 256
+  runLogLevel: warn
+  refuseTriggerLoops: true

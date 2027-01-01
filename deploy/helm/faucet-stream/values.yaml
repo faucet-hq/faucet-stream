@@ -248,6 +248,16 @@ serve:
   # keys. Never applies to a tenant. Keep it off when the pod's role reaches
   # anything a caller should not; set it the same on every replica.
   allowHostCredentials: false
+  # The most connections or fetches one run may ask for (`concurrency` on a
+  # submit; --max-run-concurrency). Unset: 1024.
+  maxRunConcurrency: null
+  # The level per-run logs (live tail, durable store, OTLP shipping) are
+  # captured at: error, warn, info, debug, trace or off (--run-log-level).
+  # Unset: the server's own log level.
+  runLogLevel: ""
+  # Refuse to start when the catalog suggests a dataset_updated trigger loop
+  # (--refuse-trigger-loops). Default: warn and let the run-time guards enforce.
+  refuseTriggerLoops: false
 
   # FAUCET_SERVE_ALLOW_LISTEN — where a config submitted over HTTP or MCP may
   # open a listener (a `webhook` source's `listen_addr`): `ADDR:PORT` or
