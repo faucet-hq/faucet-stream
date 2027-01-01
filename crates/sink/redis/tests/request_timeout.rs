@@ -60,20 +60,16 @@ fn config(url: &str, secs: Option<u64>) -> RedisSinkConfig {
 async fn a_write_the_peer_never_answers_fails_as_an_unknown_outcome() {
     let url = silent_peer().await;
     let started = Instant::now();
-    let sink = match tokio::time::timeout(
+    // Connecting must succeed (the peer answers the whole handshake): a
+    // connect failure would end the test before the write path runs, and the
+    // test would pass on a build that predates the fix.
+    let sink = tokio::time::timeout(
         Duration::from_secs(20),
         RedisSink::new(config(&url, Some(1))),
     )
     .await
-    {
-        Ok(Ok(sink)) => sink,
-        // Connecting may already need an answer; that is bounded too.
-        Ok(Err(e)) => {
-            assert!(started.elapsed() < Duration::from_secs(15), "{e}");
-            return;
-        }
-        Err(_) => panic!("the connection hung past every bound"),
-    };
+    .expect("the connection hung past every bound")
+    .expect("the handshake is answered, so connecting succeeds");
     let err = tokio::time::timeout(
         Duration::from_secs(15),
         sink.write_batch(&[json!({"id": 1})]),
@@ -84,6 +80,53 @@ async fn a_write_the_peer_never_answers_fails_as_an_unknown_outcome() {
     assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err:?}");
     assert!(!err.is_retriable());
     assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+/// The DLQ-routing entry point: a page the peer never answers fails whole and
+/// typed, never as per-row outcomes a DLQ would take.
+#[tokio::test]
+async fn a_partial_write_the_peer_never_answers_fails_whole_as_an_unknown_outcome() {
+    let url = silent_peer().await;
+    let sink = tokio::time::timeout(
+        Duration::from_secs(20),
+        RedisSink::new(config(&url, Some(1))),
+    )
+    .await
+    .expect("the connection hung past every bound")
+    .expect("the handshake is answered, so connecting succeeds");
+    let res = tokio::time::timeout(
+        Duration::from_secs(15),
+        sink.write_batch_partial(&[json!({"id": 1}), json!({"id": 2})]),
+    )
+    .await
+    .expect("the write must not hang");
+    let err = res.expect_err("no per-row outcomes for a page nobody answered");
+    assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err:?}");
+}
+
+/// The exactly-once script is one call: an answer that never arrives leaves the
+/// watermark in doubt, so the page fails as an unknown outcome and is never
+/// reported as a plain refusal.
+#[tokio::test]
+#[allow(deprecated)] // the 1.x idempotent entry point is the one the pipeline calls (RFC 0014)
+async fn an_exactly_once_write_the_peer_never_answers_is_an_unknown_outcome() {
+    let url = silent_peer().await;
+    let sink = tokio::time::timeout(
+        Duration::from_secs(20),
+        RedisSink::new(config(&url, Some(1))),
+    )
+    .await
+    .expect("the connection hung past every bound")
+    .expect("the handshake is answered, so connecting succeeds");
+    let err = tokio::time::timeout(
+        Duration::from_secs(15),
+        sink.write_batch_idempotent(&[json!({"id": 1})], "scope", "00000000000000000001"),
+    )
+    .await
+    .expect("the write must not hang")
+    .unwrap_err();
+    assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err:?}");
+    assert!(!err.is_retriable());
 }
 
 #[tokio::test]

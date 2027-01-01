@@ -186,6 +186,9 @@ impl RedisDriver {
                 Err(e) if n == 0 => return Err(e),
                 // A lost answer after the commands were sent: the page fails
                 // whole and typed, so nothing is dead-lettered or resent here.
+                // Earlier chunks' confirmed commands are not kept as per-row
+                // outcomes: the pipeline dead-letters per-row errors of any
+                // type, which would put commands of unknown fate in the DLQ.
                 Err(e @ FaucetError::OutcomeUnknown { .. }) => return Err(e),
                 Err(e) => {
                     fail_from_chunk(&mut out, n, chunk, commands.len(), &e.to_string());
