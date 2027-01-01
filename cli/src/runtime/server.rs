@@ -1451,6 +1451,21 @@ pub async fn doctor(
 
 // ── Writing operations ───────────────────────────────────────────────────────
 
+/// The datasets a rollback undoes, from the invocations it covers: `None`
+/// when no invocation matched (an old record: the whole run's events), else
+/// the datasets those invocations wrote, possibly none (nothing is marked).
+fn undone_datasets(matching: &[&crate::serve::history::InvocationRecord]) -> Option<Vec<String>> {
+    if matching.is_empty() {
+        return None;
+    }
+    Some(
+        matching
+            .iter()
+            .filter_map(|i| i.dataset_write().map(|d| d.dataset_id))
+            .collect(),
+    )
+}
+
 fn original_pipeline_namespace(loaded: &LoadedSubmission) -> String {
     loaded
         .tenant
@@ -1687,13 +1702,13 @@ pub async fn rollback(
     // wrote. A run's other rows keep their events (a trigger on them still
     // fires). An invocation that cannot be found (an old record) falls back
     // to the whole run (#1190, DSTRIG-L2).
-    let undone_datasets: Vec<String> = rec
+    let matching: Vec<&crate::serve::history::InvocationRecord> = rec
         .invocations
         .iter()
         .filter(|i| i.run_id.as_deref() == Some(inputs.run_id.as_str()))
         .filter(|i| inputs.row.as_deref().is_none_or(|r| i.row_id == r))
-        .filter_map(|i| i.dataset_write().map(|d| d.dataset_id))
         .collect();
+    let undone_datasets = undone_datasets(&matching);
     // Remember the rollback before it starts, so a restart can find and finish
     // it (#1168 O3). Refused at the cap rather than dropping an older one.
     if !dry_run {
@@ -1739,13 +1754,15 @@ pub async fn rollback(
         let outcome = match outcome {
             Ok(mut report) => {
                 if !dry_run && report.outcome.applied {
-                    let marked = if undone_datasets.is_empty() {
-                        audit_state.history().mark_run_rolled_back(&run_id).await
-                    } else {
-                        audit_state
-                            .history()
-                            .mark_run_datasets_rolled_back(&run_id, &undone_datasets)
-                            .await
+                    let marked = match &undone_datasets {
+                        None => audit_state.history().mark_run_rolled_back(&run_id).await,
+                        Some(datasets) if datasets.is_empty() => Ok(0),
+                        Some(datasets) => {
+                            audit_state
+                                .history()
+                                .mark_run_datasets_rolled_back(&run_id, datasets)
+                                .await
+                        }
                     };
                     match marked {
                         Ok(n) if n > 0 => tracing::info!(
@@ -2745,6 +2762,31 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invocation(row: &str, dataset: Option<&str>) -> crate::serve::history::InvocationRecord {
+        let mut v = serde_json::json!({
+            "row_id": row, "parent_record_key": null, "records_written": 3,
+            "error": null, "status": "succeeded",
+        });
+        if let Some(d) = dataset {
+            v["dataset"] = serde_json::json!({
+                "dataset_id": d, "dataset_uri": format!("file:///{d}"),
+                "records": 3, "quarantined": 0,
+            });
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// PR #1194 review: rolling back a row that wrote no dataset marks nothing
+    /// (not the whole run); only an unmatched invocation falls back to the run.
+    #[test]
+    fn a_rollback_of_a_row_without_a_dataset_marks_no_events() {
+        let b = invocation("B", None);
+        assert_eq!(undone_datasets(&[&b]), Some(vec![]));
+        assert_eq!(undone_datasets(&[]), None);
+        let a = invocation("A", Some("ds-x"));
+        assert_eq!(undone_datasets(&[&a, &b]), Some(vec!["ds-x".to_string()]));
+    }
 
     #[test]
     fn a_replay_id_has_a_shape() {
