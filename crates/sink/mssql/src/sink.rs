@@ -183,8 +183,19 @@ impl MssqlDriver {
         bounded: bool,
         f: impl AsyncFnOnce(&mut MssqlPooledConnection<'_>) -> Result<T, FaucetError>,
     ) -> Result<T, FaucetError> {
-        // A stream a cut statement left desynced must not carry another one
-        // (R66): the connection is replaced first or the operation refused.
+        self.ensure_usable(conn).await?;
+        let ctx = self.calls.get();
+        let ctx = if bounded { ctx } else { ctx.without_timeout() };
+        let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
+        if cut_short {
+            self.recover_desynced(conn).await;
+        }
+        result
+    }
+
+    /// A stream a cut statement left desynced must not carry another one
+    /// (R66): the connection is replaced first or the operation refused.
+    async fn ensure_usable(&self, conn: &mut MssqlPooledConnection<'_>) -> Result<(), FaucetError> {
         if conn.is_desynced() {
             self.recover_desynced(conn).await;
             if conn.is_desynced() {
@@ -193,13 +204,20 @@ impl MssqlDriver {
                 ));
             }
         }
-        let ctx = self.calls.get();
-        let ctx = if bounded { ctx } else { ctx.without_timeout() };
-        let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
-        if cut_short {
-            self.recover_desynced(conn).await;
-        }
-        result
+        Ok(())
+    }
+
+    /// Open a transaction whose `BEGIN TRAN` goes out with its first statement
+    /// (SQL-SINK-L3): the connection is checked for desync and marked dirty as
+    /// `BEGIN TRAN` would have, and the next statement run through
+    /// [`with_begin`] carries the `BEGIN`.
+    async fn begin_deferred(
+        &self,
+        conn: &mut MssqlPooledConnection<'_>,
+    ) -> Result<(), FaucetError> {
+        self.ensure_usable(conn).await?;
+        conn.defer_begin();
+        Ok(())
     }
 
     /// Run a transaction-control or DDL statement and drain its (empty) result.
@@ -679,7 +697,7 @@ impl MssqlDriver {
         if timed_out {
             self.recover_desynced(conn).await;
         } else {
-            let _ = self.control(conn, "ROLLBACK TRAN").await;
+            let _ = self.control(conn, ROLLBACK_IF_OPEN).await;
         }
     }
 
@@ -786,7 +804,8 @@ impl MssqlDriver {
         // H6). Forcing a transaction makes the chunk atomic so re-running is safe.
         let txn = self.config.transaction_per_batch || rows.len() > per_insert;
         if txn {
-            self.control(conn, "BEGIN TRAN").await?;
+            // `BEGIN TRAN` goes out with the first INSERT, in one batch.
+            self.begin_deferred(conn).await?;
         }
 
         for (sql, range) in insert_statements(
@@ -797,9 +816,10 @@ impl MssqlDriver {
         ) {
             let owned: Vec<&BoundParam> = rows[range].iter().flatten().collect();
             let refs: Vec<&dyn ToSql> = owned.iter().map(|p| p.as_tosql()).collect();
+            let text = with_begin(conn, &sql);
 
             let exec = async {
-                conn.execute(sql.as_str(), &refs)
+                conn.execute(text.as_ref(), &refs)
                     .await
                     .map(|_| ())
                     .map_err(|e| {
@@ -826,7 +846,7 @@ impl MssqlDriver {
                 if timed_out {
                     self.recover_desynced(conn).await;
                 } else if txn {
-                    let _ = self.control(conn, "ROLLBACK TRAN").await;
+                    let _ = self.control(conn, ROLLBACK_IF_OPEN).await;
                 }
                 return Err(e);
             }
@@ -852,8 +872,9 @@ impl MssqlDriver {
         refs: &[&dyn ToSql],
         what: &'static str,
     ) -> Result<u64, (FaucetError, bool)> {
+        let text = with_begin(conn, sql);
         let exec = async {
-            conn.execute(sql, refs)
+            conn.execute(text.as_ref(), refs)
                 .await
                 .map(|r| r.total())
                 .map_err(|e| FaucetError::Sink(format!("MSSQL {what} failed: {e}")))
@@ -945,11 +966,18 @@ impl MssqlDriver {
         // `max_connections: 1` pool.
         self.column_infos().await?;
         let mut conn = self.checkout().await?;
-        self.control(&mut conn, "BEGIN TRAN").await?;
+        // `BEGIN TRAN` goes out with the first statement, in one batch.
+        self.begin_deferred(&mut conn).await?;
 
         match self.apply_plans_no_txn(&mut conn, plans).await {
             Ok(affected) => {
-                self.control(&mut conn, "COMMIT TRAN").await?;
+                if conn.has_pending_begin() {
+                    // No statement ran (nothing to write): no transaction was
+                    // opened, so there is nothing to commit.
+                    conn.end_txn();
+                } else {
+                    self.control(&mut conn, "COMMIT TRAN").await?;
+                }
                 Ok(affected)
             }
             Err((e, timed_out)) => {
@@ -1131,9 +1159,30 @@ fn control_op(stmt: &str) -> &'static str {
         Some("BEGIN") => "begin",
         Some("COMMIT") => "commit",
         Some("ROLLBACK") => "rollback",
+        Some("IF") if stmt == ROLLBACK_IF_OPEN => "rollback",
         _ => "statement",
     }
 }
+
+/// `sql`, with the owed `BEGIN TRAN` in front when the connection has one (see
+/// [`MssqlDriver::begin_deferred`]): one batch, one round trip.
+fn with_begin<'a>(
+    conn: &mut MssqlPooledConnection<'_>,
+    sql: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if conn.take_pending_begin() {
+        std::borrow::Cow::Owned(format!("BEGIN TRAN;\n{sql}"))
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    }
+}
+
+/// Roll back the transaction if one is open. Used where the transaction's
+/// `BEGIN TRAN` travelled in the same batch as its first statement: a batch
+/// that failed to compile never ran the `BEGIN`, and `XACT_ABORT` or a deadlock
+/// victim rolls the transaction back on its own, so a bare `ROLLBACK TRAN`
+/// could fail with "no corresponding BEGIN TRANSACTION".
+const ROLLBACK_IF_OPEN: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRAN";
 
 /// `IF OBJECT_ID(...) IS NULL CREATE TABLE` for an `auto_columns` target
 /// (#580). NVARCHAR(MAX) cannot be indexed, so key columns get a bounded type,

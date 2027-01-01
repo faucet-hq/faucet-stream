@@ -544,3 +544,69 @@ async fn a_staged_page_loads_whole_on_the_per_row_path() {
     assert!(sink.write_batch_partial(&page()).await.is_err());
     assert!(!server.saw("INSERT INTO"));
 }
+
+/// SQL-SINK-L3: `BEGIN TRAN` travels in the same batch as the transaction's
+/// first statement, on the append path and on the keyed path, and is never sent
+/// on its own; the commit stays a request of its own.
+#[tokio::test]
+async fn begin_tran_goes_out_with_the_first_statement() {
+    let server = TdsServer::start().await.unwrap();
+    script_table(&server);
+    let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
+        .await
+        .unwrap();
+    assert_eq!(sink.write_batch(&page()).await.unwrap(), 2);
+    let requests = server.requests();
+    let insert = requests
+        .iter()
+        .find(|r| r.contains("INSERT INTO"))
+        .expect("the insert");
+    assert!(insert.trim_start().starts_with("BEGIN TRAN"), "{insert}");
+    assert!(
+        !requests.iter().any(|r| r.trim() == "BEGIN TRAN"),
+        "no request of its own: {requests:?}"
+    );
+    assert!(requests.iter().any(|r| r.trim() == "COMMIT TRAN"));
+
+    let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
+        .await
+        .unwrap();
+    assert_eq!(keyed.write_batch(&page()).await.unwrap(), 2);
+    let requests = server.requests();
+    let merge = requests
+        .iter()
+        .find(|r| r.contains("MERGE"))
+        .expect("the merge");
+    assert!(merge.trim_start().starts_with("BEGIN TRAN"), "{merge}");
+    assert!(!requests.iter().any(|r| r.trim() == "BEGIN TRAN"));
+}
+
+/// SQL-SINK-L3: a page with nothing to write (every key unreadable) opens no
+/// transaction at all, so there is nothing to commit; and a failing first
+/// statement is rolled back with a guard, because its `BEGIN` may not have run.
+#[tokio::test]
+async fn an_empty_keyed_page_opens_no_transaction_and_a_failed_first_statement_is_rolled_back() {
+    let server = TdsServer::start().await.unwrap();
+    script_table(&server);
+    let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
+        .await
+        .unwrap();
+    let outcomes = keyed
+        .write_batch_partial(&[json!({"name": "no key"})])
+        .await
+        .unwrap();
+    assert!(outcomes[0].is_err());
+    assert!(!server.saw("COMMIT TRAN"), "{:?}", server.requests());
+    assert!(!server.saw("BEGIN TRAN"));
+
+    let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
+        .await
+        .unwrap();
+    server.on_times(
+        "INSERT INTO",
+        Reply::error_code(2627, "Violation of PRIMARY KEY"),
+        1,
+    );
+    assert!(sink.write_batch(&page()).await.is_err());
+    assert!(server.saw("IF @@TRANCOUNT > 0 ROLLBACK TRAN"));
+}

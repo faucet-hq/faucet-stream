@@ -346,7 +346,7 @@ The shared connection/TLS types (`MssqlConnectionConfig`, `MssqlTls`, `MssqlTlsM
 
 1. `new()` validates the config, builds a `bb8`+`tiberius` connection pool **once**, and reuses it for every write.
 2. Each page is re-chunked to `batch_size` rows, then each chunk is split so `rows × columns ≤ 2098` and `rows ≤ 1000` — one or more multi-row `INSERT` (or `MERGE`) statements per chunk.
-3. With `transaction_per_batch`, all statements for a page run inside one `BEGIN TRAN` / `COMMIT TRAN`; upsert/delete are always transaction-wrapped.
+3. With `transaction_per_batch`, all statements for a page run inside one `BEGIN TRAN` / `COMMIT TRAN`; upsert/delete are always transaction-wrapped. The `BEGIN TRAN` goes out in the same batch as the transaction's first statement (one round trip fewer; the `COMMIT` stays its own request, so its outcome is never mixed with a statement's). A failed transaction is rolled back with `IF @@TRANCOUNT > 0 ROLLBACK TRAN`, since the `BEGIN` may not have run (a batch that failed to compile) or the server may have rolled back already (deadlock victim, `XACT_ABORT`); a statement cut short replaces the connection exactly as before. A keyed page with nothing to write opens no transaction.
 4. Identifiers are bracket-quoted (`[name]`, doubling interior `]`) via `quote_ident_mssql`; values are bound as parameters (never string-interpolated), so SQL injection isn't possible.
 5. On a batch failure with `isolate_row_failures`, the transaction rolls back and the batch is replayed one row at a time to surface the single offending row.
 

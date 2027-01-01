@@ -27,6 +27,9 @@ pub struct TrackedClient {
     client: MssqlClient,
     in_txn: bool,
     desynced: bool,
+    /// A `BEGIN TRAN` is owed: the caller sends it in the same batch as its
+    /// first statement ([`defer_begin`](Self::defer_begin)).
+    pending_begin: bool,
 }
 
 impl TrackedClient {
@@ -35,6 +38,7 @@ impl TrackedClient {
             client,
             in_txn: false,
             desynced: false,
+            pending_begin: false,
         }
     }
 
@@ -47,6 +51,27 @@ impl TrackedClient {
     /// The transaction was committed or rolled back.
     pub fn end_txn(&mut self) {
         self.in_txn = false;
+        self.pending_begin = false;
+    }
+
+    /// Like [`begin_txn`](Self::begin_txn), for a `BEGIN TRAN` that travels in
+    /// the same batch as the transaction's first statement (one round trip
+    /// fewer): the connection is dirty from now on, and
+    /// [`take_pending_begin`](Self::take_pending_begin) tells the caller the
+    /// statement it is about to send must carry the `BEGIN TRAN`.
+    pub fn defer_begin(&mut self) {
+        self.in_txn = true;
+        self.pending_begin = true;
+    }
+
+    /// Whether the owed `BEGIN TRAN` has not been sent yet.
+    pub fn has_pending_begin(&self) -> bool {
+        self.pending_begin
+    }
+
+    /// Take the owed `BEGIN TRAN`: `true` once, for the first statement.
+    pub fn take_pending_begin(&mut self) -> bool {
+        std::mem::take(&mut self.pending_begin)
     }
 
     /// A statement was cut mid-request: the stream may be desynced.
@@ -68,6 +93,7 @@ impl TrackedClient {
     pub fn replace_client(&mut self, fresh: MssqlClient) -> MssqlClient {
         self.in_txn = false;
         self.desynced = false;
+        self.pending_begin = false;
         std::mem::replace(&mut self.client, fresh)
     }
 }
