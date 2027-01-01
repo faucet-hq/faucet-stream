@@ -42,6 +42,17 @@
       ],
       "format": "uint64",
       "minimum": 0
+    },
+    "request_timeout_secs": {
+      "description": "Seconds one Redis command may wait for its response before it fails,\nso a peer that stops answering (a blackholed route, a stopped process)\nends the run instead of holding it forever. Defaults to 300. `null`\nremoves the bound (the run's deadline and cancellation still apply); the sink refuses `null`, since a hung write could not be ended.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
     }
   },
   "additionalProperties": false,
