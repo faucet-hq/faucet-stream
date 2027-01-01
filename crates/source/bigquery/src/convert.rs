@@ -169,7 +169,7 @@ pub(crate) fn timestamp_to_rfc3339(s: &str) -> Option<String> {
 /// Decode a RECORD/STRUCT cell. The payload is itself a `TableRow`-shaped
 /// object `{"f": [...]}`, so we deserialise it into a `TableRow` and recurse.
 fn record_to_json(payload: &Value, field: &TableFieldSchema) -> Value {
-    let row: TableRow = match TableRow::deserialize(payload.clone()) {
+    let row: TableRow = match TableRow::deserialize(payload) {
         Ok(row) => row,
         Err(_) => return payload.clone(),
     };

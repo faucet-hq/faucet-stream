@@ -102,6 +102,11 @@ fn check_delivery(d: &DeliverySpec, source: Source, problems: &mut Vec<String>) 
             bad(format!("{field} must be greater than 0"));
         }
     }
+    if d.timeout_secs != 0
+        && let Err(e) = crate::serve::runner::check_run_timeout(Some(d.timeout_secs))
+    {
+        bad(e);
+    }
     if let Some(k) = d.labels.keys().find(|k| FEED_LABELS.contains(&k.as_str())) {
         bad(format!(
             "label '{k}' is set by the server; choose another key"

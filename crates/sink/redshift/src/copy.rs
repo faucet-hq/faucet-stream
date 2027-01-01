@@ -131,7 +131,9 @@ pub(crate) fn insert_statement(
 /// The value of `record`'s field for destination column `column`: the exact key
 /// when present, else a key equal to it ignoring case. Redshift folds unquoted
 /// (and, by default, quoted) identifiers to lower case, so a `userId` field
-/// feeds the `userid` column (SQL-19).
+/// feeds the `userid` column (SQL-19). The per-record reference; the write
+/// paths use [`FoldedColumns`].
+#[cfg(test)]
 pub(crate) fn field<'a>(
     obj: &'a serde_json::Map<String, Value>,
     column: &str,
@@ -144,6 +146,69 @@ pub(crate) fn field<'a>(
     })
 }
 
+/// A page's destination columns with their lower-cased spellings, built once
+/// per page: the field lookup for a record then costs one exact hit per
+/// column, and one pass over the record's keys (never one per missing column)
+/// when any column needs the case-insensitive match (SQL-SINK-L10). Lookup is
+/// by Unicode `to_lowercase`, exactly [`field`]'s rule.
+pub(crate) struct FoldedColumns<'c> {
+    columns: &'c [String],
+    folded: Vec<String>,
+}
+
+impl<'c> FoldedColumns<'c> {
+    pub(crate) fn new(columns: &'c [String]) -> Self {
+        Self {
+            columns,
+            folded: columns.iter().map(|c| c.to_lowercase()).collect(),
+        }
+    }
+
+    /// `obj`'s value for each column, in column order; `cells(obj)[i]` is
+    /// `field(obj, columns[i])`.
+    pub(crate) fn cells<'a>(
+        &self,
+        obj: &'a serde_json::Map<String, Value>,
+    ) -> Vec<Option<&'a Value>> {
+        let mut alternate: Option<std::collections::HashMap<std::borrow::Cow<'a, str>, &'a Value>> =
+            None;
+        self.columns
+            .iter()
+            .zip(&self.folded)
+            .map(|(column, folded)| {
+                if let Some(v) = obj.get(column) {
+                    return Some(v);
+                }
+                alternate
+                    .get_or_insert_with(|| {
+                        let mut map = std::collections::HashMap::with_capacity(obj.len());
+                        for (k, v) in obj {
+                            let key = if k.is_ascii() && !k.bytes().any(|b| b.is_ascii_uppercase())
+                            {
+                                std::borrow::Cow::Borrowed(k.as_str())
+                            } else {
+                                std::borrow::Cow::Owned(k.to_lowercase())
+                            };
+                            // The first key (in record order) wins, as the
+                            // linear scan did.
+                            map.entry(key).or_insert(v);
+                        }
+                        map
+                    })
+                    .get(folded.as_str())
+                    .copied()
+            })
+            .collect()
+    }
+
+    /// Whether `record` (a JSON object) carries a value for at least one column.
+    pub(crate) fn shares_a_column(&self, record: &Value) -> bool {
+        record
+            .as_object()
+            .is_some_and(|o| self.cells(o).iter().any(Option::is_some))
+    }
+}
+
 /// Record fields (first-seen order) with no column in `known`
 /// (lower-cased names), compared ignoring case as Redshift folds identifiers.
 pub(crate) fn missing_fields(
@@ -151,13 +216,14 @@ pub(crate) fn missing_fields(
     known: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for key in records
         .iter()
         .filter_map(Value::as_object)
         .flat_map(|o| o.keys())
     {
         let folded = key.to_lowercase();
-        if !known.contains(&folded) && !out.iter().any(|k| k.to_lowercase() == folded) {
+        if !known.contains(&folded) && seen.insert(folded) {
             out.push(key.clone());
         }
     }
@@ -178,13 +244,20 @@ pub(crate) fn columns_present<'a>(
     records: &[Value],
     table_columns: &'a [String],
 ) -> Vec<&'a String> {
+    let folded = FoldedColumns::new(table_columns);
+    let mut seen = vec![false; table_columns.len()];
+    for obj in records.iter().filter_map(Value::as_object) {
+        if seen.iter().all(|s| *s) {
+            break;
+        }
+        for (i, cell) in folded.cells(obj).into_iter().enumerate() {
+            seen[i] |= cell.is_some();
+        }
+    }
     table_columns
         .iter()
-        .filter(|col| {
-            records
-                .iter()
-                .any(|r| r.as_object().is_some_and(|o| field(o, col).is_some()))
-        })
+        .zip(seen)
+        .filter_map(|(c, s)| s.then_some(c))
         .collect()
 }
 
@@ -192,10 +265,9 @@ pub(crate) fn columns_present<'a>(
 /// `present`. A record that shares no column with the table carries nothing for
 /// this destination; binding it would emit an all-NULL row, so the INSERT path
 /// skips it (#466 L1). A non-object never shares a column.
+#[cfg(test)]
 pub(crate) fn shares_a_column(record: &Value, present: &[String]) -> bool {
-    record
-        .as_object()
-        .is_some_and(|o| present.iter().any(|c| field(o, c).is_some()))
+    FoldedColumns::new(present).shares_a_column(record)
 }
 
 /// Serialize records as newline-delimited JSON (JSONL) bytes for `FORMAT AS
@@ -246,11 +318,12 @@ fn quote_csv(s: &str) -> String {
 /// Serialize records as CSV, one row per record, columns in the given order.
 pub(crate) fn serialize_csv(records: &[Value], columns: &[String]) -> Result<Vec<u8>, FaucetError> {
     let mut buf = String::new();
+    let folded = FoldedColumns::new(columns);
     for record in records {
         let obj = record.as_object().ok_or_else(|| {
             FaucetError::Sink("redshift: CSV requires JSON object records".into())
         })?;
-        let cells: Vec<String> = columns.iter().map(|c| csv_cell(field(obj, c))).collect();
+        let cells: Vec<String> = folded.cells(obj).into_iter().map(csv_cell).collect();
         buf.push_str(&cells.join(","));
         buf.push('\n');
     }
@@ -279,6 +352,39 @@ mod tests {
             String::from_utf8(serialize_csv(&records, &cols).unwrap()).unwrap(),
             "7,\"x,y\"\n"
         );
+    }
+
+    /// SQL-SINK-L10: the per-page index finds exactly what the per-cell linear
+    /// `field` finds, over generated records with mixed-case, Unicode and
+    /// case-colliding keys (the first colliding key wins, an exact key wins).
+    #[test]
+    fn folded_columns_equal_the_per_cell_lookup() {
+        let keys = [
+            "id", "ID", "Id", "userId", "userid", "USERID", "Straße", "STRASSE", "straße", "ΣΑΣ",
+            "σας", "ς", "İx", "i̇x", "other", "Other", "a b", "A B",
+        ];
+        let cols: Vec<String> = [
+            "id", "userid", "straße", "σας", "ix", "other", "a b", "none",
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+        let folded = FoldedColumns::new(&cols);
+        let mut seed = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..500 {
+            let mut m = serde_json::Map::new();
+            for i in 0..next(8) {
+                m.insert(keys[next(keys.len())].to_string(), json!(i));
+            }
+            let want: Vec<Option<&Value>> = cols.iter().map(|c| field(&m, c)).collect();
+            assert_eq!(folded.cells(&m), want, "{m:?}");
+        }
     }
 
     #[test]

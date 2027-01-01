@@ -803,9 +803,14 @@ impl MysqlSource {
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
+            // One buffered row per step: a ready row skips the call wrapper; a
+            // pending read still gets the full timeout, deadline and cancel.
+            while let Some(row) = faucet_core::io::ready_first(
+                &steps,
+                "query",
+                bounded_read(self.config.read_timeout_secs, rows.try_next()),
+            )
+            .await?
             {
                 if !checked {
                     check_unique_columns(&row)?;
@@ -1241,6 +1246,10 @@ fn charset_probe_query(query: &str, columns: &[String]) -> Option<String> {
 /// coarse as the default collations' equality (R156).
 fn accent_fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    // ASCII text is its own NFKD form and holds no combining marks.
+    if s.is_ascii() {
+        return s.trim_end_matches(' ').to_ascii_lowercase();
+    }
     s.trim_end_matches(' ')
         .nfkd()
         .filter(|c| !is_combining_mark(*c))

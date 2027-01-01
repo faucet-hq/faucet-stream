@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ClickHouseSinkConfig",
-  "description": "Configuration for [`ClickHouseSink`](crate::ClickHouseSink).",
+  "description": "Shared connection configuration for the ClickHouse source and sink.\n\nThe endpoint is specified **either** as a full `url`\n(`http://host:8123`) **or** as a `host` (+ optional `http_port` / `tls`).\nExactly one of the two forms must be provided.",
   "type": "object",
   "properties": {
     "url": {
@@ -99,6 +99,14 @@
       ],
       "format": "uint",
       "minimum": 0
+    },
+    "max_insert_bytes": {
+      "description": "Estimated serialized bytes after which an accumulated commit group is\nsplit into a further `INSERT` request (default 32 MiB, `1024` to 1 GiB).\n\nThe accumulator exists to make few large inserts (each creating parts\nthe server must merge); splitting a group at `batch_size` rows would\nundo it, so groups split by size only. A failed request fails the rows\nof its chunk (at most this many bytes), never more than the group.\n`batch_size` still bounds each request on the per-page paths\n(exactly-once, dead-letter queue, staging).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 33554432,
+      "x-faucet-caller-max": 67108864
     },
     "async_insert": {
       "description": "Enable ClickHouse [asynchronous inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts)\n(`async_insert=1`): the server buffers rows and flushes them in the\nbackground, which greatly improves throughput for many small inserts.\nDefaults to `false`.",

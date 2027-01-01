@@ -1,0 +1,12 @@
+{
+  "spec": "0123456789abcdef",
+  "epoch": "e-1",
+  "generation": 3,
+  "cursor": 42,
+  "used": {
+    "d1": 40,
+    "d2": 41
+  },
+  "created_at": "2026-12-31T00:00:00Z",
+  "pending": null
+}

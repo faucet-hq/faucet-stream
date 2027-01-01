@@ -466,14 +466,19 @@ async fn no_instance_is_marked_past_the_poll_s_upper_bound() {
     ))
     .await
     .unwrap();
-    let bounds = |max: &str| {
+    // dbo_t is planned against X, dbo_u against Y > X (one statement reads
+    // both instances; the planner still must not trust a later maximum for
+    // an instance whose own bound is lower).
+    server.on(
+        BOUNDS,
         nv(
             &["min_lsn", "max_lsn", "start_lsn"],
-            vec![vec![LSN1.into(), max.into(), LSN1.into()]],
-        )
-    };
-    // dbo_t is planned against X, dbo_u a moment later against Y > X.
-    server.on(BOUNDS, bounds(Y)).on_times(BOUNDS, bounds(X), 1);
+            vec![
+                vec![LSN1.into(), X.into(), LSN1.into()],
+                vec![LSN1.into(), Y.into(), LSN1.into()],
+            ],
+        ),
+    );
     let ctx = HashMap::new();
     let mut stream = source.stream_pages(&ctx, 1000);
     let first_poll: Vec<faucet_core::StreamPage> = {
@@ -629,7 +634,10 @@ async fn fresh_instances_are_anchored_in_one_page() {
             BOUNDS,
             nv(
                 &["min_lsn", "max_lsn", "start_lsn"],
-                vec![vec![LSN1.into(), LSN2.into(), LSN1.into()]],
+                vec![
+                    vec![LSN1.into(), LSN2.into(), LSN1.into()],
+                    vec![LSN1.into(), LSN2.into(), LSN1.into()],
+                ],
             ),
         );
     let source = MssqlCdcSource::new(cfg(
@@ -651,5 +659,94 @@ async fn fresh_instances_are_anchored_in_one_page() {
     assert!(
         bookmark.to_string().contains("dbo_t") && bookmark.to_string().contains("dbo_u"),
         "{bookmark}"
+    );
+}
+
+/// CDC-L10: the bounds of every capture instance come from one statement per
+/// poll, not one round trip each.
+#[tokio::test]
+async fn one_statement_reads_the_bounds_of_every_capture_instance() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(
+        CHANGE_TABLES,
+        nv(
+            &["ci", "src_schema", "src_table"],
+            vec![
+                vec!["dbo_t".into(), "dbo".into(), "t".into()],
+                vec!["dbo_u".into(), "dbo".into(), "u".into()],
+                vec!["dbo_v".into(), "dbo".into(), "v".into()],
+            ],
+        ),
+    );
+    let row = || vec![LSN1.into(), LSN2.into(), LSN1.into()];
+    server.on(
+        BOUNDS,
+        nv(
+            &["min_lsn", "max_lsn", "start_lsn"],
+            vec![row(), row(), row()],
+        ),
+    );
+    let cols = [
+        ("__faucet_lsn", TdsType::NVarChar),
+        ("__faucet_seqval", TdsType::NVarChar),
+        ("__$operation", TdsType::Int),
+        ("id", TdsType::BigInt),
+    ];
+    for ci in ["t", "u", "v"] {
+        server.on(
+            &format!("fn_cdc_get_all_changes_dbo_{ci}"),
+            Reply::rows(&cols, vec![]),
+        );
+    }
+    let source = MssqlCdcSource::new(cfg(
+        &server,
+        json!({"capture_instances": ["dbo_t", "dbo_u", "dbo_v"]}),
+    ))
+    .await
+    .unwrap();
+    pages(&source).await.unwrap();
+    let statements = server
+        .requests()
+        .iter()
+        .filter(|r| r.contains("fn_cdc_get_min_lsn") && r.contains("UNION ALL"))
+        .count();
+    assert!(statements >= 1, "bounds statement never ran");
+    let per_poll = server
+        .requests()
+        .iter()
+        .filter(|r| r.contains("fn_cdc_get_min_lsn"))
+        .all(|r| r.matches("SELECT 0 AS ord").count() == 1 && r.contains("@P3"));
+    assert!(
+        per_poll,
+        "each poll reads all three instances in one statement"
+    );
+}
+
+/// A reply with the wrong number of rows is an error, never a shifted bound.
+#[tokio::test]
+async fn a_bounds_reply_with_a_missing_row_fails_the_poll() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(
+        CHANGE_TABLES,
+        nv(
+            &["ci", "src_schema", "src_table"],
+            vec![
+                vec!["dbo_t".into(), "dbo".into(), "t".into()],
+                vec!["dbo_u".into(), "dbo".into(), "u".into()],
+            ],
+        ),
+    );
+    let source = MssqlCdcSource::new(cfg(
+        &server,
+        json!({"capture_instances": ["dbo_t", "dbo_u"]}),
+    ))
+    .await
+    .unwrap();
+    let err = pages(&source).await.unwrap_err();
+    assert!(
+        err.contains("LSN bounds query returned 1 row(s) for 2"),
+        "{err}"
     );
 }

@@ -481,6 +481,97 @@ async fn oauth_m2m_provider_is_used_and_refreshed_on_401() {
     assert_eq!(r.statement_id.as_deref(), Some("m"));
 }
 
+/// A shared provider whose token another holder already rotated: a `401` for
+/// the token this request sent names that token, so the provider's
+/// compare-and-set refreshes nothing (PR #1194 review, B1-12). Naming the
+/// provider's current token would force a second rotation.
+#[derive(Debug, Default)]
+struct Rotating {
+    token: std::sync::Mutex<u32>,
+    refreshes: AtomicUsize,
+}
+
+impl Rotating {
+    fn current(&self) -> faucet_core::Credential {
+        faucet_core::Credential::Bearer(format!("t{}", *self.token.lock().unwrap()))
+    }
+    fn rotate_if(&self, stale: &faucet_core::Credential) {
+        let mut t = self.token.lock().unwrap();
+        if *stale == faucet_core::Credential::Bearer(format!("t{t}")) {
+            *t += 1;
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[faucet_core::async_trait]
+impl faucet_core::AuthProvider for Rotating {
+    async fn credential(&self) -> Result<faucet_core::Credential, FaucetError> {
+        Ok(self.current())
+    }
+    async fn invalidate(
+        &self,
+        stale: &faucet_core::Credential,
+    ) -> Result<faucet_core::Credential, FaucetError> {
+        self.rotate_if(stale);
+        Ok(self.current())
+    }
+    fn provider_name(&self) -> &'static str {
+        "rotating"
+    }
+}
+
+/// Answers `401` to the first token and, while doing so, lets another holder
+/// rotate the provider (as a concurrent row would).
+struct RejectAndRotate(Arc<Rotating>);
+
+impl Respond for RejectAndRotate {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        if req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer t0")
+        {
+            self.0
+                .rotate_if(&faucet_core::Credential::Bearer("t0".into()));
+            ResponseTemplate::new(401)
+        } else {
+            ResponseTemplate::new(200).set_body_json(ok("rotated"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_401_names_the_credential_that_was_sent_not_the_current_one() {
+    let provider = Arc::new(Rotating::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(RejectAndRotate(provider.clone()))
+        .mount(&server)
+        .await;
+    let shared: faucet_core::SharedAuthProvider = provider.clone();
+    let c = StatementClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        "wh",
+        AuthSpec::Inline(DatabricksAuth::Pat {
+            token: "unused".into(),
+        }),
+        Some(shared),
+        opts(),
+        ErrorSide::Sink,
+    );
+    let r = c.execute(&StatementRequest::new("SELECT 1")).await.unwrap();
+    assert_eq!(r.statement_id.as_deref(), Some("rotated"));
+    assert_eq!(
+        provider.refreshes.load(Ordering::SeqCst),
+        1,
+        "the other holder's rotation is adopted, not rotated again"
+    );
+}
+
 #[tokio::test]
 async fn a_spent_call_context_ends_the_poll_and_cancels_the_statement() {
     let server = MockServer::start().await;
@@ -799,4 +890,73 @@ async fn a_whole_second_deadline_is_reported_in_seconds_with_the_last_state() {
     let text = err.to_string();
     assert!(text.contains("within 1s"), "{text}");
     assert!(text.contains("last known state RUNNING"), "{text}");
+}
+
+/// The bearer rotates while a statement runs (a 401 on a poll re-reads the
+/// credential): the cancel of an abandoned statement carries the new token,
+/// not the one captured when the guard was armed.
+#[tokio::test]
+async fn a_dropped_execute_cancels_with_the_rotated_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .respond_with(seq(vec![
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token": "m2m-1", "expires_in": 3600})),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token": "m2m-2", "expires_in": 3600})),
+        ]))
+        .mount(&server)
+        .await;
+    let running = json!({"statement_id": "rot", "status": {"state": "RUNNING"}});
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(running.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/rot"))
+        .and(header("Authorization", "Bearer m2m-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/rot"))
+        .and(header("Authorization", "Bearer m2m-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(running))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/rot/cancel"))
+        .and(header("Authorization", "Bearer m2m-2"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = faucet_auth::build_provider(&json!({
+        "type": "oauth2",
+        "config": {
+            "token_url": format!("{}/oidc/v1/token", server.uri()),
+            "client_id": "sp",
+            "client_secret": "secret",
+            "scopes": ["all-apis"]
+        }
+    }))
+    .unwrap();
+    let c = StatementClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        "wh",
+        AuthSpec::Inline(DatabricksAuth::Pat {
+            token: "unused".into(),
+        }),
+        Some(provider),
+        opts(),
+        ErrorSide::Source,
+    );
+    let req = StatementRequest::new("SELECT 1");
+    let timed = tokio::time::timeout(Duration::from_millis(400), c.execute(&req)).await;
+    assert!(timed.is_err(), "the statement is still running");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.verify().await;
 }

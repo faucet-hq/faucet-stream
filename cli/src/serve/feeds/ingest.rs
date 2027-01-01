@@ -97,13 +97,17 @@ async fn off_thread<T: Send + 'static>(
         }
     };
     metrics::blocking_in_flight(1.0);
+    // The gauge follows the blocking work, not the request: a request that is
+    // dropped while it waits leaves the closure running, and the guard
+    // decrements when that ends (or when it is dropped unrun).
+    let in_flight = InFlight;
     let result = tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
         let out = work();
         drop(permit);
         out
     })
     .await;
-    metrics::blocking_in_flight(-1.0);
     result.map_err(|_| {
         Refusal::unavailable(
             "seal",
@@ -112,6 +116,15 @@ async fn off_thread<T: Send + 'static>(
         )
     })
 }
+/// Decrements `faucet_feed_ingest_blocking_in_flight` when dropped.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::blocking_in_flight(-1.0);
+    }
+}
+
 const BATCHER_IDLE: Duration = Duration::from_secs(30);
 /// The shortest gap between two writes of one token's `last_used_at`.
 pub const TOKEN_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -705,19 +718,40 @@ fn group_failed(e: &FeedError) -> FeedError {
 /// fails the requests still waiting without trying them.
 async fn commit(store: &dyn FeedStore, uid: &FeedUid, label: &str, jobs: Vec<Job>) {
     let calls = store_calls();
-    commit_with(label, jobs, |events| store.append(&calls, uid, events)).await;
+    commit_with(label, jobs, &StoreAppender { store, calls, uid }).await;
 }
 
-async fn commit_with<F, Fut>(label: &str, jobs: Vec<Job>, append: F)
-where
-    F: Fn(Vec<NewEvent>) -> Fut,
-    Fut: Future<Output = Result<AppendAck, FeedError>>,
-{
+/// Where a group's events go.
+trait Appender {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a>;
+}
+
+struct StoreAppender<'s> {
+    store: &'s dyn FeedStore,
+    calls: faucet_core::io::CallContext,
+    uid: &'s FeedUid,
+}
+
+impl Appender for StoreAppender<'_> {
+    fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+        Box::pin(self.store.append_refs(&self.calls, self.uid, events))
+    }
+}
+
+/// One append of events the group keeps (by reference: no payload is copied
+/// for the group, and the requests' events are still there to try again
+/// alone; #1190, SERVE-AUTO-L24).
+type AppendFuture<'a> = futures::future::BoxFuture<'a, Result<AppendAck, FeedError>>;
+
+async fn commit_with<A: Appender>(label: &str, jobs: Vec<Job>, append: &A) {
     metrics::append_group(label, jobs.len());
     if jobs.len() > 1 {
-        let all: Vec<NewEvent> = jobs.iter().flat_map(|j| j.events.iter().cloned()).collect();
         let started = Instant::now();
-        match append(all).await {
+        let outcome = {
+            let all: Vec<&NewEvent> = jobs.iter().flat_map(|j| j.events.iter()).collect();
+            append.append(&all).await
+        };
+        match outcome {
             Ok(ack) => {
                 metrics::append_duration(label, started.elapsed());
                 let mut events = ack.events.into_iter();
@@ -744,7 +778,10 @@ where
             continue;
         }
         let started = Instant::now();
-        let result = append(job.events).await;
+        let result = {
+            let own: Vec<&NewEvent> = job.events.iter().collect();
+            append.append(&own).await
+        };
         metrics::append_duration(label, started.elapsed());
         match &result {
             Ok(_) | Err(FeedError::Full { .. }) => refused_before = false,
@@ -1269,7 +1306,15 @@ async fn handle(
         },
     };
     let Some(Admitted { feed, token }) = admitted else {
-        // The sender is told the same whether the feed exists or not.
+        // A feed that exists but cannot be prepared right now answers 503:
+        // a 401 would make the sender drop events it should retry (#1190,
+        // SERVE-AUTO-M2). Any other name is told the same whether the feed
+        // exists or not.
+        if snapshot.has_unreadable_tokens(tenant.as_deref(), &name)
+            || snapshot.is_unprepared(tenant.as_deref(), &name)
+        {
+            return Err(before(stale()));
+        }
         return Err((
             snapshot.feed(tenant.as_deref(), &name),
             Refusal::unauthorized(),
@@ -1507,6 +1552,11 @@ async fn handle(
         .map(|(_, n)| n)
         .sum();
     metrics::ingested(&label, ack.stored(), bytes);
+    // The cached 24-hour figure predates what was just stored: count again
+    // at the next view rather than after the TTL (SERVE-AUTO-L7).
+    if bytes > 0 {
+        rt.forget_bytes_24h(uid);
+    }
     if ack.duplicates > 0 {
         metrics::dedupe_hits(&label, ack.duplicates);
     }
@@ -1685,6 +1735,30 @@ pub fn listener_router(state: ServerState, settings: &FeedSettings, listen: Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #1194 review: the in-flight gauge is given back by the guard the
+    /// blocking closure owns, so a dropped request cannot leave it raised.
+    #[test]
+    fn the_blocking_in_flight_gauge_is_returned_by_its_guard() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            metrics::blocking_in_flight(1.0);
+            let guard = InFlight;
+            drop(guard);
+        });
+        let value = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(k, ..)| k.key().name() == "faucet_feed_ingest_blocking_in_flight")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Gauge(g) => g.into_inner(),
+                _ => f64::NAN,
+            });
+        assert_eq!(value, Some(0.0));
+    }
 
     /// #1190 SERVE-AUTO-M1: only a body of the threshold size leaves the
     /// async worker; a panic or a taken permit answers 503, nothing stored.
@@ -2191,14 +2265,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async {
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
                 Err(FeedError::Unavailable(
                     "connection reset during commit".into(),
                 ))
-            }
-        })
+            }),
+        )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing is appended again");
         for answer in answers {
@@ -2214,28 +2290,32 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(4);
-        commit_with("f", group, |events| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                match n {
-                    0 | 2 => Err(full()),
-                    1 => Ok(AppendAck {
-                        first_seq: None,
-                        last_seq: None,
-                        duplicates: 0,
-                        events: events
-                            .iter()
-                            .map(|_| Appended {
-                                id: "a".into(),
-                                seq: faucet_common_feed::Seq(1),
-                                duplicate: false,
-                            })
-                            .collect(),
-                    }),
-                    _ => Err(FeedError::Unavailable("timeout".into())),
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let count = events.len();
+                {
+                    match n {
+                        0 | 2 => Err(full()),
+                        1 => Ok(AppendAck {
+                            first_seq: None,
+                            last_seq: None,
+                            duplicates: 0,
+                            events: (0..count)
+                                .map(|_| Appended {
+                                    id: "a".into(),
+                                    seq: faucet_common_feed::Seq(1),
+                                    duplicate: false,
+                                })
+                                .collect(),
+                        }),
+                        _ => Err(FeedError::Unavailable("timeout".into())),
+                    }
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2252,7 +2332,20 @@ mod tests {
         );
     }
 
-    fn stored(events: &[NewEvent]) -> AppendAck {
+    /// An appender that answers from a closure, at once.
+    struct Scripted<F>(F);
+
+    impl<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>> Appender for Scripted<F> {
+        fn append<'a>(&'a self, events: &'a [&'a NewEvent]) -> AppendFuture<'a> {
+            Box::pin(std::future::ready((self.0)(events)))
+        }
+    }
+
+    fn scripted<F: Fn(&[&NewEvent]) -> Result<AppendAck, FeedError>>(f: F) -> Scripted<F> {
+        Scripted(f)
+    }
+
+    fn stored(events: &[&NewEvent]) -> AppendAck {
         AppendAck {
             first_seq: None,
             last_seq: None,
@@ -2273,17 +2366,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(3);
-        commit_with("f", group, |events| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let bad = events.iter().any(|e| e.payload == b"e1");
-            async move {
+        commit_with(
+            "f",
+            group,
+            &scripted(|events| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let bad = events.iter().any(|e| e.payload == b"e1");
                 if bad {
                     Err(FeedError::Backend("invalid byte sequence".into()))
                 } else {
-                    Ok(stored(&events))
+                    Ok(stored(events))
                 }
-            }
-        })
+            }),
+        )
         .await;
         let mut got = Vec::new();
         for answer in answers {
@@ -2308,10 +2403,14 @@ mod tests {
         ] {
             let calls = AtomicUsize::new(0);
             let (group, answers) = jobs(3);
-            commit_with("f", group, |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async move { Err(failure()) }
-            })
+            commit_with(
+                "f",
+                group,
+                &scripted(|_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(failure())
+                }),
+            )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             for answer in answers {
@@ -2328,10 +2427,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
         let (group, answers) = jobs(5);
-        commit_with("f", group, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err(FeedError::Backend("permission denied".into())) }
-        })
+        commit_with(
+            "f",
+            group,
+            &scripted(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(FeedError::Backend("permission denied".into()))
+            }),
+        )
         .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),

@@ -57,15 +57,17 @@ pub(crate) fn json_fragment_to_iceberg_type(fragment: &Value) -> Result<Type, Fa
 /// Top-level record fields `schema` does not have — the JSON decoder drops
 /// them.
 pub fn unknown_fields<'a>(schema: &SchemaRef, records: &'a [Value]) -> Vec<&'a str> {
-    let mut out: Vec<&str> = records
+    // Each distinct key is looked up once, not once per record.
+    let distinct: std::collections::HashSet<&str> = records
         .iter()
         .filter_map(Value::as_object)
-        .flat_map(|m| m.keys())
+        .flat_map(|m| m.keys().map(String::as_str))
+        .collect();
+    let mut out: Vec<&str> = distinct
+        .into_iter()
         .filter(|k| schema.field_with_name(k).is_err())
-        .map(String::as_str)
         .collect();
     out.sort_unstable();
-    out.dedup();
     out
 }
 

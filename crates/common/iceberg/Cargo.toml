@@ -33,7 +33,7 @@ iceberg-catalog-hms  = { version = "0.11.0", optional = true }
 hive_metastore = { version = "0.2", optional = true }
 volo-thrift = { version = "0.10.8", optional = true }
 pilota = { version = "0.11.10", optional = true }
-tokio = { workspace = true, features = ["rt", "time"], optional = true }
+tokio = { workspace = true, features = ["rt", "time", "net"], optional = true }
 tracing = { workspace = true }
 iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3", "opendal-gcs", "opendal-fs"], optional = true }
 typetag = { version = "0.2", optional = true }

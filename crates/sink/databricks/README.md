@@ -108,6 +108,17 @@ auth:
 # …then in the sink config:  auth: { ref: databricks_sp }
 ```
 
+## Generated columns
+
+A `GENERATED ALWAYS` column (an identity or generated column) is computed by the
+table, which refuses an explicit value. The sink never offers one to an `INSERT`,
+`COPY INTO` or `MERGE`: a record's value for it is dropped (one warning per
+column), the column stays a known column (it is not treated as missing or added
+by `on_drift: evolve`), and a record that carries only generated columns is
+refused. A configured `key` column is kept, because a keyed write matches on it.
+`delivery: exactly_once` on a table with a generated column is still refused
+(`REPLACE WHERE` must give every column a value); use a keyed write mode.
+
 ## Load paths
 
 | Path | Append | Upsert / delete | Exactly-once append |
@@ -298,4 +309,8 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 
 ## Redirects
 
-A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
+The sink's HTTP client follows no redirect, so a write is never re-sent or turned into a `GET` by the client: any `3xx` answer to a `POST` / `PUT` / `DELETE` is the request's definite failure (the handler did not run), with an error naming the status, and is not counted as delivered. Point the connector at the final URL. (The source's client follows same-origin redirects as before; it only reads.)
+
+## Staging uploads
+
+The Parquet encode of a staged page runs off the async worker on a multi-thread runtime, and a Files API retry reuses one body buffer.

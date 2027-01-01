@@ -836,7 +836,8 @@ Request body:
   keys the server stamps (`template`, `template_version`, `allow_untested`,
   `sink_template`, `sink_template_version`, `overlay`, `overlay_version`,
   `selection`, `depends_on`) are refused with a `422`; they stay filterable.
-- **`timeout_secs`** — wall-clock cap; on expiry the run is marked failed. Must be at least 1 (`0` is a `422`; omit the field for no timeout).
+- **`timeout_secs`** — wall-clock cap; on expiry the run is marked failed. Between 1 and 2,592,000 (30 days); anything else is a `422` (omit the field for no timeout). It counts from when the run starts executing; for a sharded run, from when it was split, across every wave of shards (time spent waiting for a shard slot counts).
+- **Request bounds** — `concurrency` above `--max-run-concurrency` (default 1024), an `idempotency_key` over 2,048 bytes (scope included) or holding a NUL character, a `name` over 256 characters, a `reason` over 1,024, more than 64 caller `labels`, and a DLQ replay `id` that is not `[A-Za-z0-9._-]{1,128}` are each a `422` before anything is recorded. A long `selection` label is stored as its first 230 characters, `~` and a 16-hex digest.
 - **`doctor_first`** — run preflight probes before executing; on any failure the
   submit returns `422` with the doctor report in `error.details`.
 - **`idempotency_key`** — replay protection (see cookbook). Keys are scoped to
@@ -853,7 +854,13 @@ Request body:
   another callback is a `409`, not a silent replay that drops the new
   destination. A claim made before the upgrade, or by an older member, has no
   callback in its identity and still replays while any cluster member lacks
-  the `idem_callback` capability. A `doctor_first` preflight runs only after
+  the `idem_callback` capability. A retry that repeats a request exactly (its
+  body and every field that changes the run, under the same key) is answered
+  with the run the first one made before the config is loaded: it does not
+  fetch secrets, count the tenant's concurrent runs or re-check policy, so a
+  client retrying while its tenant is at its limit gets its run back, not a
+  `429`. The answer is used only while every cluster member records the request
+  digest (`idem_request_digest`); any other retry takes the full path above. A `doctor_first` preflight runs only after
   the key is claimed, so a replay or a conflict never probes; a retry that
   arrives while the first request still probes answers `503` (`idempotency_in_doubt`).
   The key is confirmed in the same transaction that records the run. A retry

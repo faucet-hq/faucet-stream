@@ -471,6 +471,67 @@ groups:
             GET /v1/triggers for the trigger's `never_seen` references and
             `held` state; a `quiet_secs` / `max_wait_secs` longer than the
             window also reads this way.
+      - alert: FaucetServeHistoryUnreadableRows
+        expr: faucet_serve_history_unreadable > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} stored {{ $labels.kind }} row(s) cannot be read by this server"
+          description: >-
+            A stored schedule or feed does not decode on this replica (a newer
+            release's field during a rolling upgrade, or damage). The others
+            keep working; the unreadable one is not ticked (schedules) or
+            answers 503 (feeds) here. If it persists after the upgrade
+            finishes, inspect the row in the run history.
+      - alert: FaucetServeDatasetTriggerLoopSuspected
+        expr: faucet_serve_dataset_trigger_loop_suspected == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} may be part of a loop"
+          description: >-
+            The catalog's lineage edges (seen in the last 30 days) show this
+            trigger's pipeline writing a dataset that leads back to it. The
+            server started anyway: each chain is bounded by `max_chain_depth`
+            and a trigger fires at most 60 times a minute. Break the chain, or
+            start the server with `--refuse-trigger-loops` to refuse it.
+      - alert: FaucetServeDatasetTriggerRateLimited
+        expr: increase(faucet_serve_dataset_trigger_rate_limited_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} hit its fire-rate guard"
+          description: >-
+            The trigger (or one tenant's stream of it) started more than 60
+            runs in a minute and its next fire is waiting. That is what a loop
+            between triggers looks like; it can also be a burst. Check
+            GET /v1/triggers and the catalog's lineage for a chain that writes
+            a dataset the trigger watches.
+      - alert: FaucetServeDatasetTriggerDefinitionMismatch
+        expr: faucet_serve_dataset_trigger_definition_mismatch == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dataset_updated trigger {{ $labels.trigger }} is held by another server's definition"
+          description: >-
+            This server skips the trigger because another live server holds
+            its state under a different definition. During a rolling update it
+            clears when the older servers stop; if it stays, two servers run
+            different trigger files. Make the files agree, or stop the server
+            that should not run the trigger.
+      - alert: FaucetServeTriggerWatcherPanicked
+        expr: increase(faucet_serve_trigger_watcher_panics_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "a poll of trigger {{ $labels.trigger }} panicked"
+          description: >-
+            A watcher poll panicked and was turned into a failed poll; the
+            trigger backs off and retries. This is a bug: collect the log line
+            "the watcher panicked" and report it.
       - alert: FaucetServeDatasetEventsLost
         expr: increase(faucet_serve_dataset_events_skipped_total{reason="unknown"}[1h]) > 0
         labels:

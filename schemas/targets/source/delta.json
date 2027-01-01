@@ -68,6 +68,14 @@
       "format": "uint",
       "minimum": 0,
       "default": 1000
+    },
+    "file_concurrency": {
+      "description": "Data files opened (footer read and reader built) ahead of the one being\nread (default `1`: each file is opened when the previous one is done;\n`1` to `16`). Only the open overlaps; rows are read strictly in file\norder, so output order and per-file error attribution do not change.\nEach opened-ahead file holds its footer metadata in memory. Worth\nraising for a table of many small files on a high-latency object store.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-caller-max": 4
     }
   },
   "required": [

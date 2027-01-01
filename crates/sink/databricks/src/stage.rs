@@ -270,6 +270,8 @@ impl FilesApiStager {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::StatusCode, FaucetError> {
+        // One buffer for every attempt: a retry clones a reference count, not the body.
+        let body = body.map(bytes::Bytes::from);
         let mut url = self.url(path)?;
         if body.is_some() {
             url.query_pairs_mut().append_pair("overwrite", "true");

@@ -187,3 +187,14 @@ idle-read timeouts are unchanged; nothing is retried.
 
 Licensed under either of Apache License, Version 2.0 or MIT license at your
 option.
+
+## Compression, queries and state key
+
+- `http_compression: true` (default `false`) asks the server for gzip result bodies. The client decodes them, the response size limit counts decoded bytes, and a truncated or corrupt stream fails the read like a truncated plain one. Enable it on a slow or metered link; leave it off on loopback or behind a proxy that rewrites `Content-Encoding`.
+- A query may end in `;` or a `-- comment` / `# comment` under `replication: incremental` and `shard:`: it is wrapped lexically (string literals, heredocs and comments are recognised), and a `@bookmark` inside a literal or part of a longer name (`@bookmark_old`) is left alone.
+- The default state key is `clickhouse:<host>:<port>:<database>:<query fingerprint>`. The earlier key named only the host, so two servers on different ports shared a bookmark. Embedders that relied on the default key re-read once from `initial_value` (duplicates, never loss); the CLI sets its own key and is unaffected.
+- `columnar: true` in a build without the `arrow` feature logs a warning once and reads rows.
+
+## Credentials over plain HTTP
+
+A password sent over `http://` (or `host` without `tls`) to a host outside loopback and private networks logs a WARN. Under `faucet serve`, a config submitted by a caller that does so is refused (403); operator-authored configs only get the WARN.

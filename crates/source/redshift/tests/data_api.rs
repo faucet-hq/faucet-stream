@@ -329,3 +329,84 @@ async fn a_result_with_two_columns_of_one_name_is_refused() {
         "{err}"
     );
 }
+
+fn result_fetches(env: &Env) -> usize {
+    env.fake
+        .targets()
+        .iter()
+        .filter(|t| t.as_str() == "RedshiftData.GetStatementResult")
+        .count()
+}
+
+/// SQL-SRC-L5: the next `GetStatementResult` page is fetched (and decoded)
+/// while the reader is still busy with the previous one, one page ahead and no
+/// more; every row still arrives, in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_page_is_fetched_one_ahead_of_the_reader() {
+    let env = env(1).await;
+    sqlx::raw_sql(
+        "CREATE TABLE ahead (id INT, v TEXT);
+         INSERT INTO ahead VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');",
+    )
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    let s = source(
+        &env,
+        "SELECT id, v FROM ahead ORDER BY id",
+        json!({"batch_size": 1}),
+    );
+    let ctx = HashMap::new();
+    let mut pages = s.stream_pages(&ctx, 1);
+    let first = pages.next().await.unwrap().unwrap();
+    assert_eq!(first.records, vec![json!({"id": 1, "v": "a"})]);
+    // The reader holds page 1 and has not asked for more; the service has
+    // already been asked for page 2 (and for no page beyond it).
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(result_fetches(&env), 2, "one page ahead, not more");
+    let mut ids = vec![1];
+    while let Some(page) = pages.next().await {
+        ids.extend(
+            page.unwrap()
+                .records
+                .iter()
+                .map(|r| r["id"].as_i64().unwrap()),
+        );
+    }
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(
+        result_fetches(&env),
+        4,
+        "each page is fetched once, none past the end"
+    );
+}
+
+/// Dropping the stream stops the read-ahead: no page is requested afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_stream_stops_the_read_ahead() {
+    let env = env(1).await;
+    sqlx::raw_sql(
+        "CREATE TABLE dropped (id INT);
+         INSERT INTO dropped VALUES (1), (2), (3), (4), (5);",
+    )
+    .execute(&env.admin)
+    .await
+    .unwrap();
+    let s = source(
+        &env,
+        "SELECT id FROM dropped ORDER BY id",
+        json!({"batch_size": 1}),
+    );
+    let ctx = HashMap::new();
+    let mut pages = s.stream_pages(&ctx, 1);
+    pages.next().await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = result_fetches(&env);
+    drop(pages);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        result_fetches(&env),
+        before,
+        "nothing is requested after the drop"
+    );
+}

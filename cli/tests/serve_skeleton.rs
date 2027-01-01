@@ -64,6 +64,7 @@ fn test_config(listen: &str) -> ServeConfig {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     ServeConfig::from_args(args).unwrap()
 }

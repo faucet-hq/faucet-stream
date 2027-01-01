@@ -331,3 +331,40 @@ async fn an_unreachable_history_refuses_a_new_rollback_with_a_503() {
     assert!(message.starts_with("rollback intents: "), "{message}");
     assert!(open_ids(&state).await.is_empty());
 }
+
+#[tokio::test]
+async fn an_unreadable_index_is_an_error_and_keeps_the_last_count() {
+    let state = crate::serve::test_support::test_state();
+    record(&state, &intent("a")).await.unwrap();
+    assert_eq!(report(&state).await, 1);
+    state
+        .history()
+        .meta_put(INDEX_KEY, "{not json")
+        .await
+        .unwrap();
+    assert!(read_ids(&state).await.is_err());
+    // The report does not claim "nothing is open" during the outage.
+    assert_eq!(report(&state).await, 1);
+    assert!(
+        open_ids(&state).await.is_empty(),
+        "the lenient view is empty"
+    );
+}
+
+#[test]
+fn an_orphaned_id_is_reaped_only_after_the_grace() {
+    let me = 0xA2A2;
+    assert!(
+        !orphan_expired(me, "o:inv-o"),
+        "the first sighting starts the clock"
+    );
+    assert!(!orphan_expired(me, "o:inv-o"));
+    orphans().lock().unwrap().insert(
+        (me, "o:inv-o".into()),
+        std::time::Instant::now() - std::time::Duration::from_secs(3600),
+    );
+    assert!(orphan_expired(me, "o:inv-o"));
+    // Reaped: the clock starts over if it appears again.
+    assert!(!orphan_expired(me, "o:inv-o"));
+    orphans().lock().unwrap().remove(&(me, "o:inv-o".into()));
+}

@@ -27,8 +27,15 @@ use std::time::Duration;
 /// side-topic clients exactly as it reaches the producer. Producer tuning
 /// (compression, buffering, idempotence) stays off them: applying it would
 /// make consumer and admin clients warn about properties they ignore. Such an
-/// entry is reported once per process at WARN so it is not silently dropped.
+/// entry is reported once per process at WARN so it is not silently dropped
+/// (called where the side-topic clients are built, so a sink that never builds
+/// one, an at-least-once sink, is never told about clients it does not have).
 pub(crate) fn client_config_base(config: &KafkaSinkConfig) -> Result<ClientConfig, FaucetError> {
+    base_config(config, true)
+}
+
+/// [`client_config_base`]; `warn` reports the entries not layered on.
+fn base_config(config: &KafkaSinkConfig, warn: bool) -> Result<ClientConfig, FaucetError> {
     let mut cfg = ClientConfig::new();
     cfg.set("bootstrap.servers", &config.brokers);
     config.auth.apply(&mut cfg)?;
@@ -37,7 +44,7 @@ pub(crate) fn client_config_base(config: &KafkaSinkConfig) -> Result<ClientConfi
         judged.set(k, v);
         if faucet_common_kafka::is_connection_key(k) {
             cfg.set(k, v);
-        } else {
+        } else if warn {
             warn_not_layered(&config.brokers, k);
         }
     }
@@ -45,12 +52,27 @@ pub(crate) fn client_config_base(config: &KafkaSinkConfig) -> Result<ClientConfi
     Ok(cfg)
 }
 
+#[cfg(test)]
+fn was_warned_not_layered(brokers: &str, key: &str) -> bool {
+    not_layered_seen()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|seen| {
+            seen.contains(&format!("{brokers}|{}", key.trim().to_ascii_lowercase()))
+        })
+}
+
+fn not_layered_seen() -> &'static std::sync::Mutex<Option<std::collections::HashSet<String>>> {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    &SEEN
+}
+
 /// Say once per (brokers, key) that an `extra_client_config` entry is applied
 /// to the producer only and not to the commit-token side-topic clients.
 fn warn_not_layered(brokers: &str, key: &str) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-        std::sync::Mutex::new(None);
-    let first = SEEN
+    let first = not_layered_seen()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get_or_insert_with(Default::default)
@@ -74,7 +96,9 @@ fn warn_not_layered(brokers: &str, key: &str) {
 pub(crate) fn producer_client_config(
     config: &KafkaSinkConfig,
 ) -> Result<ClientConfig, FaucetError> {
-    let mut cfg = client_config_base(config)?;
+    // No side-topic client is built from this config, so nothing is reported
+    // as missing from one here.
+    let mut cfg = base_config(config, false)?;
     cfg.set("acks", config.acks.as_str());
     cfg.set(
         "enable.idempotence",
@@ -738,6 +762,26 @@ mod tests {
             "extra_client_config": extras,
         }))
         .unwrap()
+    }
+
+    /// PR #1194 review (B1-7): the producer's config never reports an entry as
+    /// missing from side-topic clients (an at-least-once sink has none); the
+    /// config the side-topic clients are built from does, once.
+    #[test]
+    fn only_the_side_topic_config_reports_entries_it_does_not_carry() {
+        let mut config = config_with_extras(serde_json::json!({
+            "linger.ms": "5",
+            "security.protocol": "PLAINTEXT",
+        }));
+        config.brokers = "warn-test-host:9092".into();
+        producer_client_config(&config).unwrap();
+        assert!(!was_warned_not_layered("warn-test-host:9092", "linger.ms"));
+        client_config_base(&config).unwrap();
+        assert!(was_warned_not_layered("warn-test-host:9092", "linger.ms"));
+        assert!(!was_warned_not_layered(
+            "warn-test-host:9092",
+            "security.protocol"
+        ));
     }
 
     /// GAP9-M1: connection keys given only through `extra_client_config` reach

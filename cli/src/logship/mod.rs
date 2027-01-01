@@ -26,7 +26,7 @@ pub mod spool;
 
 pub use record::{
     DeliveryState, ExportError, ExportOutcome, LinkVars, LogExportStatus, LogExportView,
-    MAX_LINE_BYTES, ShipLine, derive_view, render_link, truncate_line,
+    MAX_LINE_BYTES, ShipLine, derive_view, no_nul, render_link, truncate_line,
 };
 pub use spec::LogsSpec;
 

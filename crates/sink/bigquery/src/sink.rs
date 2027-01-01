@@ -99,7 +99,11 @@ where
 
 /// [`call_once`] for a client call that keeps its typed `BQError`; the context
 /// running out (deadline, cancel) comes back as a non-transient `BQError`.
-async fn call_once_bq<T, Fut>(calls: &CallContext, op: &'static str, fut: Fut) -> Result<T, BQError>
+pub(crate) async fn call_once_bq<T, Fut>(
+    calls: &CallContext,
+    op: &'static str,
+    fut: Fut,
+) -> Result<T, BQError>
 where
     Fut: std::future::Future<Output = Result<T, BQError>>,
 {
@@ -1053,6 +1057,8 @@ pub(crate) struct BigQueryDriver {
     /// Set once the target table has been confirmed to exist (or been created)
     /// this run, so the existence probe / create runs at most once.
     table_ready: AtomicBool,
+    /// The columnar path confirmed the target exists (`create_table: false`), once.
+    columnar_table_checked: AtomicBool,
     /// The source's declared columns (#955).
     declared: faucet_core::DeclaredSlot,
     /// Overwrite-only once-gate: has *this* sink instance ensured the target +
@@ -1311,6 +1317,7 @@ impl BigQueryDriver {
             schema_cache: RwLock::new(None),
             roundtrips: faucet_core::observability::RecorderSlot::new(),
             table_ready: AtomicBool::new(false),
+            columnar_table_checked: AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
             overwrite_setup: AtomicBool::new(false),
             stream_appends: AtomicBool::new(false),
@@ -1332,6 +1339,7 @@ impl BigQueryDriver {
             schema_cache: RwLock::new(None),
             roundtrips: faucet_core::observability::RecorderSlot::new(),
             table_ready: AtomicBool::new(false),
+            columnar_table_checked: AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
             overwrite_setup: AtomicBool::new(false),
             stream_appends: AtomicBool::new(false),
@@ -4099,11 +4107,15 @@ impl faucet_core::driver::ColumnarDriver for BigQueryDriver {
         }
         // `create_table: false` plus a missing table is a typed error here,
         // not a failed load job (the job itself also carries CREATE_NEVER).
-        if !self.config.create_table && !self.table_exists(calls, &self.config.table_id).await? {
-            return Err(FaucetError::Sink(format!(
-                "BigQuery table {}.{}.{} does not exist and `create_table` is disabled",
-                self.config.project_id, self.config.dataset_id, self.config.table_id
-            )));
+        if !self.config.create_table && !self.columnar_table_checked.load(Ordering::Acquire) {
+            if !self.table_exists(calls, &self.config.table_id).await? {
+                return Err(FaucetError::Sink(format!(
+                    "BigQuery table {}.{}.{} does not exist and `create_table` is disabled",
+                    self.config.project_id, self.config.dataset_id, self.config.table_id
+                )));
+            }
+            // Checked once per sink instance, as the row path does.
+            self.columnar_table_checked.store(true, Ordering::Release);
         }
         if self.config.bulk_load.is_some() {
             self.roundtrips.record("load");

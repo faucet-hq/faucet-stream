@@ -35,7 +35,14 @@ struct AzureObjects {
     roundtrips: Arc<faucet_core::observability::RecorderSlot>,
     /// The run's call context (#880) every request runs through, once.
     calls: Arc<faucet_core::CallSlot>,
+    /// The prefixes already checked for blobs under the encoded name
+    /// ([`Self::warn_about_legacy_names`]): per output, bounded.
+    legacy_checked: Mutex<HashSet<String>>,
 }
+
+/// The most prefixes one output checks for blobs under the encoded name: a
+/// dated prefix per run would otherwise grow the set for the life of the sink.
+const MAX_LEGACY_CHECKS: usize = 256;
 
 fn err(what: &str, key: &str, e: impl std::fmt::Display) -> FaucetError {
     FaucetError::Sink(format!("azure {what} error for key '{key}': {e}"))
@@ -124,12 +131,10 @@ impl AzureObjects {
         if legacy == prefix.trim_matches('/') {
             return;
         }
-        static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-        let key = format!("{}/{prefix}", self.container);
-        let first = WARNED
-            .get_or_init(Default::default)
+        let first = self
+            .legacy_checked
             .lock()
-            .map(|mut seen| seen.insert(key))
+            .map(|mut seen| seen.len() < MAX_LEGACY_CHECKS && seen.insert(prefix.to_string()))
             .unwrap_or(false);
         if !first {
             return;
@@ -574,6 +579,7 @@ impl AzureBackendBuilder {
             concurrency: self.concurrency,
             roundtrips: roundtrips.clone(),
             calls: calls.clone(),
+            legacy_checked: Mutex::default(),
         });
         let remote =
             RemoteBackend::new(objects.clone(), base, template, self.scratch_dir.as_deref())?
@@ -701,6 +707,7 @@ mod tests {
             concurrency: 1,
             roundtrips: Arc::new(faucet_core::observability::RecorderSlot::new()),
             calls: Arc::new(faucet_core::CallSlot::default()),
+            legacy_checked: Mutex::default(),
         };
         let keys = objects.list("exports-").await.unwrap();
         assert_eq!(keys, ["exports-1.jsonl", "exports-2.jsonl"]);
@@ -779,6 +786,7 @@ mod tests {
             concurrency: 2,
             roundtrips: Arc::new(faucet_core::observability::RecorderSlot::new()),
             calls: Arc::new(faucet_core::CallSlot::default()),
+            legacy_checked: Mutex::default(),
         };
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -879,6 +887,78 @@ mod tests {
         assert!(objects.list("plain/").await.unwrap().is_empty());
     }
 
+    /// What a captured subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// FILES-L1 (PR #1194 review B1-6): the listing of a prefix with special
+    /// characters looks once under the encoded name, says so when it finds
+    /// blobs there, and a second listing neither looks again nor warns again.
+    #[tokio::test]
+    async fn legacy_blobs_are_warned_about_once_per_prefix() {
+        let pages = Arc::new(ListPages::new(&[
+            (&[], None),
+            (&["leg/a%23b-1.jsonl"], None),
+            (&[], None),
+        ]));
+        let objects = AzureObjects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            paginated: Some(pages.clone()),
+            container: "c".into(),
+            part_bytes: 4,
+            concurrency: 1,
+            roundtrips: Arc::new(faucet_core::observability::RecorderSlot::new()),
+            calls: Arc::new(faucet_core::CallSlot::default()),
+            legacy_checked: Mutex::default(),
+        };
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        assert!(objects.list("leg/a#b-").await.unwrap().is_empty());
+        assert!(objects.list("leg/a#b-").await.unwrap().is_empty());
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(log.contains("leg/a%23b-1.jsonl"), "{log}");
+        assert!(log.contains("percent-encoded"), "{log}");
+        let prefixes: Vec<Option<String>> = pages
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert_eq!(
+            prefixes,
+            [
+                Some("leg/a#b-".to_string()),
+                Some("leg/a%23b-".to_string()),
+                Some("leg/a#b-".to_string()),
+            ],
+            "the second listing does not look under the encoded name again"
+        );
+    }
+
     fn objects(store: Arc<dyn ObjectStore>, part_bytes: usize) -> AzureObjects {
         AzureObjects {
             store,
@@ -888,6 +968,7 @@ mod tests {
             concurrency: 1,
             roundtrips: Arc::new(faucet_core::observability::RecorderSlot::new()),
             calls: Arc::new(faucet_core::CallSlot::default()),
+            legacy_checked: Mutex::default(),
         }
     }
 

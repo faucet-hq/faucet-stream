@@ -294,9 +294,10 @@ impl PostgresDriver {
                 ),
                 None => format!("SELECT count(*) FROM {table_ref} WHERE {predicate}"),
             };
+            let tuples: Vec<_> = chunk.iter().map(|e| e.tuple(key)).collect();
             let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
-            for e in chunk {
-                for ((_, v), udt) in e.tuple(key).0.iter().zip(key_udts.iter()) {
+            for e in &tuples {
+                for ((_, v), udt) in e.0.iter().zip(key_udts.iter()) {
                     q = q.bind(
                         pg_bind_text_with(Some(v), udt, self.config.binary_encoding).map_err(
                             |e| FaucetError::Sink(format!("rollback journal: key column: {e}")),

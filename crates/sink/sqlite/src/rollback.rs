@@ -21,6 +21,9 @@ const MAX_SQLITE_PARAMS: usize = 32766;
 
 const MAX_LEGACY_CANDIDATES: usize = 500;
 
+/// Journal keys (and restored rows) one rollback statement carries.
+const KEYS_PER_STATEMENT: usize = 500;
+
 struct KeyColumn {
     name: String,
     affinity: &'static str,
@@ -289,6 +292,117 @@ impl JournalKeys {
         Ok(before)
     }
 
+    /// For each of `keys`, whether a row of `table` carries it and, when the
+    /// table has the run-id column `run_col`, whether that row belongs to
+    /// `run_id` (`None`: no row). One statement per chunk of [`KEYS_PER_STATEMENT`]
+    /// keys instead of one per key (G-SQL-L4); the comparison is the one
+    /// [`predicate`](Self::predicate) makes per key (no column affinity, the
+    /// unique index's collation), so the outcome is the same. A key matching
+    /// several rows is an error, as it was.
+    async fn reach(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        table: &str,
+        run_col: Option<&str>,
+        run_id: &str,
+        keys: &[faucet_core::write_mode::KeyTuple],
+    ) -> Result<Vec<Option<bool>>, FaucetError> {
+        let names = (0..self.0.len())
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>();
+        let marks = vec!["?"; self.0.len()].join(", ");
+        let target = quote_ident_sqlite(table);
+        let on = self
+            .0
+            .iter()
+            .zip(&names)
+            .map(|(c, name)| {
+                format!(
+                    "+t.{} COLLATE {} = v.{name}",
+                    quote_ident_sqlite(&c.name),
+                    c.collation
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let owner = match run_col {
+            Some(col) => format!("t.{} IS ?", quote_ident_sqlite(col)),
+            None => "1".to_string(),
+        };
+        let per = self.keys_per_statement();
+        let mut out = vec![None; keys.len()];
+        for (chunk_index, chunk) in keys.chunks(per).enumerate() {
+            let values = (0..chunk.len())
+                .map(|i| format!("({i}, {marks})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH v(pos, {}) AS (VALUES {values}) SELECT v.pos, {owner} FROM v JOIN {target} t ON {on}",
+                names.join(", ")
+            );
+            let mut q = sqlx::query(&sql);
+            for key in chunk {
+                q = bind_tuple(q, key);
+            }
+            if run_col.is_some() {
+                q = q.bind(run_id.to_string());
+            }
+            let mut seen = vec![false; chunk.len()];
+            for row in q
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| sink_err("match journal key", e))?
+            {
+                let pos = row.get::<i64, _>(0) as usize;
+                if std::mem::replace(&mut seen[pos], true) {
+                    return Err(sink_err("journal key", "key matches multiple rows"));
+                }
+                let owned = if run_col.is_some() {
+                    row.get::<bool, _>(1)
+                } else {
+                    true
+                };
+                out[chunk_index * per + pos] = Some(owned);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keys one statement carries: [`KEYS_PER_STATEMENT`], fewer when the bind
+    /// limit allows fewer.
+    fn keys_per_statement(&self) -> usize {
+        KEYS_PER_STATEMENT
+            .min(MAX_SQLITE_PARAMS / (self.0.len() + 1).max(1))
+            .max(1)
+    }
+
+    /// Delete the rows carrying `keys`, one statement per chunk (an `OR` of
+    /// [`predicate`](Self::predicate)'s terms). Returns the rows deleted.
+    async fn delete_keys(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        table: &str,
+        keys: &[faucet_core::write_mode::KeyTuple],
+    ) -> Result<u64, FaucetError> {
+        let target = quote_ident_sqlite(table);
+        let term = format!("({})", self.predicate());
+        let mut deleted = 0;
+        for chunk in keys.chunks(self.keys_per_statement()) {
+            let predicate = vec![term.as_str(); chunk.len()].join(" OR ");
+            let sql = format!("DELETE FROM {target} WHERE {predicate}");
+            let mut q = sqlx::query(&sql);
+            for key in chunk {
+                q = bind_tuple(q, key);
+            }
+            deleted += q
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("delete created row", e))?
+                .rows_affected();
+        }
+        Ok(deleted)
+    }
+
     fn signature(&self) -> String {
         let mut columns: Vec<_> = self
             .0
@@ -465,6 +579,25 @@ impl SqliteDriver {
                 .await
                 .map_err(|e| sink_err("upgrade journal", e))?;
             }
+        }
+        // Two per-page statements would otherwise scan the whole journal:
+        // the touch-order `max(last_touch)` and the legacy-journal probe
+        // (`run_id`, `table_name` compared NOCASE, `first_touch IS NULL`).
+        // `IF NOT EXISTS`: a no-op once built. Building it on an existing very
+        // large journal takes the write lock once, at first use.
+        for ddl in [
+            format!(
+                "CREATE INDEX IF NOT EXISTS faucet_run_journal_last_touch ON {JOURNAL} (last_touch)"
+            ),
+            format!(
+                "CREATE INDEX IF NOT EXISTS faucet_run_journal_run_touch ON {JOURNAL} \
+                 (run_id, table_name COLLATE NOCASE, first_touch)"
+            ),
+        ] {
+            sqlx::query(&ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("index journal", e))?;
         }
         Ok(())
     }
@@ -775,31 +908,25 @@ impl SqliteDriver {
                 ));
             }
         }
-        let target = quote_ident_sqlite(table);
-        let predicate = layout.predicate();
-        let run_col = quote_ident_sqlite(&opts.run_id_column);
         let columns = self.columns_of(tx, table).await?;
-        let owner = if columns.iter().any(|column| column == &opts.run_id_column) {
-            format!("{run_col} IS ?")
-        } else {
-            "? IS NULL".into()
-        };
-        let reach = format!("SELECT {owner} FROM {target} WHERE {predicate}");
+        let has_run_col = columns.iter().any(|column| column == &opts.run_id_column);
+        // One join per chunk of keys tells which have a row and whose it is.
+        let tuples: Vec<_> = entries.iter().map(|(tuple, ..)| tuple.clone()).collect();
+        let reached = layout
+            .reach(
+                tx,
+                table,
+                has_run_col.then_some(opts.run_id_column.as_str()),
+                run_id,
+                &tuples,
+            )
+            .await?;
         let mut conflicts = 0;
         let mut unchecked = std::collections::HashMap::new();
         let mut deletes = Vec::new();
         let mut restores = Vec::new();
-        for (tuple, before, first, recorded) in entries {
-            let q = bind_tuple(sqlx::query(&reach).bind(run_id), &tuple);
-            let present = q
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(|e| sink_err("match journal key", e))?;
-            if present.len() > 1 {
-                return Err(sink_err("journal key", "key matches multiple rows"));
-            }
-            let changed = present.first().is_some_and(|row| !row.get::<bool, _>(0))
-                && columns.iter().any(|column| column == &opts.run_id_column);
+        for ((tuple, before, first, recorded), present) in entries.into_iter().zip(reached) {
+            let changed = present.is_some_and(|owned| !owned) && has_run_col;
             if changed {
                 conflicts += 1;
             } else {
@@ -862,15 +989,7 @@ impl SqliteDriver {
                 note: Some("dry run".into()),
             });
         }
-        let delete = format!("DELETE FROM {target} WHERE {predicate}");
-        let mut deleted = 0;
-        for tuple in &deletes {
-            deleted += bind_tuple(sqlx::query(&delete), tuple)
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| sink_err("delete created row", e))?
-                .rows_affected();
-        }
+        let deleted = layout.delete_keys(tx, table, &deletes).await?;
         let restored = if restores.is_empty() {
             0
         } else {
@@ -903,7 +1022,7 @@ impl SqliteDriver {
         // single-connection pool a query sent to `&self.pool` would wait
         // forever for the connection this transaction holds.
         let prev_exists: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
         )
         .bind(self.previous_table())
         .fetch_one(&mut **tx)
@@ -998,20 +1117,36 @@ impl SqliteDriver {
         let table = quote_ident_sqlite(&self.config.table_name);
         let cols = crate::sink::column_list(&columns);
         let conflict = crate::sink::on_conflict_clause(&self.config.write.key, &columns);
+        let per = KEYS_PER_STATEMENT
+            .min(MAX_SQLITE_PARAMS / columns.len().max(1))
+            .max(1);
         let mut restored = 0;
-        for image in images {
-            let values: Vec<_> = columns
-                .iter()
-                .map(|column| image.get(column).unwrap_or(&Value::Null))
-                .collect();
-            let placeholders = values
-                .iter()
-                .map(|value| if value.is_object() { "unhex(?)" } else { "?" })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!("INSERT INTO {table} ({cols}) VALUES ({placeholders}) {conflict}");
+        // Rows go in page order, several to a statement (each is its own
+        // upsert: a journaled key appears once, so none touches a row twice).
+        for chunk in images.chunks(per) {
+            let mut tuples = Vec::with_capacity(chunk.len());
+            let mut binds: Vec<Option<&Value>> = Vec::new();
+            for image in chunk {
+                let values: Vec<&Value> = columns
+                    .iter()
+                    .map(|column| image.get(column).unwrap_or(&Value::Null))
+                    .collect();
+                tuples.push(format!(
+                    "({})",
+                    values
+                        .iter()
+                        .map(|value| if value.is_object() { "unhex(?)" } else { "?" })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                binds.extend(values.into_iter().map(Some));
+            }
+            let sql = format!(
+                "INSERT INTO {table} ({cols}) VALUES {} {conflict}",
+                tuples.join(", ")
+            );
             let mut query = sqlx::query(&sql);
-            for value in values {
+            for value in binds.into_iter().flatten() {
                 if value.is_object() {
                     let hex = value
                         .get(BLOB_HEX_KEY)
@@ -1126,7 +1261,10 @@ impl SqliteDriver {
 
 type KeyQuery<'a> = sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>;
 
-fn bind_tuple<'a>(mut q: KeyQuery<'a>, tuple: &faucet_core::write_mode::KeyTuple) -> KeyQuery<'a> {
+fn bind_tuple<'a>(
+    mut q: KeyQuery<'a>,
+    tuple: &'a faucet_core::write_mode::KeyTuple,
+) -> KeyQuery<'a> {
     for (_, value) in &tuple.0 {
         q = crate::sink::bind_value(q, value);
     }

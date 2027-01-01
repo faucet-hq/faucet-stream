@@ -69,6 +69,7 @@ fn args_on(port: u16, token: Option<&str>) -> ServeArgs {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     }
 }
 

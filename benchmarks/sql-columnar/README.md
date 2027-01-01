@@ -95,3 +95,8 @@ Per-round samples are in `results/*.json` (not committed; regenerate).
   paths. It counts as unmeasured on a real backend and is dropped from #1193.
 - MSSQL ran as an amd64 image under emulation, so absolute times are slower than
   on a native host; both paths pay the same server cost.
+
+The harness publishes every container port on `127.0.0.1` only, generates a
+fresh random database password per run (never printed), and keeps the DuckDB
+file in a private temporary directory that is removed at exit.
+`python3 run.py --self-check` (no Docker needed) asserts all three.

@@ -54,6 +54,41 @@ async fn an_insert_that_times_out_is_an_unknown_outcome_and_is_sent_once() {
     );
 }
 
+/// The DLQ-routing entry point: a page whose INSERT timed out fails whole and
+/// typed on a fresh sink (not through the poisoned-sink refusal), so no row is
+/// offered to a DLQ and the INSERT is sent once.
+#[tokio::test]
+async fn a_partial_write_that_times_out_fails_whole_as_an_unknown_outcome() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(query_param_contains("query", "INSERT"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(5)
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.connection.read_timeout_secs = Some(1);
+    let sink = ClickHouseSink::new(cfg).unwrap();
+    let err = sink
+        .write_batch_partial(&[json!({"id": 1}), json!({"id": 2})])
+        .await
+        .expect_err("no per-row outcomes for a page whose outcome is unknown");
+    assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err:?}");
+    let inserts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.query().unwrap_or("").contains("INSERT"))
+        .count();
+    assert_eq!(inserts, 1);
+}
+
 #[test]
 fn null_is_refused_on_a_sink_and_zero_too() {
     let mut cfg = ClickHouseSinkConfig::new("http://db:8123", "events");

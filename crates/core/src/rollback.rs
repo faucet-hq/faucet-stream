@@ -205,6 +205,17 @@ pub fn tombstone_undoing_key(target: &str) -> String {
     serde_json::json!({ "undoing": tombstone_name(target) }).to_string()
 }
 
+/// The `key_json` of the marker MySQL's in-place undo (a destination with
+/// foreign keys or triggers) writes in the **same transaction** that replaces
+/// its rows: `{"restored":<name>}`. A retry that finds it (with the
+/// [`tombstone_undoing_key`] marker and the kept table still there) knows the
+/// rows are already back and only the clean-up is left, instead of reading the
+/// restored rows as a later run's (a false conflict). An undo that wrote none
+/// (an earlier release) behaves as before.
+pub fn tombstone_restored_key(target: &str) -> String {
+    serde_json::json!({ "restored": tombstone_name(target) }).to_string()
+}
+
 /// The `before_json` of a tombstone: what the committed undo did.
 pub fn tombstone_image(deleted: u64, restored: u64) -> String {
     serde_json::json!({ "deleted": deleted, "restored": restored }).to_string()

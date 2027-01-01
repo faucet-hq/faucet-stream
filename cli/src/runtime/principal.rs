@@ -25,6 +25,9 @@ pub struct Principal {
     tenant: Option<String>,
     origin: Origin,
     caller_body: bool,
+    /// Hosts the operator wrote literally into the stored template body of a
+    /// tenant's run: reachable by that run although private (#1194 review).
+    operator_hosts: Vec<String>,
     #[cfg(feature = "serve")]
     actor: Option<crate::serve::rbac::AuthContext>,
 }
@@ -37,6 +40,7 @@ impl Principal {
             tenant: None,
             origin: Origin::Local,
             caller_body: false,
+            operator_hosts: Vec::new(),
             #[cfg(feature = "serve")]
             actor: None,
         }
@@ -73,19 +77,24 @@ impl Principal {
 
     /// The reference policy the operation's runtime HTTP clients check their
     /// requests and redirects against: the caller policy for a body a caller
-    /// supplied, none otherwise.
+    /// supplied; for a tenant's run on an operator's body, the tenant's
+    /// private-network refusal; none otherwise.
     #[cfg(feature = "serve")]
     pub fn reference_policy(
         &self,
     ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
-        self.caller_body.then(|| {
-            std::sync::Arc::new(crate::serve::references::installed().for_origin(
-                crate::serve::load::BodyOrigin::Caller {
-                    allow_subprocess: false,
-                },
-                self.tenant.as_deref(),
-            ))
-        })
+        scoped_policy(
+            self.caller_body,
+            matches!(self.origin, Origin::ServerFile),
+            self.tenant.as_deref(),
+            &self.operator_hosts,
+        )
+    }
+
+    /// The hosts the operator wrote into the stored template body of this
+    /// tenant run ([`crate::serve::load::operator_written_hosts`]).
+    pub fn operator_hosts(&self) -> &[String] {
+        &self.operator_hosts
     }
 
     /// No runtime reference policy outside `faucet serve`.
@@ -95,6 +104,52 @@ impl Principal {
     ) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
         None
     }
+}
+
+/// The runtime reference policy of a run: the caller policy for a body a
+/// caller supplied; for a tenant's run on an operator's body, the tenant's
+/// private-network refusal (a body the operator's own file supplied has host
+/// access by design); none otherwise.
+#[cfg(feature = "serve")]
+fn scoped_policy(
+    caller_body: bool,
+    server_file: bool,
+    tenant: Option<&str>,
+    operator_hosts: &[String],
+) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
+    if caller_body {
+        return Some(std::sync::Arc::new(
+            crate::serve::references::installed().for_origin(
+                crate::serve::load::BodyOrigin::Caller {
+                    allow_subprocess: false,
+                },
+                tenant,
+            ),
+        ));
+    }
+    if server_file {
+        return None;
+    }
+    tenant.map(|_| {
+        std::sync::Arc::new(
+            crate::serve::references::installed().tenant_runtime_with(operator_hosts),
+        )
+    })
+}
+
+/// The runtime reference policy a stored run executes under
+/// ([`Principal::stored`]), for work done for it outside the run: a
+/// `log_export_failed` notification shipped by another instance.
+#[cfg(feature = "serve")]
+pub fn record_reference_policy(
+    rec: &crate::serve::history::RunRecord,
+) -> Option<std::sync::Arc<faucet_core::resolve::ReferencePolicy>> {
+    scoped_policy(
+        rec.caller_config,
+        rec.host_access,
+        rec.tenant.as_deref(),
+        &rec.operator_hosts,
+    )
 }
 
 #[cfg(feature = "serve")]
@@ -107,6 +162,7 @@ impl Principal {
             tenant: actor.tenant.clone(),
             origin,
             caller_body: matches!(origin, Origin::Caller { .. }),
+            operator_hosts: Vec::new(),
             actor: Some(actor),
         }
     }
@@ -141,6 +197,7 @@ impl Principal {
         let mut p = Self::new(actor, origin);
         p.tenant = rec.tenant.clone();
         p.caller_body = rec.caller_config;
+        p.operator_hosts = rec.operator_hosts.clone();
         p
     }
 
@@ -150,6 +207,14 @@ impl Principal {
         if tenant.is_some() {
             self.tenant = tenant;
         }
+        self
+    }
+
+    /// This principal's tenant run may reach `hosts` although they are private:
+    /// the hosts the operator wrote into the template body it runs.
+    #[must_use]
+    pub fn with_operator_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.operator_hosts = hosts;
         self
     }
 
@@ -272,9 +337,92 @@ mod tests {
         rec.caller_config = false;
         let p = Principal::stored(&state, runtime(), &rec);
         assert_eq!(p.origin(), Origin::Trusted);
+        // PR #1194 review: a tenant's run on an operator's body still runs
+        // under the tenant's private-network refusal.
+        let policy = p.reference_policy().expect("a tenant run is scoped");
+        assert!(policy.refuses_local_hosts());
+        assert!(policy.check_url("http://127.0.0.1:9/x").is_err());
+        assert!(policy.check_url("https://api.example.com/x").is_ok());
+        rec.tenant = None;
+        let p = Principal::stored(&state, runtime(), &rec);
+        assert!(
+            p.reference_policy().is_none(),
+            "no tenant, no operator scope"
+        );
+        rec.tenant = Some("acme".into());
         rec.host_access = true;
         let p = Principal::stored(&state, runtime(), &rec);
         assert_eq!(p.origin(), Origin::ServerFile);
         assert!(p.reference_policy().is_none());
+    }
+
+    /// #1194 review (S3): a tenant's run of an operator's template reaches the
+    /// private hosts the operator wrote into the template, and no other; a
+    /// record keeps the list for a claim on a peer and for work done for the
+    /// run outside it; a run of the operator's own file is never confined.
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_tenant_run_may_reach_only_the_private_hosts_the_operator_wrote() {
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let p = Principal::new(actor, Origin::Trusted)
+            .with_operator_hosts(vec!["billing.internal".into(), "10.9.9.9".into()]);
+        assert!(p.operator_body());
+        let policy = p.reference_policy().expect("a tenant run is confined");
+        assert!(policy.check_url("http://billing.internal/x").is_ok());
+        assert!(policy.check_url("http://10.9.9.9:8080/x").is_ok());
+        assert!(policy.check_url("http://10.9.9.10/x").is_err());
+        assert!(policy.check_url("http://localhost/x").is_err());
+        assert!(policy.check_url("https://api.example.com/x").is_ok());
+        assert!(policy.check_url("http://169.254.169.254/").is_err());
+
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.tenant = Some("acme".into());
+        rec.operator_hosts = vec!["billing.internal".into()];
+        let stored = Principal::stored(&state, crate::serve::rbac::AuthContext::runtime(), &rec);
+        assert_eq!(stored.operator_hosts(), ["billing.internal"]);
+        let policy = stored.reference_policy().unwrap();
+        assert!(policy.check_url("http://billing.internal/x").is_ok());
+        assert!(policy.check_url("http://10.9.9.9/x").is_err());
+        let outside = record_reference_policy(&rec).unwrap();
+        assert!(outside.check_url("http://billing.internal/x").is_ok());
+        assert!(outside.check_url("http://10.9.9.9/x").is_err());
+        rec.host_access = true;
+        assert!(record_reference_policy(&rec).is_none());
+    }
+
+    /// The operator's own body keeps the server's identity even when the run
+    /// is confined to a tenant's network (the tenant policy is `open()` plus a
+    /// private-network refusal, and `with_reference_policy` grants host
+    /// credentials as the policy allows).
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn a_confined_tenant_run_of_an_operator_body_keeps_host_credentials() {
+        let mut actor = crate::serve::rbac::AuthContext::system("t");
+        actor.tenant = Some("acme".into());
+        let p = Principal::new(actor.clone(), Origin::Trusted);
+        let seen = crate::runtime::under(&p, async {
+            faucet_core::resolve::host_credentials_allowed()
+        })
+        .await;
+        assert!(seen, "an operator's template keeps the server identity");
+        let caller = Principal::new(
+            actor,
+            Origin::Caller {
+                allow_subprocess: false,
+            },
+        );
+        let seen = crate::runtime::under(&caller, async {
+            faucet_core::resolve::host_credentials_allowed()
+        })
+        .await;
+        assert!(!seen);
     }
 }

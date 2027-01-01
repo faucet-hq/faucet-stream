@@ -493,3 +493,53 @@ async fn review_862_unmatched_fields_widening_and_nested_text() {
     let diff = faucet_core::drift::diff_schema(&dest, &page, true);
     assert!(diff.incompatible.is_empty(), "{diff:?}");
 }
+
+/// SQL-SINK-L3: a failing first statement of a chunk (its `BEGIN TRAN` travelled
+/// in the same batch) is rolled back and leaves the connection clean: the next
+/// page, on the only pooled connection, commits, and no transaction is left
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_first_statement_leaves_no_open_transaction() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    exec(&pool, "CREATE TABLE dbo.pk (id INT NOT NULL PRIMARY KEY)").await;
+
+    let mut s = auto_cfg(&cfg, "dbo.pk");
+    s.max_connections = 1;
+    let sink = MssqlSink::new(s).await.expect("sink");
+    let err = sink
+        .write_batch(&[json!({"id": 1}), json!({"id": 1})])
+        .await
+        .expect_err("duplicate key in one INSERT");
+    assert!(
+        err.to_string().to_lowercase().contains("primary key"),
+        "{err}"
+    );
+    assert_eq!(
+        sink.write_batch(&[json!({"id": 2})])
+            .await
+            .expect("next page"),
+        1
+    );
+    drop(sink);
+    let mut conn = pool.get().await.expect("checkout");
+    let rows = conn
+        .query(
+            "SELECT id, @@TRANCOUNT AS open FROM dbo.pk ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("read")
+        .into_first_result()
+        .await
+        .expect("rows");
+    let ids: Vec<i32> = rows.iter().filter_map(|r| r.get::<i32, _>("id")).collect();
+    assert_eq!(
+        ids,
+        vec![2],
+        "the failed page left nothing, the next committed"
+    );
+    assert!(rows.iter().all(|r| r.get::<i32, _>("open") == Some(0)));
+}

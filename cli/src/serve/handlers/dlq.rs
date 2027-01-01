@@ -324,8 +324,8 @@ mod tests {
     async fn a_tenant_replay_counts_against_the_tenants_limits() {
         use crate::serve::history::tenants::TenantRecord;
         let dir = tempfile::tempdir().unwrap();
-        let (cfg, from) = fixture(dir.path(), 3, "");
-        let state = crate::serve::test_support::test_state();
+        let (cfg, from) = fixture(&acme_dir(dir.path()), 3, "");
+        let (state, _scoped) = rooted_state();
         state.set_tenants(crate::serve::tenants::TenantsRuntime::new(
             Some(
                 crate::serve::tenants::vault::Vault::new("0123456789abcdef0123456789abcdef", &[])
@@ -379,9 +379,43 @@ mod tests {
     }
 
     #[cfg(feature = "tenants")]
-    async fn tenant_state(max_concurrent_runs: Option<u32>) -> ServerState {
+    /// The tenant root the DLQ handlers' tests run under. The handlers read
+    /// the process-installed policy, so it is one fixed directory shared by
+    /// every test (each keeps to its own subdirectory of `acme`).
+    fn test_tenant_root() -> std::path::PathBuf {
+        std::env::temp_dir().join("faucet-dlq-handler-tests")
+    }
+
+    /// A server (and the policy the handlers read, installed for this test's
+    /// thread only) whose tenants are confined to
+    /// `<test_tenant_root>/<tenant id>`. Keep the guard for the whole test.
+    fn rooted_state() -> (ServerState, crate::serve::references::ScopedPolicy) {
+        let mut config = crate::serve::test_support::test_config();
+        config.references =
+            crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
+                tenant_path_root: Some(test_tenant_root()),
+                ..Default::default()
+            })
+            .unwrap();
+        let scoped = crate::serve::references::install_scoped(config.references.clone());
+        (crate::serve::test_support::state_from(&config), scoped)
+    }
+
+    /// A directory of `acme`'s under [`rooted_state`], unique to the test
+    /// whose temp dir is `dir`.
+    fn acme_dir(dir: &std::path::Path) -> std::path::PathBuf {
+        let p = test_tenant_root()
+            .join("acme")
+            .join(dir.file_name().unwrap());
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    async fn tenant_state(
+        max_concurrent_runs: Option<u32>,
+    ) -> (ServerState, crate::serve::references::ScopedPolicy) {
         use crate::serve::history::tenants::TenantRecord;
-        let state = crate::serve::test_support::test_state();
+        let (state, scoped) = rooted_state();
         state.set_tenants(crate::serve::tenants::TenantsRuntime::new(
             Some(
                 crate::serve::tenants::vault::Vault::new("0123456789abcdef0123456789abcdef", &[])
@@ -404,7 +438,7 @@ mod tests {
         };
         t.limits.max_concurrent_runs = max_concurrent_runs;
         state.history().tenant_upsert(&t).await.unwrap();
-        state
+        (state, scoped)
     }
 
     /// #871: a running replay holds one of its tenant's `max_concurrent_runs`
@@ -413,7 +447,8 @@ mod tests {
     #[cfg(feature = "tenants")]
     #[tokio::test]
     async fn a_running_tenant_replay_holds_a_concurrency_slot() {
-        let state = tenant_state(Some(1)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _scoped) = tenant_state(Some(1)).await;
         let (admission, _) = admit_replay(&state, "acme").await.unwrap();
         let running = start_replay_record(&state, "rp-1", "/dlq", Some("acme"), Some(admission))
             .await
@@ -429,8 +464,7 @@ mod tests {
 
         // Admission runs after the config is loaded, trusted and policy-gated
         // (#887), so the refused submission carries a config that loads.
-        let dir = tempfile::tempdir().unwrap();
-        let (cfg, _) = fixture(dir.path(), 0, "");
+        let (cfg, _) = fixture(&acme_dir(dir.path()), 0, "");
         let req: crate::serve::runner::SubmitRequest =
             serde_json::from_value(serde_json::json!({"config": cfg})).unwrap();
         let err = crate::serve::runner::submit(state.clone(), req, actor(Some("acme")))
@@ -464,8 +498,8 @@ mod tests {
     #[tokio::test]
     async fn a_tenant_replay_is_recorded_as_a_run() {
         let dir = tempfile::tempdir().unwrap();
-        let (cfg, from) = fixture(dir.path(), 2, "");
-        let state = tenant_state(Some(1)).await;
+        let (cfg, from) = fixture(&acme_dir(dir.path()), 2, "");
+        let (state, _scoped) = tenant_state(Some(1)).await;
         let mut req = request(cfg, from.clone());
         req.id = Some("rp-2".into());
         let out = replay(
@@ -483,7 +517,7 @@ mod tests {
         drop(admit_replay(&state, "acme").await.unwrap());
 
         // An id already in history is refused rather than overwritten.
-        let (cfg, from) = fixture(dir.path(), 1, "");
+        let (cfg, from) = fixture(&acme_dir(dir.path()), 1, "");
         let mut req = request(cfg, from);
         req.id = Some("rp-2".into());
         let err = replay(State(state), Extension(actor(Some("acme"))), Json(req))

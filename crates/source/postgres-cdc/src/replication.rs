@@ -113,7 +113,9 @@ impl ReadAhead {
     fn new(max_events: usize, max_bytes: usize) -> Self {
         let max_bytes = u32::try_from(max_bytes.max(1)).unwrap_or(u32::MAX);
         Self {
-            events: std::sync::Arc::new(tokio::sync::Semaphore::new(max_events.max(1))),
+            events: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                max_events.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
+            )),
             bytes: std::sync::Arc::new(tokio::sync::Semaphore::new(max_bytes as usize)),
             max_bytes,
         }

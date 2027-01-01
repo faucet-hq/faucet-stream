@@ -84,6 +84,7 @@ faucet run pipeline.yaml
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `max_buffered_write_mb` | int | `512` | Bound (MiB, `1` to `65536`) on the Arrow bytes a **partitioned** table's open writers hold. Past it the largest writer is closed into a finished data file (committed with the rest at flush), so memory stays bounded at the cost of more, smaller files; a WARN and `faucet_sink_iceberg_writer_evictions_total` say when that happens. |
 | `target_file_size_mb` | int | `256` | Soft target for Parquet data-file size (MB). The rolling writer rolls a new file when the estimated in-memory size (uncompressed Arrow bytes × 0.4) exceeds this. Must be `> 0`. |
 | `parquet.compression` | string | `"snappy"` | Parquet codec: `snappy`, `zstd`, `gzip`, `lz4`, or `none`. |
 | `snapshot_properties` | map | `{}` | Key-value pairs written into the Iceberg snapshot summary on every commit. |
@@ -500,3 +501,7 @@ For a caller's run the storage only signs with the S3 keys in the properties —
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+## Concurrent first writers and validation
+
+Two writers creating the same table at once both succeed: the one that loses the create loads the other's table (and likewise for the namespace). `bucket[N]` / `truncate[N]` widths are `u32`, and `parquet.compression` is checked when the config is validated, not on the first write.

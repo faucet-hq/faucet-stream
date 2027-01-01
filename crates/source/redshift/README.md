@@ -102,7 +102,10 @@ A query that returns two columns with one name (a join's `id`) is refused with `
 With `credentials: { type: redshift_data_api }` the query is submitted with
 `ExecuteStatement`, polled with `DescribeStatement`, and its rows are read page
 by page with `GetStatementResult`, re-framed into `batch_size` pages (a
-service page is read whole). Bind values (`params`, context tokens, the
+service page is read whole). The next service page is fetched and decoded on a
+task of its own while the previous one is being written (one page ahead, at most
+1 MiB each: reading a finished statement's result acknowledges nothing), and
+dropping the stream stops the read-ahead. Bind values (`params`, context tokens, the
 bookmark) travel as Data API parameters `:pN`; a NULL or empty string is
 written into the SQL, since a parameter value can be neither. The typed fields
 render through the shared value-fidelity model: exact `NUMERIC` strings,
@@ -159,3 +162,7 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 - Emulators such as LocalStack still need some `access_key` pair and a `region`.
 
 The same check runs when the client is built, so a refused config fails with a config error naming the field.
+
+## Bookmark token
+
+`${bookmark}` is replaced only where it is code: a token inside a string literal or a comment is left alone, and no bind is added when nothing was replaced. A query may end in `;` or a comment.

@@ -18,7 +18,7 @@ use faucet_core::FaucetError;
 use faucet_core::rollback::{
     JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, TOMBSTONE_TABLE,
     already_undone, key_json, parse_tombstone_image, plan_keys, plan_restore, tombstone_image,
-    tombstone_key, tombstone_undoing_key,
+    tombstone_key, tombstone_restored_key, tombstone_undoing_key,
 };
 use serde_json::Value;
 use sqlx::{MySqlConnection, Row};
@@ -32,6 +32,9 @@ struct Tombstones {
     undone: Option<(u64, u64)>,
     /// A non-transactional undo started and has not recorded its end.
     undoing: Option<(u64, u64)>,
+    /// An in-place undo replaced the rows (written in that transaction) and has
+    /// not recorded its end (G-SQL-L2).
+    restored: Option<(u64, u64)>,
 }
 
 /// The journal SQL of the MySQL dialect: InnoDB caps an index at 3072 bytes
@@ -47,6 +50,7 @@ fn sink_err(context: &str, e: impl std::fmt::Display) -> FaucetError {
 }
 
 /// A column as the journal sees it: name, lowercase `DATA_TYPE`, `EXTRA`.
+#[derive(Clone)]
 pub(crate) struct JournalColumn {
     pub(crate) name: String,
     pub(crate) data_type: String,
@@ -96,13 +100,33 @@ fn row_json_expr(columns: &[JournalColumn]) -> (String, Vec<String>) {
     )
 }
 
+/// MySQL's identifier limit in bytes.
+const MYSQL_IDENT_MAX: usize = 64;
+
 impl MysqlDriver {
+    /// [`table_exists`](Self::table_exists) on the connection already held.
+    async fn table_exists_on(
+        &self,
+        conn: &mut sqlx::MySqlConnection,
+        table: &str,
+    ) -> Result<bool, FaucetError> {
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM information_schema.tables \
+             WHERE table_schema = DATABASE() AND table_name = ?",
+        )
+        .bind(table)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| FaucetError::Sink(format!("MySQL table probe failed: {e}")))?;
+        Ok(exists.is_some())
+    }
+
     /// `<table>__faucet_prev` — the replaced table an overwrite keeps.
     pub(crate) fn previous_table_name(&self) -> String {
-        format!(
-            "{}{}",
-            self.config.table_name,
-            faucet_core::rollback::PREVIOUS_TABLE_SUFFIX
+        faucet_common_sql::bounded_table_name(
+            &self.config.table_name,
+            faucet_core::rollback::PREVIOUS_TABLE_SUFFIX,
+            MYSQL_IDENT_MAX,
         )
     }
 
@@ -129,7 +153,7 @@ impl MysqlDriver {
     fn bind_key_tuple<'q>(
         &self,
         mut q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-        tuple: &[(String, Value)],
+        tuple: &'q [(String, Value)],
         binary: &[bool],
     ) -> Result<sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>, FaucetError> {
         for (i, (column, v)) in tuple.iter().enumerate() {
@@ -161,6 +185,41 @@ impl MysqlDriver {
             .iter()
             .map(|r| r.get::<String, _>("COLUMN_NAME"))
             .collect())
+    }
+
+    /// The target's columns for the before-image, described once and reused
+    /// while every field of the page's records is among them. A record with a
+    /// field the cached set lacks (a column added since) describes the table
+    /// again, so a before-image never silently leaves a column out.
+    async fn cached_journal_columns(
+        &self,
+        conn: &mut MySqlConnection,
+        plan: &faucet_core::WritePlan,
+    ) -> Result<Vec<JournalColumn>, FaucetError> {
+        let lock = |m: &std::sync::Mutex<Option<Vec<JournalColumn>>>| {
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        if let Some(cached) = lock(&self.journal_columns_cache) {
+            let known: std::collections::HashSet<String> =
+                cached.iter().map(|c| c.name.to_ascii_lowercase()).collect();
+            let covered = plan
+                .upserts
+                .iter()
+                .filter_map(serde_json::Value::as_object)
+                .flat_map(|o| o.keys())
+                .all(|k| known.contains(&k.to_ascii_lowercase()));
+            if covered {
+                return Ok(cached);
+            }
+        }
+        let fresh = self.journal_columns(conn).await?;
+        *self
+            .journal_columns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+        Ok(fresh)
     }
 
     /// The target's columns with their types, for the before-image.
@@ -222,7 +281,7 @@ impl MysqlDriver {
             return Ok(());
         }
         let table_ref = quote_ident_mysql(&self.config.table_name);
-        let columns = self.journal_columns(&mut *conn).await?;
+        let columns = self.cached_journal_columns(&mut *conn, plan).await?;
         let binary: Vec<bool> = key
             .iter()
             .map(|k| {
@@ -327,9 +386,12 @@ impl MysqlDriver {
                 "SELECT count(*) AS n FROM {table_ref} WHERE {predicate} AND NOT ({c} <=> ?)",
                 c = quote_ident_mysql(run_col)
             );
+            // The key values live as long as the query: they are bound by
+            // reference, not copied.
+            let tuples: Vec<_> = chunk.iter().map(|e| e.tuple(key)).collect();
             let mut q = sqlx::query(&count_sql);
-            for e in chunk {
-                q = self.bind_key_tuple(q, &e.tuple(key).0, &binary)?;
+            for t in &tuples {
+                q = self.bind_key_tuple(q, &t.0, &binary)?;
             }
             q = q.bind(run_id);
             let row = q
@@ -376,9 +438,12 @@ impl MysqlDriver {
         for chunk in restorable.chunks(per) {
             let (predicate, _) = sql.keys_in(key, chunk.len(), 0);
             let count_sql = format!("SELECT count(*) AS n FROM {table_ref} WHERE {predicate}");
+            // The key values live as long as the query: they are bound by
+            // reference, not copied.
+            let tuples: Vec<_> = chunk.iter().map(|e| e.tuple(key)).collect();
             let mut q = sqlx::query(&count_sql);
-            for e in chunk {
-                q = self.bind_key_tuple(q, &e.tuple(key).0, &binary)?;
+            for t in &tuples {
+                q = self.bind_key_tuple(q, &t.0, &binary)?;
             }
             let row = q
                 .fetch_one(&mut *conn)
@@ -403,6 +468,10 @@ impl MysqlDriver {
                 "mysql rollback requires column_mapping: auto_map".into(),
             ));
         }
+        // Created before any connection is held: the calls below that run
+        // while one is held find the journal ready without touching the pool
+        // (a single-connection pool would otherwise wait on itself).
+        self.ensure_journal().await?;
         // A committed undo left a tombstone: a repeat answers from it.
         let tomb = self.undo_tombstones(run_id).await?;
         if let Some((deleted, restored)) = tomb.undone {
@@ -421,9 +490,19 @@ impl MysqlDriver {
                 .await
                 .map_err(|e| sink_err("acquire", e))?;
             if let Some((_, restored)) = tomb.undoing {
-                if !self.table_exists(&self.previous_table_name()).await? {
+                if !self
+                    .table_exists_on(&mut conn, &self.previous_table_name())
+                    .await?
+                {
                     // The swap ran before the failure: finish what is left.
                     return self.finish_undoing(&mut conn, run_id, restored, opts).await;
+                }
+                if let Some((_, rows)) = tomb.restored {
+                    // The in-place restore committed (its marker is part of that
+                    // transaction) and only the kept table is left to drop. The
+                    // target now holds the restored rows, which the conflict
+                    // check would read as a later run's.
+                    return self.finish_restored(&mut conn, run_id, rows, opts).await;
                 }
                 if opts.dry_run {
                     // The `undoing` marker is written before the undo's first
@@ -483,9 +562,10 @@ impl MysqlDriver {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| sink_err("read tombstone", e))?;
-        let (undone, undoing) = (
+        let (undone, undoing, restored) = (
             tombstone_key(&self.config.table_name),
             tombstone_undoing_key(&self.config.table_name),
+            tombstone_restored_key(&self.config.table_name),
         );
         let mut out = Tombstones::default();
         for r in &rows {
@@ -496,6 +576,8 @@ impl MysqlDriver {
                 out.undone = Some(counts);
             } else if key == undoing {
                 out.undoing = Some(counts);
+            } else if key == restored {
+                out.restored = Some(counts);
             }
         }
         Ok(out)
@@ -562,7 +644,44 @@ impl MysqlDriver {
             run_id,
             &tombstone_undoing_key(&self.config.table_name),
         )
+        .await?;
+        // The in-place undo's marker (absent for every other undo).
+        self.delete_tombstone(
+            &mut *conn,
+            run_id,
+            &tombstone_restored_key(&self.config.table_name),
+        )
         .await
+    }
+
+    /// A retry that finds the in-place restore committed (the `restored`
+    /// marker) with the kept table still there: drop it and record the undo.
+    async fn finish_restored(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        run_id: &str,
+        restored: u64,
+        opts: &RollbackOptions,
+    ) -> Result<RollbackOutcome, FaucetError> {
+        if opts.dry_run {
+            return Ok(RollbackOutcome {
+                restored,
+                applied: false,
+                note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
+                ..Default::default()
+            });
+        }
+        let prev = quote_ident_mysql(&self.previous_table_name());
+        sqlx::query(&format!("DROP TABLE IF EXISTS {prev}"))
+            .execute(&mut **conn)
+            .await
+            .map_err(|e| sink_err("drop previous table", e))?;
+        self.complete_undo(conn, run_id, restored).await?;
+        Ok(RollbackOutcome {
+            restored,
+            applied: true,
+            ..Default::default()
+        })
     }
 
     /// A retry that finds the swap done (the kept table is gone, the `undoing`
@@ -712,7 +831,10 @@ impl MysqlDriver {
         run_id: &str,
         opts: &RollbackOptions,
     ) -> Result<RollbackOutcome, FaucetError> {
-        if !self.table_exists(&self.previous_table_name()).await? {
+        if !self
+            .table_exists_on(conn, &self.previous_table_name())
+            .await?
+        {
             return Err(FaucetError::Sink(format!(
                 "mysql rollback: no previous copy {} of {} exists (was `rollback.keep_previous` \
                  enabled when the run overwrote it?)",
@@ -778,10 +900,22 @@ impl MysqlDriver {
         // A target with foreign keys or triggers gets its rows back in place,
         // keeping its definition (#789 SQL-108).
         if !deps.pinned.is_empty() {
-            crate::sink::replace_rows_in_place(
+            // The `restored` marker commits with the rows, so a crash before the
+            // kept table is dropped never leaves the restored rows unmarked.
+            let marker = crate::sink::TxStatement {
+                sql: journal_sql().insert(1),
+                binds: vec![
+                    Some(run_id.to_string()),
+                    Some(TOMBSTONE_TABLE.to_string()),
+                    Some(tombstone_restored_key(&self.config.table_name)),
+                    Some(tombstone_image(0, restored as u64)),
+                ],
+            };
+            crate::sink::replace_rows_in_place_with(
                 conn,
                 &self.config.table_name,
                 &self.previous_table_name(),
+                &[marker],
             )
             .await?;
             sqlx::query(&format!("DROP TABLE IF EXISTS {prev}"))
@@ -817,12 +951,12 @@ impl MysqlDriver {
 
     /// Drop the journal rows of `run_id` for this table.
     pub(crate) async fn forget_run_impl(&self, run_id: &str) -> Result<(), FaucetError> {
+        self.ensure_journal().await?;
         let mut conn = self
             .pool
             .acquire()
             .await
             .map_err(|e| sink_err("acquire", e))?;
-        self.ensure_journal().await?;
         sqlx::query(&journal_sql().delete_table())
             .bind(run_id)
             .bind(&self.config.table_name)

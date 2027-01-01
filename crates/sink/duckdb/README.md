@@ -104,6 +104,33 @@ Append only. `faucet list --json` prints the declaration.
 
 Every page write runs through the pipeline's `CallContext` (#880): the run's deadline ends it promptly, and a write cut short is interrupted inside DuckDB so its transaction rolls back. Each write counts as one `write` round trip in `faucet_sink_roundtrips_total`. The sink re-runs a page transaction only when it lost a race with another writer changing the same table (see [Auto-create](#auto-create-create_table)); DuckDB rolled it back, so the re-run lands the page once. It retries nothing else.
 
+## Appender fast path
+
+A page whose values are already the exact type of their column is written with
+DuckDB's Appender, inside the same page transaction, instead of parameterised
+multi-row `INSERT`s. The choice is made before anything is written: every
+column the page names must be `BIGINT`, `DOUBLE`, `BOOLEAN` or `VARCHAR`, and
+every value NULL or exactly that type (a JSON integer for `BIGINT`, a number for
+`DOUBLE`, a boolean, a string). Any other page (a timestamp, decimal or
+`INTEGER` column, a string for a number column, a fraction for an integer
+column, an integer past `i64`, nested values) takes the `INSERT` path, whose
+casts and errors are DuckDB's own. A failure part-way through an appended page
+rolls the transaction back; it is never retried on the other path. Columns a
+page does not name keep their `DEFAULT`, as on the `INSERT`. A constraint
+violation (for example a duplicate key) is reported when the appender flushes,
+with DuckDB's own message.
+
+## Generated columns
+
+DuckDB rejects an `INSERT` that lists a generated column, so the sink never
+writes one: a record's value for it is dropped (with one warning per column),
+the column still counts as known (a field that names it is not added as a
+column), and a record that carries only generated columns fails its own row
+(DLQ-routable) as matching no column. Generated columns are found by asking
+DuckDB's binder (its catalog flags nothing, `is_generated` is always NULL):
+each column with a default expression is prepared in an `INSERT` column list,
+nothing is executed.
+
 ## Shared SQL layer
 
 This sink takes its row planning — the engine's column mapping (exact first, else ignoring ASCII case), union column set and `INSERT` statements — and its quoting, types and DDL from the `Duckdb` dialect of

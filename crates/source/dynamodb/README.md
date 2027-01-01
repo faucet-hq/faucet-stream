@@ -216,3 +216,7 @@ The same check runs when the client is built, so a refused config fails with a c
 ## License
 
 MIT OR Apache-2.0
+
+## Resnapshot memory
+
+`resnapshot_max_keys` carries a caller ceiling of 1,000,000 under `faucet serve` (`x-faucet-caller-max`).

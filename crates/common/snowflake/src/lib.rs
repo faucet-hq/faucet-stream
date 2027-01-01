@@ -78,6 +78,67 @@ pub fn authorization_header(auth: &SnowflakeAuth, account: &str) -> Result<Strin
             user,
             private_key_pem,
         } => {
+            let key = jwt_cache_key(user, private_key_pem, account);
+            let now = std::time::Instant::now();
+            if let Some(hit) = JWT_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(_, minted)| now.saturating_duration_since(*minted) < JWT_CACHE_TTL)
+            {
+                return Ok(hit.0.clone());
+            }
+            let header = mint_key_pair_header(user, private_key_pem, account)?;
+            let mut cache = JWT_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|_, (_, minted)| now.saturating_duration_since(*minted) < JWT_CACHE_TTL);
+            cache.insert(key, (header.clone(), now));
+            Ok(header)
+        }
+        SnowflakeAuth::OAuth { token } => Ok(format!("Bearer {token}")),
+    }
+}
+
+/// How long a minted key-pair JWT is reused (its lifetime is one hour).
+pub const JWT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(50 * 60);
+
+type JwtCache = std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>;
+
+static JWT_CACHE: std::sync::LazyLock<JwtCache> = std::sync::LazyLock::new(Default::default);
+
+fn jwt_cache_key(user: &str, private_key_pem: &str, account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [user, private_key_pem, account] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Forget the cached key-pair JWT of `auth` for `account`, so the next
+/// [`authorization_header`] signs a fresh one (call it after a 401).
+pub fn invalidate_authorization(auth: &SnowflakeAuth, account: &str) {
+    if let SnowflakeAuth::KeyPair {
+        user,
+        private_key_pem,
+    } = auth
+    {
+        JWT_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&jwt_cache_key(user, private_key_pem, account));
+    }
+}
+
+fn mint_key_pair_header(
+    user: &str,
+    private_key_pem: &str,
+    account: &str,
+) -> Result<String, FaucetError> {
+    {
+        {
             let account_upper = jwt_account(account);
             let user_upper = user.to_uppercase();
             let qualified_user = format!("{account_upper}.{user_upper}");
@@ -111,7 +172,6 @@ pub fn authorization_header(auth: &SnowflakeAuth, account: &str) -> Result<Strin
 
             Ok(format!("Bearer {token}"))
         }
-        SnowflakeAuth::OAuth { token } => Ok(format!("Bearer {token}")),
     }
 }
 
@@ -167,6 +227,21 @@ pub fn http_client() -> Result<reqwest::Client, FaucetError> {
     faucet_core::http::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
+        .configure(|b| b.gzip(true))
+        .build_reqwest()
+        .map_err(|e| FaucetError::Config(format!("snowflake: cannot build HTTP client: {e}")))
+}
+
+/// [`http_client`] for a sink: it follows no redirect, so a statement
+/// submitted with `POST` is never replayed by the client (a same-origin
+/// `307` / `308` would re-send the body, and a `301` / `302` / `303` would turn
+/// the statement into a `GET` whose `2xx` proves nothing). The redirect answer
+/// itself is the statement's definite failure: the handler did not run.
+pub fn http_client_for_writes() -> Result<reqwest::Client, FaucetError> {
+    faucet_core::http::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .max_redirects(0)
         .configure(|b| b.gzip(true))
         .build_reqwest()
         .map_err(|e| FaucetError::Config(format!("snowflake: cannot build HTTP client: {e}")))
@@ -627,5 +702,37 @@ mod tests {
             }),
             "KEYPAIR_JWT"
         );
+    }
+}
+
+#[cfg(test)]
+mod jwt_cache_tests {
+    use super::*;
+
+    fn key_pair(pem: &str) -> SnowflakeAuth {
+        SnowflakeAuth::KeyPair {
+            user: "u".into(),
+            private_key_pem: pem.into(),
+        }
+    }
+
+    #[test]
+    fn the_cache_key_separates_user_key_and_account() {
+        let a = jwt_cache_key("u", "k", "acct");
+        assert_eq!(a, jwt_cache_key("u", "k", "acct"));
+        assert_ne!(a, jwt_cache_key("u2", "k", "acct"));
+        assert_ne!(a, jwt_cache_key("u", "k2", "acct"));
+        assert_ne!(a, jwt_cache_key("u", "k", "acct2"));
+        // length prefixes keep `("ab","c")` and `("a","bc")` apart
+        assert_ne!(jwt_cache_key("ab", "c", "x"), jwt_cache_key("a", "bc", "x"));
+    }
+
+    #[test]
+    fn an_invalid_key_is_an_error_and_is_not_cached() {
+        let auth = key_pair("not a pem");
+        assert!(authorization_header(&auth, "acct").is_err());
+        assert!(authorization_header(&auth, "acct").is_err());
+        invalidate_authorization(&auth, "acct");
+        invalidate_authorization(&SnowflakeAuth::OAuth { token: "t".into() }, "acct");
     }
 }

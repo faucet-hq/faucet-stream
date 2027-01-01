@@ -354,6 +354,15 @@ impl ClickHouseSource {
         config.validate()?;
         let base_url = config.connection.base_url()?;
         let client = faucet_common_clickhouse::http_client(&config.connection)?;
+        // A build without `arrow` cannot read columns: say so once instead of
+        // silently reading rows (the other SQL sources do the same).
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                connector = "clickhouse",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
         Ok(Self {
             config,
             client,

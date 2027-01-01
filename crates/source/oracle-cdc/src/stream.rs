@@ -149,9 +149,7 @@ impl Shared {
             let digits = matches!(family, TypeFamily::Timestamp | TypeFamily::TimestampTz)
                 .then(|| scale.and_then(|s| u8::try_from(s).ok()))
                 .flatten();
-            meta.entry((o, t))
-                .or_default()
-                .insert(c, crate::miner::ColumnType { family, digits });
+            meta.insert_column(o, t, c, crate::miner::ColumnType { family, digits });
         }
         Ok(meta)
     }
@@ -353,6 +351,9 @@ impl Shared {
         let mut from = position.restart_scn.saturating_sub(1);
         let mut agg: Vec<Value> = Vec::new();
         let mut agg_since = Instant::now();
+        // Small transactions are coalesced (`batch_size` records or COALESCE_MAX_WAIT) and
+        // the buffer is always cut at the end of a mined window, before any wait.
+        let mut coalesce = faucet_core::batching::PageCoalescer::new();
         let mut last_activity = Instant::now();
         let mut clamped_since: Option<Instant> = None;
         let mut clamp_warned = false;
@@ -407,10 +408,20 @@ impl Shared {
                     position.record_commit(txn.commit_scn, &txn.xid, miner.oldest_open());
                     captured = true;
                     if per_txn {
-                        open = send(StreamPage {
-                            records,
-                            bookmark: Some(position.to_value()),
-                        });
+                        let now = Instant::now();
+                        coalesce.push(records, now);
+                        if coalesce.is_empty()
+                            || coalesce.due(
+                                self.config.batch_size,
+                                faucet_core::batching::COALESCE_MAX_WAIT,
+                                now,
+                            )
+                        {
+                            open = send(StreamPage {
+                                records: coalesce.take(),
+                                bookmark: Some(position.to_value()),
+                            });
+                        }
                     } else {
                         agg.extend(records);
                         if agg_page_due(agg.len(), agg_since.elapsed(), self.config.idle_timeout) {
@@ -428,10 +439,12 @@ impl Shared {
                 }
                 position.advance_to(to, miner.oldest_open());
                 from = to;
+                // The window is done: every transaction it committed is in the buffer, so
+                // the page carrying them may claim the window's end.
                 if per_txn
-                    && position != before
+                    && (position != before || !coalesce.is_empty())
                     && !send(StreamPage {
-                        records: Vec::new(),
+                        records: coalesce.take(),
                         bookmark: Some(position.to_value()),
                     })
                 {
@@ -544,7 +557,7 @@ impl OracleCdcSource {
             let missing: Vec<String> = probe
                 .tables
                 .iter()
-                .filter(|t| !meta.contains_key(*t))
+                .filter(|(o, t)| !meta.contains(o, t))
                 .map(|(o, t)| format!("{o}.{t}"))
                 .collect();
             if !missing.is_empty() {

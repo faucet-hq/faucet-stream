@@ -86,6 +86,29 @@ async fn fresh() -> ServerState {
     state
 }
 
+/// A server whose tenants are confined to `<root>/<tenant id>`; the tenant's
+/// own directory is returned with it.
+async fn fresh_tenant_rooted(root: &FsPath) -> (ServerState, std::path::PathBuf) {
+    let mut config = crate::serve::test_support::test_config();
+    config.references =
+        crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
+            tenant_path_root: Some(root.to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+    let state = crate::serve::test_support::state_from(&config);
+    state.set_tenants(crate::serve::tenants::TenantsRuntime::new(
+        Some(
+            crate::serve::tenants::vault::Vault::new("0123456789abcdef0123456789abcdef", &[])
+                .unwrap(),
+        ),
+        Default::default(),
+    ));
+    let dir = root.join("acme");
+    std::fs::create_dir_all(&dir).unwrap();
+    (state, dir)
+}
+
 async fn tenant(state: &ServerState, suspended: bool, max_records: Option<u64>) {
     let now = chrono::Utc::now();
     let mut t = TenantRecord {
@@ -486,11 +509,11 @@ async fn every_adapter_runs_under_the_budget_and_records_the_submission() {
 async fn every_adapter_admits_a_tenant_run_against_its_tenant() {
     for adapter in SERVE {
         // A suspended tenant runs nothing.
-        let dir = tempfile::tempdir().unwrap();
-        let state = fresh().await;
+        let root = tempfile::tempdir().unwrap();
+        let (state, dir) = fresh_tenant_rooted(root.path()).await;
         tenant(&state, true, None).await;
-        let body = config(dir.path(), "t", "", false);
-        let err = submit(adapter, &state, dir.path(), &body, Some("acme"), None)
+        let body = config(&dir, "t", "", false);
+        let err = submit(adapter, &state, &dir, &body, Some("acme"), None)
             .await
             .expect_err(&format!("{adapter:?} ran for a suspended tenant"));
         // A trigger commits a refused fire as a no-op so its watcher does not
@@ -510,11 +533,11 @@ async fn every_adapter_admits_a_tenant_run_against_its_tenant() {
         assert!(runs.is_empty(), "{adapter:?} recorded {runs:?}");
 
         // An active tenant's run is its own, under its per-run ceiling.
-        let dir = tempfile::tempdir().unwrap();
-        let state = fresh().await;
+        let root = tempfile::tempdir().unwrap();
+        let (state, dir) = fresh_tenant_rooted(root.path()).await;
         tenant(&state, false, Some(1)).await;
-        let body = config(dir.path(), "t", "", false);
-        let id = submit(adapter, &state, dir.path(), &body, Some("acme"), None)
+        let body = config(&dir, "t", "", false);
+        let id = submit(adapter, &state, &dir, &body, Some("acme"), None)
             .await
             .unwrap_or_else(|e| panic!("{adapter:?}: {e}"))
             .expect("a run id");
@@ -522,7 +545,7 @@ async fn every_adapter_admits_a_tenant_run_against_its_tenant() {
         assert_eq!(rec.tenant.as_deref(), Some("acme"), "{adapter:?}");
         assert_eq!(rec.status, RunStatus::Failed, "{adapter:?}");
         assert_eq!(
-            lines(dir.path(), "t"),
+            lines(&dir, "t"),
             0,
             "{adapter:?} wrote past the tenant's ceiling"
         );
@@ -741,6 +764,9 @@ async fn fresh_rooted(root: &FsPath) -> ServerState {
     config.references =
         crate::serve::references::ServeReferencePolicy::from_args(&crate::cli::ReferenceArgs {
             allow_path_root: vec![root.to_path_buf()],
+            // A tenant is confined to `<root>/tenants/<tenant id>`, inside
+            // the caller's root.
+            tenant_path_root: Some(root.join("tenants")),
             ..Default::default()
         })
         .unwrap();
@@ -976,7 +1002,8 @@ async fn every_template_surface_holds_caller_params_to_the_caller_policy() {
         );
 
         // Inside an allowed root the same surface goes ahead.
-        let inside = root.path().join("ok.jsonl");
+        let inside = root.path().join("tenants").join("acme").join("ok.jsonl");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
         let out = trigger_params(adapter, &state, &inside.display().to_string()).await;
         match adapter {
             // A mirror read of a non-mirror config fails later, for its own

@@ -165,6 +165,28 @@ impl ServeReferencePolicy {
         self.tenant_root.as_deref()
     }
 
+    /// The policy every run of `tenant` executes under, whatever the origin
+    /// of its body (a template's params are the tenant's): private and
+    /// loopback hosts, by literal, by DNS answer and by redirect hop, are
+    /// refused unless `--tenant-allow-internal-host` lists them.
+    pub fn tenant_runtime(&self) -> ReferencePolicy {
+        self.tenant_runtime_with(&[])
+    }
+
+    /// [`tenant_runtime`](Self::tenant_runtime) that also lets the run reach
+    /// `operator_hosts`: the hosts the operator wrote into the stored template
+    /// body ([`crate::serve::load::operator_written_hosts`]). A host that
+    /// arrives through a param or a tenant connection is never in the list.
+    pub fn tenant_runtime_with(&self, operator_hosts: &[String]) -> ReferencePolicy {
+        let mut allow = self.tenant_allow_hosts.clone();
+        allow.extend(
+            operator_hosts
+                .iter()
+                .filter_map(|h| faucet_core::resolve::LocalAllow::parse(h).ok()),
+        );
+        ReferencePolicy::open().with_local_hosts_refused(allow)
+    }
+
     /// The policy a body of `origin` loads under, for `tenant` when the run is
     /// one.
     pub fn for_origin(&self, origin: BodyOrigin, tenant: Option<&str>) -> ReferencePolicy {
@@ -230,8 +252,41 @@ pub fn install(policy: ServeReferencePolicy) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A policy one test installs for its own thread, so no other test of the
+    /// binary can observe it (the process-wide cell is shared by all of them).
+    static SCOPED: std::cell::RefCell<Option<Arc<ServeReferencePolicy>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the thread's previous scoped policy when dropped.
+#[cfg(test)]
+#[must_use = "the policy is scoped only while this guard lives"]
+pub struct ScopedPolicy(Option<Arc<ServeReferencePolicy>>);
+
+#[cfg(test)]
+impl Drop for ScopedPolicy {
+    fn drop(&mut self) {
+        SCOPED.with(|s| *s.borrow_mut() = self.0.take());
+    }
+}
+
+/// [`install`] for one test: [`installed`] answers `policy` on this thread
+/// until the guard drops, and every other thread keeps the process-wide one.
+/// Only for a test that runs on a single thread (`#[tokio::test]` without
+/// `flavor = "multi_thread"`).
+#[cfg(test)]
+pub fn install_scoped(policy: ServeReferencePolicy) -> ScopedPolicy {
+    ScopedPolicy(SCOPED.with(|s| s.borrow_mut().replace(Arc::new(policy))))
+}
+
 /// The installed policy (the default one before a server starts).
 pub fn installed() -> Arc<ServeReferencePolicy> {
+    #[cfg(test)]
+    if let Some(p) = SCOPED.with(|s| s.borrow().clone()) {
+        return p;
+    }
     installed_cell()
         .read()
         .map(|p| p.clone())
@@ -395,7 +450,22 @@ mod tests {
             "10/8 is allowed for tenants and listed"
         );
         assert!(tenant.check_url("https://api.example.com/").is_ok());
-        assert!(tenant.check_url("http://billing.internal/x").is_ok());
+        // `--tenant-allow-internal-host` only lifts the private-network
+        // refusal; the operator's `--allow-url-host` list still decides which
+        // hosts a caller may name, and `billing.internal` is not on it.
+        assert!(tenant.check_url("http://billing.internal/x").is_err());
+        let args = ReferenceArgs {
+            tenant_allow_internal_host: vec!["billing.internal".into()],
+            allow_url_host: vec!["billing.internal".into()],
+            ..Default::default()
+        };
+        let listed = ServeReferencePolicy::from_args(&args).unwrap();
+        assert!(
+            listed
+                .for_origin(caller, Some("acme"))
+                .check_url("http://billing.internal/x")
+                .is_ok()
+        );
 
         for bad in ["*.internal", "10.0.0.0/40", ""] {
             let args = ReferenceArgs {
@@ -558,6 +628,26 @@ mod tests {
         install(wide.clone());
         assert_eq!(*installed(), wide);
         install((*before).clone());
+    }
+
+    /// A policy installed for one test is seen only by that thread, and is
+    /// gone when the guard drops.
+    #[test]
+    fn a_scoped_policy_is_seen_by_its_own_thread_only() {
+        let scoped = ServeReferencePolicy::from_args(&ReferenceArgs {
+            allow_env: vec!["FAUCET_REFERENCES_SCOPED_TEST".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let guard = install_scoped(scoped.clone());
+        assert_eq!(*installed(), scoped);
+        let elsewhere = std::thread::spawn(installed).join().unwrap();
+        assert_ne!(
+            *elsewhere, scoped,
+            "another thread keeps the process-wide policy"
+        );
+        drop(guard);
+        assert_ne!(*installed(), scoped);
     }
 
     #[test]

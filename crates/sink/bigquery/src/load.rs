@@ -109,20 +109,47 @@ pub(crate) async fn write_columnar_in(
     if let Some(load) = job.configuration.as_mut().and_then(|c| c.load.as_mut()) {
         load.create_disposition = Some(create_disposition(config).to_string());
     }
-    let inserted = crate::sink::call_once(calls, "load", async {
-        client
-            .job()
-            .insert(&config.project_id, job)
-            .await
-            .map_err(|e| FaucetError::Sink(format!("BigQuery load jobs.insert failed: {e}")))
-    })
-    .await?;
+    let inserted = match crate::sink::call_once_bq(
+        calls,
+        "load",
+        client.job().insert(&config.project_id, job),
+    )
+    .await
+    {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            // A refusal the server stated (a 4xx other than 408 / 429) created
+            // no job, so the staged object is dead weight. Anything else
+            // (timeout, 5xx, a lost answer) may have started one that still
+            // reads the object: it stays, and the log names it.
+            if insert_refused(&e) {
+                delete_staged(calls, cfg, &key).await;
+            } else {
+                tracing::warn!(
+                    uri = %source_uri,
+                    "leaving the staged load object: the jobs.insert outcome is unknown"
+                );
+            }
+            return Err(FaucetError::Sink(format!(
+                "BigQuery load jobs.insert failed: {e}"
+            )));
+        }
+    };
+    let Some(job_id) = inserted
+        .job_reference
+        .as_ref()
+        .and_then(|r| r.job_id.clone())
+    else {
+        // An accepted insert with no job reference created nothing we can
+        // name or cancel: the object is not referenced by any known job.
+        delete_staged(calls, cfg, &key).await;
+        return Err(FaucetError::Sink(
+            "BigQuery load job returned no jobReference / jobId".into(),
+        ));
+    };
     let job_ref = inserted
         .job_reference
-        .ok_or_else(|| FaucetError::Sink("BigQuery load job returned no jobReference".into()))?;
-    let job_id = job_ref
-        .job_id
-        .ok_or_else(|| FaucetError::Sink("BigQuery load job returned no jobId".into()))?;
+        .expect("a job id implies a job reference");
     let loaded = await_load_job(calls, client, config, &job_id, job_ref.location.as_deref()).await;
     match &loaded {
         Err((_, false)) => {
@@ -147,6 +174,16 @@ pub(crate) async fn write_columnar_in(
 
 /// Best-effort removal of a staged Parquet object once its load job has
 /// finished (SQL-100); a failure only warns, the rows are already loaded.
+/// Whether a failed `jobs.insert` was refused by the server (so no job exists):
+/// a 4xx response other than 408 (timeout) and 429 (throttle).
+fn insert_refused(e: &gcp_bigquery_client::error::BQError) -> bool {
+    matches!(
+        e,
+        gcp_bigquery_client::error::BQError::ResponseError { error }
+            if (400..500).contains(&error.error.code) && error.error.code != 408 && error.error.code != 429
+    )
+}
+
 async fn delete_staged(calls: &CallContext, cfg: &crate::config::BigQueryLoadConfig, key: &str) {
     let control =
         match faucet_common_gcs::build_storage_control(&cfg.gcs_auth, cfg.storage_host.as_deref())
@@ -505,5 +542,27 @@ mod tests {
         assert_eq!(create_disposition(&cfg), "CREATE_IF_NEEDED");
         cfg.create_table = false;
         assert_eq!(create_disposition(&cfg), "CREATE_NEVER");
+    }
+
+    #[test]
+    fn only_a_stated_4xx_refusal_means_no_job_exists() {
+        use gcp_bigquery_client::error::{BQError, NestedResponseError, ResponseError};
+        let resp = |code: i64| BQError::ResponseError {
+            error: ResponseError {
+                error: NestedResponseError {
+                    code,
+                    errors: vec![],
+                    message: "m".into(),
+                    status: String::new(),
+                },
+            },
+        };
+        assert!(insert_refused(&resp(400)));
+        assert!(insert_refused(&resp(403)));
+        assert!(insert_refused(&resp(404)));
+        for ambiguous in [408, 429, 500, 503] {
+            assert!(!insert_refused(&resp(ambiguous)), "{ambiguous}");
+        }
+        assert!(!insert_refused(&BQError::NoToken));
     }
 }

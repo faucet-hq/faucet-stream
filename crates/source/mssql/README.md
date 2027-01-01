@@ -458,3 +458,7 @@ differs by path (Arrow memory size on a batch, a JSON estimate on rows), so
 usage estimates move with the switch. Measured (median of 3, 2,000,000 rows to Parquet, SQL Server 2022 container under amd64 emulation): 1.81x faster end to end than the row read, byte-identical output. See [benchmarks/sql-columnar](../../../benchmarks/sql-columnar/README.md). The shared machinery is `faucet_core::columnar::scalar`,
 proven by `faucet-conformance`'s `assert_scalar_matches_rows`. See
 [the runnable example](../../../cli/examples/mssql_to_parquet.yaml).
+
+## Temporal values
+
+`TIME`, `DATETIME2` and `DATETIMEOFFSET` render exactly the column's scale in fraction digits (`0` to `7`), a `DATETIMEOFFSET` writes `Z` for UTC and `±HH:MM` otherwise, and `DATETIME` / `SMALLDATETIME` stay whole milliseconds (see `reference/value-fidelity`). A `datetime2(7)` cursor now binds back without a conversion error. A bookmark stored with the earlier nine-digit spelling still resumes: it is trimmed to seven digits and the boundary rows are read once more (duplicates, never loss). A query may end in `;` or a comment under `replication: incremental` and `shard:`.

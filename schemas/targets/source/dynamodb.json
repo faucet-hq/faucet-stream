@@ -138,7 +138,8 @@
       "type": "integer",
       "format": "uint",
       "minimum": 0,
-      "default": 1000000
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
     },
     "poll_interval_ms": {
       "description": "Base wait between `GetRecords` calls per shard, in ms (floored at 200).",

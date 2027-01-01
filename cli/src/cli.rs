@@ -2500,6 +2500,67 @@ pub struct RequestOriginArgs {
     pub allowed_origin: Vec<String>,
 }
 
+/// Bounds and switches of `faucet serve` that guard against runaway
+/// requests, log volume and trigger loops (#1190).
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct LimitArgs {
+    /// The most concurrent connections or fetches a single run may ask for
+    /// (`concurrency` on a submit). A larger request is refused (422); a
+    /// stored run above it is clamped when it executes. Default: 1024.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_RUN_CONCURRENCY")]
+    pub max_run_concurrency: Option<usize>,
+    /// The level per-run logs (the live tail, the durable store and OTLP
+    /// shipping) are captured at: `error`, `warn`, `info`, `debug`, `trace`
+    /// or `off`. Default: the server's own `--log-level`.
+    #[arg(long, value_name = "LEVEL", env = "FAUCET_SERVE_RUN_LOG_LEVEL")]
+    pub run_log_level: Option<String>,
+    /// Refuse to start when the catalog suggests a `dataset_updated` trigger
+    /// loop (a loop the triggers file declares outright is always refused).
+    /// Default: warn and let the runtime chain-depth and fire-rate guards
+    /// enforce.
+    #[arg(long, env = "FAUCET_SERVE_REFUSE_TRIGGER_LOOPS")]
+    pub refuse_trigger_loops: bool,
+    /// A client has this long, from the first byte of a request head, to send
+    /// all of it; a slower one is disconnected. Must be > 0. Default: 15.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_HEADER_READ_TIMEOUT_SECS"
+    )]
+    pub header_read_timeout_secs: Option<u64>,
+    /// A request body may stall this long between reads before the request is
+    /// cut (responses such as the log tail are not affected). Must be > 0.
+    /// Default: 30.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_REQUEST_BODY_IDLE_TIMEOUT_SECS"
+    )]
+    pub request_body_idle_timeout_secs: Option<u64>,
+    /// Connections served at once; further ones are answered 503 and closed.
+    /// Must be >= 1. Default: 4096.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_MAX_CONNECTIONS")]
+    pub max_connections: Option<usize>,
+    /// After a shutdown signal, connections still open this long after the
+    /// runs drained are dropped. Default: 10.
+    #[arg(
+        long,
+        value_name = "SECS",
+        env = "FAUCET_SERVE_SHUTDOWN_CONNECTION_GRACE_SECS"
+    )]
+    pub shutdown_connection_grace_secs: Option<u64>,
+    /// Completion callbacks this replica delivers at once. Must be >= 1.
+    /// Default: 8.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_CONCURRENCY")]
+    pub callback_concurrency: Option<usize>,
+    /// Completion callbacks delivered at once to one receiver host. 1 keeps
+    /// the order a receiver is notified in; a higher value trades that order
+    /// for throughput. Must be >= 1. Default: 1.
+    #[arg(long, value_name = "N", env = "FAUCET_SERVE_CALLBACK_HOST_CONCURRENCY")]
+    pub callback_host_concurrency: Option<usize>,
+}
+
 /// Execution pools (#957): which runs this replica executes.
 #[cfg(feature = "serve")]
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -2938,6 +2999,9 @@ pub struct ServeArgs {
     /// Execution pools (`--pool`, `--pool-wait-timeout-secs`, #957).
     #[command(flatten)]
     pub pools: PoolArgs,
+    /// Request bounds, per-run log level and trigger-loop switch (#1190).
+    #[command(flatten)]
+    pub limits: LimitArgs,
     /// Restrict per-run completion callbacks (`callback` on a submit) to these
     /// hosts. Repeatable. When unset, any host is permitted **except**
     /// link-local / cloud-metadata addresses, which are always refused unless

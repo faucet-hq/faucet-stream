@@ -137,6 +137,22 @@ impl DeltaSource {
     /// The projection over the *data* file columns: the requested columns minus
     /// any partition columns (which are not stored in the file). `None` (read
     /// all file columns) when no projection is configured.
+    /// Open one data file: read its footer and return its reader builder.
+    /// Several of these run ahead of the reader (`file_concurrency`).
+    async fn open_file(
+        &self,
+        reader: ParquetObjectReader,
+        path: String,
+    ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, FaucetError> {
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .within(&self.calls, "get")
+            .await?
+            .map_err(|e| {
+                FaucetError::Source(format!("delta: could not open data file '{path}': {e}"))
+            })?;
+        Ok(builder)
+    }
+
     fn data_projection(&self, partition_cols: &[String]) -> Option<Vec<String>> {
         if self.config.columns.is_empty() {
             return None;
@@ -322,17 +338,23 @@ impl faucet_core::Source for DeltaSource {
             );
 
             let mut whole_file: Vec<Value> = Vec::new();
-            for file in &files {
-                let reader = file.reader(store.clone());
-                let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
-                    .within(&self.calls, "get")
-                    .await?
-                    .map_err(|e| {
-                        FaucetError::Source(format!(
-                            "delta: could not open data file '{}': {e}",
-                            file.path
-                        ))
-                    })?;
+            // Footers are read `file_concurrency` files ahead, in file order.
+            let mut opened = futures::stream::iter(
+                files
+                    .iter()
+                    .map(|file| (file.reader(store.clone()), file.path.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(reader, path)| self.open_file(reader, path))
+                .buffered(self.config.file_concurrency.max(1));
+            // `buffered` keeps the order, so the n-th footer belongs to the n-th file.
+            let mut in_order = files.iter();
+            while let Some(next) = opened.next().await {
+                let mut builder = next?;
+                let Some(file) = in_order.next() else { break };
+                // The file's partition values are constant: each column is
+                // built once and sliced per batch (WAREHOUSE-L10).
+                let mut constants = PartitionConstants::default();
 
                 let file_rows = builder.metadata().file_metadata().num_rows();
                 builder = builder.with_batch_size(read_batch_size(self.config.batch_size, file_rows));
@@ -355,7 +377,7 @@ impl faucet_core::Source for DeltaSource {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    let batch = append_partition_columns(batch, &file.partitions, &schema, requested)?;
+                    let batch = append_partition_columns(batch, &file.partitions, &schema, requested, &mut constants)?;
                     let batch = conform_to_table(batch, &schema, requested, &file.path)?;
                     let mut rows = record_batch_to_json(&batch)?;
                     if self.config.batch_size == 0 {
@@ -402,17 +424,22 @@ impl faucet_core::Source for DeltaSource {
                 if self.config.columns.is_empty() { None } else { Some(&self.config.columns) };
 
             let mut file_batches: Vec<arrow::array::RecordBatch> = Vec::new();
-            for file in &files {
-                let reader = file.reader(store.clone());
-                let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
-                    .within(&self.calls, "get")
-                    .await?
-                    .map_err(|e| {
-                        FaucetError::Source(format!(
-                            "delta: could not open data file '{}': {e}",
-                            file.path
-                        ))
-                    })?;
+            let mut opened = futures::stream::iter(
+                files
+                    .iter()
+                    .map(|file| (file.reader(store.clone()), file.path.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(reader, path)| self.open_file(reader, path))
+                .buffered(self.config.file_concurrency.max(1));
+            // `buffered` keeps the order, so the n-th footer belongs to the n-th file.
+            let mut in_order = files.iter();
+            while let Some(next) = opened.next().await {
+                let mut builder = next?;
+                let Some(file) = in_order.next() else { break };
+                // The file's partition values are constant: each column is
+                // built once and sliced per batch (WAREHOUSE-L10).
+                let mut constants = PartitionConstants::default();
                 let file_rows = builder.metadata().file_metadata().num_rows();
                 builder = builder.with_batch_size(read_batch_size(self.config.batch_size, file_rows));
                 if let Some(cols) = &data_projection {
@@ -429,7 +456,7 @@ impl faucet_core::Source for DeltaSource {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    let batch = append_partition_columns(batch, &file.partitions, &schema, requested)?;
+                    let batch = append_partition_columns(batch, &file.partitions, &schema, requested, &mut constants)?;
                     let batch = conform_to_table(batch, &schema, requested, &file.path)?;
                     if self.config.batch_size == 0 {
                         file_batches.push(batch);
@@ -450,16 +477,52 @@ impl faucet_core::Source for DeltaSource {
     }
 }
 
+/// One file's partition columns as Arrow arrays, built once per column and
+/// sliced to each batch's length (a file's partition values are constants).
+#[derive(Default)]
+pub(crate) struct PartitionConstants {
+    columns: HashMap<String, arrow::array::ArrayRef>,
+}
+
+impl PartitionConstants {
+    /// `n` rows of column `field` holding `value`, from the cached array when
+    /// it is long enough. The array is built through the core
+    /// `Value -> RecordBatch` shim with the table's declared Arrow type, so the
+    /// row and columnar paths render it identically.
+    fn column(
+        &mut self,
+        field: &Field,
+        value: &Value,
+        n: usize,
+    ) -> Result<arrow::array::ArrayRef, FaucetError> {
+        use arrow::datatypes::Schema;
+        if let Some(cached) = self.columns.get(field.name())
+            && cached.len() >= n
+        {
+            return Ok(cached.slice(0, n));
+        }
+        let one_schema = Arc::new(Schema::new(vec![field.clone().with_nullable(true)]));
+        let mut obj = serde_json::Map::new();
+        obj.insert(field.name().clone(), value.clone());
+        let rows = vec![Value::Object(obj); n];
+        let col_batch = faucet_core::values_to_record_batch(&rows, one_schema)?;
+        let array = col_batch.column(0).clone();
+        self.columns.insert(field.name().clone(), array.clone());
+        Ok(array)
+    }
+}
+
 /// Append Hive partition columns to a data-file `RecordBatch` as constant
 /// columns: only the `requested` ones when a projection is set, and never
-/// shadowing a real data column of the same name. Each constant column is
-/// built through the core `Value → RecordBatch` shim with the table's declared
-/// Arrow type, so the row and columnar paths render it identically.
+/// shadowing a real data column of the same name. Each constant column comes
+/// from `constants` (built once per file and column), typed by the table's
+/// declared Arrow type.
 fn append_partition_columns(
     batch: arrow::array::RecordBatch,
     partitions: &HashMap<String, Value>,
     table_schema: &SchemaRef,
     requested: Option<&[String]>,
+    constants: &mut PartitionConstants,
 ) -> Result<arrow::array::RecordBatch, FaucetError> {
     use arrow::datatypes::Schema;
 
@@ -487,13 +550,8 @@ fn append_partition_columns(
             .field_with_name(k)
             .cloned()
             .unwrap_or_else(|_| Field::new(k, arrow::datatypes::DataType::Utf8, true));
-        let one_schema = Arc::new(Schema::new(vec![field.clone().with_nullable(true)]));
-        let mut obj = serde_json::Map::new();
-        obj.insert(k.clone(), partitions[k].clone());
-        let rows = vec![Value::Object(obj); n];
-        let col_batch = faucet_core::values_to_record_batch(&rows, one_schema)?;
+        columns.push(constants.column(&field, &partitions[k], n)?);
         fields.push(Arc::new(field));
-        columns.push(col_batch.column(0).clone());
     }
 
     arrow::array::RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
@@ -1093,9 +1151,50 @@ mod tests {
         )
         .unwrap();
         let s = schema();
-        let batch = append_partition_columns(batch, partitions, &s, requested)?;
+        let batch = append_partition_columns(
+            batch,
+            partitions,
+            &s,
+            requested,
+            &mut PartitionConstants::default(),
+        )?;
         let batch = conform_to_table(batch, &s, requested, &"part-0.parquet")?;
         record_batch_to_json(&batch)
+    }
+
+    /// WAREHOUSE-L10: the cached, sliced constant columns equal what the
+    /// per-batch JSON shim built, for every partition type including null,
+    /// across batches of varying length from one file.
+    #[test]
+    fn cached_partition_columns_equal_the_per_batch_shim() {
+        use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+        let s = schema();
+        let parts = HashMap::from([
+            ("dt".to_string(), json!("2026-01-01")),
+            ("part".to_string(), json!(7)),
+            ("region".to_string(), Value::Null),
+        ]);
+        let mut constants = PartitionConstants::default();
+        for n in [4usize, 2, 4, 9, 1, 9] {
+            let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+            let batch = RecordBatch::try_new(
+                file_schema,
+                vec![Arc::new(Int32Array::from((0..n as i32).collect::<Vec<_>>())) as ArrayRef],
+            )
+            .unwrap();
+            let got =
+                append_partition_columns(batch.clone(), &parts, &s, None, &mut constants).unwrap();
+            let want = append_partition_columns(
+                batch,
+                &parts,
+                &s,
+                None,
+                &mut PartitionConstants::default(),
+            )
+            .unwrap();
+            assert_eq!(got, want, "n = {n}");
+            assert_eq!(got.num_rows(), n);
+        }
     }
 
     #[test]

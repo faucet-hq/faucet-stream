@@ -1211,6 +1211,19 @@ pub async fn create(
     if let Some(b) = &new.budget {
         b.validate().map_err(ServeError::BadConfig)?;
     }
+    if new
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.chars().count() > crate::serve::runner::MAX_REASON_CHARS)
+    {
+        return Err(ServeError::Unprocessable {
+            message: format!(
+                "reason is longer than {} characters",
+                crate::serve::runner::MAX_REASON_CHARS
+            ),
+            details: None,
+        });
+    }
     let mut payload = new.payload;
     if new.kind == ChangeKind::Run {
         // The stored payload is the run as it will be submitted: the gate
@@ -1368,7 +1381,10 @@ async fn notify_requested(state: &ServerState, change: &ChangeRequest) {
         .name
         .clone()
         .unwrap_or_else(|| "serve".to_string());
-    match crate::notify::Notifier::from_specs(&loaded.cfg.notifications) {
+    match crate::notify::Notifier::from_specs_under(
+        &loaded.cfg.notifications,
+        principal.reference_policy(),
+    ) {
         Ok(Some(n)) => {
             let event = crate::notify::NotifyEvent::change_requested(
                 pipeline,

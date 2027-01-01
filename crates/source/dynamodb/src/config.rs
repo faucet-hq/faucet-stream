@@ -138,6 +138,7 @@ pub struct DynamoDbSourceConfig {
     /// items fails that run once with nothing deleted; its position is saved,
     /// so the next run resumes streaming.
     #[serde(default = "default_resnapshot_max_keys")]
+    #[schemars(extend("x-faucet-caller-max" = 1_000_000))]
     pub resnapshot_max_keys: usize,
     /// Base wait between `GetRecords` calls per shard, in ms (floored at 200).
     #[serde(default = "default_poll_interval_ms")]

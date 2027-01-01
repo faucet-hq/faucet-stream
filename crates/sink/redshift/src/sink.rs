@@ -786,10 +786,11 @@ impl RedshiftDriver {
         // emit an all-NULL row rather than the data the caller sent — the DuckDB
         // and SQLite sinks skip it, and so do we (#466 L1). A record with at
         // least one matching column is still inserted (missing columns → NULL).
+        let folded_present = crate::copy::FoldedColumns::new(&present);
         let positions: Vec<usize> = records
             .iter()
             .enumerate()
-            .filter(|(_, r)| crate::copy::shares_a_column(r, &present))
+            .filter(|(_, r)| folded_present.shares_a_column(r))
             .map(|(i, _)| i)
             .collect();
         let insertable: Vec<&Value> = positions.iter().map(|&i| &records[i]).collect();
@@ -844,8 +845,8 @@ impl RedshiftDriver {
                         FaucetError::Sink("redshift: insert requires JSON object records".into()),
                     )
                 })?;
-                for (col, cast) in present.iter().zip(&casts) {
-                    let value = crate::copy::field(obj, col);
+                let cells = folded_present.cells(obj);
+                for ((col, cast), value) in present.iter().zip(&casts).zip(cells) {
                     q = match (cast, value) {
                         (Some(_), Some(Value::Number(n))) => q.bind(n.to_string()),
                         _ => bind_json(q, value, col).map_err(|e| (covered(total), e))?,
@@ -894,6 +895,7 @@ fn data_api_inserts(
             .join(", ")
     );
     let mut out = Vec::new();
+    let folded = crate::copy::FoldedColumns::new(columns);
     let mut current = Statement::new(head.clone());
     let mut size = head.len();
     let mut count = 0usize;
@@ -901,7 +903,8 @@ fn data_api_inserts(
         let obj = record.as_object().ok_or_else(|| {
             FaucetError::Sink("redshift: insert requires JSON object records".into())
         })?;
-        let mut row = insert_tuple(obj, columns, casts, current.parameters.len())?;
+        let cells = folded.cells(obj);
+        let mut row = insert_tuple(&cells, columns, casts, current.parameters.len())?;
         if count > 0 && size + row.2 > DATA_API_STATEMENT_BUDGET {
             out.push((
                 std::mem::replace(&mut current, Statement::new(head.clone())),
@@ -909,7 +912,7 @@ fn data_api_inserts(
             ));
             size = head.len();
             count = 0;
-            row = insert_tuple(obj, columns, casts, 0)?;
+            row = insert_tuple(&cells, columns, casts, 0)?;
         }
         if count > 0 {
             current.sql.push_str(", ");
@@ -931,18 +934,18 @@ type InsertTuple = (String, Vec<(String, String)>, usize);
 /// One `VALUES` tuple whose parameters are numbered after `first`, its
 /// parameters, and its size in bytes.
 fn insert_tuple(
-    obj: &serde_json::Map<String, Value>,
+    cells: &[Option<&Value>],
     columns: &[String],
     casts: &[Option<&str>],
     first: usize,
 ) -> Result<InsertTuple, FaucetError> {
     let mut tuple = String::from("(");
     let mut params: Vec<(String, String)> = Vec::new();
-    for (i, (col, cast)) in columns.iter().zip(casts).enumerate() {
+    for (i, ((col, cast), cell)) in columns.iter().zip(casts).zip(cells).enumerate() {
         if i > 0 {
             tuple.push_str(", ");
         }
-        let text = match crate::copy::field(obj, col) {
+        let text = match *cell {
             None | Some(Value::Null) => {
                 tuple.push_str("NULL");
                 continue;
@@ -1044,15 +1047,13 @@ fn loadable_records<'a>(
     records: &'a [Value],
     table_columns: &[String],
 ) -> Result<(std::borrow::Cow<'a, [Value]>, usize), FaucetError> {
-    if records
-        .iter()
-        .all(|r| crate::copy::shares_a_column(r, table_columns))
-    {
+    let folded = crate::copy::FoldedColumns::new(table_columns);
+    if records.iter().all(|r| folded.shares_a_column(r)) {
         return Ok((std::borrow::Cow::Borrowed(records), 0));
     }
     let kept: Vec<Value> = records
         .iter()
-        .filter(|r| crate::copy::shares_a_column(r, table_columns))
+        .filter(|r| folded.shares_a_column(r))
         .cloned()
         .collect();
     if kept.is_empty() {

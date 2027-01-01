@@ -83,6 +83,7 @@ pub const SOURCE_HOOKS: &[&str] = &[
     "migrate_state",
     "supports_exactly_once",
     "consumes_destructively",
+    "legacy_state_keys_need_validation",
     "replay_guarantee",
     "capabilities",
     "is_shardable",
@@ -788,6 +789,10 @@ impl Source for HookSource {
         self.hit("consumes_destructively");
         true
     }
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        self.hit("legacy_state_keys_need_validation");
+        true
+    }
     fn replay_guarantee(&self) -> ReplayGuarantee {
         self.hit("replay_guarantee");
         ReplayGuarantee::Deterministic
@@ -1006,6 +1011,9 @@ pub async fn assert_source_forwards_every_hook(
     let mut skip = skip.to_vec();
     if skip.contains(&"state_key") && !skip.contains(&"legacy_state_keys") {
         skip.push("legacy_state_keys");
+    }
+    if skip.contains(&"state_key") && !skip.contains(&"legacy_state_keys_need_validation") {
+        skip.push("legacy_state_keys_need_validation");
     }
     let skip = skip.as_slice();
     check_reached("Source", SOURCE_HOOKS, &probe.reached(), skip);

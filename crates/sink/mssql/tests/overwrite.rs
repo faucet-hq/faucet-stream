@@ -455,3 +455,56 @@ async fn overwrite_refuses_no_action_keys_only_while_referenced_and_reads_other_
         "{err}"
     );
 }
+
+/// p3-L14: an overwrite run of a long-named table stages under a bounded name
+/// (`<table>__faucet_ovw_<token>` would exceed SQL Server's 128-byte limit);
+/// the swap completes and the staging is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn overwrite_of_a_long_table_name_uses_a_bounded_staging_name() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    let table = format!("dbo.{}", "t".repeat(110));
+    exec(
+        &pool,
+        &format!("CREATE TABLE {table} (id INT PRIMARY KEY, name NVARCHAR(255))"),
+    )
+    .await;
+    exec(
+        &pool,
+        &format!("INSERT INTO {table} (id, name) VALUES (1, 'old_a')"),
+    )
+    .await;
+    let mut scfg = overwrite_cfg(&cfg);
+    scfg.table = table.clone();
+    let token = faucet_core::idempotency::new_overwrite_run_token();
+    let sink = MssqlSink::new(scfg)
+        .await
+        .expect("sink")
+        .with_overwrite_run(&token)
+        .expect("join run");
+    sink.begin_overwrite().await.expect("begin");
+    sink.write_batch(&[json!({"id": 10, "name": "new_x"})])
+        .await
+        .expect("write");
+    assert_eq!(names(&pool, &table).await, vec!["old_a"]);
+    sink.commit_overwrite().await.expect("commit");
+    assert_eq!(names(&pool, &table).await, vec!["new_x"]);
+    let mut conn = pool.get().await.expect("checkout");
+    let left = conn
+        .query(
+            "SELECT COUNT(*) AS n FROM sys.tables WHERE name LIKE N'%faucet[_]ovw%'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .into_first_result()
+        .await
+        .expect("result");
+    assert_eq!(
+        left[0].get::<i32, _>("n"),
+        Some(0),
+        "no staging is left behind"
+    );
+}

@@ -302,6 +302,30 @@ pub fn http_client() -> Result<reqwest::Client, FaucetError> {
         .map_err(|e| FaucetError::Config(format!("databricks: cannot build HTTP client: {e}")))
 }
 
+/// The credential an `Authorization` header value was built from
+/// ([`Credential::authorization_value`]): what a shared provider must be told
+/// was rejected.
+fn sent_credential(header: &str) -> Credential {
+    match header.strip_prefix("Bearer ") {
+        Some(token) => Credential::Bearer(token.to_string()),
+        None => Credential::Token(header.to_string()),
+    }
+}
+
+/// [`http_client`] for a sink: it follows no redirect, so a statement or a
+/// Files API `PUT` / `DELETE` is never replayed by the client (a same-origin
+/// `307` / `308` would re-send the body, a `301` / `302` / `303` would turn it
+/// into a `GET` whose `2xx` proves nothing). The redirect answer itself is the
+/// request's definite failure: the handler did not run.
+pub fn http_client_for_writes() -> Result<reqwest::Client, FaucetError> {
+    faucet_core::http::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .max_redirects(0)
+        .build_reqwest()
+        .map_err(|e| FaucetError::Config(format!("databricks: cannot build HTTP client: {e}")))
+}
+
 /// Timing and retry knobs for a [`StatementClient`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatementOptions {
@@ -556,6 +580,10 @@ impl StatementClient {
         // this future while it waits (a cancelled run drops the stream), the
         // statement is cancelled on a spawned task instead of running on.
         let mut guard: Option<faucet_core::io::AbandonGuard> = None;
+        // The bearer the abandon guard cancels with: refreshed after every
+        // request (a 401 re-reads the credential), so a token that rotated
+        // mid-statement is not replaced by the stale one captured at arm time.
+        let live_auth = std::sync::Arc::new(std::sync::Mutex::new(auth.clone()));
         loop {
             let raw_state = current
                 .status
@@ -581,7 +609,7 @@ impl StatementClient {
                             .error("databricks: pending statement without a statement_id to poll")
                     })?;
                     if guard.is_none() {
-                        guard = Some(self.abandon_guard(&id, &auth));
+                        guard = Some(self.abandon_guard(&id, std::sync::Arc::clone(&live_auth)));
                     }
                     if let Some(limit) = self.options.statement_timeout
                         && started.elapsed() >= limit
@@ -595,7 +623,9 @@ impl StatementClient {
                         return Err(spent);
                     }
                     let poll_url = format!("{url}/{id}");
-                    let polled = match me.send(Verb::Get, &poll_url, None, &mut auth).await {
+                    let sent = me.send(Verb::Get, &poll_url, None, &mut auth).await;
+                    *live_auth.lock().unwrap_or_else(|p| p.into_inner()) = auth.clone();
+                    let polled = match sent {
                         Ok(resp) => self.parse(resp).await,
                         Err(e) => Err(e),
                     };
@@ -685,11 +715,17 @@ impl StatementClient {
     }
 
     /// A guard that cancels statement `id` on a spawned task if dropped armed.
-    fn abandon_guard(&self, id: &str, auth: &str) -> faucet_core::io::AbandonGuard {
+    fn abandon_guard(
+        &self,
+        id: &str,
+        auth: std::sync::Arc<std::sync::Mutex<String>>,
+    ) -> faucet_core::io::AbandonGuard {
         let client = self.clone();
-        let (id, auth) = (id.to_string(), auth.to_string());
+        let id = id.to_string();
         faucet_core::io::AbandonGuard::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                // Read at drop time: the credential may have rotated.
+                let auth = auth.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 handle.spawn(async move { client.cancel(&id, &auth).await });
             }
         })
@@ -842,8 +878,20 @@ impl StatementClient {
                 && let Some(p) = &self.provider
             {
                 refreshed = true;
-                let stale: Credential = p.credential().await?;
-                let fresh = p.invalidate(&stale).await?;
+                // Name the credential that was actually sent: the provider's
+                // compare-and-set refreshes only when its cached token is the
+                // rejected one, so naming the current one would force a second
+                // rotation when another row already refreshed. Inside the
+                // run's call scope, so its deadline and cancel token end a
+                // hung token endpoint.
+                let stale = sent_credential(&header);
+                let fresh = self
+                    .calls
+                    .clone()
+                    .with_roundtrip_metering(false)
+                    .without_timeout()
+                    .call_once("auth", p.invalidate(&stale))
+                    .await?;
                 if let Some(v) = fresh.authorization_value() {
                     *auth = v;
                 }

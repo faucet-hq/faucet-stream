@@ -2754,3 +2754,205 @@ async fn caller_hosts_are_judged_as_the_client_dials_them() {
             .is_err()
     );
 }
+
+/// A caller's ClickHouse password may not cross plain HTTP to a non-private
+/// host; TLS, loopback and private hosts, and operator-authored (open) configs pass.
+#[test]
+fn a_caller_clickhouse_password_is_not_sent_over_plain_http_to_a_public_host() {
+    let cfg = |config: serde_json::Value| serde_json::json!({ "pipeline": { "source": { "type": "clickhouse", "config": config } } });
+    let public = cfg(serde_json::json!({ "url": "http://ch.example.com:8123", "password": "p" }));
+    assert_eq!(
+        plaintext_clickhouse_hosts(&public),
+        vec!["ch.example.com".to_string()]
+    );
+    let by_host = cfg(serde_json::json!({ "host": "ch.example.com", "password": "p" }));
+    assert_eq!(plaintext_clickhouse_hosts(&by_host).len(), 1);
+    for safe in [
+        cfg(serde_json::json!({ "url": "https://ch.example.com", "password": "p" })),
+        cfg(serde_json::json!({ "host": "ch.example.com", "tls": true, "password": "p" })),
+        cfg(serde_json::json!({ "url": "http://127.0.0.1:8123", "password": "p" })),
+        cfg(serde_json::json!({ "url": "http://10.0.0.5:8123", "password": "p" })),
+        cfg(serde_json::json!({ "url": "http://ch.example.com:8123" })),
+    ] {
+        assert!(plaintext_clickhouse_hosts(&safe).is_empty(), "{safe}");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let args = crate::cli::ReferenceArgs {
+        allow_path_root: vec![root.path().to_path_buf()],
+        ..Default::default()
+    };
+    let refs = crate::serve::references::ServeReferencePolicy::from_args(&args).unwrap();
+    let caller = refs.for_origin(
+        BodyOrigin::Caller {
+            allow_subprocess: false,
+        },
+        None,
+    );
+    assert!(matches!(
+        screen_plaintext_credentials(&public, &caller),
+        Err(ServeError::Forbidden(_))
+    ));
+    let trusted = refs.for_origin(BodyOrigin::Trusted, None);
+    screen_plaintext_credentials(&public, &trusted)
+        .expect("an operator's config is only warned about");
+}
+
+// ── #1190 SERVE-CORE-L28: a glob screen is bounded, memoized and off-worker ──
+
+#[cfg(unix)]
+#[test]
+fn a_glob_wider_than_its_budget_is_refused_for_a_caller_and_left_to_the_guard_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    // More entries than a walk may read, in one directory.
+    let wide = dir.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let r = resolved().expect("the protected set is ready");
+    let d = dir.path().display().to_string();
+    // A tiny tree is walked to the end.
+    std::fs::write(wide.join("a.csv"), "x").unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/*.csv")),
+        Walked::Clear
+    ));
+    // A symlink escape is found well inside the budget.
+    std::os::unix::fs::symlink("/dev/zero", wide.join("escape")).unwrap();
+    assert!(matches!(
+        bounded_glob(&r, &format!("{d}/wide/e*")),
+        Walked::Escapes
+    ));
+    // The entry budget: walk with a budget of zero entries by making the
+    // counter start spent.
+    let mut walk = GlobWalk {
+        r: &r,
+        started: std::time::Instant::now(),
+        entries: GLOB_WALK_ENTRY_LIMIT,
+        matches: 0,
+        exhausted: false,
+    };
+    assert!(
+        !walk.walk(
+            std::path::Path::new("/"),
+            &d.split('/')
+                .filter(|s| !s.is_empty())
+                .chain(["wide", "*.csv"])
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(walk.exhausted, "reading past the entry limit ends the walk");
+}
+
+/// PR #1194 review: the glob walk budget belongs to the whole screening pass,
+/// so a second wide glob of one submission meets what the first left.
+#[cfg(unix)]
+#[test]
+fn glob_walks_of_one_pass_share_one_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap().display().to_string();
+    for i in 0..3 {
+        let sub = dir.path().join(format!("s{i}"));
+        std::fs::create_dir(&sub).unwrap();
+        for j in 0..5 {
+            std::fs::write(sub.join(format!("f{j}.csv")), "x").unwrap();
+        }
+    }
+    let r = resolved().expect("the protected set is ready");
+    let pattern = format!("{d}/*/*.csv");
+    with_screen_memo(|| {
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+        let (_, spent) = pass_budget().expect("inside a pass");
+        assert!(spent > 0, "the walk's entries are charged to the pass");
+        // A spent pass budget makes the next glob give up at once.
+        spend_pass_budget(GLOB_WALK_ENTRY_LIMIT);
+        assert!(matches!(bounded_glob(&r, &pattern), Walked::Exhausted));
+    });
+    assert!(pass_budget().is_none(), "the budget ends with the pass");
+    // Outside a pass every walk has a budget of its own.
+    assert!(matches!(bounded_glob(&r, &pattern), Walked::Clear));
+}
+
+/// PR #1194 review: a panic inside a pass does not leave its memo behind.
+#[test]
+fn a_panicking_screening_pass_clears_its_memo() {
+    let caught = std::panic::catch_unwind(|| with_screen_memo(|| panic!("boom")));
+    assert!(caught.is_err());
+    assert!(screen_memo_get("/x", Access::Write, true).is_none());
+    assert!(pass_budget().is_none());
+    let outer = with_screen_memo(|| 1);
+    assert_eq!(outer, 1);
+}
+
+#[test]
+fn screening_memoizes_a_repeated_path_within_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv").display().to_string();
+    std::fs::write(&path, "x").unwrap();
+    with_screen_memo(|| {
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, true).is_none());
+        let first = path_protected(&path, Access::Read { recursive: false }, true);
+        assert_eq!(
+            screen_memo_get(&path, Access::Read { recursive: false }, true),
+            Some(first)
+        );
+        // Another access or origin is its own answer.
+        assert!(screen_memo_get(&path, Access::Write, true).is_none());
+        assert!(screen_memo_get(&path, Access::Read { recursive: false }, false).is_none());
+    });
+    assert!(
+        screen_memo_get(&path, Access::Read { recursive: false }, true).is_none(),
+        "the memo ends with the pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_screens_run_off_the_async_worker_on_a_multi_thread_runtime() {
+    // block_in_place panics on a current-thread runtime, so reaching here
+    // and returning the value proves the flavor guard and the offload.
+    assert_eq!(offload(|| 7), 7);
+}
+
+#[tokio::test]
+async fn blocking_screens_run_in_place_on_a_current_thread_runtime() {
+    assert_eq!(offload(|| 7), 7);
+}
+
+/// #1194 review (S3): the hosts an operator wrote into a template body are
+/// listed; a value a caller supplied, and a host from a token, never are.
+#[test]
+fn operator_written_hosts_skip_caller_values_and_tokens() {
+    let doc = serde_json::json!({
+        "pipeline": {
+            "source": {"type": "rest", "config": {
+                "url": "http://Billing.Internal:8080/v1",
+                "auth": {"type": "oauth2", "config": {"token_url": "https://idp.corp.example/token"}},
+                "other": "https://${param.host}/x",
+            }},
+            "sink": {"type": "http", "config": {"url": "http://10.9.9.9/in"}},
+        }
+    });
+    let mut fields = crate::params::CallerFields::default();
+    fields.insert("/pipeline/sink/config/url", "sink_url");
+    let hosts = operator_written_hosts(&doc, &fields);
+    assert!(hosts.contains(&"billing.internal".to_string()), "{hosts:?}");
+    assert!(hosts.contains(&"idp.corp.example".to_string()), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("10.9.9.9")), "{hosts:?}");
+    assert!(!hosts.iter().any(|h| h.contains("${")), "{hosts:?}");
+    // With no caller values the sink's host is the operator's.
+    let all = operator_written_hosts(&doc, &crate::params::CallerFields::default());
+    assert!(all.contains(&"10.9.9.9".to_string()), "{all:?}");
+}
+
+/// A tenant's connector host that is private is refused at submit, by literal
+/// (and by resolution, which the core policy tests cover); a public or an
+/// unresolvable name passes, and a policy that does not refuse private hosts
+/// never resolves.
+#[test]
+fn a_dialled_host_is_checked_by_literal_and_resolution_for_a_tenant() {
+    use faucet_core::resolve::{ReferencePolicy, ResourceKind, ResourceRef};
+    let tenant = ReferencePolicy::open().with_local_hosts_refused([]);
+    let r = |v: &str| ResourceRef::new("/host", ResourceKind::Url, v);
+    assert!(check_resolving(&tenant, &r("postgres://10.1.2.3/db")).is_err());
+    assert!(check_resolving(&tenant, &r("postgres://localhost/db")).is_err());
+    assert!(check_resolving(&tenant, &r("http://faucet-no-such-host.invalid/x")).is_ok());
+    assert!(check_url_resolving(&tenant, "http://192.168.0.5/x").is_err());
+    assert!(check_url_resolving(&ReferencePolicy::open(), "http://192.168.0.5/x").is_ok());
+}

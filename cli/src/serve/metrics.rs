@@ -114,7 +114,7 @@ pub fn record_catalog_schema_version(kind: &'static str) {
 }
 
 /// A finished run stored more invocations than
-/// [`crate::serve::runner::LARGE_INVOCATION_LIST`] (#1190).
+/// `LARGE_INVOCATION_LIST` (#1190).
 pub fn record_large_invocation_list() {
     metrics::counter!("faucet_serve_run_invocations_large_total").increment(1);
 }
@@ -343,6 +343,77 @@ pub fn record_runs_reclaimed(requeued: usize, failed: usize) {
 /// Count persisted run-log lines purged by the retention loop (#529).
 pub fn inc_run_logs_purged(n: usize) {
     metrics::counter!("faucet_serve_run_logs_purged_total").increment(n as u64);
+}
+
+/// Stored rows of `kind` (`schedule`, `feed`) the last list could not decode:
+/// the gauge is the current number, the counter adds each sighting (#1190,
+/// SERVE-HIST-M2).
+pub fn history_unreadable(kind: &'static str, n: usize) {
+    metrics::gauge!("faucet_serve_history_unreadable", "kind" => kind).set(n as f64);
+    if n > 0 {
+        metrics::counter!("faucet_serve_history_unreadable_rows_total", "kind" => kind)
+            .increment(n as u64);
+    }
+}
+
+/// A connection over `--max-connections` was answered 503 and closed
+/// (#1190, SERVE-CORE-L6).
+pub fn connection_refused() {
+    metrics::counter!("faucet_serve_connection_refused_total").increment(1);
+}
+
+/// A connection was closed by a deadline (`kind`: `header`).
+pub fn connection_timeout(kind: &'static str) {
+    metrics::counter!("faucet_serve_connection_timeouts_total", "kind" => kind).increment(1);
+}
+
+/// Holds `faucet_serve_http_connections{state="open"}` up while a connection lives.
+pub struct OpenConnection;
+
+impl Default for OpenConnection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenConnection {
+    pub fn new() -> Self {
+        metrics::gauge!("faucet_serve_http_connections", "state" => "open").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        metrics::gauge!("faucet_serve_http_connections", "state" => "open").decrement(1.0);
+    }
+}
+
+/// A non-idempotent history statement ended with a connectivity error that may
+/// have arrived after it committed; it was returned, not replayed (#1190,
+/// SERVE-HIST-L8).
+pub fn history_ambiguous(op: &'static str) {
+    metrics::counter!("faucet_serve_history_ambiguous_total", "op" => op).increment(1);
+}
+
+/// One glob screened against the server's protected paths took this long
+/// (#1190, SERVE-CORE-L28).
+pub fn path_screen_seconds(took: std::time::Duration) {
+    metrics::histogram!("faucet_serve_path_screen_seconds").record(took.as_secs_f64());
+}
+
+/// A glob too wide to screen within its entry or time budget; `origin` is
+/// `caller` (refused) or `trusted` (left to the per-file guard).
+pub fn path_screen_exhausted(origin: &'static str) {
+    metrics::counter!("faucet_serve_path_screen_budget_exceeded_total", "origin" => origin)
+        .increment(1);
+}
+
+/// A run-log line the store rejected as invalid text (for example a NUL byte
+/// past the capture-time replacement) and dropped on its own, so the rest of
+/// its batch persisted (#1190, SERVE-AUTO-L20).
+pub fn run_log_line_rejected(reason: &'static str) {
+    metrics::counter!("faucet_serve_run_log_lines_rejected_total", "reason" => reason).increment(1);
 }
 
 #[cfg(test)]

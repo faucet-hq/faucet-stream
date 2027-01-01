@@ -58,6 +58,32 @@ impl ScanBookmark {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
+    /// The value [`to_value`](Self::to_value) gives for a bookmark whose
+    /// `segments` are already serialized (`segments` is in segment order, so
+    /// the JSON is identical). A scan keeps each segment's JSON and re-renders
+    /// only the segments that delivered since the last page.
+    pub fn value_of_parts(
+        total_segments: u32,
+        segments: &BTreeMap<u32, Value>,
+        request: Option<&str>,
+    ) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("total_segments".into(), Value::from(total_segments));
+        map.insert(
+            "segments".into(),
+            Value::Object(
+                segments
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            ),
+        );
+        if let Some(r) = request {
+            map.insert("request".into(), Value::String(r.to_string()));
+        }
+        Value::Object(map)
+    }
+
     /// [`for_total`](Self::for_total) that also requires the cursors to belong to
     /// the same request. A different request, or a bookmark with cursors but no
     /// fingerprint (written before it existed), restarts the scan: it re-reads
@@ -257,6 +283,37 @@ pub fn state_key(mode: ReadMode, table: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// CDC-L8: the incrementally kept segment JSON renders the same bookmark
+    /// bytes as serializing the whole struct (frozen shape, three segments,
+    /// numeric order across a two-digit index).
+    #[test]
+    fn parts_bookmark_is_byte_identical_to_the_struct() {
+        let mut segments = BTreeMap::new();
+        segments.insert(
+            0,
+            SegmentCursor::After(serde_json::json!({"pk": {"S": "a"}})),
+        );
+        segments.insert(2, SegmentCursor::Done);
+        segments.insert(
+            10,
+            SegmentCursor::After(serde_json::json!({"pk": {"N": "7"}})),
+        );
+        for request in [Some("abc".to_string()), None] {
+            let whole = ScanBookmark {
+                total_segments: 11,
+                segments: segments.clone(),
+                request: request.clone(),
+            };
+            let parts: BTreeMap<u32, Value> = segments
+                .iter()
+                .map(|(k, v)| (*k, serde_json::to_value(v).unwrap()))
+                .collect();
+            let built = ScanBookmark::value_of_parts(11, &parts, request.as_deref());
+            assert_eq!(built.to_string(), whole.to_value().to_string());
+            assert_eq!(ScanBookmark::from_value(&built), whole);
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

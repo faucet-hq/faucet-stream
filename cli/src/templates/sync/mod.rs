@@ -254,58 +254,92 @@ fn parse_sync_file(text: &str, path: &Path) -> CliResult<SyncFile> {
 
 /// Snapshot the registry's view of every template under `prefix`.
 pub async fn local_snapshot(store: &TemplateStore, prefix: &str) -> CliResult<Vec<LocalTemplate>> {
-    let summaries = crate::templates::list_with_state(store).await?;
+    use futures::StreamExt as _;
+    let all = store
+        .template_list()
+        .await
+        .map_err(|e| crate::templates::store::registry_err("template registry read", e))?;
+    // Templates of other origins are left out before any per-template read; the
+    // reads of the rest overlap (in order) instead of queueing one by one
+    // (#1190, GAP5-L4).
+    let mut snapshots = futures::stream::iter(
+        all.into_iter()
+            .filter(|s| s.id.starts_with(prefix))
+            .map(|s| local_template(store, s)),
+    )
+    .buffered(8);
     let mut out = Vec::new();
-    for s in summaries {
-        if !s.id.starts_with(prefix) {
-            continue;
-        }
-        let state = match s.state {
-            Some(st) => st,
-            None => crate::templates::template_state(store, &s.id).await?,
-        };
-        // Sync reasons about the newest *registered* body, so a version this
-        // registry retired still counts as the one the origin last delivered.
-        let newest = state.versions.first().copied();
-        let newest_hash = match newest {
-            Some(v) => match store.template_get(&s.id, Some(v)).await {
-                Ok(Some(rec)) => plan::stored_body_hash(&rec.body).ok(),
-                Ok(None) => None,
-                Err(e) => {
-                    return Err(crate::templates::store::registry_err(
-                        "template registry read",
-                        e,
-                    ));
-                }
-            },
-            None => None,
-        };
-        let launched = store
-            .template_launches(&s.id)
-            .await
-            .map_err(|e| crate::templates::store::registry_err("template registry read", e))?
-            .into_iter()
-            .map(|l| l.version)
-            .collect();
-        let newest_retirement = newest.and_then(|v| state.version_deprecation(v));
-        out.push(LocalTemplate {
-            newest_deprecated: newest_retirement.is_some(),
-            newest_deprecated_by: newest_retirement.and_then(|d| d.record.deprecated_by.clone()),
-            tags: state.tags.clone(),
-            deprecated_by: state
-                .deprecation
-                .as_ref()
-                .and_then(|d| d.deprecated_by.clone()),
-            deprecation_reason: state.deprecation.as_ref().and_then(|d| d.reason.clone()),
-            id: s.id,
-            status: state.status,
-            newest,
-            newest_hash,
-            stable: state.stable,
-            launched,
-        });
+    while let Some(one) = snapshots.next().await {
+        out.extend(one?);
     }
     Ok(out)
+}
+
+/// One template's registry view for the sync plan.
+async fn local_template(
+    store: &TemplateStore,
+    s: crate::serve::history::templates::TemplateSummary,
+) -> CliResult<Option<LocalTemplate>> {
+    let mut state = match store.template_state(&s.id).await {
+        Ok(state) => state,
+        // A template whose stored numbers are damaged is left out of the plan,
+        // as `list_with_state` leaves it out.
+        Err(e) if crate::serve::history::sql::stored_number_damaged(&e) => return Ok(None),
+        Err(e) => {
+            return Err(crate::templates::store::registry_err(
+                "template registry read",
+                e,
+            ));
+        }
+    };
+    crate::templates::bundle::annotate(store, &s.id, &mut state).await?;
+    // Sync reasons about the newest *registered* body, so a version this
+    // registry retired still counts as the one the origin last delivered.
+    let newest = state.versions.first().copied();
+    let newest_hash = match newest {
+        Some(v) => match store.template_get(&s.id, Some(v)).await {
+            Ok(Some(rec)) => {
+                // Parsing and re-serializing the body is CPU work: off the
+                // async workers.
+                tokio::task::spawn_blocking(move || plan::stored_body_hash(&rec.body).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            Ok(None) => None,
+            Err(e) => {
+                return Err(crate::templates::store::registry_err(
+                    "template registry read",
+                    e,
+                ));
+            }
+        },
+        None => None,
+    };
+    let launched = store
+        .template_launches(&s.id)
+        .await
+        .map_err(|e| crate::templates::store::registry_err("template registry read", e))?
+        .into_iter()
+        .map(|l| l.version)
+        .collect();
+    let newest_retirement = newest.and_then(|v| state.version_deprecation(v));
+    Ok(Some(LocalTemplate {
+        newest_deprecated: newest_retirement.is_some(),
+        newest_deprecated_by: newest_retirement.and_then(|d| d.record.deprecated_by.clone()),
+        tags: state.tags.clone(),
+        deprecated_by: state
+            .deprecation
+            .as_ref()
+            .and_then(|d| d.deprecated_by.clone()),
+        deprecation_reason: state.deprecation.as_ref().and_then(|d| d.reason.clone()),
+        id: s.id,
+        status: state.status,
+        newest,
+        newest_hash,
+        stable: state.stable,
+        launched,
+    }))
 }
 
 fn origin_lock(origin: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -690,6 +724,15 @@ async fn sync_origin_inner(
     }
     hold_namespaced_templates(origin, &mut paired.templates);
     let local = local_snapshot(store, &origin.prefix).await?;
+    // Hash the origin's bodies off the async workers; the plan then finds
+    // every hash in the memo.
+    let bodies: Vec<String> = paired.templates.iter().map(|r| r.body.clone()).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for body in &bodies {
+            let _ = plan::body_hash(body);
+        }
+    })
+    .await;
     let plan = plan::plan(origin, &paired.templates, &local);
     tracing::info!(
         origin = %origin.name,

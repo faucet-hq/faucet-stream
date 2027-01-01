@@ -322,6 +322,73 @@ macro_rules! primary {
     }};
 }
 
+/// [`primary!`] for a statement that is not idempotent (`n = n + 1`, a grant,
+/// a give-back): only an acquire timeout is retried, because no connection was
+/// taken and nothing was sent. Any other connectivity error may have arrived
+/// after the statement committed, so it is returned as it is, never replayed
+/// (#1190, SERVE-HIST-L8).
+macro_rules! primary_once {
+    ($self:ident, $primary:ident => $pcall:expr) => {{
+        let $primary = $self.primary.get().expect("primary checked by the caller");
+        let attempts = async {
+            let mut attempt = 1u32;
+            loop {
+                match $pcall.await {
+                    Err(e) if e.is_pool_timeout() && attempt < PRIMARY_ATTEMPTS => {
+                        #[allow(clippy::disallowed_methods)] // history-store reconnect backoff
+                        tokio::time::sleep(RETRY_BASE * 4u32.pow(attempt - 1)).await;
+                        attempt += 1;
+                    }
+                    other => {
+                        if !matches!(&other, Err(e) if e.is_unreachable()) {
+                            $self.note_ok();
+                        }
+                        break other;
+                    }
+                }
+            }
+        };
+        match call_bound() {
+            Some(bound) => match tokio::time::timeout(bound, attempts).await {
+                Ok(answer) => answer,
+                Err(_) => Err(timed_out(bound)),
+            },
+            None => attempts.await,
+        }
+    }};
+}
+
+/// [`strict!`] over [`primary_once!`]. An ambiguous connectivity error is
+/// returned to the caller without tripping the history: one dropped
+/// connection after a commit must not flip the whole server to degraded (the
+/// retries that used to absorb it are exactly what cannot be used here). The
+/// next ordinary call, or the recovery probe, trips it if the primary is
+/// really down. Counted in `faucet_serve_history_ambiguous_total{op}`.
+macro_rules! strict_once {
+    ($self:ident, $op:literal, $primary:ident => $pcall:expr, $fb:ident => $fcall:expr) => {{
+        if $self.memory_only() {
+            let $fb = &$self.fallback;
+            return $fcall.await;
+        }
+        if $self.is_degraded() {
+            return Err($self.unavailable());
+        }
+        match primary_once!($self, $primary => $pcall) {
+            Ok(v) => Ok(v),
+            Err(e) if e.is_pool_timeout() && $self.should_trip(&e) => {
+                $self.trip(&e);
+                Err($self.unavailable())
+            }
+            Err(e) => {
+                if e.is_unreachable() {
+                    crate::serve::metrics::history_ambiguous($op);
+                }
+                Err(e)
+            }
+        }
+    }};
+}
+
 /// Run-record, log, audit, catalog and usage traffic: served by the primary
 /// while it is healthy. Only a connectivity failure that survives the retries
 /// trips the wrapper, after which the in-memory fallback serves the call (and
@@ -460,6 +527,22 @@ impl RunHistory for FallbackHistory {
         idem_key: Option<&str>,
     ) -> Result<super::AdmitOutcome, HistoryError> {
         strict!(self, p => p.insert_new_confirming(rec, idem_key), f => f.insert_new_confirming(rec, idem_key))
+    }
+    async fn idempotency_set_digest(
+        &self,
+        key: &str,
+        run_id: &str,
+        digest: &str,
+    ) -> Result<(), HistoryError> {
+        strict!(self, p => p.idempotency_set_digest(key, run_id, digest), f => f.idempotency_set_digest(key, run_id, digest))
+    }
+    async fn idempotency_by_digest(
+        &self,
+        key: &str,
+        digest: &str,
+        window: Duration,
+    ) -> Result<Option<String>, HistoryError> {
+        strict!(self, p => p.idempotency_by_digest(key, digest, window), f => f.idempotency_by_digest(key, digest, window))
     }
     async fn claim_idempotency_confirmed(
         &self,
@@ -752,11 +835,23 @@ impl RunHistory for FallbackHistory {
     ) -> Result<Vec<super::UnusedEvents>, HistoryError> {
         strict!(self, p => p.dataset_events_unused(query), f => f.dataset_events_unused(query))
     }
+    async fn dataset_events_fence(
+        &self,
+    ) -> Result<(i64, chrono::DateTime<chrono::Utc>), HistoryError> {
+        strict!(self, p => p.dataset_events_fence(), f => f.dataset_events_fence())
+    }
     async fn dataset_events_newest_seq(&self) -> Result<i64, HistoryError> {
         strict!(self, p => p.dataset_events_newest_seq(), f => f.dataset_events_newest_seq())
     }
     async fn dataset_events_oldest_seq(&self) -> Result<Option<i64>, HistoryError> {
         strict!(self, p => p.dataset_events_oldest_seq(), f => f.dataset_events_oldest_seq())
+    }
+    async fn mark_run_datasets_rolled_back(
+        &self,
+        run_id: &str,
+        dataset_ids: &[String],
+    ) -> Result<usize, HistoryError> {
+        strict!(self, p => p.mark_run_datasets_rolled_back(run_id, dataset_ids), f => f.mark_run_datasets_rolled_back(run_id, dataset_ids))
     }
     async fn mark_run_rolled_back(&self, run_id: &str) -> Result<usize, HistoryError> {
         strict!(self, p => p.mark_run_rolled_back(run_id), f => f.mark_run_rolled_back(run_id))
@@ -800,7 +895,7 @@ impl RunHistory for FallbackHistory {
         strict!(self, p => p.finalize_completed_sharded_parents(), f => f.finalize_completed_sharded_parents())
     }
     async fn trigger_edge_rise(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
-        strict!(self, p => p.trigger_edge_rise(trigger), f => f.trigger_edge_rise(trigger))
+        strict_once!(self, "trigger_edge_rise", p => p.trigger_edge_rise(trigger), f => f.trigger_edge_rise(trigger))
     }
     async fn trigger_edge_rearm(&self, trigger: &str) -> Result<(), HistoryError> {
         strict!(self, p => p.trigger_edge_rearm(trigger), f => f.trigger_edge_rearm(trigger))
@@ -809,7 +904,7 @@ impl RunHistory for FallbackHistory {
         strict!(self, p => p.trigger_edge_current(trigger), f => f.trigger_edge_current(trigger))
     }
     async fn trigger_edge_retract(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
-        strict!(self, p => p.trigger_edge_retract(trigger, ordinal), f => f.trigger_edge_retract(trigger, ordinal))
+        strict_once!(self, "trigger_edge_retract", p => p.trigger_edge_retract(trigger, ordinal), f => f.trigger_edge_retract(trigger, ordinal))
     }
     async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
         strict!(self, p => p.trigger_edge_confirm(trigger, ordinal), f => f.trigger_edge_confirm(trigger, ordinal))
@@ -889,7 +984,9 @@ impl RunHistory for FallbackHistory {
         via!(self, p => p.delete_damaged_run_logs(run_id), f => f.delete_damaged_run_logs(run_id))
     }
     async fn log_ship_add_dropped(&self, run_id: &str, n: u64) -> Result<(), HistoryError> {
-        via!(self, p => p.log_ship_add_dropped(run_id, n), f => f.log_ship_add_dropped(run_id, n))
+        // An arithmetic `+ n`: never replayed after an unknown outcome (a lost
+        // count only under-reports, #1190 SERVE-HIST-L8).
+        strict_once!(self, "log_ship_add_dropped", p => p.log_ship_add_dropped(run_id, n), f => f.log_ship_add_dropped(run_id, n))
     }
     async fn log_ship_mark_notified(
         &self,
@@ -1073,7 +1170,7 @@ impl RunHistory for FallbackHistory {
         want: (u64, u64),
         max: (Option<u64>, Option<u64>),
     ) -> Result<faucet_core::BudgetGrant, HistoryError> {
-        strict!(self, p => p.budget_grant(run_id, want, max), f => f.budget_grant(run_id, want, max))
+        strict_once!(self, "budget_grant", p => p.budget_grant(run_id, want, max), f => f.budget_grant(run_id, want, max))
     }
     async fn budget_give_back(
         &self,
@@ -1081,7 +1178,7 @@ impl RunHistory for FallbackHistory {
         records: u64,
         bytes: u64,
     ) -> Result<(), HistoryError> {
-        strict!(self, p => p.budget_give_back(run_id, records, bytes), f => f.budget_give_back(run_id, records, bytes))
+        strict_once!(self, "budget_give_back", p => p.budget_give_back(run_id, records, bytes), f => f.budget_give_back(run_id, records, bytes))
     }
     async fn budget_spent(&self, run_id: &str) -> Result<Option<(u64, u64)>, HistoryError> {
         strict!(self, p => p.budget_spent(run_id), f => f.budget_spent(run_id))
@@ -1342,6 +1439,12 @@ impl RunHistory for FallbackHistory {
     async fn meta_put(&self, key: &str, value: &str) -> Result<(), HistoryError> {
         strict!(self, p => p.meta_put(key, value), f => f.meta_put(key, value))
     }
+    async fn meta_list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, HistoryError> {
+        strict!(self, p => p.meta_list(prefix), f => f.meta_list(prefix))
+    }
     async fn meta_delete(&self, key: &str) -> Result<(), HistoryError> {
         strict!(self, p => p.meta_delete(key), f => f.meta_delete(key))
     }
@@ -1367,6 +1470,9 @@ impl RunHistory for FallbackHistory {
     async fn schedule_list(&self) -> Result<Vec<super::schedules::ScheduleRecord>, HistoryError> {
         strict!(self, p => p.schedule_list(), f => f.schedule_list())
     }
+    async fn schedule_stamps(&self) -> Result<Option<Vec<(String, String)>>, HistoryError> {
+        strict!(self, p => p.schedule_stamps(), f => f.schedule_stamps())
+    }
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         strict!(self, p => p.schedule_delete(name), f => f.schedule_delete(name))
     }
@@ -1382,6 +1488,14 @@ impl RunHistory for FallbackHistory {
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
         strict!(self, p => p.feed_insert(feed), f => f.feed_insert(feed))
     }
+    async fn feed_insert_limited(
+        &self,
+        feed: &super::feeds::FeedRecord,
+        tenant_max: u64,
+        other_feeds: u64,
+    ) -> Result<super::feeds::FeedInsert, HistoryError> {
+        strict!(self, p => p.feed_insert_limited(feed, tenant_max, other_feeds), f => f.feed_insert_limited(feed, tenant_max, other_feeds))
+    }
     async fn feed_replace(
         &self,
         expected: &super::feeds::FeedRecord,
@@ -1391,6 +1505,27 @@ impl RunHistory for FallbackHistory {
     }
     async fn feed_get(&self, key: &str) -> Result<Option<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_get(key), f => f.feed_get(key))
+    }
+    async fn schedule_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::schedules::ScheduleRecord>, HistoryError> {
+        strict!(self, p => p.schedule_list_lenient(), f => f.schedule_list_lenient())
+    }
+    async fn feed_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::feeds::FeedRecord>, HistoryError> {
+        strict!(self, p => p.feed_list_lenient(), f => f.feed_list_lenient())
+    }
+    async fn feed_token_list_lenient(
+        &self,
+        feed: Option<&str>,
+    ) -> Result<super::Lenient<super::feeds::FeedTokenRecord>, HistoryError> {
+        strict!(self, p => p.feed_token_list_lenient(feed), f => f.feed_token_list_lenient(feed))
+    }
+    async fn tenant_list_lenient(
+        &self,
+    ) -> Result<super::Lenient<super::tenants::TenantRecord>, HistoryError> {
+        strict!(self, p => p.tenant_list_lenient(), f => f.tenant_list_lenient())
     }
     async fn feed_list(&self) -> Result<Vec<super::feeds::FeedRecord>, HistoryError> {
         strict!(self, p => p.feed_list(), f => f.feed_list())
@@ -1409,6 +1544,12 @@ impl RunHistory for FallbackHistory {
         token: &super::feeds::FeedTokenRecord,
     ) -> Result<bool, HistoryError> {
         strict!(self, p => p.feed_token_insert(token), f => f.feed_token_insert(token))
+    }
+    async fn feed_token_delete(
+        &self,
+        expected: &super::feeds::FeedTokenRecord,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.feed_token_delete(expected), f => f.feed_token_delete(expected))
     }
     async fn feed_token_replace(
         &self,
@@ -1623,6 +1764,77 @@ mod tests {
         fn pool_saturated(&self) -> bool {
             true
         }
+    }
+
+    /// A primary whose `budget_grant` fails after it may have committed.
+    struct AmbiguousGrant(&'static std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl RunHistory for AmbiguousGrant {
+        async fn claim_idempotency(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Duration,
+        ) -> Result<Claim, HistoryError> {
+            Err(io_error())
+        }
+        async fn upsert(&self, _: &RunRecord) -> Result<(), HistoryError> {
+            Err(io_error())
+        }
+        async fn get(&self, _: &str) -> Result<Option<RunRecord>, HistoryError> {
+            Err(io_error())
+        }
+        async fn list(&self, _: &ListFilter) -> Result<ListPage, HistoryError> {
+            Err(io_error())
+        }
+        async fn delete(&self, _: &str) -> Result<DeleteOutcome, HistoryError> {
+            Err(io_error())
+        }
+        async fn purge_expired(&self, _: Duration) -> Result<usize, HistoryError> {
+            Err(io_error())
+        }
+        async fn recover_orphans(&self) -> Result<usize, HistoryError> {
+            Err(io_error())
+        }
+        async fn budget_grant(
+            &self,
+            _: &str,
+            _: (u64, u64),
+            _: (Option<u64>, Option<u64>),
+        ) -> Result<faucet_core::BudgetGrant, HistoryError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(io_error())
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+    }
+
+    /// #1190 SERVE-HIST-L8: a counter statement that fails with a connectivity
+    /// error that may have landed is neither replayed nor allowed to flip the
+    /// whole history to degraded.
+    #[tokio::test]
+    async fn an_ambiguous_error_on_a_counter_is_not_replayed_and_does_not_trip() {
+        static GRANTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        GRANTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let h = FallbackHistory::healthy(
+            Box::new(AmbiguousGrant(&GRANTS)),
+            Duration::from_secs(60),
+            "test",
+        );
+        let err = h.budget_grant("r", (1, 0), (None, None)).await.unwrap_err();
+        assert!(err.is_unreachable(), "{err}");
+        assert_eq!(
+            GRANTS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a counter statement is sent once"
+        );
+        assert!(
+            !h.is_degraded(),
+            "one ambiguous error does not degrade the server"
+        );
     }
 
     fn queued() -> RunRecord {

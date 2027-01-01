@@ -44,6 +44,11 @@ fn test_config() -> ServeConfig {
         auth: AuthMode::None,
         max_concurrent_runs: 4,
         max_queued_runs: 16,
+        max_run_concurrency: 1024,
+        run_log_level: None,
+        http: Default::default(),
+        callback_limits: Default::default(),
+        refuse_trigger_loops: false,
         default_config_path: None,
         history: HistoryBackendSpec::Memory,
         cors_origins: vec![],
@@ -512,6 +517,8 @@ async fn a_pending_fire_is_resubmitted_with_its_stored_key() {
         depth: fire_depth(&events),
         events,
         attempts: 2,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -646,6 +653,8 @@ async fn a_pending_fire_whose_upstream_was_rolled_back_is_dropped() {
         depth: 1,
         events,
         attempts: 0,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -1208,6 +1217,8 @@ async fn store_pending(state: &ServerState, compiled: &CompiledTriggers, attempt
         depth: fire_depth(&events),
         events,
         attempts,
+        last_attempt_at: None,
+        kept: false,
     });
     state
         .history()
@@ -1331,15 +1342,25 @@ async fn a_full_queue_keeps_the_pending_fire() {
     assert!(fired_runs(&state).await.is_empty());
 }
 
+/// A trigger whose config file cannot be read when it fires: the submission
+/// errors without being a refusal (a retry may read it), which is what counts
+/// as an attempt. A draining server is not an error any more (DSTRIG-M2), so
+/// these tests no longer use it to make one.
+fn with_unreadable_config(mut compiled: CompiledTriggers) -> CompiledTriggers {
+    compiled.triggers[0].spec.config = Some(faucet_cli::serve::triggers::spec::PipelineRef::Path(
+        "/nonexistent-dir/faucet-trigger.yaml".into(),
+    ));
+    compiled
+}
+
 /// An erroring submission is attempted again, and dropped on the last
 /// attempt, naming the error each time.
 #[tokio::test]
 async fn a_fire_that_keeps_erroring_is_retried_then_dropped() {
     let _log = logs();
     let down = Downstream::new();
-    let compiled = compile(&down, &[A], "wait_for: any");
+    let compiled = with_unreadable_config(compile(&down, &[A], "wait_for: any"));
     let state = state_over(memory(), &compiled);
-    state.set_draining();
     let mut w = watcher(&compiled);
     emit(&*state.history(), update("u1", A)).await;
     for attempt in 1..=4u32 {
@@ -1459,12 +1480,21 @@ async fn a_refused_tenant_fire_is_reported_for_the_tenant_and_skipped() {
 async fn the_supervised_watcher_fires_and_reports_an_unseen_dataset() {
     let down = Downstream::new();
     let compiled = compile(&down, &[A, B], "wait_for: any\npoll_interval_secs: 1");
-    let state = state_over(memory(), &compiled);
+    // Retention longer than the trigger's default join window, or the window
+    // itself is the first standing problem (DSTRIG-L7).
+    let mut cfg = test_config();
+    cfg.retain_terminal_runs = Duration::from_secs(30 * 86_400);
+    let state = state_over_config(&cfg, memory(), &compiled);
     emit(&*state.history(), update("u1", A)).await;
     let shutdown = CancellationToken::new();
     let handles =
         faucet_cli::serve::triggers::spawn_watchers(state.clone(), &compiled, shutdown.clone());
-    assert_eq!(handles.len(), 1, "one supervised dataset_updated watcher");
+    // The watcher, and with the catalog the loop re-check that runs beside it.
+    assert_eq!(
+        handles.len(),
+        1 + usize::from(cfg!(feature = "catalog")),
+        "one supervised dataset_updated watcher (+ the loop re-check)"
+    );
     wait_terminal(&state, 1).await;
     assert_eq!(
         fired_runs(&state).await[0].labels["trigger_upstream_run"],
@@ -1553,6 +1583,7 @@ async fn the_default_dataset_event_reads_report_nothing() {
         max_quarantined: 0,
         completed_only: true,
         not_before: None,
+        oldest_floor: None,
     };
     let h = Bare;
     assert!(
@@ -1616,14 +1647,20 @@ async fn a_trigger_whose_pipeline_writes_what_it_watches_is_refused_at_load() {
     let looping = compile_file(
         "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///loop/out']\n    config: { version: 1, name: looper }\n",
     );
-    let err = cycles::check(&h, &looping).await.unwrap_err();
-    assert!(err.contains("form a loop: again -> again"), "{err}");
+    let cycle = cycles::check(&h, &looping)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("form a loop: again -> again"),
+        "{cycle:?}"
+    );
 
     // The same trigger over a dataset its pipeline does not write is fine.
     let fine = compile_file(
         "version: 1\ntriggers:\n  - name: again\n    type: dataset_updated\n    datasets: ['file:///elsewhere']\n    config: { version: 1, name: looper }\n",
     );
-    cycles::check(&h, &fine).await.unwrap();
+    assert_eq!(cycles::check(&h, &fine).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -1639,8 +1676,14 @@ async fn a_loop_through_two_triggers_names_both() {
     let compiled = compile_file(
         "version: 1\ntriggers:\n  - name: a\n    type: dataset_updated\n    datasets: ['file:///c/x']\n    config: { version: 1, name: pa }\n  - name: b\n    type: dataset_updated\n    datasets: ['file:///c/y']\n    config: { version: 1, name: pb }\n",
     );
-    let err = cycles::check(&h, &compiled).await.unwrap_err();
-    assert!(err.contains("a -> b -> a"), "{err}");
+    let cycle = cycles::check(&h, &compiled)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("a -> b -> a"),
+        "{cycle:?}"
+    );
 }
 
 /// The pipeline's name is read from a config file as well as an inline
@@ -1676,8 +1719,14 @@ async fn the_loop_check_reads_a_config_files_pipeline_name() {
     h.catalog_record(&observe("fromfile", "file:///f/in", "file:///f/out"))
         .await
         .unwrap();
-    let err = cycles::check(&h, &compiled).await.unwrap_err();
-    assert!(err.contains("filed -> filed"), "{err}");
+    let cycle = cycles::check(&h, &compiled)
+        .await
+        .unwrap()
+        .expect("the catalog's evidence names a loop");
+    assert!(
+        cycles::loop_message(&cycle).contains("filed -> filed"),
+        "{cycle:?}"
+    );
 }
 
 /// Nothing is read from the catalog when no trigger names its pipeline.
@@ -1692,4 +1741,509 @@ async fn the_loop_check_passes_when_no_target_is_known() {
     cycles::check(&h, &compile_file("version: 1\ntriggers: []\n"))
         .await
         .unwrap();
+}
+
+/// #1190 DSTRIG-M3 / M4: after a fire settles the scope is evaluated again,
+/// so the backlog it reports is the remainder, and nothing is left waiting for
+/// an unrelated event.
+#[tokio::test]
+async fn the_backlog_is_recounted_after_a_fire() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up-a", A)).await;
+    emit(&*state.history(), update("up-b", B)).await;
+    assert!(poll(&mut w, &state).await);
+    let status = state.triggers().dataset_status("roll").unwrap();
+    assert_eq!(status.backlog, 0, "the fired updates are not a backlog");
+    // An `any` fire consumes every ready dataset's update: one run, and
+    // nothing is left for the next poll to fire without a new event.
+    let st = stored(&state, None).await;
+    assert_eq!((st.used[A], st.used[B]), (1, 2));
+    wait_terminal(&state, 1).await;
+    assert!(!poll(&mut w, &state).await);
+    assert_eq!(fired_runs(&state).await.len(), 1);
+}
+
+/// #1190 DSTRIG-L14 / L15: a reference is looked for on every poll until it
+/// is seen, so the problem clears on the poll after the first event.
+#[tokio::test]
+async fn a_dataset_seen_later_clears_the_problem_on_the_next_poll() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A, B], "wait_for: any");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    poll(&mut w, &state).await;
+    assert_eq!(
+        state.triggers().dataset_status("roll").unwrap().never_seen,
+        [B.to_string()]
+    );
+    emit(&*state.history(), update("u2", B)).await;
+    poll(&mut w, &state).await;
+    assert!(
+        state
+            .triggers()
+            .dataset_status("roll")
+            .unwrap()
+            .never_seen
+            .is_empty(),
+        "seen, so not looked for again"
+    );
+    assert!(w.standing_problem().is_none());
+}
+
+/// #1190 DSTRIG-M2: a fire that meets a draining server is kept, never
+/// counted toward being dropped.
+#[tokio::test]
+async fn a_fire_submitted_while_draining_is_kept() {
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "");
+    let state = state_over(memory(), &compiled);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("up-a", A)).await;
+    state.set_draining();
+    for _ in 0..8 {
+        assert!(!poll(&mut w, &state).await);
+    }
+    let st = stored(&state, None).await;
+    let pending = st.pending.expect("the fire is still pending");
+    assert_eq!(pending.attempts, 0, "a draining server is not an attempt");
+    assert!(fired_runs(&state).await.is_empty());
+}
+
+fn every_scope() -> faucet_cli::serve::history::EventScope {
+    faucet_cli::serve::history::EventScope {
+        server: true,
+        tenants: Vec::new(),
+    }
+}
+
+/// #1190 DSTRIG-L5: the events of a run deleted by hand are purged (after the
+/// retention window) instead of staying forever.
+#[tokio::test]
+async fn the_events_of_a_deleted_run_are_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "a").await;
+    emit(&*h, update("gone", A)).await;
+    emit(&*h, update("kept", B)).await;
+    h.delete("gone").await.unwrap();
+    // Not consumed yet and inside retention: still there for a trigger.
+    h.purge_expired(Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(
+        h.dataset_events_after(&[A.to_string()], &every_scope(), 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Past retention: the orphan goes, the live run's events stay with it.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    h.purge_expired(Duration::ZERO).await.unwrap();
+    assert!(
+        h.dataset_events_after(&[A.to_string()], &every_scope(), 0, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the deleted run's event is purged"
+    );
+    assert!(
+        h.meta_get("dataset_events_purged_through")
+            .await
+            .unwrap()
+            .is_some(),
+        "the purge mark advanced"
+    );
+}
+
+/// #1190 DSTRIG-L2: rolling back one dataset marks only its events.
+#[tokio::test]
+async fn a_rollback_marks_only_the_datasets_it_undid() {
+    let dir = tempfile::tempdir().unwrap();
+    let histories: Vec<Arc<dyn RunHistory>> = vec![memory(), sqlite(&dir, "b").await];
+    for h in histories {
+        let mut running = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+        running.status = RunStatus::Running;
+        h.upsert(&running).await.unwrap();
+        let mut done = running.clone();
+        done.status = RunStatus::Completed;
+        done.finished_at = Some(Utc::now());
+        let writes: Vec<DatasetWrite> = [A, B]
+            .iter()
+            .map(|d| DatasetWrite {
+                dataset_id: d.to_string(),
+                dataset_uri: format!("file:///{d}"),
+                records: 5,
+                quarantined: 0,
+            })
+            .collect();
+        assert!(h.finalize_owned_with(&done, &writes).await.unwrap());
+        let n = h
+            .mark_run_datasets_rolled_back("r", &[A.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let rolled = |d: &str| {
+            let h = h.clone();
+            let d = d.to_string();
+            async move {
+                h.dataset_events_after(&[d], &every_scope(), 0, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.rolled_back)
+            }
+        };
+        assert!(rolled(A).await && !rolled(B).await);
+    }
+}
+
+/// #1190 DSTRIG-L19: a run that wrote thousands of distinct datasets finalizes
+/// (multi-row inserts) and every event is recorded in order.
+#[tokio::test]
+async fn a_run_with_thousands_of_datasets_finalizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = sqlite(&dir, "c").await;
+    let mut running = RunRecord::queued("big".into(), None, BTreeMap::new(), None, Utc::now());
+    running.status = RunStatus::Running;
+    h.upsert(&running).await.unwrap();
+    let mut done = running.clone();
+    done.status = RunStatus::Completed;
+    done.finished_at = Some(Utc::now());
+    let writes: Vec<DatasetWrite> = (0..1_200)
+        .map(|i| DatasetWrite {
+            dataset_id: format!("d{i:05}"),
+            dataset_uri: format!("file:///d{i}"),
+            records: 1,
+            quarantined: 0,
+        })
+        .collect();
+    assert!(h.finalize_owned_with(&done, &writes).await.unwrap());
+    assert_eq!(h.dataset_events_newest_seq().await.unwrap(), 1_200);
+    let ids: Vec<String> = writes.iter().map(|w| w.dataset_id.clone()).collect();
+    let events = h
+        .dataset_events_after(&ids[..1000], &every_scope(), 0, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1_000);
+}
+
+/// #1190 DSTRIG-L6: deleting a tenant deletes its dataset-trigger state, so a
+/// tenant re-created under the same id starts fresh, and never touches the
+/// server-scope state of a trigger named like the tenant.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn deleting_a_tenant_deletes_its_dataset_trigger_state() {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\ntenants: [acme]");
+    let state = state_over(memory(), &compiled);
+    state
+        .history()
+        .tenant_upsert(&TenantRecord {
+            id: "acme".into(),
+            name: None,
+            labels: Default::default(),
+            limits: Default::default(),
+            notifications: Vec::new(),
+            notifications_sealed: None,
+            suspended: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: "test".into(),
+        })
+        .await
+        .unwrap();
+    let mut w = watcher(&compiled);
+    let mut acme = update("acme-run", A);
+    acme.tenant = Some("acme");
+    emit(&*state.history(), acme).await;
+    assert!(poll(&mut w, &state).await);
+    wait_terminal(&state, 1).await;
+    let key = state_key("roll", Some("acme"));
+    assert!(state.history().meta_get(&key).await.unwrap().is_some());
+    // A key of the same family that is another trigger's server-scope state.
+    let lookalike = "trigger_dataset:acme";
+    state.history().meta_put(lookalike, "{}").await.unwrap();
+    let report = faucet_cli::serve::tenants::delete_tenant(&state, "acme")
+        .await
+        .unwrap();
+    assert_eq!(report.trigger_state, 1);
+    assert!(state.history().meta_get(&key).await.unwrap().is_none());
+    assert!(
+        state.history().meta_get(lookalike).await.unwrap().is_some(),
+        "a trigger named like the tenant keeps its own state"
+    );
+}
+
+// ── #1190: attempts and kept drops across replicas, a definition held by a
+// live peer, and the first update of a tenant that appeared after a sweep ──
+
+fn clustered_config() -> ServeConfig {
+    let mut cfg = test_config();
+    cfg.cluster.enabled = true;
+    // Retention longer than the default join window: the window is not the
+    // standing problem these tests look at (DSTRIG-L7).
+    cfg.retain_terminal_runs = Duration::from_secs(30 * 86_400);
+    cfg
+}
+
+fn state_over_config(
+    cfg: &ServeConfig,
+    history: Arc<dyn RunHistory>,
+    compiled: &CompiledTriggers,
+) -> ServerState {
+    ServerState::new(
+        cfg,
+        None,
+        CancellationToken::new(),
+        history,
+        LogHub::new(),
+        None,
+        TriggersHandle::from_compiled(&compiled.triggers),
+    )
+}
+
+fn member(id: &str, caps: Option<&[&str]>) -> faucet_cli::serve::history::InstanceRecord {
+    faucet_cli::serve::history::InstanceRecord {
+        instance_id: id.into(),
+        started_at: Utc::now(),
+        last_heartbeat: Utc::now(),
+        listen: None,
+        max_concurrent: 1,
+        in_flight: 0,
+        state_format: faucet_core::state_version::STATE_FORMAT,
+        pools: None,
+        capabilities: caps.map(|c| c.iter().map(|s| (*s).to_string()).collect()),
+        clock_offset_ms: None,
+    }
+}
+
+/// DSTRIG-M2: with every member keeping the timestamp, errors count once per
+/// poll interval however many polls happen inside it; while a member that
+/// does not keep it is live, each poll counts, as before.
+#[tokio::test]
+async fn errors_count_once_per_interval_while_every_member_keeps_the_timestamp() {
+    use faucet_cli::serve::history::{CAP_DATASET_EVENTS, CAP_TRIGGER_STATE_V2, InstanceHeartbeat};
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = with_unreadable_config(compile(&down, &[A], "wait_for: any"));
+    // A shared SQL history: the membership a poll re-reads is the database's,
+    // so an older member is one that really heartbeated without the field.
+    let dir = tempfile::tempdir().unwrap();
+    let mine = sqlite(&dir, "me").await;
+    let old = sqlite(&dir, "old").await;
+    let beat = |caps: &[&str]| InstanceHeartbeat {
+        started_at: Utc::now(),
+        listen: None,
+        max_concurrent: 1,
+        in_flight: 0,
+        state_format: faucet_core::state_version::STATE_FORMAT,
+        pools: faucet_cli::serve::pools::default_only(),
+        capabilities: caps.iter().map(|c| (*c).to_string()).collect(),
+        clock_offset_ms: None,
+    };
+    mine.heartbeat_instance(&beat(&[CAP_TRIGGER_STATE_V2, CAP_DATASET_EVENTS]))
+        .await
+        .unwrap();
+    let state = state_over_config(&clustered_config(), mine.clone(), &compiled);
+    let live = |h: &Arc<SqliteHistory>| {
+        let h = h.clone();
+        async move { h.live_instances(Duration::from_secs(60)).await.unwrap() }
+    };
+    state.cluster().set_live_members(live(&mine).await);
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    for _ in 0..4 {
+        let _ = w.poll(&state).await;
+    }
+    let st = stored(&state, None).await;
+    let pending = st.pending.expect("still pending");
+    assert_eq!(pending.attempts, 1, "four polls inside one interval");
+    assert!(pending.last_attempt_at.is_some());
+
+    // A member that predates the field is live: back to one attempt a poll.
+    old.heartbeat_instance(&beat(&[])).await.unwrap();
+    state.cluster().set_live_members(live(&mine).await);
+    let _ = w.poll(&state).await;
+    let st = stored(&state, None).await;
+    assert_eq!(st.pending.expect("pending").attempts, 2);
+}
+
+/// DSTRIG-L13: a fire that is kept (queue full) is counted once cluster-wide,
+/// through the stored mark.
+#[tokio::test]
+async fn a_kept_fire_is_marked_once_in_the_stored_state() {
+    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any");
+    let mut cfg = clustered_config();
+    cfg.max_queued_runs = 1;
+    let state = state_over_config(&cfg, memory(), &compiled);
+    state
+        .cluster()
+        .set_live_members(vec![member("me", Some(&[CAP_TRIGGER_STATE_V2]))]);
+    assert!(state.registry().try_reserve());
+    let mut w = watcher(&compiled);
+    emit(&*state.history(), update("u1", A)).await;
+    for _ in 0..3 {
+        assert!(!poll(&mut w, &state).await);
+    }
+    let st = stored(&state, None).await;
+    assert!(st.pending.expect("kept").kept, "marked for the cluster");
+    let info = state.triggers().list().remove(0);
+    assert_eq!(info.fired_total, 0, "a kept fire has not fired");
+}
+
+/// DSTRIG-L10: a state made under another definition by a server that is a
+/// live member stays with it; this server skips the trigger and says so, and
+/// takes the state over (one reset) once that server is gone.
+#[tokio::test]
+async fn a_live_peer_with_another_definition_keeps_the_state() {
+    use faucet_cli::serve::history::CAP_TRIGGER_STATE_V2;
+    let _log = logs();
+    let down = Downstream::new();
+    let history = memory();
+    let theirs = compile(&down, &[A], "wait_for: any");
+    let peer = state_over(history.clone(), &theirs);
+    peer.set_instance_id("peer");
+    let mut w_peer = watcher(&theirs);
+    emit(&*history, update("u1", A)).await;
+    assert!(poll(&mut w_peer, &peer).await);
+    let before = stored(&peer, None).await;
+    assert_eq!(before.writer.as_deref(), Some("peer"));
+
+    // This server runs the trigger over other datasets.
+    let ours = compile(&down, &[A, B], "wait_for: any");
+    let me = state_over_config(&clustered_config(), history.clone(), &ours);
+    me.set_instance_id("me");
+    me.cluster().set_live_members(vec![member(
+        "peer",
+        Some(&[
+            CAP_TRIGGER_STATE_V2,
+            faucet_cli::serve::history::CAP_DATASET_EVENTS,
+        ]),
+    )]);
+    let mut w_me = watcher(&ours);
+    w_me.poll(&me).await.unwrap();
+    let held = stored(&me, None).await;
+    assert_eq!(held.epoch, before.epoch, "not reset while the peer lives");
+    assert_eq!(held.spec, before.spec);
+    let problem = w_me.standing_problem().expect("a standing problem");
+    assert!(problem.contains("another server"), "{problem}");
+
+    // The peer's lease lapses: this server takes the state over, once.
+    me.cluster().set_live_members(Vec::new());
+    w_me.poll(&me).await.unwrap();
+    let taken = stored(&me, None).await;
+    assert_ne!(taken.epoch, before.epoch);
+    assert_ne!(taken.spec, before.spec);
+    assert_eq!(taken.writer.as_deref(), Some("me"));
+    // Only the held-by-a-peer problem is gone: B was never seen, which is its
+    // own standing problem (DSTRIG-L14).
+    assert!(
+        w_me.standing_problem()
+            .is_none_or(|p| !p.contains("another server")),
+        "{:?}",
+        w_me.standing_problem()
+    );
+    w_me.poll(&me).await.unwrap();
+    assert_eq!(stored(&me, None).await.epoch, taken.epoch, "one reset only");
+}
+
+/// DSTRIG-L11: a tenant that joins the selector after the first complete poll
+/// starts where that poll left off, so an update it recorded in between is new.
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn a_tenant_added_after_the_first_poll_fires_for_its_first_update() {
+    let _log = logs();
+    let down = Downstream::new();
+    let compiled = compile(&down, &[A], "wait_for: any\nstart_at: now\ntenants: all");
+    let state = state_over(memory(), &compiled);
+    register_tenants(&state, &["acme"]).await;
+    let mut w = watcher(&compiled);
+    assert!(!poll(&mut w, &state).await, "the first pass has nothing");
+
+    // globex appears and records its first update before the next poll.
+    register_tenants(&state, &["globex"]).await;
+    let mut first = update("globex-first", A);
+    first.tenant = Some("globex");
+    emit(&*state.history(), first).await;
+    assert!(poll(&mut w, &state).await, "its first update is new");
+    wait_terminal(&state, 1).await;
+    let runs = fired_runs(&state).await;
+    assert_eq!(runs[0].labels["trigger_upstream_run"], "globex-first");
+}
+
+/// PR #1194 review (A-2, DSTRIG-M1): a loop the catalog suggests starts the
+/// server with a warning by default and is refused with
+/// `--refuse-trigger-loops`.
+#[tokio::test]
+async fn a_suspected_trigger_loop_is_refused_only_with_the_flag() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("loop.db").display());
+    let history = SqliteHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        "loop".into(),
+    )
+    .await
+    .unwrap();
+    let observe = |uri: &str, role| DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    // p_a reads x and writes y; p_b reads y and writes x.
+    for (pipeline, from, to) in [("p_a", "csv://x", "csv://y"), ("p_b", "csv://y", "csv://x")] {
+        history
+            .catalog_record(&CatalogUpdate {
+                run_id: format!("run-{pipeline}"),
+                pipeline: pipeline.into(),
+                row: "default".into(),
+                recorded_at: chrono::Utc::now(),
+                sources: vec![observe(from, DatasetRole::Source)],
+                sink: observe(to, DatasetRole::Sink),
+                column_lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    drop(history);
+
+    let down = Downstream::new();
+    let trigger = |name: &str, watches: &str, pipeline: &str| {
+        format!(
+            "  - name: {name}\n    type: dataset_updated\n    datasets: [{watches}]\n    config: {}\n",
+            down.inline(pipeline)
+        )
+    };
+    let triggers = format!(
+        "version: 1\ntriggers:\n{}{}",
+        trigger("a", &dataset_id("csv://x"), "p_a"),
+        trigger("b", &dataset_id("csv://y"), "p_b"),
+    );
+    let triggers_path = dir.path().join("triggers.yaml");
+    std::fs::write(&triggers_path, triggers).unwrap();
+
+    let mut config = test_config();
+    config.history = HistoryBackendSpec::Sqlite(url);
+    config.triggers_path = Some(triggers_path);
+    config.refuse_trigger_loops = true;
+    let err = faucet_cli::serve::run_server(config, Default::default())
+        .await
+        .expect_err("the suspected loop refuses the start");
+    assert!(
+        err.to_string()
+            .contains("dataset_updated triggers form a loop"),
+        "{err}"
+    );
 }

@@ -75,10 +75,20 @@ pub struct OracleSourceConfig {
     /// Maximum pooled sessions. Defaults to 10.
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
-    /// Records per emitted page, also used as the fetch array size. `0` emits
-    /// the whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].
+    /// Records per emitted page. `0` emits the whole result set as one page.
+    /// Defaults to [`DEFAULT_BATCH_SIZE`]. The driver's fetch array is sized by
+    /// [`fetch_array_size`](Self::fetch_array_size), not by this.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Rows the driver fetches per round trip (`1` to `100000`). Unset, it is
+    /// `min(batch_size, 1000)` (1000 when `batch_size` is `0`). The driver
+    /// allocates this many rows times the sum of the maximum widths of every
+    /// selected column, so a large value on a wide row can need gigabytes:
+    /// size it as array x row width, and raise it only for a narrow result
+    /// read over a high-latency link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-caller-max" = 10_000))]
+    pub fetch_array_size: Option<u32>,
     /// Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
@@ -117,6 +127,25 @@ impl std::fmt::Debug for OracleSourceConfig {
     }
 }
 
+/// Upper bound of [`OracleSourceConfig::fetch_array_size`].
+pub const MAX_FETCH_ARRAY_SIZE: u32 = 100_000;
+
+/// Default driver fetch array: a page is never fetched in one array above this.
+const DEFAULT_FETCH_ARRAY_CAP: usize = 1000;
+
+impl OracleSourceConfig {
+    /// The rows fetched per round trip: the configured
+    /// [`fetch_array_size`](Self::fetch_array_size), else
+    /// `min(batch_size, 1000)` (1000 for `batch_size: 0`).
+    pub fn effective_fetch_array_size(&self) -> u32 {
+        match self.fetch_array_size {
+            Some(n) => n,
+            None if self.batch_size == 0 => DEFAULT_FETCH_ARRAY_CAP as u32,
+            None => self.batch_size.min(DEFAULT_FETCH_ARRAY_CAP) as u32,
+        }
+    }
+}
+
 impl OracleSourceConfig {
     /// A full-replication config with defaults elsewhere.
     pub fn new(connection: OracleConnectionConfig, query: impl Into<String>) -> Self {
@@ -126,6 +155,7 @@ impl OracleSourceConfig {
             params: Vec::new(),
             max_connections: default_max_connections(),
             batch_size: default_batch_size(),
+            fetch_array_size: None,
             statement_timeout_secs: default_statement_timeout_secs(),
             replication: OracleReplication::Full,
             state_key: None,
@@ -138,6 +168,13 @@ impl OracleSourceConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
         validate_batch_size(self.batch_size)?;
+        if let Some(n) = self.fetch_array_size
+            && !(1..=MAX_FETCH_ARRAY_SIZE).contains(&n)
+        {
+            return Err(FaucetError::Config(format!(
+                "oracle source: `fetch_array_size` must be between 1 and {MAX_FETCH_ARRAY_SIZE}, got {n}"
+            )));
+        }
         faucet_core::config::validate_pool_size("oracle", "max_connections", self.max_connections)?;
         if self.query.trim().is_empty() {
             return Err(FaucetError::Config(

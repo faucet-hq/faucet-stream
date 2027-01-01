@@ -185,12 +185,12 @@ pub async fn load(
         Option<()>,
         Option<crate::serve::history::policies::PolicyPin>,
     ) = (None, None);
-    let default_base = state.default_base();
+    let (default_base, default_base_digest) = state.default_base_snapshot();
     let references = state.references();
     let loading = crate::serve::load::load_submission_inputs(
         sub.body,
         sub.format,
-        default_base.as_ref(),
+        default_base.as_deref(),
         policy.as_ref(),
         principal.body_origin(),
         scope,
@@ -222,6 +222,8 @@ pub async fn load(
         other => other?,
     };
     loaded.policy_pin = policy_pin;
+    loaded.default_base = default_base;
+    loaded.default_base_digest = default_base_digest;
     if let Some(suffix) = sub.name_suffix {
         loaded.cfg.name = Some(delivery_pipeline_name(loaded.cfg.name.as_deref(), suffix));
     }
@@ -499,9 +501,9 @@ async fn policy_gate(
                 "denied",
             )
             .await;
-            return Err(ServeError::Unprocessable {
-                message: format!(
-                    "policy: {} violation(s) — {}",
+            return Err(ServeError::policy_refusal(
+                format!(
+                    "{} violation(s) — {}",
                     report.violations,
                     report
                         .all_violations()
@@ -509,8 +511,8 @@ async fn policy_gate(
                         .collect::<Vec<_>>()
                         .join("; ")
                 ),
-                details: serde_json::to_value(&report).ok(),
-            });
+                serde_json::to_value(&report).ok(),
+            ));
         }
     }
     #[cfg(not(feature = "policy"))]
@@ -575,6 +577,24 @@ static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::I
 pub fn forget_default_base_mismatch(run_id: &str) {
     FIRST_MISMATCH.remove(run_id);
 }
+
+/// Drop the mismatch clocks that are older than `max_age` and whose run is not
+/// live on this instance (#1190, SERVE-CORE-L20). A handed-back run keeps its
+/// entry on purpose, so a run nobody matches eventually fails instead of
+/// bouncing; pruning only bounds how long the entry of a run that never came
+/// back lives. A pruned run that returns starts one fresh grace. Returns how
+/// many entries were removed.
+pub fn prune_default_base_mismatches(
+    max_age: std::time::Duration,
+    live: &std::collections::BTreeSet<String>,
+) -> usize {
+    let before = FIRST_MISMATCH.len();
+    FIRST_MISMATCH.retain(|run_id, since| since.elapsed() < max_age || live.contains(run_id));
+    before.saturating_sub(FIRST_MISMATCH.len())
+}
+
+/// How long a mismatch clock outlives its run: two graces.
+pub const DEFAULT_BASE_MISMATCH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The marker a mismatch answer starts with, so the claim loop can hand the
 /// run back to a replica that matches instead of waiting in place.
@@ -754,7 +774,9 @@ pub fn governed_options(
         // Correlates notifications to the submitted run (#480).
         run_id: Some(run.run_id.clone()),
         execution: cfg.execution.clone(),
-        concurrency: run.concurrency,
+        // A stored run written before the ceiling (or by a peer with a higher
+        // one) never exceeds this server's (#1190, SERVE-CORE-L18).
+        concurrency: run.concurrency.map(|n| n.min(state.max_run_concurrency())),
         dry_run: false,
         limit: None,
         state_path_override: None,
@@ -816,6 +838,86 @@ pub enum Approval {
     Standing,
 }
 
+/// The prefix of a server-generated replay id.
+const REPLAY_ID_PREFIX: &str = "dlq-replay-";
+
+/// Refuse a caller-chosen replay id that is not `[A-Za-z0-9._-]{1,128}`, holds
+/// `::` (shard entries of the run registry are keyed `run::shard`), or
+/// imitates a generated id (`dlq-replay-` followed by anything but a UUID)
+/// (#1190, SERVE-CORE-L19).
+pub(crate) fn check_replay_id(id: &str) -> Result<(), String> {
+    let shape_ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !shape_ok {
+        return Err("id must be 1 to 128 characters of letters, digits, '.', '_' and '-'".into());
+    }
+    if let Some(rest) = id.strip_prefix(REPLAY_ID_PREFIX)
+        && uuid::Uuid::parse_str(rest).is_err()
+    {
+        return Err(format!(
+            "id must not start with '{REPLAY_ID_PREFIX}' unless it is a generated replay id"
+        ));
+    }
+    Ok(())
+}
+
+/// The run a request with `digest` under `key` replays, when the server can
+/// tell without loading the config: every member records and trusts request
+/// digests, the key's claim is this request's, and its run is still there
+/// and visible to the caller. Any failure falls back to the full path.
+async fn replay_by_digest(
+    state: &ServerState,
+    principal: &Principal,
+    key: &str,
+    digest: &str,
+) -> Option<SubmitResponse> {
+    match members_have(state, crate::serve::history::CAP_IDEM_REQUEST_DIGEST).await {
+        Ok(true) => {}
+        _ => return None,
+    }
+    let scoped = runner::idempotency_scope(principal.tenant(), key);
+    let run_id = match state
+        .history()
+        .idempotency_by_digest(&scoped, digest, state.idempotency_retention())
+        .await
+    {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::debug!(error = %e, "idempotency digest lookup failed; taking the full path");
+            return None;
+        }
+    };
+    let replay = runner::replay_response(state, &principal.actor(), &run_id)
+        .await
+        .ok()?;
+    crate::serve::metrics::record_idempotency_hit();
+    Some(replay)
+}
+
+/// The hosts an operator wrote into the body of `req` when it is a tenant's
+/// run of an operator's template; `None` for any other run.
+fn operator_hosts_of(principal: &Principal, req: &SubmitRequest) -> Option<Vec<String>> {
+    if principal.tenant().is_none()
+        || principal.caller_body()
+        || !req.trusted_config
+        || req.server_file
+        || !matches!(principal.origin(), Origin::Trusted)
+    {
+        return None;
+    }
+    let doc: serde_json::Value = match ConfigFormat::from(req.config_format) {
+        ConfigFormat::Json => serde_json::from_str(&req.config).ok()?,
+        ConfigFormat::Yaml => crate::yaml::from_str(&req.config).ok()?,
+    };
+    Some(crate::serve::load::operator_written_hosts(
+        &doc,
+        &req.caller_fields,
+    ))
+}
+
 /// Submit a run: approval first (a change request instead, when one is
 /// required), then every stage, then the run is queued — or stored pending
 /// for a cluster peer — and executed through [`super::run`].
@@ -847,6 +949,27 @@ pub async fn submit(
             details: None,
         });
     }
+    let ceiling = state.max_run_concurrency();
+    if req.concurrency.is_some_and(|n| n > ceiling) {
+        return Err(ServeError::Unprocessable {
+            message: format!(
+                "concurrency {} is above this server's ceiling of {ceiling} \
+                 (--max-run-concurrency)",
+                req.concurrency.unwrap_or_default()
+            ),
+            details: None,
+        });
+    }
+    runner::check_request_text(
+        principal.tenant(),
+        req.idempotency_key.as_deref(),
+        req.name.as_deref(),
+        req.reason.as_deref(),
+    )
+    .map_err(|message| ServeError::Unprocessable {
+        message,
+        details: None,
+    })?;
     if let Some(p) = req.pool.as_deref() {
         crate::serve::pools::resolve(Some(p), None)?;
     }
@@ -902,6 +1025,29 @@ pub async fn submit(
             crate::run_deps::LABEL_DEPENDS_ON.to_string(),
             crate::serve::history::labels::clamp_value(&deps.canonical()),
         );
+    }
+    // A tenant's run of the operator's template may reach the hosts the
+    // operator wrote into it although they are private; a host a param or a
+    // tenant connection supplied stays refused.
+    let hosts = operator_hosts_of(principal, &req);
+    let hosted;
+    let principal = match hosts {
+        Some(h) => {
+            hosted = principal.clone().with_operator_hosts(h);
+            &hosted
+        }
+        None => principal,
+    };
+    // A replay of a request the server already accepted is answered from its
+    // stored digest, before the config is loaded, its secrets fetched or the
+    // tenant's admission counted (#1190, SERVE-CORE-L13). Only an exact digest
+    // match for the run that made the claim short-circuits; anything else
+    // takes the full path, whose claim decides replay or conflict.
+    req.request_digest = runner::request_digest(state, principal, &req);
+    if let (Some(digest), Some(key)) = (&req.request_digest, &req.idempotency_key)
+        && let Some(replay) = replay_by_digest(state, principal, key, digest).await
+    {
+        return Ok(SubmitOutcome::Accepted(replay));
     }
     let admitted = admit(
         state,
@@ -1382,6 +1528,21 @@ pub async fn doctor(
 
 // ── Writing operations ───────────────────────────────────────────────────────
 
+/// The datasets a rollback undoes, from the invocations it covers: `None`
+/// when no invocation matched (an old record: the whole run's events), else
+/// the datasets those invocations wrote, possibly none (nothing is marked).
+fn undone_datasets(matching: &[&crate::serve::history::InvocationRecord]) -> Option<Vec<String>> {
+    if matching.is_empty() {
+        return None;
+    }
+    Some(
+        matching
+            .iter()
+            .filter_map(|i| i.dataset_write().map(|d| d.dataset_id))
+            .collect(),
+    )
+}
+
 fn original_pipeline_namespace(loaded: &LoadedSubmission) -> String {
     loaded
         .tenant
@@ -1614,6 +1775,17 @@ pub async fn rollback(
     };
     let nodes = loaded.nodes.clone();
     let dry_run = req.dry_run;
+    // The datasets this rollback undoes: those the matching invocation(s)
+    // wrote. A run's other rows keep their events (a trigger on them still
+    // fires). An invocation that cannot be found (an old record) falls back
+    // to the whole run (#1190, DSTRIG-L2).
+    let matching: Vec<&crate::serve::history::InvocationRecord> = rec
+        .invocations
+        .iter()
+        .filter(|i| i.run_id.as_deref() == Some(inputs.run_id.as_str()))
+        .filter(|i| inputs.row.as_deref().is_none_or(|r| i.row_id == r))
+        .collect();
+    let undone_datasets = undone_datasets(&matching);
     // Remember the rollback before it starts, so a restart can find and finish
     // it (#1168 O3). Refused at the cap rather than dropping an older one.
     if !dry_run {
@@ -1659,7 +1831,17 @@ pub async fn rollback(
         let outcome = match outcome {
             Ok(mut report) => {
                 if !dry_run && report.outcome.applied {
-                    match audit_state.history().mark_run_rolled_back(&run_id).await {
+                    let marked = match &undone_datasets {
+                        None => audit_state.history().mark_run_rolled_back(&run_id).await,
+                        Some(datasets) if datasets.is_empty() => Ok(0),
+                        Some(datasets) => {
+                            audit_state
+                                .history()
+                                .mark_run_datasets_rolled_back(&run_id, datasets)
+                                .await
+                        }
+                    };
+                    match marked {
                         Ok(n) if n > 0 => tracing::info!(
                             run = %run_id,
                             events = n,
@@ -1810,6 +1992,12 @@ pub async fn replay_dlq(
 ) -> Result<Value, ServeError> {
     use crate::dlq_replay::reader::DlqDecryptor;
     use crate::serve::load::refuse_request_path;
+    if let Some(id) = req.id.as_deref() {
+        check_replay_id(id).map_err(|message| ServeError::Unprocessable {
+            message,
+            details: None,
+        })?;
+    }
     let principal = match (principal.actor().tenant, &req.tenant) {
         (Some(own), Some(asked)) if &own != asked => return Err(ServeError::NotFound),
         _ => principal.clone().on_behalf_of(req.tenant.clone()),
@@ -2597,6 +2785,7 @@ mod templates {
             } else {
                 materialized.caller_fields.clone()
             },
+            request_digest: None,
             server_key: body.server_key,
             feed: body.feed.clone(),
             pipeline_name_suffix: body.pipeline_name_suffix.clone(),
@@ -2651,6 +2840,66 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invocation(row: &str, dataset: Option<&str>) -> crate::serve::history::InvocationRecord {
+        let mut v = serde_json::json!({
+            "row_id": row, "parent_record_key": null, "records_written": 3,
+            "error": null, "status": "succeeded",
+        });
+        if let Some(d) = dataset {
+            v["dataset"] = serde_json::json!({
+                "dataset_id": d, "dataset_uri": format!("file:///{d}"),
+                "records": 3, "quarantined": 0,
+            });
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// PR #1194 review: rolling back a row that wrote no dataset marks nothing
+    /// (not the whole run); only an unmatched invocation falls back to the run.
+    #[test]
+    fn a_rollback_of_a_row_without_a_dataset_marks_no_events() {
+        let b = invocation("B", None);
+        assert_eq!(undone_datasets(&[&b]), Some(vec![]));
+        assert_eq!(undone_datasets(&[]), None);
+        let a = invocation("A", Some("ds-x"));
+        assert_eq!(undone_datasets(&[&a, &b]), Some(vec!["ds-x".to_string()]));
+    }
+
+    #[test]
+    fn a_replay_id_has_a_shape() {
+        assert!(check_replay_id("nightly-1").is_ok());
+        assert!(check_replay_id("a.b_c-d").is_ok());
+        assert!(check_replay_id(&format!("dlq-replay-{}", uuid::Uuid::now_v7())).is_ok());
+        for bad in [
+            "",
+            "a b",
+            "a::b",
+            "a/b",
+            "dlq-replay-mine",
+            &"x".repeat(129),
+        ] {
+            assert!(check_replay_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #1190 SERVE-CORE-L20: a mismatch clock outlives its run by a bounded
+    /// time; a live run's clock is kept.
+    #[test]
+    fn old_mismatch_clocks_of_runs_that_are_gone_are_pruned() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        FIRST_MISMATCH.insert("l20-gone".into(), old);
+        FIRST_MISMATCH.insert("l20-live".into(), old);
+        FIRST_MISMATCH.insert("l20-young".into(), std::time::Instant::now());
+        let live: std::collections::BTreeSet<String> = ["l20-live".to_string()].into();
+        let removed = prune_default_base_mismatches(DEFAULT_BASE_MISMATCH_MAX_AGE, &live);
+        assert!(removed >= 1);
+        assert!(!FIRST_MISMATCH.contains_key("l20-gone"));
+        assert!(FIRST_MISMATCH.contains_key("l20-live"));
+        assert!(FIRST_MISMATCH.contains_key("l20-young"));
+        forget_default_base_mismatch("l20-live");
+        forget_default_base_mismatch("l20-young");
+    }
 
     /// #1168 R300 (review): while a live member advertises the run's default
     /// config the run is never failed; it is handed back for that member.
@@ -2774,6 +3023,8 @@ matrix:
         let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         let mut loaded = LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes,
             tenant: None,
@@ -2815,6 +3066,8 @@ matrix:
         let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         LoadedSubmission {
+            default_base: None,
+            default_base_digest: None,
             cfg,
             nodes,
             tenant: None,

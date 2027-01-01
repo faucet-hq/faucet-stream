@@ -42,6 +42,9 @@
 //! either side a retry policy — sink writes are retried page by page under the
 //! duplication-safety rule (ADR 0007), and a source's policy is its own.
 
+mod ready;
+pub use ready::ready_first;
+
 use crate::error::FaucetError;
 use crate::observability::RoundtripRecorder;
 use crate::resilience::RetryPolicy;

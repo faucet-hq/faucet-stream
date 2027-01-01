@@ -1150,3 +1150,109 @@ async fn rollback_preserves_adjacent_real_keys() {
         ]
     );
 }
+
+/// The two statements every journaled page runs over the whole journal are
+/// index-backed (they scanned the table before, so a page got slower as the
+/// journal grew).
+#[tokio::test]
+async fn the_per_page_journal_statements_use_an_index() {
+    let (_dir, url) = fresh_db(CREATE_USERS).await;
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[user(1, "a", "r1")]).await.unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect");
+    for sql in [
+        "SELECT coalesce(max(last_touch), 0) FROM _faucet_run_journal",
+        "SELECT EXISTS (SELECT 1 FROM _faucet_run_journal WHERE run_id = 'r1' \
+         AND table_name = 'users' COLLATE NOCASE AND first_touch IS NULL)",
+    ] {
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(&pool)
+            .await
+            .expect("plan")
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INDEX"), "{sql}: {plan}");
+        assert!(!plan.contains("SCAN _faucet_run_journal"), "{sql}: {plan}");
+    }
+    pool.close().await;
+}
+
+/// Counts the statements sqlx runs (its `sqlx::query` events) while alive.
+struct StatementCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCount {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// G-SQL-L4: undoing a run that touched thousands of keys issues a handful of
+/// statements (a few per 500 keys), not several per key, and lands the same
+/// rows: changed keys get their before-image back, created keys are deleted,
+/// deleted keys come back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_upsert_rollback_runs_statements_per_chunk_not_per_key() {
+    use tracing_subscriber::layer::SubscriberExt;
+    const N: i64 = 3_000;
+    let (_dir, url) = fresh_db(CREATE_USERS).await;
+    // Keys 1..=N exist; the run changes the first third, deletes the second
+    // third and creates N/3 new keys.
+    let old: Vec<String> = (1..=N).map(|i| format!("({i}, 'old-{i}', 'r0')")).collect();
+    for chunk in old.chunks(500) {
+        exec(
+            &url,
+            &format!("INSERT INTO users VALUES {}", chunk.join(", ")),
+        )
+        .await;
+    }
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    let third = N / 3;
+    let mut page = Vec::new();
+    for i in 1..=third {
+        page.push(user(i, &format!("new-{i}"), "r1"));
+    }
+    for i in third + 1..=2 * third {
+        page.push(json!({"id": i, "__op": "d"}));
+    }
+    for i in N + 1..=N + third {
+        page.push(user(i, &format!("created-{i}"), "r1"));
+    }
+    for chunk in page.chunks(500) {
+        sink.write_batch(chunk).await.unwrap();
+    }
+
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(StatementCount(count.clone()));
+    let out = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        sink.rollback_run("r1", &opts(RollbackMode::Upsert))
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        (out.deleted, out.restored, out.conflicts, out.applied),
+        (third as u64, (2 * third) as u64, 0, true),
+        "{out:?}"
+    );
+    let statements = count.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        statements < 150,
+        "{statements} statements for {} journal keys",
+        N
+    );
+    let restored = rows(&url).await;
+    assert_eq!(restored.len(), N as usize);
+    assert!(
+        restored.iter().all(|(id, name, run)| {
+            name == &format!("old-{id}") && run.as_deref() == Some("r0")
+        })
+    );
+}

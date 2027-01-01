@@ -180,6 +180,7 @@ async fn every_documented_route_is_wired_on_the_live_server() {
         grafana_url: None,
         references: Default::default(),
         pools: Default::default(),
+        limits: Default::default(),
     };
     let mut config = ServeConfig::from_args(args).unwrap();
     config.log_level = "warn".into();

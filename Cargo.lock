@@ -4797,6 +4797,8 @@ dependencies = [
  "glob",
  "google-cloud-auth",
  "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
  "indicatif",
  "inquire",
  "jsonschema",
@@ -4869,6 +4871,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "wiremock",
 ]
@@ -5903,6 +5906,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-catalog-sql",
  "iceberg-storage-opendal",
+ "metrics",
  "parquet 58.4.2",
  "schemars 1.2.3",
  "serde",
@@ -6340,6 +6344,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

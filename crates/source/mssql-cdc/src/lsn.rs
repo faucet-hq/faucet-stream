@@ -55,19 +55,23 @@ impl Lsn {
             .strip_prefix("0x")
             .or_else(|| s.strip_prefix("0X"))
             .unwrap_or(s);
-        if hex.len() != LSN_BYTES * 2 {
+        if !hex.is_ascii() || hex.len() != LSN_BYTES * 2 {
             return Err(FaucetError::Source(format!(
-                "mssql-cdc: LSN hex must be {} digits, got {} ({s:?})",
+                "mssql-cdc: LSN hex must be {} hex digits, got {} byte(s) ({s:?})",
                 LSN_BYTES * 2,
                 hex.len()
             )));
         }
+        // Decoded by bytes, never by slicing the text: a multi-byte character
+        // cannot panic here.
         let mut arr = [0u8; LSN_BYTES];
-        for (i, byte) in arr.iter_mut().enumerate() {
-            let pair = &hex[i * 2..i * 2 + 2];
-            *byte = u8::from_str_radix(pair, 16).map_err(|e| {
-                FaucetError::Source(format!("mssql-cdc: invalid LSN hex {s:?}: {e}"))
-            })?;
+        for (byte, pair) in arr.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            let digit = |b: u8| {
+                (b as char).to_digit(16).ok_or_else(|| {
+                    FaucetError::Source(format!("mssql-cdc: invalid LSN hex {s:?}: non-hex digit"))
+                })
+            };
+            *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
         }
         Ok(Lsn(arr))
     }
@@ -132,6 +136,26 @@ impl fmt::Display for Lsn {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn from_hex_never_panics_on_non_ascii_or_odd_input() {
+        // 20 bytes of text that are not 20 ASCII characters.
+        for bad in [
+            "é".repeat(10),
+            format!("a{}", "é".repeat(9) + "a"),
+            "0xéééééééééé".to_string(),
+            "+1".repeat(20),
+            "zz".repeat(20),
+            String::new(),
+        ] {
+            let err = Lsn::from_hex(&bad).unwrap_err().to_string();
+            assert!(err.contains("mssql-cdc"), "{bad:?}: {err}");
+        }
+        let good = "0000002a000000b00001";
+        assert_eq!(Lsn::from_hex(good).unwrap().to_hex(), good);
+        assert_eq!(Lsn::from_hex(&good.to_uppercase()).unwrap().to_hex(), good);
+        assert_eq!(Lsn::from_hex(&format!("0x{good}")).unwrap().to_hex(), good);
+    }
+
     #[test]
     fn decrement_borrows_and_stops_at_zero() {
         let l = Lsn::from_hex("00000000000000000100").unwrap();

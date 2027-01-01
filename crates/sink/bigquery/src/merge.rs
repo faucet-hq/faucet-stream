@@ -42,6 +42,11 @@ pub(crate) fn with_presence(
              reserves for its own payload"
         )));
     }
+    // Which columns are key columns is a property of the table, not of a record.
+    let is_key: Vec<bool> = columns
+        .iter()
+        .map(|f| key.iter().any(|k| k == &f.name))
+        .collect();
     Ok(records
         .iter()
         .map(|r| match r.as_object() {
@@ -49,7 +54,7 @@ pub(crate) fn with_presence(
                 let present: Vec<serde_json::Value> = columns
                     .iter()
                     .enumerate()
-                    .filter(|(_, f)| !key.iter().any(|k| k == &f.name) && obj.contains_key(&f.name))
+                    .filter(|(i, f)| !is_key[*i] && obj.contains_key(&f.name))
                     .map(|(i, _)| serde_json::Value::from(i))
                     .collect();
                 let mut o = obj.clone();
@@ -84,8 +89,6 @@ fn build_merge_source(columns: &[FieldSpec], key: &[String], payload_param: &str
         if key.iter().any(|k| k == &f.name) {
             continue;
         }
-        let path = format!("${}", json_path_segment(&f.name));
-        let _ = path;
         exprs.push(format!(
             "CAST({i} AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, {})) AS {}",
             sql_str(&format!("${}", json_path_segment(PRESENCE_FIELD))),

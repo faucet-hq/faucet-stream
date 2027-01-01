@@ -164,6 +164,13 @@ pub enum Refusal {
     Transient(String),
     /// A retry cannot fix it: counts like a failed run.
     Permanent(String),
+    /// Held until someone acts elsewhere (a suspended tenant, a connection
+    /// that needs re-authorization, a template not registered yet, a policy
+    /// that now refuses it): recorded as the delivery's last error and backed
+    /// off like a transient refusal, never counted against the events, never
+    /// halving the batch or stalling the delivery, and resumed without
+    /// operator action once the cause clears (#1190, SERVE-AUTO-L17).
+    Blocked(String),
 }
 
 /// Sort a submission error.
@@ -173,7 +180,15 @@ pub fn classify(e: ServeError) -> Refusal {
         ServeError::Draining => Refusal::Transient("the server is shutting down".into()),
         ServeError::TooManyRequests(m) => Refusal::Transient(m),
         e @ ServeError::Unavailable(_) => Refusal::Transient(e.api_error().error.message),
-        ServeError::NotFound => Refusal::Permanent("the template was not found".into()),
+        ServeError::NotFound => Refusal::Blocked("the template was not found".into()),
+        // The same key with another payload is final; every other 409 is a
+        // state someone fixes elsewhere (a suspended tenant, a connection
+        // that needs re-authorization).
+        ServeError::Conflict(m) if m == crate::serve::runner::IDEMPOTENCY_CONFLICT => {
+            Refusal::Permanent(m)
+        }
+        e @ ServeError::Conflict(_) => Refusal::Blocked(e.api_error().error.message),
+        e if e.is_policy_refusal() => Refusal::Blocked(e.api_error().error.message),
         other => Refusal::Permanent(other.api_error().error.message),
     }
 }
@@ -397,6 +412,7 @@ pub async fn submit(
         server_file: true,
         sealed_params: None,
         caller_fields: Default::default(),
+        request_digest: None,
         server_key: true,
         feed: Some(RunFeedBinding::of(binding)),
         pipeline_name_suffix: Some(suffix),
@@ -683,7 +699,7 @@ async fn claim_step(
         Err(refusal) => {
             w.release(&live.id).await;
             let outcome = match refusal {
-                Refusal::Transient(m) => Outcome::Transient(m),
+                Refusal::Transient(m) | Refusal::Blocked(m) => Outcome::Transient(m),
                 Refusal::Permanent(m) => Outcome::Failed(m),
             };
             finish(state, w, &live, &outcome).await
@@ -1409,6 +1425,22 @@ pub enum Maintained {
 /// due or `deadline`: expired events (in calls of at most
 /// [`MAINTENANCE_ROWS`], each its own short transaction) and expired dedupe
 /// keys. The claim is renewed between calls when the work runs long.
+/// How long a revoked or expired token is kept before it is deleted.
+pub const RETIRED_TOKEN_KEEP: chrono::TimeDelta = chrono::TimeDelta::days(30);
+
+/// Delete the tokens of `feed` that were revoked or expired more than
+/// [`RETIRED_TOKEN_KEEP`] ago (compare-and-delete: one used since is left).
+/// A failure is logged and retried at the next pass.
+pub async fn purge_retired_tokens(state: &ServerState, snapshot: &Snapshot, feed: &Feed) {
+    let before = chrono::Utc::now() - RETIRED_TOKEN_KEEP;
+    for token in snapshot.retired_tokens(feed.uid.as_str(), before) {
+        if let Err(e) = state.history().feed_token_delete(&token).await {
+            tracing::warn!(feed = %feed.label(), error = %e, "deleting a retired feed token failed; retrying at the next pass");
+            break;
+        }
+    }
+}
+
 pub async fn maintain_feed(
     rt: &FeedsRuntime,
     store: &dyn FeedStore,
@@ -1537,6 +1569,7 @@ impl Maintenance {
             };
             let done = maintain_feed(&rt, &*store, feed, deadline).await;
             out.maintained += 1;
+            purge_retired_tokens(state, &snapshot, feed).await;
             let behind = done == Maintained::Behind;
             if behind {
                 out.behind.push(feed.label());

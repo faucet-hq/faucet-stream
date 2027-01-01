@@ -111,6 +111,16 @@ impl PostgresSource {
             // went away.
             .map_err(|e| FaucetError::Config(format!("PostgreSQL connection failed: {e}")))?;
 
+        // A build without `arrow` cannot read columns: say so once instead of
+        // silently reading rows (the other SQL sources do the same).
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                connector = "postgres",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
+
         Ok(Self {
             config,
             pool,
@@ -287,9 +297,14 @@ impl PostgresSource {
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
+            // One buffered row per step: a ready row skips the call wrapper; a
+            // pending read still gets the full timeout, deadline and cancel.
+            while let Some(row) = faucet_core::io::ready_first(
+                &steps,
+                "query",
+                bounded_read(self.config.read_timeout_secs, rows.try_next()),
+            )
+            .await?
             {
                 #[cfg(feature = "arrow")]
                 {

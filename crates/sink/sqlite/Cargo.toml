@@ -33,6 +33,8 @@ async-trait.workspace = true
 faucet-core.workspace = true
 faucet-conformance.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "json"] }
+# Counts the statements a rollback runs (G-SQL-L4).
+tracing-subscriber.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

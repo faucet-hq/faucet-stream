@@ -11,6 +11,17 @@ use std::time::Duration;
 /// boundary and suffixed with the number of bytes removed.
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 
+/// `text` with each NUL replaced by U+FFFD: a Postgres TEXT column cannot hold
+/// one, and a single such line would fail a whole batch insert (#1190,
+/// SERVE-AUTO-L20).
+pub fn no_nul(text: String) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "\u{FFFD}")
+    } else {
+        text
+    }
+}
+
 /// Cut `line` to [`MAX_LINE_BYTES`].
 pub fn truncate_line(line: String) -> String {
     if line.len() <= MAX_LINE_BYTES {
@@ -297,6 +308,12 @@ pub struct ExportOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_nul_is_replaced_and_clean_text_is_untouched() {
+        assert_eq!(no_nul("a\0b\0".into()), "a\u{FFFD}b\u{FFFD}");
+        assert_eq!(no_nul("clean".into()), "clean");
+    }
+
     use super::*;
 
     #[test]
