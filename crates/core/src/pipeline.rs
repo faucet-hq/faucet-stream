@@ -1755,7 +1755,9 @@ where
             let mut account = crate::accounting::PageAccount::new(rows);
             let clearance = specs.clearance();
             let batch = if clearance.is_none() && rows > 0 {
-                let records = crate::columnar::record_batch_to_values(&page.batch)?;
+                let records = crate::stage::run_blocking(page.batch.num_rows() >= 2048, || {
+                    crate::columnar::record_batch_to_values(&page.batch)
+                })?;
                 let schema = page.batch.schema();
                 #[cfg(feature = "masking")]
                 if let Some(m) = specs.masking {
@@ -1840,7 +1842,9 @@ where
                 // widened to Utf8.
                 let schema = crate::columnar::project_out(&schema, &gov.ignored_fields);
                 let schema = crate::columnar::widen_to_utf8(&schema, &widened);
-                crate::governance::GovernedBatch::encode(&gov.records, schema)?
+                crate::stage::run_blocking(gov.records.len() >= 2048, || {
+                    crate::governance::GovernedBatch::encode(&gov.records, schema)
+                })?
             } else {
                 crate::governance::GovernedBatch::passthrough(page.batch, clearance.as_ref())?
             };
