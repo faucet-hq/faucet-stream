@@ -302,6 +302,30 @@ pub fn http_client() -> Result<reqwest::Client, FaucetError> {
         .map_err(|e| FaucetError::Config(format!("databricks: cannot build HTTP client: {e}")))
 }
 
+/// The credential an `Authorization` header value was built from
+/// ([`Credential::authorization_value`]): what a shared provider must be told
+/// was rejected.
+fn sent_credential(header: &str) -> Credential {
+    match header.strip_prefix("Bearer ") {
+        Some(token) => Credential::Bearer(token.to_string()),
+        None => Credential::Token(header.to_string()),
+    }
+}
+
+/// [`http_client`] for a sink: it follows no redirect, so a statement or a
+/// Files API `PUT` / `DELETE` is never replayed by the client (a same-origin
+/// `307` / `308` would re-send the body, a `301` / `302` / `303` would turn it
+/// into a `GET` whose `2xx` proves nothing). The redirect answer itself is the
+/// request's definite failure: the handler did not run.
+pub fn http_client_for_writes() -> Result<reqwest::Client, FaucetError> {
+    faucet_core::http::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .max_redirects(0)
+        .build_reqwest()
+        .map_err(|e| FaucetError::Config(format!("databricks: cannot build HTTP client: {e}")))
+}
+
 /// Timing and retry knobs for a [`StatementClient`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatementOptions {

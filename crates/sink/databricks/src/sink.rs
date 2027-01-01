@@ -175,7 +175,7 @@ impl DatabricksDriver {
         Ok(Self {
             run_id: format!("{nanos:x}-{:x}", std::process::id()),
             config,
-            http: faucet_common_databricks::http_client()?,
+            http: faucet_common_databricks::http_client_for_writes()?,
             endpoint_base: None,
             auth_provider: None,
             stage,

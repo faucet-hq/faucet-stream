@@ -298,4 +298,4 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 
 ## Redirects
 
-A write is never trusted across a redirect that changes it: a `301` / `302` / `303` answer to a `POST` (or a `307` / `308` whose body cannot be replayed, such as `http` to `https`) fails the request with an error naming the status and the target origin instead of being counted as delivered. Point the connector at the final URL.
+The sink's HTTP client follows no redirect, so a write is never re-sent or turned into a `GET` by the client: any `3xx` answer to a `POST` / `PUT` / `DELETE` is the request's definite failure (the handler did not run), with an error naming the status, and is not counted as delivered. Point the connector at the final URL. (The source's client follows same-origin redirects as before; it only reads.)

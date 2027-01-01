@@ -5,7 +5,7 @@ use crate::idempotent;
 use async_trait::async_trait;
 use faucet_common_snowflake::{
     CancelOnDrop, SnowflakeAuth, authorization_header, cancel_statement, credential_to_auth,
-    http_client, snowflake_token_type,
+    snowflake_token_type,
 };
 use faucet_core::driver::{CommitTokenDriver, DriverSink, PageWrite, RowPolicy, SinkDriver};
 use faucet_core::util::quote_ident;
@@ -507,7 +507,7 @@ impl SnowflakeDriver {
             )),
             columns: std::sync::Mutex::new(None),
             config,
-            client: http_client()?,
+            client: faucet_common_snowflake::http_client_for_writes()?,
             endpoint: None,
             auth_provider: None,
             commit_table_ready: OnceCell::new(),
