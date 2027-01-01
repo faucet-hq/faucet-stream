@@ -315,6 +315,13 @@ pub(crate) struct SqliteDriver {
     /// The shared SQL planning engine (#884).
     pub(crate) engine: SqlSinkEngine<Sqlite>,
     layout: SqlLayout,
+    /// The journal's two indexes were built by a transaction that committed:
+    /// later pages skip the `CREATE INDEX IF NOT EXISTS` statements. (DDL is
+    /// transactional in SQLite, so the flag may only follow a commit.)
+    pub(crate) journal_indexed: std::sync::atomic::AtomicBool,
+    /// A transaction built them and has not committed yet; the next commit of
+    /// a write transaction promotes it to `journal_indexed`.
+    pub(crate) journal_indexes_pending: std::sync::atomic::AtomicBool,
 }
 
 /// The engine's view of one SQLite connection (or open transaction): every
@@ -589,6 +596,8 @@ impl SqliteSink {
             pool: pool.clone(),
             engine,
             layout,
+            journal_indexed: std::sync::atomic::AtomicBool::new(false),
+            journal_indexes_pending: std::sync::atomic::AtomicBool::new(false),
         };
         Ok(Self {
             pool,
@@ -804,10 +813,13 @@ impl SqlDriver for SqliteDriver {
 
     async fn commit(&self, conn: SqliteConn<'_>) -> Result<(), FaucetError> {
         match conn {
-            SqliteConn::Tx(tx, _) => tx
-                .commit()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("SQLite transaction commit failed: {e}"))),
+            SqliteConn::Tx(tx, sink) => {
+                tx.commit().await.map_err(|e| {
+                    FaucetError::Sink(format!("SQLite transaction commit failed: {e}"))
+                })?;
+                sink.journal_indexes_committed();
+                Ok(())
+            }
             SqliteConn::Pooled(..) => Ok(()),
         }
     }

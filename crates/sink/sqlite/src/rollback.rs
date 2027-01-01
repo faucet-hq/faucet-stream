@@ -580,6 +580,12 @@ impl SqliteDriver {
                 .map_err(|e| sink_err("upgrade journal", e))?;
             }
         }
+        if self
+            .journal_indexed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         // Two per-page statements would otherwise scan the whole journal:
         // the touch-order `max(last_touch)` and the legacy-journal probe
         // (`run_id`, `table_name` compared NOCASE, `first_touch IS NULL`).
@@ -599,7 +605,21 @@ impl SqliteDriver {
                 .await
                 .map_err(|e| sink_err("index journal", e))?;
         }
+        self.journal_indexes_pending
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    /// A write transaction committed: the indexes a page built in it are
+    /// durable, so later pages stop re-issuing them.
+    pub(crate) fn journal_indexes_committed(&self) {
+        if self
+            .journal_indexes_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.journal_indexed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(crate) async fn journal_plan(
