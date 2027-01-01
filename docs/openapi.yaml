@@ -1060,7 +1060,7 @@ paths:
         Every feed this principal may see (#1034): feeds made through the API
         (kept in the run history) and those of the `--feeds` file (read-only),
         each with its store position, its deliveries and their status, and what
-        the last 24 hours brought (`events_24h`, `bytes_24h`, `last_event_at`).
+        the last 24 hours brought (`events_24h`, `bytes_24h`, `last_event_at`); `bytes_24h` is counted at most every 30 seconds and `bytes_24h_as_of` says when (it is the last good figure when a store read failed).
         With a tenant, the tenant's quotas too, counted over all of its feeds
         whatever the page: `feeds`, and `stored_bytes` (the bytes its feeds
         hold in the store where they hold the most, delivered events kept for
@@ -2013,7 +2013,7 @@ paths:
                 timezone: { type: string, description: "IANA timezone for date boundaries" }
                 name: { type: string }
                 labels: { type: object, additionalProperties: { type: string } }
-                timeout_secs: { type: integer, description: "Per-unit run timeout" }
+                timeout_secs: { type: integer, minimum: 1, description: "Per-unit run timeout" }
                 pool: { type: string, description: "Execution pool every unit run goes to (#957); wins over the config's `pool:`. A pool no replica serves is a 422." }
                 resume: { type: boolean, default: false, description: "Continue a range submitted before (stateful configs)" }
                 restart: { type: boolean, default: false, description: "Clear each unit's scoped state and run a range submitted before again" }
@@ -2456,6 +2456,45 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: The request is not pending }
+  /v1/cluster:
+    get:
+      summary: Cluster members
+      description: >
+        The server's live cluster members for the console's Settings page
+        (#1190): each member's instance id, listen address, execution pools,
+        advertised capabilities, clock offset, and running / maximum
+        concurrent runs. `/readyz` is unauthenticated and lists only the
+        aggregates (`cluster.instances`, `cluster.pools`, `cluster.in_flight`,
+        `cluster.max_concurrent`). Requires `RunRead` (viewer); not offered to
+        a tenant-scoped principal. Not audited when allowed; a 403 denial is
+        audited as `cluster.get`.
+      operationId: getCluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: The cluster and its live members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  instances: { type: integer }
+                  pools: { type: array, items: { type: string } }
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        instance_id: { type: string }
+                        listen: { type: string, nullable: true }
+                        pools: { type: array, nullable: true, items: { type: string } }
+                        capabilities: { type: array, nullable: true, items: { type: string } }
+                        clock_offset_ms: { type: integer, nullable: true }
+                        in_flight: { type: integer }
+                        max_concurrent: { type: integer }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /v1/overview:
     get:
       summary: Fleet overview
@@ -4033,8 +4072,11 @@ paths:
         `--policy` file is not in the policy store yet — new work waits for
         it — null otherwise), `draining`, and
         a `cluster` object (`enabled` bool, `instances` live-member count,
-        this replica's `pools`, and the live `members` with the pools each
-        serves). With `--triggers`, a `triggers` array of `{name, type,
+        this replica's `pools`, and the `in_flight` / `max_concurrent` totals
+        of the live members). The members themselves (instance id, address,
+        pools, capabilities) are read through `GET /v1/cluster`, behind the
+        token. `rollbacks_pending` is the count of the last lease tick, not a
+        history read. With `--triggers`, a `triggers` array of `{name, type,
         healthy, consecutive_failures, last_fire?}`; a `dataset_updated`
         trigger's row also carries `dataset` (cursor, backlog, held,
         mixed_cluster, never_seen; see `DatasetTriggerStatus`).
@@ -6438,7 +6480,7 @@ components:
         labels:
           type: object
           additionalProperties: { type: string }
-        timeout_secs: { type: integer }
+        timeout_secs: { type: integer, minimum: 1 }
         doctor_first: { type: boolean, default: false }
         idempotency_key: { type: string }
         clock: { type: string, description: "RFC3339 or YYYY-MM-DD override for `${now.*}`." }

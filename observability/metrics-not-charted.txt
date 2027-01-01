@@ -59,3 +59,10 @@ faucet_serve_dataset_events_reconciled_total: runs the upgrade sweep recorded ev
 faucet_serve_trigger_upstream_lag_seconds: the delay from a dataset update being recorded to the dataset_updated run being submitted; read it from /metrics when a trigger feels slow
 faucet_serve_trigger_event_backlog: qualifying dataset updates a dataset_updated trigger has not fired for; alerted on by FaucetServeDatasetTriggerBacklog
 faucet_serve_trigger_polls_held_total: dataset_updated polls skipped while the run history was unreachable; faucet_serve_history_degraded is charted
+faucet_feed_ingest_blocking_in_flight: ingest requests verifying or parsing on the blocking pool right now (#1190); a saturation diagnostic read next to the busy counter
+faucet_feed_ingest_busy_total: ingest requests answered 503 because the blocking-work permits stayed taken (#1190); also visible as the refused-by-reason `busy` series already charted
+faucet_serve_idempotency_conflicts_total: same-key submits refused with 409 because the payload, including the completion callback, differed (#1190); a client bug signal, nothing to trend
+faucet_serve_callbacks_in_flight: non-durable completion callbacks being delivered right now (#1190); a saturation diagnostic, alert-worthy only with the callback failure logs
+faucet_serve_run_log_ring_evicted_bytes_total: bytes of the oldest lines a verbose run's live-tail ring evicted to stay within its 8 MiB bound (#1190); the durable run log keeps them, nothing to trend
+faucet_serve_log_export_notifiers: run notifiers the log exporter holds for failure alerts (#1190); swept after an hour unused, a leak diagnostic
+faucet_serve_run_invocations_large_total: finished runs that stored more than 50,000 invocations (#1190); a risk signal before a large history write, nothing to trend
