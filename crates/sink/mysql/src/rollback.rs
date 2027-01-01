@@ -96,13 +96,33 @@ fn row_json_expr(columns: &[JournalColumn]) -> (String, Vec<String>) {
     )
 }
 
+/// MySQL's identifier limit in bytes.
+const MYSQL_IDENT_MAX: usize = 64;
+
 impl MysqlDriver {
+    /// [`table_exists`](Self::table_exists) on the connection already held.
+    async fn table_exists_on(
+        &self,
+        conn: &mut sqlx::MySqlConnection,
+        table: &str,
+    ) -> Result<bool, FaucetError> {
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM information_schema.tables \
+             WHERE table_schema = DATABASE() AND table_name = ?",
+        )
+        .bind(table)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| FaucetError::Sink(format!("MySQL table probe failed: {e}")))?;
+        Ok(exists.is_some())
+    }
+
     /// `<table>__faucet_prev` — the replaced table an overwrite keeps.
     pub(crate) fn previous_table_name(&self) -> String {
-        format!(
-            "{}{}",
-            self.config.table_name,
-            faucet_core::rollback::PREVIOUS_TABLE_SUFFIX
+        faucet_common_sql::bounded_table_name(
+            &self.config.table_name,
+            faucet_core::rollback::PREVIOUS_TABLE_SUFFIX,
+            MYSQL_IDENT_MAX,
         )
     }
 
@@ -403,6 +423,10 @@ impl MysqlDriver {
                 "mysql rollback requires column_mapping: auto_map".into(),
             ));
         }
+        // Created before any connection is held: the calls below that run
+        // while one is held find the journal ready without touching the pool
+        // (a single-connection pool would otherwise wait on itself).
+        self.ensure_journal().await?;
         // A committed undo left a tombstone: a repeat answers from it.
         let tomb = self.undo_tombstones(run_id).await?;
         if let Some((deleted, restored)) = tomb.undone {
@@ -421,7 +445,10 @@ impl MysqlDriver {
                 .await
                 .map_err(|e| sink_err("acquire", e))?;
             if let Some((_, restored)) = tomb.undoing {
-                if !self.table_exists(&self.previous_table_name()).await? {
+                if !self
+                    .table_exists_on(&mut conn, &self.previous_table_name())
+                    .await?
+                {
                     // The swap ran before the failure: finish what is left.
                     return self.finish_undoing(&mut conn, run_id, restored, opts).await;
                 }
@@ -712,7 +739,10 @@ impl MysqlDriver {
         run_id: &str,
         opts: &RollbackOptions,
     ) -> Result<RollbackOutcome, FaucetError> {
-        if !self.table_exists(&self.previous_table_name()).await? {
+        if !self
+            .table_exists_on(conn, &self.previous_table_name())
+            .await?
+        {
             return Err(FaucetError::Sink(format!(
                 "mysql rollback: no previous copy {} of {} exists (was `rollback.keep_previous` \
                  enabled when the run overwrote it?)",
@@ -817,12 +847,12 @@ impl MysqlDriver {
 
     /// Drop the journal rows of `run_id` for this table.
     pub(crate) async fn forget_run_impl(&self, run_id: &str) -> Result<(), FaucetError> {
+        self.ensure_journal().await?;
         let mut conn = self
             .pool
             .acquire()
             .await
             .map_err(|e| sink_err("acquire", e))?;
-        self.ensure_journal().await?;
         sqlx::query(&journal_sql().delete_table())
             .bind(run_id)
             .bind(&self.config.table_name)

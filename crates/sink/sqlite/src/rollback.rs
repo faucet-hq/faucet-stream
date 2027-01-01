@@ -903,7 +903,7 @@ impl SqliteDriver {
         // single-connection pool a query sent to `&self.pool` would wait
         // forever for the connection this transaction holds.
         let prev_exists: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
         )
         .bind(self.previous_table())
         .fetch_one(&mut **tx)

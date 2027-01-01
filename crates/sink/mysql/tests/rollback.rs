@@ -598,3 +598,73 @@ async fn overwrite_rollback_of_a_referenced_table_is_refused() {
     );
     assert!(table_exists(&url, "users__faucet_prev").await);
 }
+
+/// A single-connection pool must not wait on itself: the catalog probes run on
+/// the connection the rollback already holds, and `forget_run` creates the
+/// journal before taking the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_and_forget_complete_on_a_single_connection_pool() {
+    let (_c, url) = start_mysql().await;
+    exec(&url, CREATE_USERS).await;
+    exec(&url, "INSERT INTO users VALUES (1, 'old-1', 'r0')").await;
+    overwrite_run(&url, "r1", true, &[user(9, "new-9", "r1")]).await;
+    let mut cfg = config(&url, "users", WriteSpec::default());
+    cfg.max_connections = 1;
+    let sink = MysqlSink::new(cfg).await.unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        sink.rollback_run("r1", &opts(RollbackMode::Overwrite)),
+    )
+    .await
+    .expect("rollback must not stall on its own pool")
+    .unwrap();
+    assert!(out.applied, "{out:?}");
+    tokio::time::timeout(std::time::Duration::from_secs(20), sink.forget_run("r1"))
+        .await
+        .expect("forget_run must not stall on its own pool")
+        .unwrap();
+}
+
+/// A 60-character table name keeps its previous copy within MySQL's 64-byte
+/// identifier limit (the name is cut and hashed) and a later rollback finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_table_name_keeps_and_restores_its_previous_copy() {
+    let (_c, url) = start_mysql().await;
+    let table = format!("t{}", "x".repeat(59));
+    exec(
+        &url,
+        &format!(
+            "CREATE TABLE `{table}` (id INT PRIMARY KEY, name VARCHAR(255), _faucet_run_id VARCHAR(64))"
+        ),
+    )
+    .await;
+    exec(
+        &url,
+        &format!("INSERT INTO `{table}` VALUES (1, 'old', 'r0')"),
+    )
+    .await;
+    let cfg = config(
+        &url,
+        &table,
+        WriteSpec {
+            write_mode: WriteMode::Overwrite,
+            key: vec![],
+            delete_marker: None,
+            rollback: Some(rollback_spec("r1", false, true)),
+        },
+    );
+    let sink = MysqlSink::new(cfg).await.unwrap();
+    sink.begin_overwrite().await.unwrap();
+    sink.write_batch(&[user(9, "new", "r1")]).await.unwrap();
+    sink.commit_overwrite()
+        .await
+        .expect("commit keeps a bounded previous name");
+    let plain = MysqlSink::new(config(&url, &table, WriteSpec::default()))
+        .await
+        .unwrap();
+    let out = plain
+        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .await
+        .unwrap();
+    assert!(out.applied && out.restored == 1, "{out:?}");
+}

@@ -617,12 +617,13 @@ impl faucet_core::Sink for SqliteSink {
 
 impl SqliteDriver {
     pub(crate) async fn table_exists(&self, table: &str) -> Result<bool, FaucetError> {
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-                .bind(table)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| FaucetError::Sink(format!("SQLite table probe failed: {e}")))?;
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        )
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| FaucetError::Sink(format!("SQLite table probe failed: {e}")))?;
         Ok(exists.is_some())
     }
 
@@ -645,7 +646,7 @@ impl SqliteDriver {
     ) -> Result<Vec<String>, FaucetError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
-             WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? \
+             WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? COLLATE NOCASE \
              ORDER BY m.name",
         )
         .bind(&self.config.table_name)
@@ -854,12 +855,13 @@ impl SqlDriver for SqliteDriver {
                 false,
             ));
         }
-        let create_sql: Option<String> =
-            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
-                .bind(&self.config.table_name)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(sink_err("sqlite overwrite: read target definition"))?;
+        let create_sql: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        )
+        .bind(&self.config.table_name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sink_err("sqlite overwrite: read target definition"))?;
         let create_sql = create_sql.ok_or_else(|| {
             FaucetError::Sink(format!(
                 "sqlite overwrite: create staging from '{}': the table does not exist",
