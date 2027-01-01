@@ -625,9 +625,14 @@ fn warn_on_unknown_fields(
     schema: &SchemaRef,
     records: &[Value],
 ) {
+    // Each distinct key is looked up once per page, not once per record.
+    let mut seen: HashSet<&str> = HashSet::new();
     for rec in records {
         if let Value::Object(map) = rec {
             for key in map.keys() {
+                if !seen.insert(key.as_str()) {
+                    continue;
+                }
                 if schema.field_with_name(key).is_err() && warned_fields.insert(key.clone()) {
                     tracing::warn!(
                         field = %key,

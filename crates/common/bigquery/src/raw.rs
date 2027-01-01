@@ -126,12 +126,35 @@ fn url_at(host: Option<&str>, segments: &[&str]) -> Result<reqwest_bq::Url, BQEr
     Ok(url)
 }
 
+/// The largest response body read into memory (one result page or metadata
+/// document). A result page is sized by the server; this bounds a runaway one.
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+async fn read_bounded(mut resp: reqwest_bq::Response) -> Result<Vec<u8>, BQError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(BQError::ConnectionPoolError(format!(
+                "BigQuery response body is larger than {MAX_RESPONSE_BYTES} bytes; lower the \
+                 page size of the read"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn execute<T: DeserializeOwned>(req: reqwest_bq::RequestBuilder) -> Result<T, BQError> {
     let resp = req.send().await?;
     let status = resp.status();
-    let bytes = resp.bytes().await?;
+    let bytes = read_bounded(resp).await?;
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &bytes));
+    }
+    // The common page decodes straight from the bytes; only a page the typed
+    // decode refuses (an unknown column type) takes the rewrite.
+    if let Ok(done) = serde_json::from_slice::<T>(&bytes) {
+        return Ok(done);
     }
     let mut value: Value = serde_json::from_slice(&bytes)?;
     let rewritten = normalize_field_types(&mut value);
