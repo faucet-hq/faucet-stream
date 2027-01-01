@@ -250,6 +250,7 @@ mod apply_auth_tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // builds a request only to read its headers
     fn an_api_key_header_is_sensitive() {
         let req = apply_auth(
             reqwest::Client::new().get("http://h/"),

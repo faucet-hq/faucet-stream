@@ -526,7 +526,7 @@ fn read_last_token_blocking(
                 // commit markers are a few offsets) or now and then. The
                 // position decides; this only rations the calls. A skipped
                 // call is caught by the next record or the empty-poll arm.
-                if (near_end(&seen_next, &ends) || drained % 256 == 0)
+                if (near_end(&seen_next, &ends) || drained.is_multiple_of(256))
                     && position_reached(&consumer, &ends)
                 {
                     break;

@@ -402,6 +402,23 @@ impl WebhookSourceConfig {
     }
 }
 
+impl std::fmt::Debug for WebhookSourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        faucet_core::util::fmt_redacted(
+            f,
+            "WebhookSourceConfig",
+            self,
+            &["auth_token", "signature"],
+        )
+    }
+}
+
+impl std::fmt::Debug for WebhookSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        faucet_core::util::fmt_redacted(f, "WebhookSignature", self, &["secret"])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,22 +604,5 @@ mod tests {
         }"#;
         let config: WebhookSourceConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.batch_size, 500);
-    }
-}
-
-impl std::fmt::Debug for WebhookSourceConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        faucet_core::util::fmt_redacted(
-            f,
-            "WebhookSourceConfig",
-            self,
-            &["auth_token", "signature"],
-        )
-    }
-}
-
-impl std::fmt::Debug for WebhookSignature {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        faucet_core::util::fmt_redacted(f, "WebhookSignature", self, &["secret"])
     }
 }
