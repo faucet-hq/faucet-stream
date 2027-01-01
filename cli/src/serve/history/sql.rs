@@ -5557,28 +5557,73 @@ where
         .map_err(|e| HistoryError::Backend(format!("encode {what}: {e}")))?;
     let expected_value = serde_json::to_value(expected)
         .map_err(|e| HistoryError::Backend(format!("encode {what}: {e}")))?;
-    if let (Some(raw), Some(known)) = (raw.as_object(), decoded_value.as_object()) {
-        if raw.iter().any(|(k, v)| {
-            !known.contains_key(k) && !v.is_null() && !decoder_reads_key::<T>(raw, k, &decoded_value)
-        }) {
+    if raw.is_object() && decoded_value.is_object() {
+        if has_unread_key::<T>(&raw, &decoded_value, &raw, &decoded_value, &mut Vec::new()) {
             return Ok(false);
         }
-        if raw != known {
+        if raw != decoded_value {
             note_legacy_shape(what, stored);
         }
     }
     Ok(decoded_value == expected_value)
 }
 
-/// Whether decoding reads the top-level key `key` of `raw`, which the
-/// re-serialized record (`decoded`) does not show: a field the serializer
-/// omits at its default (`skip_serializing_if`) or an alias spelling. It is
-/// read when replacing its value makes the decode fail or come out
-/// different; a key the decoder ignores changes nothing (a newer release's
-/// field).
-fn decoder_reads_key<T>(
-    raw: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
+/// One step of a path into a JSON document.
+#[derive(Clone)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+/// Whether `raw` (at `path`) holds, at any depth, a non-null key the
+/// re-serialized `known` lacks and the decoder never reads: a field a newer
+/// release added. Keys the serializer merely omits at their default, or spells
+/// differently (aliases), are read by the decoder and do not count. `root_raw`
+/// and `decoded` are the whole documents the probes run on.
+fn has_unread_key<T>(
+    root_raw: &serde_json::Value,
+    decoded: &serde_json::Value,
+    raw: &serde_json::Value,
+    known: &serde_json::Value,
+    path: &mut Vec<Step>,
+) -> bool
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    match (raw, known) {
+        (serde_json::Value::Object(r), serde_json::Value::Object(k)) => {
+            for (key, value) in r {
+                path.push(Step::Key(key.clone()));
+                let unread = match k.get(key) {
+                    Some(known_value) => {
+                        has_unread_key::<T>(root_raw, decoded, value, known_value, path)
+                    }
+                    None => !value.is_null() && !decoder_reads_path::<T>(root_raw, path, decoded),
+                };
+                path.pop();
+                if unread {
+                    return true;
+                }
+            }
+            false
+        }
+        (serde_json::Value::Array(r), serde_json::Value::Array(k)) if r.len() == k.len() => {
+            r.iter().zip(k).enumerate().any(|(i, (rv, kv))| {
+                path.push(Step::Index(i));
+                let unread = has_unread_key::<T>(root_raw, decoded, rv, kv, path);
+                path.pop();
+                unread
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether decoding reads the value at `path` in `root_raw`: replacing it with
+/// a probe makes the decode fail or come out different from `decoded`.
+fn decoder_reads_path<T>(
+    root_raw: &serde_json::Value,
+    path: &[Step],
     decoded: &serde_json::Value,
 ) -> bool
 where
@@ -5590,9 +5635,21 @@ where
     ]
     .into_iter()
     .any(|probe| {
-        let mut probed = raw.clone();
-        probed.insert(key.to_string(), probe);
-        match serde_json::from_value::<T>(serde_json::Value::Object(probed)) {
+        let mut probed = root_raw.clone();
+        let mut at = &mut probed;
+        for step in path {
+            let next = match (step, at) {
+                (Step::Key(k), serde_json::Value::Object(m)) => m.get_mut(k),
+                (Step::Index(i), serde_json::Value::Array(a)) => a.get_mut(*i),
+                _ => None,
+            };
+            match next {
+                Some(n) => at = n,
+                None => return false,
+            }
+        }
+        *at = probe;
+        match serde_json::from_value::<T>(probed) {
             Err(_) => true,
             Ok(again) => serde_json::to_value(&again).is_ok_and(|v| &v != decoded),
         }
@@ -13333,9 +13390,7 @@ mod tests {
 
     #[test]
     fn concurrent_index_builds_wait_longer_than_the_migration_lock_timeout() {
-        assert!(
-            super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS > super::migration_lock_timeout_ms() * 10
-        );
+        assert!(super::CONCURRENT_INDEX_LOCK_TIMEOUT_MS > super::migration_lock_timeout_ms() * 10);
     }
 
     #[test]
@@ -13394,6 +13449,44 @@ mod tests {
         assert!(super::stored_matches(stored, &expected, "t").unwrap());
         let newer = r#"{"name":"a","paused":false,"tags":[],"old_note":"n","future":{"x":1}}"#;
         assert!(!super::stored_matches(newer, &expected, "t").unwrap());
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Inner {
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on: bool,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Nested {
+        name: String,
+        inner: Inner,
+        list: Vec<Inner>,
+    }
+
+    /// PR #1194 review (D-6): a key a newer release added inside a nested
+    /// object or array element is a conflict too, while a nested default the
+    /// serializer omits is not.
+    #[test]
+    fn stored_matches_checks_nested_keys() {
+        let expected = Nested {
+            name: "a".into(),
+            inner: Inner {
+                id: "i".into(),
+                on: false,
+            },
+            list: vec![Inner {
+                id: "l".into(),
+                on: false,
+            }],
+        };
+        let same = r#"{"name":"a","inner":{"id":"i","on":false},"list":[{"id":"l","on":false}]}"#;
+        assert!(super::stored_matches(same, &expected, "t").unwrap());
+        let nested_new = r#"{"name":"a","inner":{"id":"i","future":1},"list":[{"id":"l"}]}"#;
+        assert!(!super::stored_matches(nested_new, &expected, "t").unwrap());
+        let element_new = r#"{"name":"a","inner":{"id":"i"},"list":[{"id":"l","future":[1]}]}"#;
+        assert!(!super::stored_matches(element_new, &expected, "t").unwrap());
     }
 
     /// #1190 SERVE-HIST-M1: the guard is decided from the stored text.
