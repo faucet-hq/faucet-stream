@@ -2210,3 +2210,163 @@ async fn migration_rebuilds_an_invalid_post_migration_index() {
         Some("true")
     );
 }
+
+/// PR #1194 review (A-10): the PostgreSQL forms of the statements added for
+/// feeds, settings listing, lenient reads and catalog retention, which the
+/// SQLite tests cannot check (`FOR UPDATE`, `LIKE ... ESCAPE`, `$n` binds).
+#[tokio::test]
+async fn postgres_feed_settings_lenient_and_retention_statements() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, SCHEMA_VERSION_RETAIN, dataset_id,
+    };
+    use faucet_cli::serve::history::feeds::{FeedInsert, FeedRecord, FeedSpec, FeedTokenRecord};
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "pg-a10".into(),
+    )
+    .await
+    .expect("connect postgres history");
+
+    // feed_insert_limited: one conditional insert under the tenant's row lock.
+    let tenant: TenantRecord = serde_json::from_value(serde_json::json!({
+        "id": "acme", "created_by": "ops",
+        "created_at": "2026-11-05T00:00:00Z", "updated_at": "2026-11-05T00:00:00Z"
+    }))
+    .unwrap();
+    h.tenant_upsert(&tenant).await.unwrap();
+    let feed = |name: &str| {
+        let spec: FeedSpec = serde_json::from_value(serde_json::json!({
+            "name": name, "tenant": "acme", "ingest": {"auth": {"tokens": "managed"}}
+        }))
+        .unwrap();
+        FeedRecord::new(spec, "x", Utc::now())
+    };
+    assert_eq!(
+        h.feed_insert_limited(&feed("a"), 2, 0).await.unwrap(),
+        FeedInsert::Inserted
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("a"), 2, 0).await.unwrap(),
+        FeedInsert::Exists
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("b"), 2, 1).await.unwrap(),
+        FeedInsert::Limit(2),
+        "a --feeds file feed counts against the same limit"
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("b"), 2, 0).await.unwrap(),
+        FeedInsert::Inserted
+    );
+    assert_eq!(
+        h.feed_insert_limited(&feed("c"), 2, 0).await.unwrap(),
+        FeedInsert::Limit(2)
+    );
+
+    // meta_list: the prefix is a literal, not a LIKE pattern.
+    for key in ["trigger_dataset:a_b", "trigger_dataset:aXb", "other:a_b"] {
+        h.meta_put(key, "v").await.unwrap();
+    }
+    let listed: Vec<String> = h
+        .meta_list("trigger_dataset:a_")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(listed, vec!["trigger_dataset:a_b".to_string()]);
+    h.meta_put("pct:100%x", "v").await.unwrap();
+    h.meta_put("pct:100yx", "v").await.unwrap();
+    assert_eq!(h.meta_list("pct:100%").await.unwrap().len(), 1);
+
+    // Lenient reads return the rows that decode and name the ones that do not.
+    exec(
+        &url,
+        "UPDATE faucet_feeds SET body = 'not json' WHERE feed_key LIKE '%/b'",
+    )
+    .await;
+    let lenient = h.feed_list_lenient().await.unwrap();
+    assert_eq!(lenient.rows.len(), 1);
+    assert_eq!(lenient.unreadable.len(), 1);
+    assert!(lenient.unreadable[0].key.ends_with("/b"));
+
+    let uid = lenient.rows[0].uid.clone();
+    let token = |id: &str| FeedTokenRecord {
+        id: id.into(),
+        feed: uid.clone(),
+        name: id.into(),
+        hash: format!("{id:0>64}"),
+        prefix: "fdt_".into(),
+        created_at: Utc::now(),
+        created_by: "alice".into(),
+        expires_at: None,
+        revoked_at: None,
+        revoked_by: None,
+        last_used_at: None,
+    };
+    assert!(h.feed_token_insert(&token("t1")).await.unwrap());
+    assert!(h.feed_token_insert(&token("t2")).await.unwrap());
+    exec(
+        &url,
+        "UPDATE faucet_feed_tokens SET body = 'not json' WHERE id = 't2'",
+    )
+    .await;
+    let tokens = h.feed_token_list_lenient(None).await.unwrap();
+    assert_eq!(tokens.rows.len(), 1);
+    assert_eq!(tokens.unreadable.len(), 1);
+
+    // feed_token_delete is a compare-and-delete: a changed token stays.
+    let t1 = token("t1");
+    let mut changed = t1.clone();
+    changed.last_used_at = Some(Utc::now());
+    assert!(
+        !h.feed_token_delete(&changed).await.unwrap(),
+        "changed since"
+    );
+    assert!(h.feed_token_delete(&t1).await.unwrap());
+    assert!(!h.feed_token_delete(&t1).await.unwrap(), "already gone");
+
+    // The schema timeline is bounded, and the newest version is kept.
+    let sink_uri = "csv://a10/sink".to_string();
+    for i in 0..(SCHEMA_VERSION_RETAIN + 3) {
+        let mut props = serde_json::Map::new();
+        for c in 0..=i {
+            props.insert(format!("c{c}"), serde_json::json!({"type": "integer"}));
+        }
+        h.catalog_record(&CatalogUpdate {
+            run_id: format!("r{i}"),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: Vec::new(),
+            sink: DatasetObservation {
+                uri: sink_uri.clone(),
+                kind: "csv".into(),
+                role: DatasetRole::Sink,
+                schema: Some(serde_json::json!({"type": "object", "properties": props})),
+                records: 1,
+            },
+            column_lineage: None,
+        })
+        .await
+        .unwrap();
+    }
+    let detail = h
+        .catalog_get_dataset(&dataset_id(&sink_uri))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(detail.schema_timeline.len() <= SCHEMA_VERSION_RETAIN);
+    assert_eq!(
+        detail.schema_timeline.last().map(|v| v.version),
+        Some((SCHEMA_VERSION_RETAIN + 3) as u32),
+        "the newest version survives pruning"
+    );
+}
