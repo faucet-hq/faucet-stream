@@ -885,11 +885,7 @@ async fn checking_a_template_whose_policy_clashes_with_the_servers_is_refused() 
         config(dir.path(), "clash", "eu")
     );
     let (s, reg) = api
-        .post(
-            "alice-tok",
-            "/v1/templates",
-            json!({ "config": body, "launch": true }),
-        )
+        .post("alice-tok", "/v1/templates", json!({ "config": body }))
         .await;
     assert_eq!(s, 201, "{reg}");
     let id = reg["id"].as_str().unwrap().to_string();
