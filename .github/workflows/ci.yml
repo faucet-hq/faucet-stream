@@ -104,6 +104,14 @@ jobs:
               - 'docs/openapi.yaml'
               - 'docs/site/src/content/docs/**'
               - 'docs/site/generated/**'
+            # Anything that runs or builds code. A `release-plz-*` branch that
+            # touches any of it is not treated as a release PR (#1190 DIST-L1).
+            src:
+              - '.github/**'
+              - 'scripts/**'
+              - 'Dockerfile'
+              - '**/*.rs'
+              - '**/build.rs'
       # The release-plz "chore: release" PR is auto-updated on every push to main
       # (version + changelog bumps), which would otherwise re-run the full CI on
       # it after every normal merge. Force `code=false` for that PR so all heavy
@@ -115,10 +123,18 @@ jobs:
       - id: gate
         env:
           RAW_CODE: ${{ steps.filter.outputs.code }}
-          IS_RELEASE_PR: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz') }}
+          # Only a same-repository `release-plz-<id>` branch that changes no
+          # source, workflow or script counts; a fork or a lookalike branch
+          # that edits code runs everything (#1190 DIST-L1).
+          IS_RELEASE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-') }}
+          TOUCHES_SOURCE: ${{ steps.docsync.outputs.src }}
           HAS_RELEASE_CI: ${{ contains(github.event.pull_request.labels.*.name, 'release-ci') }}
         run: |
           code="$RAW_CODE"
+          IS_RELEASE_PR=false
+          if [ "$IS_RELEASE_BRANCH" = "true" ] && [ "$TOUCHES_SOURCE" != "true" ]; then
+            IS_RELEASE_PR=true
+          fi
           if [ "$IS_RELEASE_PR" = "true" ] && [ "$HAS_RELEASE_CI" != "true" ]; then
             echo "release-plz PR without the 'release-ci' label → skipping CI. Add the label, then close and reopen the PR (or push to it) to run CI."
             code=false
@@ -1419,7 +1435,7 @@ jobs:
           echo "Oracle Instant Client installed at $dir"
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4 # pinned, a deliberate bump (#1190 DIST-L8)
       # One cache for every shard (the repo's cache budget has no room for
       # one per shard), saved by the unit shard, which builds every library.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
