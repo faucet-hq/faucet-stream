@@ -16,7 +16,7 @@ use crate::policy::BuildPolicy;
 use faucet_core::{Capabilities, ConnectorDescriptor, FaucetError, Sink, Source};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// A factory that builds a [`Source`] trait object from its JSON/YAML config
@@ -3027,6 +3027,36 @@ pub fn source_schema(kind: &str) -> RegistryResult<Value> {
     if let Some(entry) = global().sources.get(kind) {
         return Ok((entry.schema)());
     }
+    builtin_schema("source", kind, source_schema_uncached)
+}
+
+/// The schema of a built-in kind, generated once per process. A built-in
+/// schema is a pure function of the compiled crates, so it cannot change; a
+/// plugin's is the plugin's own closure and is never cached. Only a success is
+/// remembered, and a poisoned lock just recomputes.
+fn builtin_schema(
+    role: &'static str,
+    kind: &str,
+    generate: fn(&str) -> RegistryResult<Value>,
+) -> RegistryResult<Value> {
+    use std::sync::{LazyLock, Mutex};
+    type Cache = Mutex<HashMap<(&'static str, String), Value>>;
+    static CACHE: LazyLock<Cache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.get(&(role, kind.to_owned()))
+    {
+        return Ok(hit.clone());
+    }
+    let schema = generate(kind)?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .entry((role, kind.to_owned()))
+            .or_insert_with(|| schema.clone());
+    }
+    Ok(schema)
+}
+
+fn source_schema_uncached(kind: &str) -> RegistryResult<Value> {
     match kind {
         #[cfg(feature = "source-rest")]
         "rest" => Ok(schema::<faucet_source_rest::RestStreamConfig>()),
@@ -3137,6 +3167,10 @@ pub fn sink_schema(kind: &str) -> RegistryResult<Value> {
     if let Some(entry) = global().sinks.get(kind) {
         return Ok((entry.schema)());
     }
+    builtin_schema("sink", kind, sink_schema_uncached)
+}
+
+fn sink_schema_uncached(kind: &str) -> RegistryResult<Value> {
     match kind {
         #[cfg(feature = "sink-bigquery")]
         "bigquery" => Ok(schema::<faucet_sink_bigquery::BigQuerySinkConfig>()),

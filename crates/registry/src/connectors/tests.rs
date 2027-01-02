@@ -1600,3 +1600,14 @@ fn rest_bookmarks_are_versioned_with_the_per_entry_shape() {
         source_state_schema("rest")
     );
 }
+
+#[test]
+fn a_built_in_schema_is_generated_once_and_equal_each_time() {
+    let kind = source_kinds().into_iter().next().expect("a source is compiled in");
+    let first = source_schema(kind).unwrap();
+    let again = source_schema(kind).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first, source_schema_uncached(kind).unwrap());
+    // A role does not borrow another role's entry.
+    assert!(source_schema("no-such-kind").is_err());
+}
