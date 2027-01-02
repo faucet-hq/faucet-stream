@@ -74,7 +74,7 @@ impl<T> ReadCache<T> {
     /// [`get`](Self::get) with the rebuild bounded by `limit`: a store that
     /// hangs answers `on_timeout()` instead of holding every poller of the
     /// key behind one stuck build, and the callers queued behind a failed
-    /// rebuild answer the same way for [`FAILURE_MEMORY`] without rebuilding.
+    /// rebuild answer the same way for `FAILURE_MEMORY` without rebuilding.
     /// Nothing stale is ever returned: an expired entry is not served.
     pub async fn get_within<F, Fut, E>(
         &self,

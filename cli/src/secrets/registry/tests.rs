@@ -516,7 +516,7 @@ fn a_secret_is_scrubbed_as_soon_as_it_is_registered_under_churn() {
 #[serial]
 fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
     for s in [
-        "hold-shared-value",
+        "hold-q7xk2m-zv9p",
         "hold-pinned-value",
         "hold-plain-value",
         "hold-owned-value",
@@ -524,12 +524,12 @@ fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
         unregister(s);
     }
     // Two connections share a value: one release keeps it, the last drops it.
-    hold_protected("hold-shared-value");
-    hold_protected("hold-shared-value");
-    release_protected("hold-shared-value");
-    assert!(!redact("x hold-shared-value").contains("hold-shared-value"));
-    release_protected("hold-shared-value");
-    assert!(redact("x hold-shared-value").contains("hold-shared-value"));
+    hold_protected("hold-q7xk2m-zv9p");
+    hold_protected("hold-q7xk2m-zv9p");
+    release_protected("hold-q7xk2m-zv9p");
+    assert!(!redact("x hold-q7xk2m-zv9p").contains("hold-q7xk2m-zv9p"));
+    release_protected("hold-q7xk2m-zv9p");
+    assert!(redact("x hold-q7xk2m-zv9p").contains("hold-q7xk2m-zv9p"));
 
     // A pinned (server) value is never removed by a release.
     register_pinned("hold-pinned-value");
@@ -551,7 +551,7 @@ fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
     // A release with no hold is a no-op.
     release_protected("hold-never-held");
     for s in [
-        "hold-shared-value",
+        "hold-q7xk2m-zv9p",
         "hold-pinned-value",
         "hold-plain-value",
         "hold-owned-value",

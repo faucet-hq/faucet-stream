@@ -40,7 +40,7 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
             serde_json::to_value(state.triggers().snapshot()).unwrap_or(serde_json::Value::Null);
         if let Some(items) = v.as_array_mut() {
             for t in items {
-                if let Some(name) = t["name"].as_str().map(crate::serve::feeds::opaque_id) {
+                if let Some(name) = t["name"].as_str().map(crate::serve::opaque_id) {
                     t["name"] = serde_json::Value::String(name);
                 }
             }

@@ -457,32 +457,29 @@ mod tests {
         set_connection(
             t,
             a,
-            vec!["m1-shared-secret-value".into(), "m1-a-only-value1".into()],
+            vec!["m1-q8wj4n-zr6t-kx".into(), "m1-p3vd8h-yq2w".into()],
         );
-        set_connection(t, b, vec!["m1-shared-secret-value".into()]);
-        assert_eq!(crate::secrets::registry::redact("m1-a-only-value1"), "***");
+        set_connection(t, b, vec!["m1-q8wj4n-zr6t-kx".into()]);
+        assert_eq!(crate::secrets::registry::redact("m1-p3vd8h-yq2w"), "***");
         // Replace: a's old value is retired, not released at once: a run of
         // the tenant may still be using it (E-S-3). It stays redacted until
         // the tenant's runs are done.
         set_connection(t, a, vec!["m1-a-new-value22".into()]);
-        assert_eq!(crate::secrets::registry::redact("m1-a-only-value1"), "***");
+        assert_eq!(crate::secrets::registry::redact("m1-p3vd8h-yq2w"), "***");
         assert!(has_retired(t));
         release_retired(t);
         assert_eq!(
-            crate::secrets::registry::redact("m1-a-only-value1"),
-            "m1-a-only-value1"
+            crate::secrets::registry::redact("m1-p3vd8h-yq2w"),
+            "m1-p3vd8h-yq2w"
         );
         assert!(!has_retired(t));
         clear_connection(t, a);
         release_retired(t);
-        assert_eq!(
-            crate::secrets::registry::redact("m1-shared-secret-value"),
-            "***"
-        );
+        assert_eq!(crate::secrets::registry::redact("m1-q8wj4n-zr6t-kx"), "***");
         clear_tenant(t);
         assert_eq!(
-            crate::secrets::registry::redact("m1-shared-secret-value"),
-            "m1-shared-secret-value"
+            crate::secrets::registry::redact("m1-q8wj4n-zr6t-kx"),
+            "m1-q8wj4n-zr6t-kx"
         );
     }
 
