@@ -1,6 +1,7 @@
 //! User-facing `lineage:` configuration types.
 
 use schemars::JsonSchema;
+use faucet_core::FaucetError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,7 +40,8 @@ pub struct LineageConfig {
     /// Max records sampled for schema/column facets. Default 100.
     #[serde(default = "default_sample")]
     pub sample_records: usize,
-    /// RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.
+    /// RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,
+    /// and then it must be greater than 0.
     #[serde(
         with = "faucet_core::config::duration_secs",
         default = "default_heartbeat"
@@ -47,6 +49,27 @@ pub struct LineageConfig {
     #[schemars(with = "u64")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub heartbeat_interval: Duration,
+}
+
+impl LineageConfig {
+    /// Refuse values that cannot work: a zero HTTP timeout fails every send, and
+    /// a zero heartbeat interval (when heartbeats are on) cannot tick.
+    pub fn validate(&self) -> Result<(), FaucetError> {
+        if let Transport::Http { timeout_secs, .. } = &self.transport
+            && timeout_secs.is_zero()
+        {
+            return Err(FaucetError::Config(
+                "lineage.transport.config.timeout_secs must be greater than 0".into(),
+            ));
+        }
+        if self.emit_on.running && self.heartbeat_interval.is_zero() {
+            return Err(FaucetError::Config(
+                "lineage.heartbeat_interval must be greater than 0 when emit_on.running is on"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
@@ -71,7 +94,7 @@ pub enum Transport {
         /// ending in `/api/v1/lineage`).
         #[schemars(extend("x-faucet-resource" = "url"))]
         url: String,
-        /// Timeout of one POST, in seconds. Default 10.
+        /// Timeout of one POST, in seconds. Default 10; must be greater than 0.
         #[serde(
             with = "faucet_core::config::duration_secs",
             default = "default_http_timeout"
@@ -186,6 +209,23 @@ fn default_http_timeout() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PLATFORM-L2, L13: values that cannot work are refused up front.
+    #[test]
+    fn zero_timeout_and_zero_heartbeat_are_refused() {
+        let mut cfg: LineageConfig = serde_json::from_value(serde_json::json!({
+            "namespace": "n",
+            "transport": { "type": "http", "config": { "url": "https://m/x", "timeout_secs": 0 } }
+        }))
+        .unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("timeout_secs"));
+        cfg.transport = Transport::File { path: "/tmp/x".into() };
+        cfg.validate().unwrap();
+        cfg.heartbeat_interval = Duration::ZERO;
+        cfg.validate().unwrap(); // heartbeats off: a zero interval is never used
+        cfg.emit_on.running = true;
+        assert!(cfg.validate().unwrap_err().to_string().contains("heartbeat_interval"));
+    }
 
     #[test]
     fn deserializes_http_transport_with_defaults() {
