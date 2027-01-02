@@ -3215,7 +3215,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn in_place_blocking_runs_borrowing_work_on_a_multi_thread_runtime() {
         assert!(in_place_blocking_available());
-        let data = vec![1, 2, 3];
+        let data = [1, 2, 3];
         let sum = run_in_place(|| data.iter().sum::<i32>());
         assert_eq!(sum, 6);
     }
