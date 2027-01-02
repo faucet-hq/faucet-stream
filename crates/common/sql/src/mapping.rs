@@ -510,7 +510,10 @@ mod tests {
             let idx = ColumnIndex::new(&c, m);
             let cells = idx.match_record(&o);
             let (field, column) = idx.collision(&o, cells.len()).expect("collision");
-            assert_eq!((field.as_str(), column.as_str()), ("ABC", "abc"), "{m:?}");
+            // Which of the two is found second depends on the map's key order
+            // (sorted without `preserve_order`), so accept either spelling.
+            assert!(["abc", "ABC"].contains(&field.as_str()), "{m:?}");
+            assert_eq!(column.as_str(), "abc", "{m:?}");
         }
     }
 
