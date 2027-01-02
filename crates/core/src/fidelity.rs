@@ -365,9 +365,50 @@ pub fn float32(v: f32) -> Value {
         record_non_finite();
         return Value::Null;
     }
-    match v.to_string().parse::<f64>() {
+    // The shortest text goes to a stack buffer (the longest `f32` rendering
+    // is under 50 bytes); a longer one, which cannot happen, takes the heap.
+    let mut buf = StackText::new();
+    let parsed = if std::fmt::Write::write_fmt(&mut buf, format_args!("{v}")).is_ok() {
+        buf.as_str().parse::<f64>()
+    } else {
+        v.to_string().parse::<f64>()
+    };
+    match parsed {
         Ok(d) if (d as f32).to_bits() == v.to_bits() => float64(d),
         _ => float64(f64::from(v)),
+    }
+}
+
+/// A fixed stack buffer `fmt::Write` fills; an overflow is an error, never a
+/// truncation.
+struct StackText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl StackText {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // Only whole `&str`s are ever copied in, so this is valid UTF-8.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -898,6 +939,54 @@ pub(crate) fn cmp_numbers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap-allocating rendering `float32` replaced: the oracle.
+    fn float32_by_string(v: f32) -> Value {
+        match v.to_string().parse::<f64>() {
+            Ok(d) if (d as f32).to_bits() == v.to_bits() => float64(d),
+            _ => float64(f64::from(v)),
+        }
+    }
+
+    #[test]
+    fn float32_through_a_stack_buffer_matches_the_string_rendering() {
+        let specials = [
+            0.0f32,
+            -0.0,
+            0.1,
+            2.488_281_3,
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            7.038_531e-26,
+            -7.038_531e-26,
+            1.0e-45,
+            3.4e38,
+            16_777_217.0,
+        ];
+        for v in specials {
+            assert_eq!(float32(v), float32_by_string(v), "{v:e}");
+        }
+        // A stride over the whole bit space (about 1e6 values).
+        let mut bits = 0u32;
+        while bits < u32::MAX - 4099 {
+            let v = f32::from_bits(bits);
+            if v.is_finite() {
+                assert_eq!(float32(v), float32_by_string(v), "{bits:#x}");
+            }
+            bits += 4099;
+        }
+    }
+
+    #[test]
+    fn the_stack_buffer_errors_on_overflow_instead_of_truncating() {
+        use std::fmt::Write;
+        let mut buf = StackText::new();
+        assert!(buf.write_str(&"9".repeat(64)).is_ok());
+        assert!(buf.write_str("9").is_err());
+        assert_eq!(buf.as_str().len(), 64);
+    }
 
     #[test]
     fn counting_parse_agrees_with_from_str_and_counts_rewrites() {
