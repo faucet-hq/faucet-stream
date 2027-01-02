@@ -22,6 +22,10 @@ updates:
     # version has time to be caught upstream.
     cooldown:
       default-days: 7
+    ignore:
+      # The builder's Rust version is rust-toolchain.toml's channel: bumped by
+      # hand, both together (scripts/test_dockerfile.py, #1190 DIST-L11).
+      - dependency-name: "rust"
     commit-message:
       prefix: build
   # The ClusterFuzzLite build image.

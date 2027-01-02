@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 #
 # faucet-stream container image.
 #
@@ -45,7 +45,8 @@
 
 # Base images are pinned by digest (the tag stays for readability); Dependabot
 # keeps the digests current. Change the Rust version by editing the builder's
-# FROM line, which must match rust-toolchain.toml.
+# FROM line, which must match rust-toolchain.toml (scripts/test_dockerfile.py
+# checks it; Dependabot ignores the `rust` image so both move together).
 ARG ORACLE_CLIENT=auto
 
 # --- feature selection knobs (see header) ---
@@ -65,7 +66,7 @@ ARG CARGO_PROFILE="dist"
 ARG FEATURES=""
 
 ########################  builder  ########################
-FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 
 ARG SOURCES
 ARG SINKS
@@ -156,7 +157,8 @@ RUN --mount=type=bind,from=builder,source=/usr/local/share/faucet,target=/mnt/fa
     esac; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl unzip; \
-    curl -fsSL -o /tmp/ic.zip \
+    curl --proto '=https' --fail --silent --show-error --location --retry 3 --retry-delay 5 \
+        --retry-all-errors --connect-timeout 20 --max-time 300 -o /tmp/ic.zip \
         "https://download.oracle.com/otn_software/linux/instantclient/${ORACLE_CLIENT_DIR}/instantclient-basiclite-linux.${arch}-${ORACLE_CLIENT_VERSION}.zip"; \
     echo "${sum}  /tmp/ic.zip" | sha256sum -c -; \
     unzip -q /tmp/ic.zip -d /tmp/ic; \

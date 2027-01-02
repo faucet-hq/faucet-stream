@@ -107,5 +107,29 @@ class WorkdirPin(unittest.TestCase):
         self.assertIn("WORKDIR /var/lib/faucet", stage("runtime"))
 
 
+class BuilderAndSyntax(unittest.TestCase):
+    """#1190 DIST-L11, L14, L20: the builder image is the toolchain channel, the
+    syntax line is digest-pinned, and the Instant Client download is bounded."""
+
+    def test_builder_tag_is_the_toolchain_channel(self):
+        channel = re.search(r'^channel\s*=\s*"([^"]+)"', (ROOT / "rust-toolchain.toml").read_text(), re.M).group(1)
+        m = re.search(r"^FROM rust:([0-9.]+)-bookworm@sha256:[0-9a-f]{64} AS builder$", TEXT, re.M)
+        self.assertIsNotNone(m, "the builder must be rust:<version>-bookworm@sha256:...")
+        self.assertEqual(m.group(1), channel)
+
+    def test_dependabot_does_not_bump_the_rust_image_alone(self):
+        text = (ROOT / ".github" / "dependabot.yml").read_text()
+        self.assertRegex(text, r'dependency-name: "rust"')
+
+    def test_syntax_line_is_digest_pinned(self):
+        self.assertRegex(TEXT.splitlines()[0], r"^# syntax=docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$")
+
+    def test_instant_client_download_is_bounded_and_retried(self):
+        block = next(b for b in run_blocks(TEXT) if "instantclient-basiclite" in b)
+        for flag in ("--proto '=https'", "--fail", "--retry 3", "--connect-timeout 20", "--max-time 300"):
+            self.assertIn(flag, block)
+
+
+
 if __name__ == "__main__":
     unittest.main()
