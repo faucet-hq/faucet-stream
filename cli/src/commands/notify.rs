@@ -27,7 +27,9 @@ async fn test(args: NotifyTestArgs) -> CliResult<()> {
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
     // Real load (resolves secrets) so channel credentials are live for delivery.
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &args.params.inputs()?)
+            .await?;
     if cfg.notifications.is_empty() {
         return Err(CliError::Config(
             "no `notifications:` block in this config — add one, or run \

@@ -28,7 +28,9 @@ pub async fn run(args: DiscoverArgs) -> CliResult<()> {
     };
 
     // Interpolated + secrets-resolved config: used to CONNECT.
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &args.params.inputs()?)
+            .await?;
     // Raw composed text (extends/!include/profile folded, `${…}` untouched):
     // used to ECHO the connection config without leaking resolved secrets.
     let raw_composed = crate::compose::compose(&path, profile.as_deref())?;
@@ -1232,6 +1234,7 @@ mod run_tests {
 
     fn args(config: std::path::PathBuf) -> DiscoverArgs {
         DiscoverArgs {
+            params: Default::default(),
             config: Some(config),
             source: None,
             sink: None,

@@ -527,7 +527,10 @@ mod tests {
         let new: String = (0..3000).map(|i| format!("b{i}\n")).collect();
         let d = unified_diff(&format!("head\n{old}tail\n"), &format!("head\n{new}tail\n"));
         assert!(d.starts_with("  head\n"), "{}", &d[..40]);
-        assert!(d.contains("~ the files differ in 3000 line(s)"), "summarised");
+        assert!(
+            d.contains("~ the files differ in 3000 line(s)"),
+            "summarised"
+        );
         assert!(d.ends_with("  tail\n"));
         assert_eq!(unified_diff("a\nb\n", "a\nb\n"), "  a\n  b\n");
     }

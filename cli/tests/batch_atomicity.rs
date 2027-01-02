@@ -86,6 +86,7 @@ async fn dlq_all_on_a_best_effort_sink_is_refused_before_anything_runs() {
         row: None,
         probe: false,
         load: StateLoadArgs {
+            params: Default::default(),
             json: true,
             env_file: None,
             no_env_file: true,
@@ -154,6 +155,7 @@ async fn a_failed_batch_on_an_atomic_sink_replays_without_duplicates() {
         row: None,
         probe: false,
         load: StateLoadArgs {
+            params: Default::default(),
             json: true,
             env_file: None,
             no_env_file: true,

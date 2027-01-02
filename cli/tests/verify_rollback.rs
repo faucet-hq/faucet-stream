@@ -968,6 +968,7 @@ async fn verify_and_rollback_commands_over_a_config_file() {
     let run_id = summary.invocations[0].run_id.clone().unwrap();
 
     let verify_args = |json: bool, repair: bool| VerifyArgs {
+        params: Default::default(),
         config: Some(path.clone()),
         row: None,
         repair,
@@ -1008,6 +1009,7 @@ async fn verify_and_rollback_commands_over_a_config_file() {
         .unwrap();
 
     let rollback_args = |run: Option<String>, list: bool, dry_run: bool, json: bool| RollbackArgs {
+        params: Default::default(),
         config: Some(path.clone()),
         run,
         row: None,
@@ -1511,6 +1513,7 @@ async fn verify_takes_the_run_clock_for_a_dated_destination() {
     let summary = run_expanded(expand(&cfg).unwrap(), opts).await.unwrap();
     assert!(!summary.had_failures(), "{summary:?}");
     let args = |clock: Option<&str>| faucet_cli::cli::VerifyArgs {
+        params: Default::default(),
         config: Some(path.clone()),
         row: None,
         repair: false,

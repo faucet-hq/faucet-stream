@@ -1311,6 +1311,8 @@ pub struct LogsShipArgs {
     pub no_env_file: bool,
     #[arg(long)]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet notify test` arguments.
@@ -1356,6 +1358,8 @@ pub struct NotifyTestArgs {
     /// Disable `.env` auto-discovery.
     #[arg(long)]
     pub no_env_file: bool,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet test` arguments.
@@ -1832,6 +1836,8 @@ pub struct VerifyArgs {
     /// Select a named overlay from the config's `profiles:` block.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet rollback` arguments.
@@ -1877,6 +1883,8 @@ pub struct RollbackArgs {
     /// Select a named overlay from the config's `profiles:` block.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet profiling` arguments.
@@ -1919,6 +1927,8 @@ pub struct ProfilingConfigArgs {
     /// Select a named overlay from the config's `profiles:` block.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet profiling show` arguments.
@@ -1941,6 +1951,35 @@ pub struct ProfilingResetArgs {
     pub column: Option<String>,
 }
 
+/// `--param` / `--param-env` for a command that loads a config declaring
+/// `params:` (G-CLI-CMD-L5): without them a required param cannot be bound and
+/// the load fails. Binding is strict, as for `faucet run`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ParamArgs {
+    /// Supply a declared param: `--param tenant_id=acme`, or bare `--param
+    /// api_token` to read it from `$API_TOKEN`. Repeatable.
+    #[arg(long = "param", value_name = "NAME=VALUE")]
+    pub param: Vec<String>,
+    /// Override an environment variable for `${env:}` in this load only:
+    /// `--param-env REGION=eu`, or bare `--param-env TOKEN` to take it from the
+    /// caller's environment. Repeatable.
+    #[arg(long = "param-env", value_name = "NAME[=VALUE]")]
+    pub param_env: Vec<String>,
+}
+
+impl ParamArgs {
+    /// The loader inputs these flags describe (strict binding).
+    pub fn inputs(&self) -> crate::error::CliResult<crate::config::RunInputs> {
+        Ok(crate::config::RunInputs {
+            params: crate::params::collect_cli_params(&self.param)?,
+            env: crate::params::collect_env_overrides(&self.param_env)?
+                .into_iter()
+                .collect(),
+            mode: crate::params::BindMode::Strict,
+        })
+    }
+}
+
 /// Config-loading flags shared by `faucet state` subcommands.
 #[derive(Debug, Parser)]
 pub struct StateLoadArgs {
@@ -1956,6 +1995,8 @@ pub struct StateLoadArgs {
     /// Select a named overlay from the config's `profiles:` block.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// Safety flags shared by the mutating `faucet state` subcommands.
@@ -3319,6 +3360,8 @@ pub struct BackfillArgs {
     /// Overrides the `FAUCET_PROFILE` env var.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet replicate` arguments.
@@ -3343,6 +3386,8 @@ pub struct ReplicateArgs {
     /// it over the composed base. Overrides the `FAUCET_PROFILE` env var.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet mirror <action>`.
@@ -3371,6 +3416,8 @@ pub struct MirrorStatusArgs {
     /// Select a named overlay from the config's `profiles:` block.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet discover` arguments.
@@ -3418,6 +3465,8 @@ pub struct DiscoverArgs {
     /// Overrides the `FAUCET_PROFILE` env var.
     #[arg(long, env = "FAUCET_PROFILE")]
     pub profile: Option<String>,
+    #[command(flatten)]
+    pub params: ParamArgs,
 }
 
 /// `faucet validate` arguments.

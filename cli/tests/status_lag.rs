@@ -57,6 +57,7 @@ fn status_args(cfg: &Path, probe: bool) -> StatusArgs {
         row: None,
         probe,
         load: StateLoadArgs {
+            params: Default::default(),
             json: true,
             env_file: None,
             no_env_file: true,

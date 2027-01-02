@@ -21,7 +21,9 @@ pub async fn run(args: RollbackArgs) -> CliResult<()> {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &args.params.inputs()?)
+            .await?;
     crate::obs::install(&cfg)?;
     let _otel = crate::obs::flush_on_exit();
     let pipeline_name = cfg.name.clone().unwrap_or_else(|| {

@@ -189,7 +189,9 @@ pub async fn load(
         Some(p) => p.to_path_buf(),
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &load.params.inputs()?)
+            .await?;
     let name = cli_pipeline_name(&cfg, &path);
     let target = PipelineTarget::resolve_live(&cfg, &name).await?;
     Ok((cfg, target, path))

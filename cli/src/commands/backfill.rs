@@ -22,7 +22,9 @@ pub async fn run(args: BackfillArgs) -> CliResult<()> {
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
 
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &args.params.inputs()?)
+            .await?;
     crate::obs::install(&cfg)?;
     let _otel = crate::obs::flush_on_exit();
 
@@ -284,6 +286,7 @@ mod run_tests {
 
     fn args(config: std::path::PathBuf) -> BackfillArgs {
         BackfillArgs {
+            params: Default::default(),
             config: Some(config),
             from: Some("2026-06-01".into()),
             to: Some("2026-06-04".into()),
