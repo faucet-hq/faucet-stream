@@ -10,7 +10,6 @@ scanner flags the published crate otherwise. Checks every publishable workspace 
 Usage: scripts/packaged-keys.py   (run from the repo root)
 """
 
-import fnmatch
 import glob
 import os
 import sys
@@ -35,12 +34,39 @@ def is_key(path):
     return PEM_KEY.search(head) is not None
 
 
+def _glob_regex(pattern):
+    """A gitignore-style pattern (what cargo's `include` / `exclude` use) as a
+    regex over a `/`-separated relative path: `*` and `?` stop at `/`, `**`
+    crosses it, a pattern with no `/` (other than a trailing one) matches at
+    any depth, a leading `/` anchors it, and a match on a directory covers
+    everything under it."""
+    pat = pattern.strip()
+    anchored = "/" in pat.rstrip("/")
+    pat = pat.lstrip("/").rstrip("/")
+    out, i = [], 0
+    while i < len(pat):
+        c = pat[i]
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    prefix = "" if anchored else "(?:.*/)?"
+    return re.compile("^" + prefix + "".join(out) + "(?:/.*)?$")
+
+
 def matches(rel, patterns):
-    for p in patterns:
-        p = p.lstrip("/")
-        if fnmatch.fnmatch(rel, p) or rel.startswith(p.rstrip("*").rstrip("/") + "/"):
-            return True
-    return False
+    return any(_glob_regex(p).match(rel) for p in patterns if p.strip())
 
 
 def packaged(rel, package):
@@ -62,7 +88,7 @@ def violations(manifest_path):
         for name in files:
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root).replace(os.sep, "/")
-            if is_key(path) and packaged(rel, package):
+            if packaged(rel, package) and is_key(path):
                 found.append(f"{package.get('name')}: {rel}")
     return found
 

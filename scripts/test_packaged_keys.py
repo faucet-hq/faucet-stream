@@ -51,3 +51,19 @@ class IsKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PackagedMatching(unittest.TestCase):
+    def test_a_star_does_not_cross_a_directory_like_cargo(self):
+        pkg = {"exclude": ["tests/fixtures/*.pem"]}
+        self.assertFalse(pk.packaged("tests/fixtures/k.pem", pkg))
+        # fnmatch let `*` cross `/`, so this key was wrongly treated as excluded.
+        self.assertTrue(pk.packaged("tests/fixtures/sub/k.pem", pkg))
+
+    def test_directory_unanchored_and_double_star_patterns(self):
+        self.assertFalse(pk.packaged("tests/fixtures/sub/k.pem", {"exclude": ["tests/fixtures"]}))
+        self.assertFalse(pk.packaged("a/b/id.key", {"exclude": ["*.key"]}))
+        self.assertFalse(pk.packaged("a/b/c/k.pem", {"exclude": ["a/**/k.pem"]}))
+        self.assertTrue(pk.packaged("x/a/k.pem", {"exclude": ["/a/k.pem"]}))
+        self.assertTrue(pk.packaged("src/lib.rs", {"include": ["src/**", "README.md"]}))
+        self.assertFalse(pk.packaged("tests/k.pem", {"include": ["src/**", "README.md"]}))

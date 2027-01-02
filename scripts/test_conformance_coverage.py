@@ -92,6 +92,15 @@ class StripTest(unittest.TestCase):
         self.assertIn("fn c()", out)
 
 
+class LinearStripTest(unittest.TestCase):
+    def test_many_ignored_tests_are_dropped_and_lifetimes_and_chars_survive(self):
+        body = "".join(f"#[ignore]\nfn t{i}() {{ let c = 'x'; }}\nfn keep{i}() {{}}\n" for i in range(300))
+        out = cc.drop_ignored_tests(cc.strip_comments(body))
+        self.assertEqual(out.count("keep"), 300)
+        self.assertNotIn("fn t0", out)
+        self.assertIn("fn f<'a>()", cc.strip_comments("fn f<'a>() { let c = 'b'; }"))
+
+
 class CoverageTest(unittest.TestCase):
     def setUp(self):
         self.repos = []
