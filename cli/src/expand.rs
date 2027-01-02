@@ -2258,7 +2258,12 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
     };
     let data_paths: HashMap<String, &str> = writers()
         .filter(|n| matches!(n.sink.kind.as_str(), "file" | "jsonl" | "csv"))
-        .filter_map(|n| Some((path_key(n.sink.config.get("path")?.as_str()?), n.id.as_str())))
+        .filter_map(|n| {
+            Some((
+                path_key(n.sink.config.get("path")?.as_str()?),
+                n.id.as_str(),
+            ))
+        })
         .collect();
     for n in nodes {
         let Some(path) = n

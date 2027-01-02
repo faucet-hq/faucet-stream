@@ -134,7 +134,10 @@ impl WasmInstance {
                 return Ok(self.finish(Outcome::Error(trap_msg("alloc", &e))));
             }
         };
-        if let Err(e) = self.memory.write(&mut self.store, crate::abi::guest_offset(in_ptr), input) {
+        if let Err(e) = self
+            .memory
+            .write(&mut self.store, crate::abi::guest_offset(in_ptr), input)
+        {
             let _ = self.free_buf(in_ptr, len);
             return Ok(self.finish(Outcome::Error(format!(
                 "wasm transform: failed to write input at offset {in_ptr}: {e}"

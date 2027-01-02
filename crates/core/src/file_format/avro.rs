@@ -1008,10 +1008,14 @@ fn from_json_at(
         }
         Schema::Enum(e) => {
             let sym = v.as_str().ok_or_else(|| want("an enum symbol"))?;
-            let i =
-                e.symbols.iter().position(|x| x == sym).ok_or_else(|| {
-                    format!("{}: {} is not one of {:?}", at(path), shown_text(sym), e.symbols)
-                })?;
+            let i = e.symbols.iter().position(|x| x == sym).ok_or_else(|| {
+                format!(
+                    "{}: {} is not one of {:?}",
+                    at(path),
+                    shown_text(sym),
+                    e.symbols
+                )
+            })?;
             Av::Enum(i as u32, sym.to_string())
         }
         Schema::Fixed(x) => {
@@ -2130,7 +2134,10 @@ mod tests {
         let datum = datum_from_json(&json!({"s": null}), &schema).unwrap();
         assert_eq!(datum_to_json(&datum, &schema).unwrap()["s"], Value::Null);
         // 1969-12-31T23:59:59.9995Z to milliseconds is -1, not 0.
-        assert_eq!(ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).unwrap(), -1);
+        assert_eq!(
+            ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).unwrap(),
+            -1
+        );
     }
 
     #[test]

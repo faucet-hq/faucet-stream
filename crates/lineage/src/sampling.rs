@@ -340,9 +340,10 @@ impl Sink for SamplingSink {
         records: &[Value],
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let r = self.inner.write_batch_reported(records).await?;
-        self.state.observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
-            records, &r,
-        ));
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                records, &r,
+            ));
         Ok(r)
     }
 
@@ -351,10 +352,11 @@ impl Sink for SamplingSink {
         page: &faucet_core::governance::GovernedPage<'_>,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let r = self.inner.write_governed(page).await?;
-        self.state.observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
-            page.records(),
-            &r,
-        ));
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                page.records(),
+                &r,
+            ));
         Ok(r)
     }
 
@@ -366,7 +368,9 @@ impl Sink for SamplingSink {
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch(records).await?;
         self.state
-            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(records, n));
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(
+                records, n,
+            ));
         Ok(n)
     }
     async fn write_batch_partial(&self, records: &[Value]) -> Result<Vec<RowOutcome>, FaucetError> {
@@ -394,7 +398,9 @@ impl Sink for SamplingSink {
             .write_batch_idempotent(records, scope, token)
             .await?;
         self.state
-            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(records, n));
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(
+                records, n,
+            ));
         Ok(n)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -408,9 +414,10 @@ impl Sink for SamplingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.state.observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
-            records, &r,
-        ));
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                records, &r,
+            ));
         Ok(r)
     }
     async fn load_native(

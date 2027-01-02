@@ -347,7 +347,13 @@ mod tests {
         assert_eq!(out.len(), 12_000);
         let mut tight = spec(&["a", "b"]);
         tight.max_product = 5;
-        assert!(tight.compile().unwrap().apply(json!({"a": [1, 2, 3], "b": [1, 2]})).is_err());
+        assert!(
+            tight
+                .compile()
+                .unwrap()
+                .apply(json!({"a": [1, 2, 3], "b": [1, 2]}))
+                .is_err()
+        );
     }
 
     #[test]

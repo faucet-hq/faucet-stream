@@ -204,17 +204,17 @@ impl PostgresStateStore {
         match created {
             Ok(()) => Ok(()),
             Err(e) => {
-                let raced = e.as_database_error().and_then(|d| d.code()).is_some_and(|c| {
-                    c == "42P07" || c == "23505"
-                });
+                let raced = e
+                    .as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "42P07" || c == "23505");
                 if raced {
-                    let exists: Option<bool> = sqlx::query_scalar(
-                        "SELECT to_regclass($1) IS NOT NULL",
-                    )
-                    .bind(quote_ident(&self.table))
-                    .fetch_one(&self.pool)
-                    .await
-                    .ok();
+                    let exists: Option<bool> =
+                        sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                            .bind(quote_ident(&self.table))
+                            .fetch_one(&self.pool)
+                            .await
+                            .ok();
                     if exists == Some(true) {
                         return Ok(());
                     }

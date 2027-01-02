@@ -228,7 +228,11 @@ mod tests {
         // Trailing cap: the leading two landed and are profiled.
         let profiler = Arc::new(Mutex::new(Profiler::new(ProfilingSpec::default())));
         let sink = ProfilingSink::new(
-            Box::new(Capped(WriteReport::accepted(2).with_skipped(1).with_trailing_skips())),
+            Box::new(Capped(
+                WriteReport::accepted(2)
+                    .with_skipped(1)
+                    .with_trailing_skips(),
+            )),
             Arc::clone(&profiler),
         );
         sink.write_batch_reported(&rows).await.unwrap();

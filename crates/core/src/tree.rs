@@ -786,7 +786,10 @@ mod tests {
         let mut spec = spec();
         spec.ancestors = None;
         let err = spec.compile().unwrap_err().to_string();
-        assert!(err.contains("`path_as` needs an `ancestors` block"), "{err}");
+        assert!(
+            err.contains("`path_as` needs an `ancestors` block"),
+            "{err}"
+        );
     }
 
     #[test]

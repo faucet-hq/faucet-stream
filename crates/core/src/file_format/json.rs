@@ -306,7 +306,12 @@ mod tests {
             vec![json!({"a": 1}), json!({"a": 2})]
         );
         let later = "{\"a\":1}\n\u{feff}{\"a\":2}\n";
-        assert!(decode_lines(later.as_bytes()).unwrap_err().to_string().contains("line 2"));
+        assert!(
+            decode_lines(later.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("line 2")
+        );
         let array = b"\xEF\xBB\xBF[{\"a\":1}]";
         assert_eq!(decode_array(array).unwrap(), vec![json!({"a": 1})]);
     }

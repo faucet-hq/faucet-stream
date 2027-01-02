@@ -119,9 +119,13 @@ impl PostgresDriver {
             self.journal_ref()
         );
         let done = async {
-            sqlx::query("SET lock_timeout = '3s'").execute(&mut *conn).await?;
+            sqlx::query("SET lock_timeout = '3s'")
+                .execute(&mut *conn)
+                .await?;
             let r = sqlx::query(&alter).execute(&mut *conn).await;
-            sqlx::query("RESET lock_timeout").execute(&mut *conn).await?;
+            sqlx::query("RESET lock_timeout")
+                .execute(&mut *conn)
+                .await?;
             r.map(|_| ())
         }
         .await;

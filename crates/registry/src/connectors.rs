@@ -1454,9 +1454,15 @@ fn normalize_local_destination(path: &str) -> String {
         }
     }
     // Canonicalise the longest prefix that exists and holds no template.
-    let templated = stack.iter().position(|s| s.contains("${") || s.contains('{'));
+    let templated = stack
+        .iter()
+        .position(|s| s.contains("${") || s.contains('{'));
     let plain = templated.unwrap_or(stack.len());
-    let mut base = if rooted { PathBuf::from("/") } else { PathBuf::new() };
+    let mut base = if rooted {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
     let mut canon_len = 0;
     for n in (0..=plain).rev() {
         let candidate: PathBuf = base.join(stack[..n].iter().collect::<PathBuf>());
@@ -1467,7 +1473,11 @@ fn normalize_local_destination(path: &str) -> String {
         }
     }
     if canon_len == 0 {
-        base = if rooted { PathBuf::from("/") } else { PathBuf::new() };
+        base = if rooted {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
     }
     let mut out = base.to_string_lossy().into_owned();
     for segment in &stack[canon_len..] {
@@ -3638,7 +3648,10 @@ mod override_tests {
             apply_concurrency_override(&schema, &mut cfg, 1_000_000),
             Some("max_connections")
         );
-        assert_eq!(cfg["max_connections"], json!(MAX_CONCURRENCY_OVERRIDE as u64));
+        assert_eq!(
+            cfg["max_connections"],
+            json!(MAX_CONCURRENCY_OVERRIDE as u64)
+        );
         apply_concurrency_override(&schema, &mut cfg, 8);
         assert_eq!(cfg["max_connections"], json!(8));
         assert!(concurrency_override_problem(0).is_some());

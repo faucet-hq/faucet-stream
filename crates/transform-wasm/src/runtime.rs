@@ -645,7 +645,10 @@ mod tests {
     fn non_object_output_is_an_error() {
         let (t, _f) = build(&array_output_wat(), |_| {});
         let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
-        assert!(format!("{err}").contains("non-object JSON value (an array)"), "{err}");
+        assert!(
+            format!("{err}").contains("non-object JSON value (an array)"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! User-facing `lineage:` configuration types.
 
-use schemars::JsonSchema;
 use faucet_core::FaucetError;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -218,13 +218,25 @@ mod tests {
             "transport": { "type": "http", "config": { "url": "https://m/x", "timeout_secs": 0 } }
         }))
         .unwrap();
-        assert!(cfg.validate().unwrap_err().to_string().contains("timeout_secs"));
-        cfg.transport = Transport::File { path: "/tmp/x".into() };
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("timeout_secs")
+        );
+        cfg.transport = Transport::File {
+            path: "/tmp/x".into(),
+        };
         cfg.validate().unwrap();
         cfg.heartbeat_interval = Duration::ZERO;
         cfg.validate().unwrap(); // heartbeats off: a zero interval is never used
         cfg.emit_on.running = true;
-        assert!(cfg.validate().unwrap_err().to_string().contains("heartbeat_interval"));
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("heartbeat_interval")
+        );
     }
 
     #[test]

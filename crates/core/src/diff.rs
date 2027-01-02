@@ -420,7 +420,9 @@ pub fn key_text(record: &Value, key: &[String], norm: &Normalizer) -> String {
         // Length-prefixed, so a key value holding `;` or `=` cannot read as
         // the next column.
         out.push_str(&length_prefixed(k));
-        out.push_str(&length_prefixed(&norm.canonical(obj.and_then(|o| o.get(k)))));
+        out.push_str(&length_prefixed(
+            &norm.canonical(obj.and_then(|o| o.get(k))),
+        ));
     }
     out
 }

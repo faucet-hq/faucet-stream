@@ -150,8 +150,7 @@ impl<'a> AcceptedRows<'a> {
             return Self::All(records);
         }
         let landed = offered.saturating_sub(report.skipped);
-        if report.skips_are_trailing()
-            && report.accepted.saturating_add(report.coalesced) >= landed
+        if report.skips_are_trailing() && report.accepted.saturating_add(report.coalesced) >= landed
         {
             return Self::Leading(&records[..landed]);
         }
