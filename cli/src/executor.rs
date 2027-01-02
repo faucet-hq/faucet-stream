@@ -5961,7 +5961,15 @@ impl CapturingSink {
     /// The serialized size of the projection a child would receive of `record`.
     fn projected_size(&self, record: &Value) -> u64 {
         let mut size = SizeCount(0);
-        let _ = serde_json::to_writer(&mut size, &project_record(record, &self.projection));
+        match self.projection.as_ref() {
+            // The whole record is kept: size it in place, no deep clone (E-P-6).
+            Projection::Full => {
+                let _ = serde_json::to_writer(&mut size, record);
+            }
+            projection => {
+                let _ = serde_json::to_writer(&mut size, &project_record(record, projection));
+            }
+        }
         size.0
     }
 

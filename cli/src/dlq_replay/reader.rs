@@ -933,24 +933,73 @@ pub struct ScanTally {
 /// to `visit`, one line in memory at a time.
 pub fn for_each_line(
     file: &Path,
+    visit: impl FnMut(&str) -> Result<(), FaucetError>,
+) -> Result<(), FaucetError> {
+    for_each_line_within(file, MAX_DLQ_LINE_BYTES, visit)
+}
+
+fn for_each_line_within(
+    file: &Path,
+    max_line: usize,
     mut visit: impl FnMut(&str) -> Result<(), FaucetError>,
 ) -> Result<(), FaucetError> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     let read_err = |e: std::io::Error| {
         FaucetError::Source(format!("reading DLQ file '{}': {e}", file.display()))
     };
     let mut reader = open_lines(file)?;
-    let mut line = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(read_err)? == 0 {
+        buf.clear();
+        // At most max_line + 1 bytes of a line are held: a file that is one
+        // enormous line (a minified export, a binary) is counted as an
+        // unreadable line, never loaded whole (E-P-12).
+        let read = (&mut reader)
+            .take(max_line as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(read_err)?;
+        if read == 0 {
             return Ok(());
         }
-        let text = line.strip_suffix('\n').unwrap_or(&line);
+        if buf.len() > max_line && buf.last() != Some(&b'\n') {
+            // Skip the rest of the line without keeping it.
+            loop {
+                let (skip, done) = {
+                    let chunk = reader.fill_buf().map_err(read_err)?;
+                    if chunk.is_empty() {
+                        (0, true)
+                    } else if let Some(i) = chunk.iter().position(|b| *b == b'\n') {
+                        (i + 1, true)
+                    } else {
+                        (chunk.len(), false)
+                    }
+                };
+                reader.consume(skip);
+                if done {
+                    break;
+                }
+            }
+            visit(OVERSIZE_LINE)?;
+            continue;
+        }
+        let line = std::str::from_utf8(&buf).map_err(|e| {
+            read_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("stream did not contain valid UTF-8: {e}"),
+            ))
+        })?;
+        let text = line.strip_suffix('\n').unwrap_or(line);
         let text = text.strip_suffix('\r').unwrap_or(text);
         visit(text)?;
     }
 }
+
+/// The longest DLQ line read into memory; a longer one is reported to the
+/// visitor as [`OVERSIZE_LINE`] (not JSON, so it counts as unreadable).
+pub const MAX_DLQ_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the visitor is given in place of a line over [`MAX_DLQ_LINE_BYTES`].
+pub const OVERSIZE_LINE: &str = "<line over the DLQ line size limit>";
 
 /// [`for_each_line`] limited to the first `limit` non-blank lines (all when
 /// `None`): the lines a [`DlqDecryptor::verify_file`] verdict covers.
@@ -1278,6 +1327,30 @@ impl Source for DlqReaderSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_over_the_limit_is_reported_not_loaded_and_reading_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.jsonl");
+        let long = "x".repeat(5_000);
+        std::fs::write(&path, format!("{{\"a\":1}}\n{long}\n{{\"b\":2}}\r\n{long}")).unwrap();
+        let mut seen = Vec::new();
+        for_each_line_within(&path, 100, |l| {
+            seen.push(l.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "{\"a\":1}".to_string(),
+                OVERSIZE_LINE.to_string(),
+                "{\"b\":2}".to_string(),
+                OVERSIZE_LINE.to_string(),
+            ]
+        );
+    }
+
     use serde_json::json;
     use std::io::Write;
 

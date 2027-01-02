@@ -542,9 +542,21 @@ impl GithubFetcher {
         if let Some(size) = resp.content_length().filter(|n| *n > MAX_SYNC_FILE_BYTES) {
             return Err(io_err("github", oversize_error("file", size)));
         }
-        resp.text()
+        // The declared length is only a hint (a chunked or compressed body
+        // declares none): the bytes actually read are capped too.
+        let mut resp = resp;
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| io_err("github", format!("reading file body: {e}")))
+            .map_err(|e| io_err("github", format!("reading file body: {e}")))?
+        {
+            body.extend_from_slice(&chunk);
+            if body.len() as u64 > MAX_SYNC_FILE_BYTES {
+                return Err(io_err("github", oversize_error("file", body.len() as u64)));
+            }
+        }
+        String::from_utf8(body).map_err(|e| io_err("github", format!("reading file body: {e}")))
     }
 }
 
@@ -956,16 +968,27 @@ impl Fetcher for ObjectStoreFetcher {
                     };
                 }
                 let read = async {
-                    let bytes = self
+                    use futures::TryStreamExt as _;
+                    // An object that grew after it was listed is still capped
+                    // by the bytes actually read.
+                    let mut stream = self
                         .store
                         .get(&loc)
                         .await
                         .map_err(|e| format!("reading {loc}: {e}"))?
-                        .bytes()
+                        .into_stream();
+                    let mut bytes: Vec<u8> = Vec::new();
+                    while let Some(chunk) = stream
+                        .try_next()
                         .await
-                        .map_err(|e| format!("reading {loc}: {e}"))?;
-                    String::from_utf8(bytes.to_vec())
-                        .map_err(|e| format!("{loc} is not UTF-8: {e}"))
+                        .map_err(|e| format!("reading {loc}: {e}"))?
+                    {
+                        bytes.extend_from_slice(&chunk);
+                        if bytes.len() as u64 > MAX_SYNC_FILE_BYTES {
+                            return Err(oversize_error(&name, bytes.len() as u64));
+                        }
+                    }
+                    String::from_utf8(bytes).map_err(|e| format!("{loc} is not UTF-8: {e}"))
                 };
                 match read.await {
                     Ok(body) => RemoteFile {

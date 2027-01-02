@@ -71,8 +71,14 @@ struct DenialWindow {
 #[derive(Debug, Default)]
 struct DenialBook {
     by_key: HashMap<(String, String), DenialWindow>,
+    /// The first few distinct targets (run ids) of the denials a window
+    /// suppressed, so the next row says what was probed, not only how often.
+    targets: HashMap<(String, String), Vec<String>>,
     written: Option<Window>,
 }
+
+/// Most suppressed targets one (principal, action) remembers per window.
+const MAX_SUPPRESSED_TARGETS: usize = 16;
 
 /// What recording one authenticated denial decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +181,10 @@ impl FailedAuth {
         }
         if book.by_key.len() >= cap && !book.by_key.contains_key(&key) {
             book.by_key.retain(|_, w| open(w));
+            let DenialBook {
+                by_key, targets, ..
+            } = &mut *book;
+            targets.retain(|k, _| by_key.contains_key(k));
             if book.by_key.len() >= cap {
                 return DenialAudit::Skip;
             }
@@ -209,6 +219,29 @@ impl FailedAuth {
         DenialAudit::Write {
             suppressed_before: carried,
         }
+    }
+
+    /// Remember `target` of a denial that was not written, for the next row
+    /// of this (principal, action). Bounded per key and only for keys that
+    /// have a window, so it holds no more keys than the window book.
+    pub fn note_suppressed_target(&self, principal: &str, action: &str, target: &str) {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (principal.to_string(), action.to_string());
+        if !book.by_key.contains_key(&key) {
+            return;
+        }
+        let list = book.targets.entry(key).or_default();
+        if list.len() < MAX_SUPPRESSED_TARGETS && !list.iter().any(|t| t == target) {
+            list.push(target.chars().take(128).collect());
+        }
+    }
+
+    /// The suppressed targets noted for this key, cleared.
+    pub fn take_suppressed_targets(&self, principal: &str, action: &str) -> Vec<String> {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        book.targets
+            .remove(&(principal.to_string(), action.to_string()))
+            .unwrap_or_default()
     }
 
     fn audit_budget(&self, now: Instant) -> bool {
@@ -303,10 +336,23 @@ async fn audit_denial(
             suppressed_before: 0,
         } => audit::write(state, ctx, action, run_id, None, "denied").await,
         DenialAudit::Write { suppressed_before } => {
-            let detail = serde_json::json!({ "suppressed": suppressed_before }).to_string();
+            let targets = state
+                .failed_auth()
+                .take_suppressed_targets(&ctx.principal, action);
+            let detail = if targets.is_empty() {
+                serde_json::json!({ "suppressed": suppressed_before })
+            } else {
+                serde_json::json!({ "suppressed": suppressed_before, "targets": targets })
+            }
+            .to_string();
             audit::write_detail(state, ctx, action, run_id, detail, "denied").await;
         }
         DenialAudit::Skip => {
+            if let Some(target) = &run_id {
+                state
+                    .failed_auth()
+                    .note_suppressed_target(&ctx.principal, action, target);
+            }
             metrics::counter!("faucet_serve_audit_suppressed_total", "kind" => "denied")
                 .increment(1);
         }
@@ -439,6 +485,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// A principal probing many run ids in one window leaves the first ones
+    /// behind for the next row, bounded (E-S-10).
+    #[test]
+    fn suppressed_denials_remember_a_bounded_set_of_distinct_targets() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        // No window yet: nothing is remembered.
+        f.note_suppressed_target("v", "run.cancel", "early");
+        assert!(f.take_suppressed_targets("v", "run.cancel").is_empty());
+        assert!(matches!(
+            f.record_denial("v", "run.cancel", t0),
+            DenialAudit::Write { .. }
+        ));
+        for i in 0..40 {
+            assert_eq!(f.record_denial("v", "run.cancel", t0), DenialAudit::Skip);
+            f.note_suppressed_target("v", "run.cancel", &format!("run-{}", i % 20));
+        }
+        let targets = f.take_suppressed_targets("v", "run.cancel");
+        assert_eq!(targets.len(), MAX_SUPPRESSED_TARGETS);
+        assert_eq!(targets[0], "run-0");
+        assert!(f.take_suppressed_targets("v", "run.cancel").is_empty());
+    }
 
     #[test]
     fn repeated_denials_are_coalesced_and_the_next_window_reports_the_count() {

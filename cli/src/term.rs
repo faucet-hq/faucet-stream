@@ -7,10 +7,12 @@ use std::borrow::Cow;
 /// terminal's output: a control character other than a line break or tab, a C1
 /// control (U+0080..U+009F, which includes U+0085 NEL and the 8-bit CSI), the
 /// Unicode line and paragraph separators, and the bidirectional overrides and
-/// isolates.
+/// isolates, plus the invisible format marks that hide or reorder text
+/// (U+061C, U+180E, U+200B..U+200F, U+2060..U+2064, U+FEFF).
 fn is_unsafe(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
 }
 
 /// `s` with every [`is_unsafe`] character replaced by a space. Borrowed when
@@ -45,6 +47,12 @@ pub fn comment(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{comment, safe};
+
+    #[test]
+    fn invisible_format_marks_are_replaced() {
+        assert_eq!(safe("a\u{200B}b\u{200E}c\u{FEFF}d\u{061C}"), "a b c d ");
+        assert_eq!(safe("plain ü text\n"), "plain ü text\n");
+    }
 
     #[test]
     fn a_comment_cannot_end_its_line() {

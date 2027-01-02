@@ -44,6 +44,8 @@ pub(crate) fn create_like(path: &Path, like: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode_like(like));
+        // Never follow a link planted at the archive path (E-S-9).
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(not(unix))]
     let _ = like;
@@ -95,6 +97,8 @@ pub(crate) fn open_append_like(path: &Path, like: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode_like(like));
+        // Never follow a link planted at the archive path (E-S-9).
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(not(unix))]
     let _ = like;
@@ -158,6 +162,23 @@ impl Drop for TempGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link planted at the archive path is refused, not written through (E-S-9).
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_is_not_opened_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        let archive = dir.path().join("dlq.archived");
+        std::os::unix::fs::symlink(&target, &archive).unwrap();
+        let like = dir.path().join("like");
+        std::fs::write(&like, "").unwrap();
+        assert!(open_append_like(&archive, &like).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        // A regular path still opens.
+        assert!(open_append_like(&dir.path().join("fresh.archived"), &like).is_ok());
+    }
 
     #[test]
     fn a_temp_name_is_unique_and_beside_the_original() {
