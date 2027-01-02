@@ -73,7 +73,11 @@ fn cases() -> Vec<Case> {
 async fn validate_and_the_constructor_refuse_the_same_configs_with_the_same_text() {
     let auth = auth_catalog::build_auth_catalog(None).unwrap();
     for case in cases() {
-        let what = format!("{} {}", if case.sink { "sink" } else { "source" }, case.kind);
+        let what = format!(
+            "{} {}",
+            if case.sink { "sink" } else { "source" },
+            case.kind
+        );
         let validated = if case.sink {
             validate_sink_config(case.kind, "parity", case.config.clone())
         } else {
