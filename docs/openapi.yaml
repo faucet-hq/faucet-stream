@@ -1770,10 +1770,10 @@ paths:
       operationId: listPolicyVersions
       security: [{ bearerAuth: [] }]
       parameters:
-        - { name: limit, in: query, required: false, schema: { type: integer, default: 100 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 100, minimum: 0, maximum: 500 } }
       responses:
         "200":
-          description: The versions.
+          description: The versions (`0` or absent means the default; larger values are clamped to 500).
           content:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/PolicyVersion" } }

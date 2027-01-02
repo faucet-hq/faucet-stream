@@ -153,9 +153,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Validate a raw `Authorization` header value against the expected token.
 pub fn authorize_header(header: Option<&str>, expected: &str) -> Result<(), ServeError> {
     let value = header.ok_or(ServeError::Unauthorized)?;
-    let token = value
-        .strip_prefix("Bearer ")
-        .ok_or(ServeError::Unauthorized)?;
+    let token = bearer_value(value).ok_or(ServeError::Unauthorized)?;
     if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
         Ok(())
     } else {
@@ -163,13 +161,26 @@ pub fn authorize_header(header: Option<&str>, expected: &str) -> Result<(), Serv
     }
 }
 
+/// The token of an `Authorization` header value: the scheme name is matched
+/// case-insensitively (RFC 9110 section 11.1), extra spaces before the token
+/// are skipped, and an empty token is `None`.
+pub(crate) fn bearer_value(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ');
+    (!token.is_empty()).then_some(token)
+}
+
 /// Extract the raw bearer token from an `Authorization: Bearer <token>` header.
 fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    bearer_value(
+        headers
+            .get(axum::http::header::AUTHORIZATION)?
+            .to_str()
+            .ok()?,
+    )
 }
 
 /// Best-effort `run_id` from a `/v1/runs/{id}[/…]` path (for denial audit
@@ -292,6 +303,19 @@ pub async fn require_auth(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        use super::bearer_value;
+        assert_eq!(bearer_value("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_value("bearer abc"), Some("abc"));
+        assert_eq!(bearer_value("BEARER   abc"), Some("abc"));
+        assert_eq!(bearer_value("Bearer "), None);
+        assert_eq!(bearer_value("Basic abc"), None);
+        assert_eq!(bearer_value("Bearer"), None);
+        assert!(super::authorize_header(Some("bearer t0k"), "t0k").is_ok());
+        assert!(super::authorize_header(Some("bearer nope"), "t0k").is_err());
+    }
+
     use super::*;
 
     #[test]

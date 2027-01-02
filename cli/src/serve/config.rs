@@ -641,6 +641,12 @@ impl ServeConfig {
                 "--approval-expiry-secs must be greater than 0".into(),
             ));
         }
+        if args.approval_expiry_secs > crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS {
+            return Err(CliError::Serve(format!(
+                "--approval-expiry-secs must be at most {} (ten years)",
+                crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS
+            )));
+        }
 
         let auth = if let Some(rbac) = token_trio {
             for token in rbac.tokens() {

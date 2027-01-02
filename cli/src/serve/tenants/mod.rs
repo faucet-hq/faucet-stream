@@ -131,11 +131,31 @@ pub async fn scope(state: &ServerState, tenant: &str) -> Result<TenantScope, Ser
                 );
             }
             ConnectionStatus::Active => {
-                let (spec, hosted) = open_connection(&rt, &c)?;
-                if hosted {
-                    operator_connections.insert(c.name.clone());
+                // No vault means no connection can be used: that stays an error.
+                rt.require_vault()?;
+                // One record that cannot be opened (damaged, sealed under
+                // another key) blocks only the rows that name it (#1190
+                // SERVE-API-L25); the record is left as it is, so fixing the
+                // key heals it.
+                match open_connection(&rt, &c) {
+                    Ok((spec, hosted)) => {
+                        if hosted {
+                            operator_connections.insert(c.name.clone());
+                        }
+                        connections.insert(c.name.clone(), spec);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tenant = %tenant,
+                            connection = %c.name,
+                            "a tenant connection cannot be opened: {e}"
+                        );
+                        blocked.insert(
+                            c.name.clone(),
+                            "cannot be opened (check --vault-key / --vault-previous-key)".into(),
+                        );
+                    }
                 }
-                connections.insert(c.name.clone(), spec);
             }
         }
     }

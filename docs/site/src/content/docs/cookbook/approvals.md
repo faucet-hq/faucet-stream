@@ -244,7 +244,7 @@ is shown only to unscoped admins, the same rule `GET /v1/templates/{id}`
 applies to a registered body (it can hold inline credentials); its plan stays
 visible to every reviewer.
 
-`--approval-expiry-secs` sets the default window when the auth config does not.
+`--approval-expiry-secs` sets the default window when the auth config does not. Both are limited to ten years (`315360000`); a larger value is refused at start.
 
 ## Budgets
 

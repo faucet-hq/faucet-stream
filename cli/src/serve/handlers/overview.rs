@@ -184,7 +184,8 @@ pub fn parse_duration(s: &str) -> Option<TimeDelta> {
 }
 
 fn parse_instant(s: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(s.trim())
+    // A query string turns an unencoded `+` of `+05:30` into a space.
+    DateTime::parse_from_rfc3339(&s.trim().replace(' ', "+"))
         .map(|t| t.with_timezone(&Utc))
         .map_err(|_| format!("`{s}` is not a duration (`7d`) or an RFC 3339 timestamp"))
 }
@@ -530,6 +531,14 @@ async fn reauth_connections(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instant_accepts_an_unencoded_plus_offset() {
+        let a = super::parse_instant("2026-01-01T00:00:00 05:30").unwrap();
+        let b = super::parse_instant("2026-01-01T00:00:00+05:30").unwrap();
+        assert_eq!(a, b);
+        assert!(super::parse_instant("nope").is_err());
+    }
+
     use super::*;
 
     #[test]

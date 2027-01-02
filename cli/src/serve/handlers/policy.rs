@@ -183,6 +183,18 @@ pub struct VersionsQuery {
     pub limit: Option<usize>,
 }
 
+/// Most versions one listing returns (0 or absent: the default).
+const MAX_VERSION_LIMIT: usize = 500;
+
+/// The listing size for a `?limit`: absent or 0 is the default, anything else
+/// is clamped to `1..=MAX_VERSION_LIMIT` (0 would mean unbounded in the store).
+fn version_limit(q: Option<usize>) -> usize {
+    match q {
+        None | Some(0) => DEFAULT_VERSION_LIMIT,
+        Some(n) => n.min(MAX_VERSION_LIMIT),
+    }
+}
+
 /// `GET /v1/policy/versions` → the server-managed policy's versions,
 /// newest first.
 pub async fn list_versions(
@@ -193,7 +205,7 @@ pub async fn list_versions(
     unscoped(&actor)?;
     let versions = state
         .history()
-        .policy_versions(SERVER_SCOPE, q.limit.unwrap_or(DEFAULT_VERSION_LIMIT))
+        .policy_versions(SERVER_SCOPE, version_limit(q.limit))
         .await
         .map_err(store_err)?;
     Ok(Json(versions.iter().map(VersionView::from).collect()))
@@ -636,6 +648,15 @@ pub async fn rollback_tenant(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_limit_is_bounded() {
+        use super::{DEFAULT_VERSION_LIMIT, MAX_VERSION_LIMIT, version_limit};
+        assert_eq!(version_limit(None), DEFAULT_VERSION_LIMIT);
+        assert_eq!(version_limit(Some(0)), DEFAULT_VERSION_LIMIT);
+        assert_eq!(version_limit(Some(7)), 7);
+        assert_eq!(version_limit(Some(usize::MAX)), MAX_VERSION_LIMIT);
+    }
+
     use super::*;
 
     #[test]
