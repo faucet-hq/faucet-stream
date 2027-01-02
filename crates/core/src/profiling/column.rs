@@ -172,6 +172,10 @@ struct ColumnAcc {
     numeric: Welford,
     reservoir: Reservoir,
     string_len: Welford,
+    /// Whether the policy classifies this column by its name alone: a pure
+    /// function of the name, decided on the first value (CORE-DATA-L6).
+    #[cfg(feature = "policy")]
+    name_classified: Option<bool>,
 }
 
 impl ColumnAcc {
@@ -186,6 +190,8 @@ impl ColumnAcc {
             numeric: Welford::default(),
             reservoir: Reservoir::new(RESERVOIR_CAPACITY),
             string_len: Welford::default(),
+            #[cfg(feature = "policy")]
+            name_classified: None,
         }
     }
 
@@ -314,23 +320,31 @@ fn classify(
 ) {
     if let Some(policy) = classifier
         && acc.top.is_some()
-        && is_classified(policy, name, v)
     {
-        acc.top = None;
+        let by_name = *acc
+            .name_classified
+            .get_or_insert_with(|| !policy.labels_for_name(name).is_empty());
+        if by_name || is_classified_value(policy, name, v) {
+            acc.top = None;
+        }
     }
 }
 
 #[cfg(feature = "policy")]
 fn is_classified(policy: &crate::policy::CompiledPolicy, path: &str, v: &Value) -> bool {
-    if !policy.labels_for_name(path).is_empty() {
-        return true;
-    }
+    !policy.labels_for_name(path).is_empty() || is_classified_value(policy, path, v)
+}
+
+/// [`is_classified`] for a value whose own `path` is already known not to be
+/// classified by name.
+#[cfg(feature = "policy")]
+fn is_classified_value(policy: &crate::policy::CompiledPolicy, path: &str, v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Object(map) => map
             .iter()
             .any(|(k, child)| is_classified(policy, &format!("{path}.{k}"), child)),
-        Value::Array(items) => items.iter().any(|item| is_classified(policy, path, item)),
+        Value::Array(items) => items.iter().any(|item| is_classified_value(policy, path, item)),
         scalar => !policy.labels_for_scalar(scalar).is_empty(),
     }
 }
