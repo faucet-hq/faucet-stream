@@ -5585,6 +5585,25 @@ components:
             unhealthy_triggers: { $ref: "#/components/schemas/OverviewAttentionGroup" }
             failing_templates: { $ref: "#/components/schemas/OverviewAttentionGroup" }
             connections_needing_reauth: { $ref: "#/components/schemas/OverviewAttentionGroup" }
+        templates:
+          type: object
+          description: Template release counts for the console's Overview card; present in `templates` builds for a principal who may read templates and is not tenant-scoped. Read from the registry list cache (a display value, at most a few seconds old).
+          required: [registered, launched, draft, failing_tests, ready_to_launch, ready]
+          properties:
+            registered: { type: integer }
+            launched: { type: integer, description: Templates with a launched version. }
+            draft: { type: integer, description: Templates never launched. }
+            failing_tests: { type: integer, description: Templates whose newest version's tests are failing. }
+            ready_to_launch: { type: integer, description: Templates whose newest version passes its tests and is not the launched one. }
+            ready:
+              type: array
+              description: The first of those (at most 5).
+              items:
+                type: object
+                required: [id, newest]
+                properties:
+                  id: { type: string }
+                  newest: { type: integer }
         grafana:
           type: object
           description: Dashboard links over the same range, by section (`runs`, `reliability`, `governance`, `cost`, `serve`); present with `--grafana-url`.

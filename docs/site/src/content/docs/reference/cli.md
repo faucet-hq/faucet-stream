@@ -38,7 +38,7 @@ JSON-RPC stream.
 | `faucet conformance [name]` | Score each connector against the SDK contract; print its maturity tier + capabilities. `--export` prints the Connector Hub feed. |
 | `faucet plan [config]` | Read-only preview of what a config would do — zero writes. |
 | `faucet dev <config> --sample <f>` | Watch + re-run a sample (or `--live --limit N`) on save with a live diff (`cli-dev`). |
-| `faucet doctor [config]` | Probe every connector (auth/network/permissions) and print a checklist. |
+| `faucet doctor [config]` | Probe every connector (auth/network/permissions) and print a checklist. A local database file a sink would create (`sqlite`, `duckdb`) that does not exist yet is skipped, not created: a probe never leaves a file behind. `faucet plan` does the same. |
 | `faucet test <specs…>` | Run fixture-based offline pipeline tests from one or more spec files. |
 | `faucet mirror [config]` | Bulk-snapshot a table (or every table matching `mirror.tables`), then hand off to CDC for a gap-free mirror. `faucet mirror status` shows per-table progress. |
 | `faucet schedule [config]` | Run a pipeline on a cron schedule (long-running foreground process). |
@@ -53,6 +53,8 @@ JSON-RPC stream.
 | `faucet status [config]` | One screen of per-row health: last success / failure, bookmark, resume point, DLQ backlog, SLA verdicts. Exit 0 / 1 / 2. |
 | `faucet state show\|set\|reset\|export\|import` | Inspect, move, reset, back up, and restore a pipeline's durable state. |
 | `faucet run … --output json\|ndjson` | Machine-readable end-of-run summary (per-row + totals) for scripting. |
+
+Every command that loads a config takes `--param NAME=VALUE` / `--param-env NAME[=VALUE]` — `run`, `validate`, `plan`, `doctor`, and also `backfill`, `verify`, `rollback`, `mirror`, `discover`, `profiling`, `status`, `state` and `notify test`, `logs ship` — so a config that declares a `required` param can be rolled back, verified or backfilled with the values it ran with; these commands bind strictly (a missing required param is an error naming it).
 
 `[config]` is optional for `run` / `validate` / `preview` / `doctor` / `mirror` / `schedule`: if
 omitted, faucet auto-discovers `faucet.yaml` → `.yml` → `.json` in the current directory.

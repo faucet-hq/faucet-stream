@@ -405,7 +405,12 @@ pub(crate) async fn plan_node_sample(
         // the probe is skipped until secrets are resolved.
         let mut unresolved = std::collections::BTreeSet::new();
         crate::secrets::collect_refs(&node.sink.config, &mut unresolved);
-        let (sink, build_error) = if unresolved.is_empty() {
+        // A local database file the first run creates is not created by a
+        // probe (GAP1-L3): its schema is simply unavailable.
+        let absent = crate::registry::absent_local_sink_file(&node.sink.kind, &node.sink.config);
+        let (sink, build_error) = if absent.is_some() {
+            (None, None)
+        } else if unresolved.is_empty() {
             match crate::registry::build_sink(&node.sink.kind, node.sink.config.clone(), auth).await
             {
                 Ok(s) => (Some(s), None),

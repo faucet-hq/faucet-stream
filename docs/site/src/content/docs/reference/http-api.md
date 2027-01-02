@@ -1421,6 +1421,11 @@ restart and cover every replica of a cluster:
   templates whose newest version's tests fail, and tenant connections that
   need re-authorization. A group is present only when its feature is built
   in and in use, with a `count` and the first 20 `items`;
+- `templates` (the `templates` build; a principal who may read templates and is not
+  tenant-scoped): `registered`, `launched`, `draft`, `failing_tests` (newest version's
+  tests failing), `ready_to_launch` (newest version passes its tests and is not the
+  launched one) and the first five of those as `ready`. Read from the registry list
+  cache, so it may be a few seconds old; the console counts nothing itself;
 - `grafana` (with `--grafana-url`): a link per section to the matching
   dashboard from `observability/grafana/`, over the same range.
 

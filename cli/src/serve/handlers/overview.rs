@@ -267,9 +267,86 @@ pub struct OverviewResponse {
     #[serde(flatten)]
     pub aggregates: OverviewAggregates,
     pub attention: Attention,
+    /// Template release counts for the Overview card, present when the server
+    /// has the registry and the principal may read it (not for a tenant-scoped
+    /// one). Computed from the registry list cache, so the console does not
+    /// fetch every template document to count them (#1190 G-SERVE-L17).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub templates: Option<TemplateCounts>,
     /// Dashboard links per section, over the same range (`--grafana-url`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grafana: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// What the Overview's Templates card shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TemplateCounts {
+    /// Registered templates.
+    pub registered: usize,
+    /// Templates with a launched version.
+    pub launched: usize,
+    /// Templates never launched.
+    pub draft: usize,
+    /// Templates whose newest version's tests are failing.
+    pub failing_tests: usize,
+    /// Templates with a passing newest version that is not the launched one.
+    pub ready_to_launch: usize,
+    /// The first of those, for the card's links.
+    pub ready: Vec<ReadyTemplate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyTemplate {
+    pub id: String,
+    pub newest: u32,
+}
+
+/// How many ready-to-launch templates [`TemplateCounts::ready`] names.
+const READY_LISTED: usize = 5;
+
+#[cfg(feature = "templates")]
+impl TemplateCounts {
+    /// Count a template list the way the console card did.
+    pub fn of(list: &[crate::serve::history::templates::TemplateSummary]) -> Self {
+        use crate::serve::history::templates::TemplateStatus;
+        use crate::template_tests::TestStatus;
+        let (mut launched, mut draft, mut failing) = (0, 0, 0);
+        let mut ready = Vec::new();
+        for t in list {
+            let Some(st) = &t.state else {
+                continue;
+            };
+            match st.status {
+                TemplateStatus::Launched => launched += 1,
+                TemplateStatus::Draft => draft += 1,
+                _ => {}
+            }
+            let newest_status = st.newest.and_then(|n| st.test_status.get(&n));
+            if newest_status == Some(&TestStatus::Failing) {
+                failing += 1;
+            }
+            if st.status != TemplateStatus::Deprecated
+                && let Some(newest) = st.newest
+                && st.stable != Some(newest)
+                && newest_status == Some(&TestStatus::Passing)
+            {
+                ready.push(ReadyTemplate {
+                    id: t.id.clone(),
+                    newest,
+                });
+            }
+        }
+        let ready_to_launch = ready.len();
+        ready.truncate(READY_LISTED);
+        Self {
+            registered: list.len(),
+            launched,
+            draft,
+            failing_tests: failing,
+            ready_to_launch,
+            ready,
+        }
+    }
 }
 
 /// Dashboard links for `[since, until)` under `base`.
@@ -318,6 +395,19 @@ pub async fn overview(
         aggregates.cost = None;
     }
     let attention = attention(&state, &actor, scope.as_deref()).await;
+    #[cfg(feature = "templates")]
+    let templates = if actor.tenant.is_none() && actor.role.grants(Permission::TemplateRead) {
+        soft(
+            "templates",
+            crate::serve::handlers::templates::cached_list(&state)
+                .await
+                .map(|l| Some(TemplateCounts::of(&l))),
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "templates"))]
+    let templates: Option<TemplateCounts> = None;
     Ok(Json(OverviewResponse {
         since: q.since,
         until: q.until,
@@ -327,6 +417,7 @@ pub async fn overview(
             .map(|base| grafana_links(base, q.since, q.until)),
         aggregates,
         attention,
+        templates,
     }))
 }
 
@@ -547,6 +638,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// G-SERVE-L17: the Overview's template counts match what the console
+    /// computed from the full list (launched, draft, failing newest, ready).
+    #[cfg(feature = "templates")]
+    #[test]
+    fn template_counts_follow_status_and_newest_test_results() {
+        let t = |id: &str, status: &str, stable: Option<u32>, newest: u32, test: &str| {
+            serde_json::from_value::<crate::serve::history::templates::TemplateSummary>(
+                serde_json::json!({
+                    "id": id, "version": newest, "created_at": "2026-01-01T00:00:00Z",
+                    "state": {
+                        "status": status, "versions": [newest], "stable": stable,
+                        "previous": null, "newest": newest, "tags": {},
+                        "test_status": { newest.to_string(): test },
+                    }
+                }),
+            )
+            .unwrap()
+        };
+        let list = vec![
+            t("a", "launched", Some(1), 1, "passing"),
+            t("b", "launched", Some(1), 2, "passing"),
+            t("c", "draft", None, 1, "failing"),
+            t("d", "deprecated", Some(1), 2, "passing"),
+            t("e", "launched", Some(1), 2, "failing"),
+        ];
+        let c = TemplateCounts::of(&list);
+        assert_eq!(
+            c,
+            TemplateCounts {
+                registered: 5,
+                launched: 3,
+                draft: 1,
+                failing_tests: 2,
+                ready_to_launch: 1,
+                ready: vec![ReadyTemplate {
+                    id: "b".into(),
+                    newest: 2
+                }],
+            }
+        );
+    }
 
     #[test]
     fn pending_completeness_follows_the_exact_count() {

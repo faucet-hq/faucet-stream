@@ -240,21 +240,15 @@ async fn events_from(
         service::EventsWindow {
             from,
             limit: Some(limit),
+            // One store read for the window, payloads included, instead of a
+            // lookup (feed, store, head, read) per event (GAP1-L5).
+            payloads: payload,
             ..Default::default()
         },
     )
     .await
     .map_err(failed)?;
-    let mut events = Vec::with_capacity(page.events.len());
-    for e in page.events.into_iter().rev() {
-        events.push(if payload {
-            service::event(state, who, tenant, name, e.seq)
-                .await
-                .map_err(failed)?
-        } else {
-            e
-        });
-    }
+    let events: Vec<service::EventView> = page.events.into_iter().rev().collect();
     Ok((events, page.watermark))
 }
 
