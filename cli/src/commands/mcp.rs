@@ -82,20 +82,31 @@ pub async fn run(args: McpArgs) -> CliResult<()> {
 /// never touch a frame. Rows a `stdout` sink writes therefore appear on
 /// stderr under `faucet mcp`.
 #[cfg(unix)]
-#[allow(unsafe_code)] // dup/dup2 of the process's own fds; no memory is touched
+#[allow(unsafe_code)] // fcntl/dup2 of the process's own fds; no memory is touched
 fn protect_protocol_stream() -> std::io::Result<tokio::fs::File> {
     use std::os::fd::FromRawFd;
-    // SAFETY: `dup` returns a fresh descriptor this function then owns
+    // SAFETY: `dup_cloexec` returns a fresh descriptor this function then owns
     // (wrapped in a `File` that closes it); `dup2` only repoints fd 1.
-    let private = unsafe { libc::dup(1) };
-    if private < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let private = dup_cloexec(1)?;
     let file = unsafe { std::fs::File::from_raw_fd(private) };
     if unsafe { libc::dup2(2, 1) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(tokio::fs::File::from_std(file))
+}
+
+/// Duplicate `fd` onto a descriptor above 2 that is closed on `exec`: a plain
+/// `dup` would be inherited by every subprocess a run starts (a Singer tap, a
+/// `command` connector), giving it a writable handle to the protocol stream
+/// and the means to forge frames (E-S-1).
+#[cfg(unix)]
+#[allow(unsafe_code)] // fcntl on a descriptor the caller owns
+fn dup_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::RawFd> {
+    let private = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if private < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(private)
 }
 
 #[cfg(not(unix))]
@@ -124,6 +135,20 @@ mod tests {
 
     fn catalog() -> crate::auth_catalog::AuthCatalog {
         crate::auth_catalog::build_auth_catalog(None).unwrap()
+    }
+
+    /// The protocol descriptor is not inherited by a child process.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // reads descriptor flags of a descriptor this test owns
+    fn the_private_protocol_descriptor_is_closed_on_exec() {
+        use std::os::fd::AsRawFd;
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let dup = dup_cloexec(source.as_raw_fd()).unwrap();
+        let flags = unsafe { libc::fcntl(dup, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "flags {flags}");
+        assert!(dup > 2);
+        unsafe { libc::close(dup) };
     }
 
     #[tokio::test]

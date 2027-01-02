@@ -261,6 +261,15 @@ const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
 /// (it is never dropped).
 const MAX_IN_FLIGHT: usize = 8;
 
+/// Requests that may wait for one of the [`MAX_IN_FLIGHT`] slots. The reader
+/// never stops (a `notifications/cancelled` must be seen while every slot is
+/// busy), so the waiting line is bounded here instead: past it a request is
+/// answered at once with a server-busy error, never silently dropped.
+const MAX_QUEUED: usize = 256;
+
+/// JSON-RPC error code for a request refused because too many are waiting.
+const SERVER_BUSY: i64 = -32001;
+
 /// How long a closed stdin waits for the requests still running before the
 /// session returns.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -383,11 +392,13 @@ where
     let tokens: Tokens = Arc::default();
     let mut registrations = 0u64;
 
+    // Slots: a request takes one inside its own future, so the reader keeps
+    // reading (and sees `notifications/cancelled`) while every slot is busy.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let mut inflight = FuturesUnordered::new();
     let mut frame = Vec::new();
     let mut open = true;
     while open {
-        let may_read = inflight.len() < MAX_IN_FLIGHT;
         tokio::select! {
             biased;
             Some(response) = inflight.next(), if !inflight.is_empty() => {
@@ -399,7 +410,7 @@ where
             _ = process.cancelled() => {
                 open = false;
             }
-            read = read_frame(&mut reader, &mut frame), if may_read => {
+            read = read_frame(&mut reader, &mut frame) => {
                 if matches!(read?, Frame::Eof) {
                     open = false;
                     continue;
@@ -446,6 +457,19 @@ where
                     }
                     continue;
                 }
+                if request.id.is_some() && inflight.len() >= MAX_IN_FLIGHT + MAX_QUEUED {
+                    send(
+                        writer,
+                        render(error(
+                            request.id.clone().unwrap_or(Value::Null),
+                            SERVER_BUSY,
+                            "too many requests are waiting; retry when some have answered",
+                        ))
+                        .as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                }
                 let key = request.id.as_ref().map(Value::to_string);
                 let token = process.child_token();
                 registrations += 1;
@@ -457,11 +481,24 @@ where
                         .insert(key.clone(), (number, token.clone()));
                 }
                 let tokens = Arc::clone(&tokens);
+                let slots = Arc::clone(&slots);
                 let id = request.id.clone();
                 inflight.push(async move {
                     let stop = token.clone();
                     let response = CALL_CANCEL
                         .scope(token, async move {
+                            // Wait for a slot; a request cancelled while it
+                            // waits never starts.
+                            let _slot = tokio::select! {
+                                slot = slots.acquire() => slot.ok(),
+                                () = stop.cancelled() => {
+                                    return Some(render(error(
+                                        id.unwrap_or(Value::Null),
+                                        REQUEST_CANCELLED,
+                                        "request cancelled",
+                                    )));
+                                }
+                            };
                             let work = dispatch(ctx, request);
                             tokio::pin!(work);
                             let reply = tokio::select! {
@@ -496,22 +533,31 @@ where
     }
     // Stdin closed (or the process is stopping): the requests still running
     // answer before the session returns, for a bounded time.
-    let drain = async {
+    async fn drain<S, W>(inflight: &mut S, writer: &mut W) -> std::io::Result<()>
+    where
+        S: futures::Stream<Item = Option<String>> + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         while let Some(response) = inflight.next().await {
-            let response: Option<String> = response;
             if let Some(response) = response {
                 send(writer, response.as_bytes()).await?;
             }
         }
-        Ok::<(), std::io::Error>(())
-    };
-    match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
+        Ok(())
+    }
+    match tokio::time::timeout(DRAIN_TIMEOUT, drain(&mut inflight, writer)).await {
         Ok(result) => result,
         Err(_) => {
             for (_, token) in tokens.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 token.cancel();
             }
-            Ok(())
+            // Each cancelled run gets `grace` to stop at a page boundary and
+            // flush (a Parquet footer, an S3 multipart); its answer is sent
+            // before the session returns instead of dropping it mid-write.
+            match tokio::time::timeout(grace + std::time::Duration::from_secs(1), drain(&mut inflight, writer)).await {
+                Ok(result) => result,
+                Err(_) => Ok(()),
+            }
         }
     }
 }
@@ -835,6 +881,79 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_request_that_does_not_stop_in_its_grace_is_answered_anyway() {
         cancel_round_trip(std::time::Duration::ZERO).await;
+    }
+
+    /// With every slot held by a stuck run, the reader still sees
+    /// `notifications/cancelled`: the cancelled run answers, its slot frees and
+    /// the request that was waiting (a ping) is answered (E-C-3).
+    #[tokio::test]
+    async fn a_cancel_is_read_while_every_slot_is_busy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (read, mut write) = tokio::io::split(server);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let ctx = McpContext::new(crate::auth_catalog::build_auth_catalog(None).unwrap(), true);
+        let session = serve_stdio_inner(
+            &ctx,
+            tokio::io::BufReader::new(read),
+            &mut write,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::ZERO,
+        );
+        let client_side = async {
+            for id in 1..=MAX_IN_FLIGHT {
+                let config = format!(
+                    "version: 1\nname: slow{id}\npipeline:\n  source: {{ type: rest, config: {{ base_url: 'http://{addr}', path: /x, records_path: '$.items[*]' }} }}\n  sink: {{ type: jsonl, config: {{ path: {} }} }}\n",
+                    dir.path().join(format!("out{id}.jsonl")).display()
+                );
+                let call = json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "run_pipeline", "arguments": { "config": config } }
+                });
+                client_write.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+            }
+            // The ping waits for a slot; none is free.
+            client_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n")
+                .await
+                .unwrap();
+            // Give the runs time to take their slots, then cancel one.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            client_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3}}\n")
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            let mut seen = Vec::new();
+            let mut buf = vec![0u8; 8192];
+            while ids.len() < 2 {
+                let n = client_read.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                while let Some(end) = seen.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = seen.drain(..=end).collect();
+                    let v: Value = serde_json::from_slice(&line).unwrap();
+                    ids.push(v["id"].as_i64().unwrap());
+                }
+            }
+            assert_eq!(ids, vec![3, 99], "the cancelled run answers, then the waiting ping");
+            drop(client_write);
+            drop(client_read);
+        };
+        let (_, ()) = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            tokio::join!(session, client_side)
+        })
+        .await
+        .expect("the saturated session drained");
+        hold.abort();
     }
 
     async fn cancel_round_trip(grace: std::time::Duration) {
