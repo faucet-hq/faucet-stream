@@ -57,6 +57,7 @@ jobs:
       ui: ${{ steps.filter.outputs.ui }}
       deploy: ${{ steps.filter.outputs.deploy }}
       docsync: ${{ steps.docsync.outputs.docsync }}
+      image: ${{ steps.docsync.outputs.image }}
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -104,6 +105,13 @@ jobs:
               - 'docs/openapi.yaml'
               - 'docs/site/src/content/docs/**'
               - 'docs/site/generated/**'
+            # What the image build reads (the docker-build job, #1190 DIST-L9).
+            image:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'scripts/**'
+              - 'deploy/**'
+              - 'rust-toolchain.toml'
             # Anything that runs or builds code. A `release-plz-*` branch that
             # touches any of it is not treated as a release PR (#1190 DIST-L1).
             src:
@@ -140,6 +148,42 @@ jobs:
             code=false
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  # Builds the `core` image the way docker-images.yml does and smoke-tests it, so a
+  # Dockerfile or image-script change is caught on the PR, not at release time
+  # (#1190 DIST-L9). Runs only when the image inputs change; not a required check.
+  docker-build:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.image == 'true' }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (core, amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            SOURCES=rest,postgres,s3,csv
+            SINKS=postgres,s3,jsonl,stdout
+            ORACLE_CLIENT=false
+            CARGO_PROFILE=release-lto
+          tags: faucet-smoke:core
+          cache-from: type=gha,scope=faucet-core-amd64
+          provenance: false
+      - name: Smoke test
+        run: SMOKE_DIR="${RUNNER_TEMP}/smoke" scripts/image-smoke.sh faucet-smoke:core core amd64
 
   fmt:
     name: Format
