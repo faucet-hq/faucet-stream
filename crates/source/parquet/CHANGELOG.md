@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.7.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-parquet-v1.7.3...faucet-source-parquet-v1.7.4) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+- *(reliability)* Address 82 Batch 1 audit findings
+
 ## [1.7.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-parquet-v1.7.2...faucet-source-parquet-v1.7.3) - 2026-12-21
 
 ### Bug Fixes

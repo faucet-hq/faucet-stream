@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.5.1](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-webhook-v1.5.0...faucet-source-webhook-v1.5.1) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- CDC, API and messaging connector reliability (#1168 batch 5)
+
 ## [1.5.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-webhook-v1.4.2...faucet-source-webhook-v1.5.0) - 2026-12-21
 
 ### Bug Fixes

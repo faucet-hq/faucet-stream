@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.10.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-mysql-v1.9.3...faucet-source-mysql-v1.10.0) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Address batch 4 SQL, warehouse and document connector findings
+
+### Features
+
+- *(sql)* Opt-in columnar (Arrow) reads for SQL sources, shipped where measured faster ([#1193](https://github.com/faucet-hq/faucet-stream/pull/1193))
+
 ## [1.9.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-mysql-v1.9.2...faucet-source-mysql-v1.9.3) - 2026-12-21
 
 ### Bug Fixes

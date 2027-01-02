@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.1.6](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-databricks-v1.1.5...faucet-common-databricks-v1.1.6) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+- CDC, API and messaging connector reliability (#1168 batch 5)
+- Address batch 4 SQL, warehouse and document connector findings
+
 ## [1.1.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-databricks-v1.1.4...faucet-common-databricks-v1.1.5) - 2026-12-21
 
 ### Bug Fixes

@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.19.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-core-v1.18.0...faucet-core-v1.19.0) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+- Observability, operator tooling and distribution reliability (#1168 batch 6)
+- CDC, API and messaging connector reliability (#1168 batch 5)
+- Address batch 4 SQL, warehouse and document connector findings
+- Address batch 2 runtime and state reliability findings
+- *(reliability)* Address 82 Batch 1 audit findings
+
+### CI & Build
+
+- Bump the cargo group across 2 directories with 64 updates ([#1187](https://github.com/faucet-hq/faucet-stream/pull/1187))
+
+### Features
+
+- *(sql)* Opt-in columnar (Arrow) reads for SQL sources, shipped where measured faster ([#1193](https://github.com/faucet-hq/faucet-stream/pull/1193))
+
 ## [1.18.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-core-v1.17.0...faucet-core-v1.18.0) - 2026-12-21
 
 ### Bug Fixes

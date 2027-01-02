@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.20.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-cli-v1.19.0...faucet-cli-v1.20.0) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+- Review follow-ups to the batch 6 observability fixes ([#1168](https://github.com/faucet-hq/faucet-stream/pull/1168)) ([#1181](https://github.com/faucet-hq/faucet-stream/pull/1181))
+- Observability, operator tooling and distribution reliability (#1168 batch 6)
+- CDC, API and messaging connector reliability (#1168 batch 5)
+- Address batch 4 SQL, warehouse and document connector findings
+- Address batch 3 serve, control plane and console findings
+- Address batch 2 runtime and state reliability findings
+- *(reliability)* Address 82 Batch 1 audit findings
+- *(security)* Harden callbacks, MCP input and docs dependencies ([#1166](https://github.com/faucet-hq/faucet-stream/pull/1166))
+
+### Features
+
+- *(sql)* Opt-in columnar (Arrow) reads for SQL sources, shipped where measured faster ([#1193](https://github.com/faucet-hq/faucet-stream/pull/1193))
+- *(serve)* Dataset_updated trigger — run a pipeline when the datasets it reads get new writes ([#1188](https://github.com/faucet-hq/faucet-stream/pull/1188))
+
 ## [1.19.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-cli-v1.18.2...faucet-cli-v1.19.0) - 2026-12-21
 
 ### Bug Fixes

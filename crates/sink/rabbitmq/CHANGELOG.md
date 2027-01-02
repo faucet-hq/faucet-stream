@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.1.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-sink-rabbitmq-v1.1.4...faucet-sink-rabbitmq-v1.1.5) - 2027-01-02
+
+### Bug Fixes
+
+- CDC, API and messaging connector reliability (#1168 batch 5)
+
 ## [1.1.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-sink-rabbitmq-v1.1.3...faucet-sink-rabbitmq-v1.1.4) - 2026-12-21
 
 ### Bug Fixes
