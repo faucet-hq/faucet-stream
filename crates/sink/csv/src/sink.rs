@@ -303,8 +303,8 @@ async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce(&mut CsvState) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, FaucetError> {
     tokio::task::spawn_blocking(move || run_locked(&mut state, operation, work))
-    .await
-    .map_err(|e| FaucetError::Sink(format!("CSV {operation} task failed: {e}")))?
+        .await
+        .map_err(|e| FaucetError::Sink(format!("CSV {operation} task failed: {e}")))?
 }
 
 /// One blocking operation on the locked state, poisoned for its duration so a
