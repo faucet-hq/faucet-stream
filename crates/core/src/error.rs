@@ -260,29 +260,11 @@ impl FaucetError {
     /// - Client errors (4xx except 429)
     /// - JSON parse / JSONPath / auth / transform errors
     pub fn is_retriable(&self) -> bool {
-        match self {
-            // reqwest errors: connection timeouts, DNS failures, etc. are retriable.
-            // A request that could not be built (an invalid rendered header or
-            // URL) or that the redirect policy refused fails on every attempt.
-            FaucetError::Http(e) if e.is_builder() || e.is_redirect() => false,
-            FaucetError::Http(e) => {
-                // If it's a status error that leaked through, check the code.
-                if let Some(status) = e.status() {
-                    status.is_server_error()
-                } else {
-                    // Connection errors, timeouts, etc.
-                    true
-                }
-            }
-            // 5xx are retriable; 429 (Too Many Requests) is too — sources that
-            // surface a rate-limit as a plain HttpStatus rather than the
-            // dedicated RateLimited variant (XML, GraphQL) would otherwise abort
-            // on the first 429 (audit #146 H3).
-            FaucetError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
-            FaucetError::RateLimited(_) => true,
-            FaucetError::Timeout { .. } => true,
-            _ => false,
-        }
+        // One rule, shared with the resilience policy: a request that could
+        // not be built or that the redirect policy refused fails on every
+        // attempt; statusless transport errors, timeouts, 5xx and 429 are
+        // transient.
+        crate::resilience::classify(self).is_some()
     }
 }
 

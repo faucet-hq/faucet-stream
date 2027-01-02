@@ -283,6 +283,8 @@ pub struct ClientBuilder {
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
     direct_only: bool,
+    /// A proxy was configured explicitly (`proxy`, `configure`, `try_configure`).
+    proxy_configured: bool,
     error: Option<FaucetError>,
 }
 
@@ -319,6 +321,7 @@ impl ClientBuilder {
             policy: None,
             lookup: system_lookup(),
             direct_only: false,
+            proxy_configured: false,
             error: None,
         }
     }
@@ -394,6 +397,7 @@ impl ClientBuilder {
     /// for the reference-policy screening: requests may go through a proxy.
     pub fn proxy(mut self, url: &str) -> Self {
         self.direct_only = false;
+        self.proxy_configured = true;
         match reqwest::Proxy::all(url) {
             Ok(p) => self.inner = self.inner.proxy(p),
             Err(e) => {
@@ -410,6 +414,7 @@ impl ClientBuilder {
     pub fn no_proxy(mut self) -> Self {
         self.inner = self.inner.no_proxy();
         self.direct_only = true;
+        self.proxy_configured = false;
         self
     }
 
@@ -522,6 +527,7 @@ impl ClientBuilder {
     ) -> Self {
         // The step may add a proxy; screen as if one could apply.
         self.direct_only = false;
+        self.proxy_configured = true;
         self.inner = f(self.inner);
         self
     }
@@ -532,6 +538,7 @@ impl ClientBuilder {
         f: impl FnOnce(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, FaucetError>,
     ) -> Result<Self, FaucetError> {
         self.direct_only = false;
+        self.proxy_configured = true;
         self.inner = f(self.inner)?;
         Ok(self)
     }
@@ -576,6 +583,7 @@ impl ClientBuilder {
             policy: self.policy,
             lookup: self.lookup,
             direct_only: self.direct_only,
+            screens_proxy: !self.direct_only && proxy_possible(self.proxy_configured, env_var),
             precheck: Arc::new(PrecheckCache::default()),
         })
     }
@@ -695,7 +703,34 @@ pub struct Client {
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
     direct_only: bool,
+    /// Whether a proxy can apply to this client: the per-hop screen through
+    /// the resolver is only needed then (or under a policy that refuses local
+    /// hosts).
+    screens_proxy: bool,
     precheck: Arc<PrecheckCache>,
+}
+
+/// The value of environment variable `name`, when set and non-empty.
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Whether a proxy can apply to a client: one was configured, a proxy
+/// environment variable is set (reqwest reads them at `build()`, as this does),
+/// or the platform has system proxy settings reqwest reads (macOS, Windows).
+fn proxy_possible(configured: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    configured
+        || cfg!(any(target_os = "macos", windows))
+        || [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|name| env(name).is_some())
 }
 
 /// How long a host's allowed pre-check answer is reused.
@@ -1015,7 +1050,7 @@ impl Client {
             // under a policy that refuses private hosts every request and hop is
             // therefore resolved and screened here too.
             if let Some(p) = policy.as_ref()
-                && (!self.direct_only || p.refuses_local_hosts())
+                && (self.screens_proxy || p.refuses_local_hosts())
             {
                 screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops).await?;
             }
@@ -2784,6 +2819,20 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_proxy_can_apply_only_when_configured_or_in_the_environment() {
+        let none = |_: &str| None;
+        let set = |name: &str| (name == "HTTPS_PROXY").then(|| "http://p:1".to_string());
+        assert_eq!(
+            proxy_possible(false, none),
+            cfg!(any(target_os = "macos", windows))
+        );
+        assert!(proxy_possible(true, none));
+        assert!(proxy_possible(false, set));
+        let lower = |name: &str| (name == "all_proxy").then(|| "socks5://p:1".to_string());
+        assert!(proxy_possible(false, lower));
     }
 
     #[test]
