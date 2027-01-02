@@ -13,6 +13,73 @@ use std::time::Duration;
 /// Default ceiling on a wait computed from `backoff_from`.
 pub const DEFAULT_MAX_WAIT_SECS: u64 = 3600;
 
+/// A response body with its JSON parsed at most once, shared by every rule
+/// that looks inside it and by the wait computed from it.
+///
+/// The parse is plain `serde_json` (the comparison is by scalar text), lazy,
+/// and `None` for a body that is not JSON.
+#[derive(Debug)]
+pub struct ResponseBody<'a> {
+    text: std::borrow::Cow<'a, str>,
+    json: std::sync::OnceLock<Option<Value>>,
+}
+
+impl<'a> ResponseBody<'a> {
+    /// A body whose JSON is parsed on first use.
+    pub fn new(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+        Self {
+            text: text.into(),
+            json: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The body text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The body as JSON, parsed on first use; `None` when it is not JSON.
+    pub fn json(&self) -> Option<&Value> {
+        self.json
+            .get_or_init(|| serde_json::from_str(&self.text).ok())
+            .as_ref()
+    }
+
+    /// The body text back.
+    pub fn into_text(self) -> std::borrow::Cow<'a, str> {
+        self.text
+    }
+}
+
+impl ResponseBody<'static> {
+    /// A body parsed ahead of matching: a body of
+    /// [`BLOCKING_DECODE_BYTES`](crate::http::BLOCKING_DECODE_BYTES) or more
+    /// that some rule for `status` reads is parsed on a blocking thread so a
+    /// large document does not hold an async worker; anything else is built
+    /// lazily, inline. A parse task that panics is an error, never "no
+    /// match".
+    pub async fn prepared(
+        text: String,
+        matchers: &[RetryMatcher],
+        status: u16,
+    ) -> Result<Self, FaucetError> {
+        if text.len() < crate::http::BLOCKING_DECODE_BYTES
+            || !matchers.iter().any(|m| m.needs_json(status))
+        {
+            return Ok(Self::new(text));
+        }
+        let (text, json) = tokio::task::spawn_blocking(move || {
+            let json = serde_json::from_str(&text).ok();
+            (text, json)
+        })
+        .await
+        .map_err(|e| FaucetError::Source(format!("decoding a response body failed: {e}")))?;
+        let body = Self::new(text);
+        let _ = body.json.set(json);
+        Ok(body)
+    }
+}
+
 /// One `retry_on_response` rule: a response that matches every set condition
 /// is treated as throttling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -171,6 +238,29 @@ impl RetryMatcher {
 
     /// Whether a response satisfies every condition of this rule.
     pub fn matches(&self, status: u16, headers: &HeaderMap, body: &str) -> bool {
+        self.matches_in(status, headers, &ResponseBody::new(body))
+    }
+
+    /// Whether a rule reads the body's JSON for a response with `status`
+    /// (a `body_path` match, or a body-based wait): the callers that want the
+    /// parse off the worker ask before they match.
+    pub fn needs_json(&self, status: u16) -> bool {
+        let success = (200..300).contains(&status);
+        if (success && !self.match_success)
+            || (!self.status.is_empty() && !self.status.contains(&status))
+        {
+            return false;
+        }
+        self.body_path.is_some()
+            || matches!(
+                self.backoff_from,
+                Some(BackoffFrom::Body { .. } | BackoffFrom::CostBucket { .. })
+            )
+    }
+
+    /// [`matches`](Self::matches) over a body whose JSON is parsed at most
+    /// once across every rule and the wait.
+    pub fn matches_in(&self, status: u16, headers: &HeaderMap, body: &ResponseBody<'_>) -> bool {
         let success = (200..300).contains(&status);
         if success && !self.match_success {
             return false;
@@ -197,7 +287,7 @@ impl RetryMatcher {
             }
         }
         if let Some(path) = &self.body_path {
-            let Ok(doc) = serde_json::from_str::<Value>(body) else {
+            let Some(doc) = body.json() else {
                 return false;
             };
             let Ok(found) = doc.query(path) else {
@@ -228,13 +318,45 @@ impl RetryMatcher {
         base: Duration,
         attempt: u32,
     ) -> Result<Duration, FaucetError> {
-        self.wait_at(headers, body, retry_after, base, attempt, Utc::now())
+        self.wait_in(headers, &ResponseBody::new(body), retry_after, base, attempt)
     }
 
+    /// [`wait`](Self::wait) over a body whose JSON is parsed at most once.
+    pub fn wait_in(
+        &self,
+        headers: &HeaderMap,
+        body: &ResponseBody<'_>,
+        retry_after: Option<Duration>,
+        base: Duration,
+        attempt: u32,
+    ) -> Result<Duration, FaucetError> {
+        self.wait_at_in(headers, body, retry_after, base, attempt, Utc::now())
+    }
+
+    #[cfg(test)]
     fn wait_at(
         &self,
         headers: &HeaderMap,
         body: &str,
+        retry_after: Option<Duration>,
+        base: Duration,
+        attempt: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Duration, FaucetError> {
+        self.wait_at_in(
+            headers,
+            &ResponseBody::new(body),
+            retry_after,
+            base,
+            attempt,
+            now,
+        )
+    }
+
+    fn wait_at_in(
+        &self,
+        headers: &HeaderMap,
+        body: &ResponseBody<'_>,
         retry_after: Option<Duration>,
         base: Duration,
         attempt: u32,
@@ -303,7 +425,12 @@ impl BackoffFrom {
     }
 
     /// The wait this source states, or `None` when it is missing/unreadable.
-    fn resolve(&self, headers: &HeaderMap, body: &str, now: DateTime<Utc>) -> Option<Duration> {
+    fn resolve(
+        &self,
+        headers: &HeaderMap,
+        body: &ResponseBody<'_>,
+        now: DateTime<Utc>,
+    ) -> Option<Duration> {
         let reference = headers
             .get(reqwest::header::DATE)
             .and_then(|v| v.to_str().ok())
@@ -321,16 +448,15 @@ impl BackoffFrom {
                 unit.wait(&first_scalar(&doc, path)?, reference)
             }
             Self::Body { path, unit } => {
-                let doc: Value = serde_json::from_str(body).ok()?;
-                unit.wait(&first_scalar(&doc, path)?, reference)
+                unit.wait(&first_scalar(body.json()?, path)?, reference)
             }
             Self::CostBucket {
                 requested,
                 available,
                 restore_rate,
             } => {
-                let doc: Value = serde_json::from_str(body).ok()?;
-                let num = |p: &str| first_scalar(&doc, p).and_then(|v| as_f64(&v));
+                let doc = body.json()?;
+                let num = |p: &str| first_scalar(doc, p).and_then(|v| as_f64(&v));
                 let rate = num(restore_rate)?;
                 if !rate.is_finite() || rate <= 0.0 {
                     return None;
@@ -414,13 +540,67 @@ pub fn find_match<'a>(
     headers: &HeaderMap,
     body: &str,
 ) -> Option<&'a RetryMatcher> {
-    matchers.iter().find(|m| m.matches(status, headers, body))
+    find_match_in(matchers, status, headers, &ResponseBody::new(body))
+}
+
+/// [`find_match`] over a body whose JSON is parsed at most once.
+pub fn find_match_in<'a>(
+    matchers: &'a [RetryMatcher],
+    status: u16,
+    headers: &HeaderMap,
+    body: &ResponseBody<'_>,
+) -> Option<&'a RetryMatcher> {
+    matchers
+        .iter()
+        .find(|m| m.matches_in(status, headers, body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_shared_body_parses_once_and_agrees_with_the_plain_matchers() {
+        let rules = vec![
+            meta(),
+            m(json!({"status": [200], "match_success": true, "body_path": "$.errors[0].code",
+                     "values": ["THROTTLED"],
+                     "backoff_from": {"type": "body", "config": {"path": "$.wait", "unit": "seconds"}}})),
+        ];
+        let body = r#"{"errors": [{"code": "THROTTLED"}], "wait": 4}"#;
+        let headers = HeaderMap::new();
+        let shared = ResponseBody::new(body);
+        let hit = find_match_in(&rules, 200, &headers, &shared).expect("matched");
+        assert_eq!(find_match(&rules, 200, &headers, body), Some(hit));
+        let wait = hit
+            .wait_in(&headers, &shared, None, Duration::from_secs(1), 0)
+            .unwrap();
+        assert_eq!(wait, Duration::from_secs(4));
+        // Every rule and the wait read the one parsed value.
+        assert!(std::ptr::eq(shared.json().unwrap(), shared.json().unwrap()));
+        assert_eq!(shared.text(), body);
+        assert!(ResponseBody::new("not json").json().is_none());
+        assert!(rules[1].needs_json(200));
+        assert!(!rules[0].needs_json(200));
+        assert!(rules[0].needs_json(400));
+    }
+
+    #[tokio::test]
+    async fn a_large_body_is_parsed_ahead_and_a_small_one_lazily() {
+        let rules = vec![meta()];
+        let pad = "x".repeat(crate::http::BLOCKING_DECODE_BYTES);
+        let big = format!(r#"{{"error": {{"code": 17}}, "pad": "{pad}"}}"#);
+        let prepared = ResponseBody::prepared(big.clone(), &rules, 400).await.unwrap();
+        assert!(prepared.json.get().is_some(), "parsed ahead of matching");
+        assert!(find_match_in(&rules, 400, &HeaderMap::new(), &prepared).is_some());
+        assert_eq!(prepared.into_text(), big);
+        // A rule that never reads the body, or a small body, stays lazy.
+        let lazy = ResponseBody::prepared(big, &rules, 200).await.unwrap();
+        assert!(lazy.json.get().is_none());
+        let small = ResponseBody::prepared("{}".into(), &rules, 400).await.unwrap();
+        assert!(small.json.get().is_none());
+    }
 
     fn meta() -> RetryMatcher {
         serde_json::from_value(json!({
