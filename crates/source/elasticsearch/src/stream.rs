@@ -21,6 +21,9 @@ pub struct ElasticsearchSource {
     /// auth. Injected by the CLI (to resolve `auth: { ref }`) or directly by
     /// library callers who want to share one token across multiple sources.
     auth_provider: Option<SharedAuthProvider>,
+    /// The credential last taken from `auth_provider`, for re-authentication
+    /// after a `401`.
+    reauth: faucet_common_elasticsearch::Reauth,
     /// Backend-call context (#880): `request_timeout_secs` per attempt over
     /// the run's cancel token, recorder and deadline. One attempt — a retried
     /// scroll call could skip a page. Meters `search` / `scroll` / `discover`.
@@ -46,6 +49,7 @@ impl ElasticsearchSource {
             config,
             client,
             auth_provider: None,
+            reauth: faucet_common_elasticsearch::Reauth::default(),
             calls: CallSlot::new(CallContext::new().with_timeout(request_timeout)),
         })
     }
@@ -68,7 +72,9 @@ impl ElasticsearchSource {
     /// 3. If the config is a `Reference` with no provider, return an error.
     async fn resolve_auth(&self) -> Result<ElasticsearchAuth, FaucetError> {
         if let Some(p) = &self.auth_provider {
-            return faucet_common_elasticsearch::credential_to_auth(p.credential().await?);
+            let credential = p.credential().await?;
+            self.reauth.remember(&credential);
+            return faucet_common_elasticsearch::credential_to_auth(credential);
         }
         match &self.config.auth {
             AuthSpec::Inline(a) => Ok(a.clone()),
@@ -77,6 +83,29 @@ impl ElasticsearchSource {
                 r.name
             ))),
         }
+    }
+
+    /// Send `req` with `auth`. A `401` for a shared provider's credential makes
+    /// the provider refresh once and the same (read-only) request go out again
+    /// with the fresh one, so a token revoked before its client-side expiry
+    /// does not fail every scroll page (API-CONN-L4).
+    async fn send_authed(
+        &self,
+        req: reqwest::RequestBuilder,
+        auth: &ElasticsearchAuth,
+    ) -> Result<reqwest::Response, FaucetError> {
+        let retry = self.auth_provider.as_ref().and_then(|_| req.try_clone());
+        let resp = self.client.send(Self::apply_auth_value(req, auth)).await?;
+        if resp.status().as_u16() == 401
+            && let (Some(provider), Some(retry)) = (&self.auth_provider, retry)
+        {
+            let retry = self
+                .reauth
+                .refreshed(&self.calls.get(), provider, retry)
+                .await?;
+            return self.client.send(retry).await;
+        }
+        Ok(resp)
     }
 
     /// Apply an [`ElasticsearchAuth`] to a request builder.
@@ -234,7 +263,7 @@ impl faucet_core::Source for ElasticsearchSource {
                         // (or loses its `_scroll_id`) read everything.
                         "track_total_hits": true,
                     }));
-                    let resp = self.client.send(Self::apply_auth_value(req, &auth)).await?;
+                    let resp = self.send_authed(req, &auth).await?;
                     let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
                     self.client.json_value(resp).await
                 })
@@ -282,7 +311,7 @@ impl faucet_core::Source for ElasticsearchSource {
                                 "scroll": self.config.scroll_timeout,
                                 "scroll_id": sid,
                             }));
-                            let resp = self.client.send(Self::apply_auth_value(req, &auth)).await?;
+                            let resp = self.send_authed(req, &auth).await?;
                             let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
                             self.client.json_value(resp).await
                         })
@@ -390,8 +419,7 @@ impl faucet_core::Source for ElasticsearchSource {
         let resp = self
             .calls
             .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), &auth))
+                self.send_authed(self.client.get(&url), &auth)
             })
             .await
             .map_err(|e| {
@@ -412,8 +440,7 @@ impl faucet_core::Source for ElasticsearchSource {
         let resp = self
             .calls
             .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), &auth))
+                self.send_authed(self.client.get(&url), &auth)
             })
             .await;
         if let Ok(resp) = resp
@@ -478,10 +505,7 @@ impl ElasticsearchSource {
         );
         let resp = self
             .calls
-            .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), auth))
-            })
+            .call("discover", || self.send_authed(self.client.get(&url), auth))
             .await
             .map_err(|e| {
                 FaucetError::Source(format!(

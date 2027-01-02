@@ -109,3 +109,7 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](../../../LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 at your option.
+
+## Re-authentication
+
+`Reauth` remembers the credential a connector took from its shared provider and, after a `401`, refreshes it once and returns the request with the new `Authorization` header (`authorization_value` builds the sensitive header for any `ElasticsearchAuth`).

@@ -15,9 +15,11 @@ faucet-core.workspace = true
 serde = { workspace = true, features = ["derive"] }
 schemars.workspace = true
 reqwest.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [package.metadata.docs.rs]
 all-features = true

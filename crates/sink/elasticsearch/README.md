@@ -130,7 +130,7 @@ there is no atomic replace of a concrete index. No `key` is required.
 
 ## Authentication
 
-`auth` uses the shared `ElasticsearchAuth` enum (the project-wide `{ type, config }` shape). It also accepts `auth: { ref: <name> }` to use a shared provider from the CLI's top-level `auth:` catalog (`bearer` / `basic` credentials map onto the matching variant).
+`auth` uses the shared `ElasticsearchAuth` enum (the project-wide `{ type, config }` shape). It also accepts `auth: { ref: <name> }` to use a shared provider from the CLI's top-level `auth:` catalog (`bearer` / `basic` credentials map onto the matching variant). When the server answers `401` to a shared provider's credential, the provider is told it is stale (it refreshes once however many requests hit the same `401`) and the request is sent once more with the fresh credential; a second `401` fails the request.
 
 | `type` | `config` | Use when |
 |--------|----------|----------|

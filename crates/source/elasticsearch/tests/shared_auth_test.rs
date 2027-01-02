@@ -191,3 +191,77 @@ async fn scroll_requests_use_a_refreshed_token() {
         Some("Bearer token-2")
     );
 }
+
+/// A provider whose first credential the server rejects; `invalidate` hands
+/// out the good one and counts the refreshes.
+#[derive(Debug, Default)]
+struct Rotating {
+    refreshes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AuthProvider for Rotating {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        let good = self.refreshes.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        Ok(Credential::Bearer(
+            if good { "good" } else { "revoked" }.to_string(),
+        ))
+    }
+    async fn invalidate(&self, _stale: &Credential) -> Result<Credential, FaucetError> {
+        self.refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Credential::Bearer("good".to_string()))
+    }
+    fn provider_name(&self) -> &'static str {
+        "rotating"
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_credential_is_refreshed_once_and_the_search_is_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/my_index/_search"))
+        .and(header("authorization", "Bearer revoked"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("token revoked"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/my_index/_search"))
+        .and(header("authorization", "Bearer good"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(scroll_response(json!([{"_source": {"id": 7}}]), "scroll1")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/_search/scroll"))
+        .and(header("authorization", "Bearer good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_scroll_response()))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/_search/scroll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"succeeded": true})))
+        .mount(&server)
+        .await;
+
+    let provider = Arc::new(Rotating::default());
+    let shared: faucet_core::SharedAuthProvider = provider.clone();
+    let source = ElasticsearchSource::new(
+        ElasticsearchSourceConfig::new(server.uri(), "my_index").with_batch_size(10),
+    )
+    .unwrap()
+    .with_auth_provider(shared);
+
+    let records = source.fetch_all().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["id"], 7);
+    assert_eq!(
+        provider.refreshes.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}

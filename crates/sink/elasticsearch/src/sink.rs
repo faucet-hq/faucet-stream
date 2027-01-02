@@ -39,6 +39,9 @@ pub(crate) struct EsDriver {
     /// auth. Injected by the CLI (to resolve `auth: { ref }`) or directly by
     /// library callers who want to share one token across multiple sinks.
     auth_provider: Option<SharedAuthProvider>,
+    /// The credential last taken from `auth_provider`, for re-authentication
+    /// after a `401`.
+    reauth: faucet_common_elasticsearch::Reauth,
     /// One-shot guard so the resume-duplication warning (see [`resume_dup_risk`])
     /// is logged at most once per sink instance, not per page.
     resume_dup_warned: AtomicBool,
@@ -253,6 +256,7 @@ impl EsDriver {
             config,
             client,
             auth_provider: None,
+            reauth: faucet_common_elasticsearch::Reauth::default(),
             resume_dup_warned: AtomicBool::new(false),
             evolve_noop_warned: AtomicBool::new(false),
             overwrite_run: None,
@@ -652,7 +656,9 @@ impl EsDriver {
     /// 3. If the config is a `Reference` with no provider, return an error.
     async fn resolve_auth(&self) -> Result<ElasticsearchAuth, FaucetError> {
         if let Some(p) = &self.auth_provider {
-            return faucet_common_elasticsearch::credential_to_auth(p.credential().await?);
+            let credential = p.credential().await?;
+            self.reauth.remember(&credential);
+            return faucet_common_elasticsearch::credential_to_auth(credential);
         }
         match &self.config.auth {
             AuthSpec::Inline(a) => Ok(a.clone()),
@@ -672,14 +678,26 @@ impl EsDriver {
     }
 
     /// Send one request through the call context (#880): bounded by the
-    /// attempt timeout and the run's deadline, metered as `op`, never re-sent.
+    /// attempt timeout and the run's deadline, metered as `op`, never re-sent
+    /// -- except once after a `401` from a shared provider's credential: the
+    /// server refuses that before processing anything, so the provider is told
+    /// the credential is stale and the same request goes out again with the
+    /// fresh one (API-CONN-L4).
     async fn send_once(
         &self,
         calls: &CallSlot,
         op: &'static str,
         req: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, FaucetError> {
-        self.client.call(&calls.get(), op, req).await
+        let retry = self.auth_provider.as_ref().and_then(|_| req.try_clone());
+        let resp = self.client.call(&calls.get(), op, req).await?;
+        if resp.status().as_u16() == 401
+            && let (Some(provider), Some(retry)) = (&self.auth_provider, retry)
+        {
+            let retry = self.reauth.refreshed(&calls.get(), provider, retry).await?;
+            return self.client.call(&calls.get(), op, retry).await;
+        }
+        Ok(resp)
     }
 
     /// Send a pre-built NDJSON `_bulk` body and return the parsed response.

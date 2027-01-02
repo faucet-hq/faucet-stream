@@ -582,7 +582,6 @@ impl ClientBuilder {
             credential_hosts: self.credential_hosts.into(),
             policy: self.policy,
             lookup: self.lookup,
-            direct_only: self.direct_only,
             screens_proxy: !self.direct_only && proxy_possible(self.proxy_configured, env_var),
             precheck: Arc::new(PrecheckCache::default()),
         })
@@ -702,7 +701,6 @@ pub struct Client {
     credential_hosts: Arc<[CredentialHost]>,
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
-    direct_only: bool,
     /// Whether a proxy can apply to this client: the per-hop screen through
     /// the resolver is only needed then (or under a policy that refuses local
     /// hosts).
@@ -2837,7 +2835,7 @@ mod tests {
 
     #[test]
     fn a_proxy_after_no_proxy_is_screened_again() {
-        let direct = |b: ClientBuilder| b.build().unwrap().direct_only;
+        let direct = |b: ClientBuilder| b.direct_only;
         assert!(direct(Client::builder().no_proxy()));
         assert!(!direct(Client::builder()));
         assert!(!direct(
