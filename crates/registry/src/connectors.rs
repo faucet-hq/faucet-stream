@@ -2465,11 +2465,12 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             })
         }
         #[cfg(feature = "source-sqlite")]
-        "sqlite" => {
-            check_with::<faucet_source_sqlite::SqliteSourceConfig, _, _>("sqlite", name, config, |c| {
-                c.validate()
-            })
-        }
+        "sqlite" => check_with::<faucet_source_sqlite::SqliteSourceConfig, _, _>(
+            "sqlite",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-duckdb")]
         "duckdb" => check_with::<faucet_source_duckdb::DuckdbSourceConfig, _, _>(
             "duckdb",
@@ -2893,7 +2894,12 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             })
         }
         #[cfg(feature = "sink-postgres")]
-        "postgres" => check_with::<faucet_sink_postgres::PostgresSinkConfig, _, _>("postgres", name, config, |c| c.validate()),
+        "postgres" => check_with::<faucet_sink_postgres::PostgresSinkConfig, _, _>(
+            "postgres",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "sink-jsonl")]
         "jsonl" => check::<faucet_sink_jsonl::JsonlSinkConfig>("jsonl", name, config),
         #[cfg(feature = "sink-snowflake")]
@@ -2901,7 +2907,11 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             check::<faucet_sink_snowflake::SnowflakeSinkConfig>("snowflake", name, config)
         }
         #[cfg(feature = "sink-mysql")]
-        "mysql" => check_with::<faucet_sink_mysql::MysqlSinkConfig, _, _>("mysql", name, config, |c| c.validate()),
+        "mysql" => {
+            check_with::<faucet_sink_mysql::MysqlSinkConfig, _, _>("mysql", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-mssql")]
         "mssql" => {
             check_with::<faucet_sink_mssql::MssqlSinkConfig, _, _>("mssql", name, config, |c| {
@@ -2915,7 +2925,11 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             })
         }
         #[cfg(feature = "sink-duckdb")]
-        "duckdb" => check_with::<faucet_sink_duckdb::DuckdbSinkConfig, _, _>("duckdb", name, config, |c| c.validate()),
+        "duckdb" => {
+            check_with::<faucet_sink_duckdb::DuckdbSinkConfig, _, _>("duckdb", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-sqs")]
         "sqs" => check_with::<faucet_sink_sqs::SqsSinkConfig, _, _>("sqs", name, config, |c| {
             c.validate()

@@ -344,7 +344,9 @@ fn is_classified_value(policy: &crate::policy::CompiledPolicy, path: &str, v: &V
         Value::Object(map) => map
             .iter()
             .any(|(k, child)| is_classified(policy, &format!("{path}.{k}"), child)),
-        Value::Array(items) => items.iter().any(|item| is_classified_value(policy, path, item)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| is_classified_value(policy, path, item)),
         scalar => !policy.labels_for_scalar(scalar).is_empty(),
     }
 }

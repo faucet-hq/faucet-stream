@@ -193,7 +193,9 @@ fn name_rule(path: &str, m: &CompiledMasking) -> Option<usize> {
         return None;
     }
     m.rules.iter().position(|rule| {
-        rule.field_pattern.as_ref().is_some_and(|re| re.is_match(path))
+        rule.field_pattern
+            .as_ref()
+            .is_some_and(|re| re.is_match(path))
             || rule.fields.contains(path)
     })
 }
@@ -619,7 +621,18 @@ mod tests {
             ]),
             json!([{"match": {"fields": ["x"]}, "action": {"type": "redact"}}]),
         ];
-        let paths = ["", "mail", "user.ssn", "a.b", "a.c", "c", "x", "b", "user.mail", "*"];
+        let paths = [
+            "",
+            "mail",
+            "user.ssn",
+            "a.b",
+            "a.c",
+            "c",
+            "x",
+            "b",
+            "user.mail",
+            "*",
+        ];
         let values = [
             json!("a@b.com"),
             json!("123-45-6789"),

@@ -2233,7 +2233,9 @@ mod tests {
             schema: Some(schema.clone()),
             ..Default::default()
         };
-        let err = encode(std::slice::from_ref(&fine), &strict).unwrap_err().to_string();
+        let err = encode(std::slice::from_ref(&fine), &strict)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("allow_truncation"), "{err}");
         assert!(!err.contains("123456"), "no data in the message: {err}");
         assert!(encode(std::slice::from_ref(&exact), &strict).is_ok());

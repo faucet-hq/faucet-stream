@@ -661,7 +661,11 @@ async fn an_old_journal_switches_its_clock_default_to_utc_and_keeps_old_stamps()
     let (_c, url) = start_postgres().await;
     exec(&url, CREATE_USERS).await;
     // A zone far from UTC, so a session-zone default would be visibly wrong.
-    exec(&url, "ALTER DATABASE postgres SET TIMEZONE TO 'Pacific/Kiritimati'").await;
+    exec(
+        &url,
+        "ALTER DATABASE postgres SET TIMEZONE TO 'Pacific/Kiritimati'",
+    )
+    .await;
     let sink = PostgresSink::new(upsert_config(&url, "r1")).await.unwrap();
     sink.write_batch(&[user(1, "a", "r1")]).await.unwrap();
     // Become the old release's journal: the session-zone default, and a row
