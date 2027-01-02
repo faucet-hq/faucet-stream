@@ -373,7 +373,11 @@ else, including non-envelope lines, is left untouched.
 
 A discarded envelope's payload stays in the file. When it must not be kept — PII
 that reached the DLQ after a masking mistake, say — add `--purge`: every discarded
-envelope is removed from the file itself (an atomic rewrite), with no archive.
+envelope is removed from the file itself (an atomic rewrite), with no archive. The replacement is written
+to a new private file (the DLQ file's mode, an unpredictable name), synced, then
+renamed over the original and the directory synced, so a crash leaves either the
+old file or the complete new one; a leftover temp file of a crashed purge is
+removed by the next purge once it is a minute old.
 Run it while nothing writes the DLQ; a file that changes while it is being
 read is refused. Complete lines appended between that check and the swap are
 carried over to the end of the rewritten file (re-sealed into its integrity

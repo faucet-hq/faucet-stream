@@ -678,3 +678,16 @@ you want a clean slate.
 - **Chart 0.3.0 (#1168): the one-shot Job is replaced once.** The Job's pod template now carries a checksum of a chart-owned `pipelineConfig` (and gains `extraInitContainers`, the `secretFiles` volume and, for a data mount other than `/var/lib/faucet`, a `workingDir`), so the first `helm upgrade` to this chart renames the Job for installs that use any of those and **runs it once more**. Installs with none of them keep their Job name. `job.ttlSecondsAfterFinished` now defaults to unset (it was 3600) and a TTL needs `job.helmHook` or `job.acceptRerunAfterTtl: true`: a values file that pins a TTL without either fails to render. Single, non-clustered `serve` replicas now roll with `Recreate` (a short gap instead of two live servers; set `serve.strategy` for the old behaviour). `serve` gets a startup probe. CronJob, Job, the `-feeds` Service and serve-file ConfigMap names are shortened only when they exceeded the Kubernetes limit (a serve-file ConfigMap keeps its earlier name, cut at 63 characters, unless that cut made two of them identical; PVC, Secrets and other ConfigMaps are never renamed). An explicit `maxUnavailable: 0` on the PodDisruptionBudget (and `startingDeadlineSeconds: 0` on the CronJob) is now rendered instead of ignored; a SQLite file outside the data volume no longer counts as durable history, and the render refuses it where tenants or feeds need durability.
 
 - **`serve.terminationGracePeriodSeconds` floor (#1168).** `faucet serve` now waits for in-flight rollback, verify-repair and DLQ-replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s), so the default period is **168** (was 130). The chart refuses a period below the sum of the shutdown windows plus 78 s (`serve.shutdownGraceSecs` + `serve.shutdownInlineGraceSecs` + 78, or the same flags in `serve.extraArgs`) and prints the arithmetic. A values file that pins `130` or lower fails to render on `helm upgrade` until you raise it to at least 168 or lower the windows.
+
+
+## Ingress paths and pod restarts
+
+- `ingress.exposeOperationalPaths` (default `true`): with `false`, each host
+  publishes only `/v1`, `/mcp`, `/assets` (Prefix) and `/` (Exact, the console
+  page); the host's own `paths` are not used. `/healthz`, `/readyz` and
+  `/metrics` are unauthenticated, so a default install that forwards `/` exposes
+  them (NOTES.txt warns). Probes and scrapes use the Service, not the Ingress.
+- The `checksum/*` pod annotations digest the rendered ConfigMaps and Secrets,
+  salted per release, and ignore the chart and app version labels: a chart-only
+  upgrade does not restart serve pods. The first upgrade to this chart version
+  changes every annotation once (one rolling restart).

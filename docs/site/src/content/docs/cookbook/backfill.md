@@ -30,6 +30,14 @@ Your source must reference at least one scoping token — otherwise every window
 would replay identical data, and the plan is rejected with a typed error
 (`faucet validate` enforces the same whenever a `backfill:` block is present).
 
+A `${now.*}` token scopes a unit only if it changes at least once per window:
+`${now.date}` changes daily, `${now.hour}` hourly, a `strftime` token by its
+finest specifier (`%S` seconds, `%H` hours, `%d` days, `%m` months, `%Y` years).
+A source or destination scoped only by a token coarser than `--window` (hourly
+windows into `out/${now.date}.jsonl`) is refused, naming the token's
+granularity and the window, as an unscoped one is. `${backfill.*}` tokens are
+always per unit.
+
 | Token | Renders as |
 |-------|-----------|
 | `${backfill.start}` / `${backfill.end}` | Window bounds, RFC3339 (half-open: `start` inclusive, `end` exclusive) |

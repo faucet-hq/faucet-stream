@@ -1010,7 +1010,8 @@ Every classification needs at least one of `fields` / `field_pattern` /
 ## `execution`
 
 - `max_concurrent` — one shared concurrency budget across roots and child
-  fan-outs.
+  fan-outs. `0` is no limit; any other value is at most 10,000 (a larger one is
+  refused at load). The default is `min(cores, 8)`.
 - `on_error` — `continue` (siblings finish; failed subtree skipped) or `stop`
   (abort pending and in-flight work on first failure).
 - `schedule` — the order ready sibling rows queue for a permit: `declared`
