@@ -377,7 +377,10 @@ envelope is removed from the file itself (an atomic rewrite), with no archive. T
 to a new private file (the DLQ file's mode, an unpredictable name), synced, then
 renamed over the original and the directory synced, so a crash leaves either the
 old file or the complete new one; a leftover temp file of a crashed purge is
-removed by the next purge once it is a minute old.
+removed by the next purge once it is a minute old. An encrypted (sealed) DLQ is
+verified and re-sealed line by line in two passes, so memory stays at one line
+whatever the file's size; a sealed file that fails its integrity check, or that ends
+without its trailer, is refused before anything is written.
 Run it while nothing writes the DLQ; a file that changes while it is being
 read is refused. Complete lines appended between that check and the swap are
 carried over to the end of the rewritten file (re-sealed into its integrity

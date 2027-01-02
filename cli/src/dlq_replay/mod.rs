@@ -650,14 +650,18 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             |e: std::io::Error| CliError::Internal(format!("writing '{}': {e}", tmp.display()));
         let sealed = reader::starts_sealed(file)?;
         let purged = if sealed {
-            // A file sealed with whole-file integrity is verified and
-            // re-sealed as a whole.
-            let text = std::fs::read_to_string(file).map_err(|e| {
-                CliError::Internal(format!("reading DLQ file '{}': {e}", file.display()))
+            // A file sealed with whole-file integrity is verified, then
+            // re-sealed line by line into the temp file (CLI-CMD-L14).
+            let resealed = dec.reseal_without_into(file, &ids, || {
+                durable::create_like(&tmp, file)
+                    .map(std::io::BufWriter::new)
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", tmp.display())))
             })?;
-            match dec.reseal_without(file, &text, &ids)? {
-                Some((kept, purged)) => {
-                    durable::write_new(&tmp, file, kept.as_bytes()).map_err(write_err)?;
+            match resealed {
+                Some((mut out, purged)) => {
+                    use std::io::Write;
+                    out.flush().map_err(write_err)?;
+                    out.get_ref().sync_all().map_err(write_err)?;
                     purged
                 }
                 None => filter_lines_into(file, &tmp, &ids)?,
@@ -1194,8 +1198,26 @@ mod tests {
         let mut sealed = b"RkNUheader\n".to_vec();
         sealed.extend_from_slice(&[0xff, 0xfe, b'\n']);
         std::fs::write(&file, &sealed).unwrap();
+        // CLI-CMD-L14 changed the order of the two refusals: the sealed purge
+        // no longer reads the whole file as text first (which failed on the
+        // invalid UTF-8 before the missing key was noticed), so without a key
+        // it says so up front; with a key it streams and hits the unreadable
+        // line. (The previous assertion expected the read error keyless.)
         let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
-        assert!(err.contains("reading DLQ file"), "{err}");
+        assert!(err.contains("needs the key"), "{err}");
+        #[cfg(feature = "encryption")]
+        {
+            let dec = DlqDecryptor::from_keys(&["k".to_string()]).unwrap();
+            std::fs::write(
+                reader::discard_sidecar(&file),
+                format!("{}\n", reader::line_id("secret")),
+            )
+            .unwrap();
+            let err = purge_with(file.to_str().unwrap(), &dec)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reading DLQ file"), "{err}");
+        }
     }
 
     #[cfg(feature = "encryption")]
@@ -1252,6 +1274,54 @@ mod tests {
             dir_mode(0o755);
             let _ = std::fs::remove_file(dir.path().join("probe"));
         }
+    }
+
+    /// CLI-CMD-L14: a sealed file whose last flush has no trailer is refused
+    /// before the re-seal writes anything (no temp file is left behind), and
+    /// the file is untouched.
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn purge_of_a_sealed_file_cut_short_is_refused_before_writing() {
+        use faucet_common_file::sealed_lines::LineSeal;
+        let enc = faucet_core::CompiledEncryption::compile(&faucet_core::EncryptionSpec {
+            key: "k".into(),
+            previous_keys: vec![],
+            algorithm: Default::default(),
+        })
+        .unwrap();
+        let mut seal = LineSeal::new();
+        let mut body = String::from_utf8(seal.header(&enc)).unwrap();
+        let mut lines = Vec::new();
+        for text in ["keep", "secret"] {
+            let line = String::from_utf8(seal.seal(&enc, text.as_bytes())).unwrap();
+            lines.push(line.trim_end().to_string());
+            body.push_str(&line);
+        }
+        // No trailer.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dlq.jsonl");
+        std::fs::write(&file, &body).unwrap();
+        let dec = DlqDecryptor::from_keys(&["k".to_string()]).unwrap();
+        std::fs::write(
+            reader::discard_sidecar(&file),
+            format!(
+                "{}\n",
+                dec.discard_entry(&file, &reader::line_id(&lines[1]), true)
+            ),
+        )
+        .unwrap();
+        let err = purge_with(file.to_str().unwrap(), &dec)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("can not be purged"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "untouched");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("faucet-purge"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

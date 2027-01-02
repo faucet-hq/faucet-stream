@@ -295,30 +295,36 @@ impl DlqDecryptor {
         false
     }
 
-    /// The lines of `text` without those whose id is in `drop`, when `text`
-    /// is a DLQ file sealed with whole-file integrity: the kept records are
-    /// re-sealed under a fresh header and trailer (with the current key), so
-    /// the rewritten file still verifies. `None` for a file whose lines are
-    /// not sealed this way, which can be filtered line by line. A sealed file
-    /// needs a key, and one that fails its integrity check is refused.
-    pub fn reseal_without(
+    /// Stream the sealed file `file` into a new writer without the lines whose
+    /// id is in `drop`, when it is a DLQ file sealed with whole-file
+    /// integrity: the kept records are re-sealed under a fresh header and
+    /// trailer (with the current key), so the rewritten file still verifies.
+    /// `None` (and `open_out` is never called) for a file whose lines are not
+    /// sealed this way, which can be filtered line by line. A sealed file
+    /// needs a key, and one that fails its integrity check is refused, before
+    /// anything is written.
+    ///
+    /// Two streaming passes (verify, then rewrite), one line in memory at a
+    /// time whatever the file size (CLI-CMD-L14). The caller refuses the result
+    /// when the file changed underneath, as for a plain purge.
+    pub fn reseal_without_into<W: std::io::Write>(
         &self,
         file: &Path,
-        text: &str,
         drop: &std::collections::HashSet<String>,
-    ) -> Result<Option<(String, usize)>, FaucetError> {
-        let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        open_out: impl FnOnce() -> std::io::Result<W>,
+    ) -> Result<Option<(W, usize)>, FaucetError> {
+        let Some(first) = first_nonblank_line(file)? else {
             return Ok(None);
         };
-        if !first.starts_with(SEALED_LINE_PREFIX) {
+        if !first.trim().starts_with(SEALED_LINE_PREFIX) {
             return Ok(None);
         }
         #[cfg(feature = "encryption")]
         if let Some(enc) = &self.inner {
-            return reseal(enc, file, text, drop);
+            return reseal(enc, file, drop, open_out);
         }
         #[cfg(not(feature = "encryption"))]
-        let _ = drop;
+        let _ = (drop, open_out);
         Err(FaucetError::Config(format!(
             "DLQ file '{}' is encrypted; purging it rewrites its integrity trailer, which \
              needs the key (--encryption-key, or the config's dlq `encryption` block)",
@@ -425,44 +431,66 @@ impl DlqDecryptor {
 }
 
 #[cfg(feature = "encryption")]
-fn reseal(
+fn reseal<W: std::io::Write>(
     enc: &faucet_core::CompiledEncryption,
     file: &Path,
-    text: &str,
     drop: &std::collections::HashSet<String>,
-) -> Result<Option<(String, usize)>, FaucetError> {
+    open_out: impl FnOnce() -> std::io::Result<W>,
+) -> Result<Option<(W, usize)>, FaucetError> {
     use base64::Engine as _;
-    use faucet_common_file::sealed_lines::{LineSeal, Opened, open};
+    use faucet_common_file::sealed_lines::{LineSeal, Verdict, Verifier};
     let damaged = |why: String| {
         FaucetError::Source(format!(
             "DLQ file '{}' can not be purged: {why}",
             file.display()
         ))
     };
-    match open(text.as_bytes(), enc).map_err(|e| damaged(e.to_string()))? {
-        Opened::Sealed { .. } => {}
-        Opened::Legacy { .. } | Opened::Empty => return Ok(None),
+    let write_err = |e: std::io::Error| {
+        FaucetError::Source(format!("writing the re-sealed '{}': {e}", file.display()))
+    };
+    // Pass 1: verify the whole file before writing a byte.
+    let mut verifier = Verifier::new(enc);
+    for_each_line(file, |line| {
+        verifier.push(line);
+        Ok(())
+    })?;
+    match verifier.finish().map_err(|e| damaged(e.to_string()))? {
+        Verdict::Whole => {}
+        Verdict::Legacy | Verdict::Empty => return Ok(None),
+        // An unfinished last flush is not covered by a trailer; a purge must
+        // not re-seal lines nothing vouches for.
+        _ => {
+            return Err(damaged(
+                "it ends without its trailer — the file was cut short".into(),
+            ));
+        }
     }
+    // Pass 2: re-seal the kept records, one line in memory at a time.
+    let mut out = open_out().map_err(write_err)?;
     let mut seal = LineSeal::new();
-    let mut out = String::from_utf8_lossy(&seal.header(enc)).into_owned();
+    out.write_all(&seal.header(enc)).map_err(write_err)?;
     let mut purged = 0usize;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for_each_line(file, |line| {
+        if line.trim().is_empty() {
+            return Ok(());
+        }
         if drop.contains(&line_id(line)) {
             purged += 1;
-            continue;
+            return Ok(());
         }
         let sealed = base64::engine::general_purpose::STANDARD
             .decode(line.trim())
             .map_err(|e| damaged(format!("a line is not base64: {e}")))?;
         match enc.open_line(&sealed) {
             Ok(faucet_core::SealedLine::Data(plain)) => {
-                out.push_str(&String::from_utf8_lossy(&seal.seal(enc, &plain)));
+                out.write_all(&seal.seal(enc, &plain)).map_err(write_err)?;
             }
             Ok(_) => {}
             Err(e) => return Err(damaged(e.to_string())),
         }
-    }
-    out.push_str(&String::from_utf8_lossy(&seal.trailer(enc)));
+        Ok(())
+    })?;
+    out.write_all(&seal.trailer(enc)).map_err(write_err)?;
     Ok(Some((out, purged)))
 }
 
