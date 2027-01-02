@@ -453,7 +453,7 @@ fn approval_gate(
 #[cfg_attr(not(feature = "templates"), allow(dead_code))]
 fn register_kinds(args: &Value) -> Vec<crate::serve::changes::ChangeKind> {
     use crate::serve::changes::ChangeKind;
-    let launches = args.get("launch").and_then(Value::as_bool).unwrap_or(false)
+    let launches = args.get("launch").and_then(Value::as_bool) == Some(true)
         || args
             .get("tags")
             .and_then(Value::as_array)
@@ -640,10 +640,22 @@ fn get_connector_schema(args: &Value) -> Result<String, String> {
 fn scaffold_config(args: &Value) -> Result<String, String> {
     let source = str_arg(args, "source")?;
     let sink = str_arg(args, "sink")?;
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("pipeline");
+    let name = super::args::opt_str(args, "name")?.unwrap_or("pipeline");
+    // The name is written into the scaffold as a bare YAML scalar, so it may
+    // not carry a newline, colon or any character that changes the document.
+    let valid_name = !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid_name {
+        return Err(
+            "invalid arguments: name: must be 1-64 characters of letters, digits, '.', '_' or '-', \
+             starting with a letter or digit"
+                .into(),
+        );
+    }
 
     let src_schema = crate::registry::source_schema(source).map_err(|e| e.to_string())?;
     let sink_schema = crate::registry::sink_schema(sink).map_err(|e| e.to_string())?;
@@ -893,10 +905,7 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
     let text = str_arg(args, "config")?;
     screen_config(ctx, text)?;
     let selection = selection_arg(args)?;
-    let dry_run = args
-        .get("dry_run")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dry_run = super::args::flag(args, "dry_run")?;
 
     if dry_run {
         let mut report = validate_config(ctx, args).await?;
@@ -962,8 +971,10 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
         "selection": selection.as_ref().map(|s| s.canonical()),
         "depends_on": deps.as_ref().map(|d| d.canonical()),
         "invocations": summary.invocations.len(),
-        "ok": summary.invocations.len() - failed,
+        "ok": invocations_ok(&summary),
         "failed": failed,
+        "skipped": summary.skipped_count(),
+        "failures": failure_list(&summary),
         "records_written": total,
     });
     if failed > 0 {
@@ -973,6 +984,34 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
         ));
     }
     Ok(pretty(&doc))
+}
+
+/// Invocations that ran and succeeded: neither failed nor skipped (a row
+/// skipped because its parent or dependency failed did not succeed).
+fn invocations_ok(summary: &crate::executor::RunSummary) -> usize {
+    summary
+        .invocations
+        .len()
+        .saturating_sub(summary.failure_count() + summary.skipped_count())
+}
+
+/// Each failed invocation with its cause, redacted: a run that failed reports
+/// why, not only how many.
+fn failure_list(summary: &crate::executor::RunSummary) -> Vec<Value> {
+    summary
+        .invocations
+        .iter()
+        .filter(|i| {
+            i.error.is_some() && i.error_kind != Some(crate::executor::InvocationErrorKind::Skipped)
+        })
+        .map(|i| {
+            json!({
+                "id": i.row_id,
+                "error": i.error.as_deref().map(crate::secrets::registry::redact_message),
+                "error_kind": i.error_kind.map(|k| format!("{k:?}")),
+            })
+        })
+        .collect()
 }
 
 #[cfg(feature = "templates")]
@@ -1162,7 +1201,7 @@ async fn register_template(ctx: &McpContext, args: &Value) -> Result<String, Str
                 .and_then(Value::as_str)
                 .map(str::to_string),
             tags: tags_arg(args)?,
-            launch: args.get("launch").and_then(Value::as_bool).unwrap_or(false),
+            launch: super::args::flag(args, "launch")?,
             created_by: Some(actor_name(ctx)),
         },
     )
@@ -1257,7 +1296,7 @@ async fn rollback_template(ctx: &McpContext, args: &Value) -> Result<String, Str
 async fn deprecate_template(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let store = template_store(ctx)?;
     let id = str_arg(args, "id")?;
-    let undo = args.get("undo").and_then(Value::as_bool).unwrap_or(false);
+    let undo = super::args::flag(args, "undo")?;
     let reason = args
         .get("reason")
         .and_then(Value::as_str)
@@ -1327,27 +1366,15 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
             .map_err(|e| e.to_string())?,
         version,
     );
-    let dry_run = args
-        .get("dry_run")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let supplied: crate::params::SuppliedParams = args
-        .get("params")
-        .and_then(Value::as_object)
+    let dry_run = super::args::flag(args, "dry_run")?;
+    let supplied: crate::params::SuppliedParams = super::args::opt_object(args, "params")?
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
-    let env: std::collections::BTreeMap<String, String> = args
-        .get("env")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let env: std::collections::BTreeMap<String, String> =
+        super::args::opt_string_map(args, "env")?.unwrap_or_default();
 
     let sink = crate::templates::SinkChoice {
-        id: args.get("sink").and_then(Value::as_str).map(str::to_string),
+        id: super::args::opt_str(args, "sink")?.map(str::to_string),
         version: match args.get("sink_version") {
             None | Some(Value::Null) => Default::default(),
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
@@ -1364,20 +1391,15 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
             Some(v @ Value::Object(_)) => Some(crate::templates::OverlayChoice::Inline(v.clone())),
             Some(_) => return Err("`overlay` must be a deployment id or a mapping".into()),
         },
-        allow_untested: args
-            .get("allow_untested")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        allow_untested: super::args::flag(args, "allow_untested")?,
     };
     let selection = selection_arg(args)?;
     let depends_on = depends_on_arg(args)?;
     if let Some(server) = &ctx.server {
         if !dry_run {
-            let pool = args.get("pool").and_then(Value::as_str).map(str::to_string);
-            let idempotency_key = args
-                .get("idempotency_key")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let pool = super::args::opt_str(args, "pool")?.map(str::to_string);
+            let idempotency_key =
+                super::args::opt_str(args, "idempotency_key")?.map(str::to_string);
             return run_template_on_server(
                 server,
                 id,
@@ -1510,8 +1532,10 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
         "selection": selection.as_ref().map(|s| s.canonical()),
         "depends_on": materialized.depends_on.as_ref().map(|d| d.canonical()),
         "invocations": summary.invocations.len(),
-        "ok": summary.invocations.len() - failed,
+        "ok": invocations_ok(&summary),
         "failed": failed,
+        "skipped": summary.skipped_count(),
+        "failures": failure_list(&summary),
         "records_written": total,
         "deprecated": deprecated,
         "allow_untested": untested,
@@ -1953,6 +1977,33 @@ mod tests {
         assert!(text.contains("name: demo"));
         assert!(text.contains("type: csv"));
         assert!(text.contains("type: jsonl"));
+    }
+
+    #[tokio::test]
+    async fn scaffold_config_refuses_a_name_that_would_change_the_document() {
+        for bad in ["a\ninjected: 1", "a: b", "", " x", &"n".repeat(65)] {
+            let out = call_tool(
+                &ctx(false),
+                "scaffold_config",
+                &json!({"source":"csv","sink":"jsonl","name": bad}),
+            )
+            .await;
+            assert_eq!(out["isError"], true, "{bad:?}");
+        }
+        let out = call_tool(
+            &ctx(true),
+            "run_pipeline",
+            &json!({"config": "version: 1", "dry_run": "true"}),
+        )
+        .await;
+        assert_eq!(out["isError"], true);
+        assert!(
+            out["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("dry_run: expected boolean, got string"),
+            "{out}"
+        );
     }
 
     #[tokio::test]

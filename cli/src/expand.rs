@@ -363,6 +363,18 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         ab.validate()?;
     }
 
+    // A `state.config` key the backend does not declare (a misspelt
+    // `encryption`) is refused before any bookmark is written (#1190
+    // CLI-RUN-M1), for the pipeline's store and every row's override.
+    for st in cfg
+        .pipeline
+        .state
+        .iter()
+        .chain(cfg.matrix.iter().filter_map(|r| r.state.as_ref()))
+    {
+        crate::state::check_config_keys(st)?;
+    }
+
     // Implicit single-row case: empty matrix → run pipeline once with no merge.
     let synthetic_row;
     let rows: &[MatrixRow] = if cfg.matrix.is_empty() {

@@ -83,40 +83,102 @@ pub async fn handle(
     } else {
         ctx
     };
-    let (tool, response) = match crate::mcp::parse_message(&body) {
-        Ok(request) => {
-            let tool = request
-                .params
-                .get("name")
-                .and_then(|name| name.as_str())
-                .filter(|_| request.method == "tools/call")
-                .map(str::to_string);
-            let response = crate::mcp::dispatch(&ctx, request).await;
-            (tool, response)
-        }
-        Err(error) => (None, Some(error)),
-    };
-
-    match tool {
-        Some(name) => {
-            let failed = response
-                .as_ref()
-                .and_then(|r| r.pointer("/result/isError").and_then(|e| e.as_bool()))
-                .unwrap_or(false);
+    // The call and its audit row run in one spawned task, so a client that
+    // disconnects mid-call (axum drops this future) cannot cancel the run the
+    // tool already started, or lose the record of it.
+    let task_state = state.clone();
+    let task_actor = actor.clone();
+    let task = tokio::spawn(async move {
+        let state = task_state;
+        let actor = task_actor;
+        let request = match crate::mcp::parse_message(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                crate::serve::audit::write(&state, &actor, "mcp", None, None, "error").await;
+                return (StatusCode::OK, Some(error));
+            }
+        };
+        // A `tools/call` with no id is a notification, which is never
+        // answered, so the tool would silently not run: refuse it instead of
+        // reporting a success that did nothing.
+        if request.method == "tools/call" && request.id.is_none() {
             crate::serve::audit::write_target(
                 &state,
                 &actor,
                 "mcp",
-                format!("mcp:{name}"),
-                if failed { "error" } else { "ok" },
+                "mcp:<unknown>".to_string(),
+                "error",
             )
             .await;
+            return (
+                StatusCode::BAD_REQUEST,
+                Some(crate::mcp::protocol::error_no_id(
+                    -32600,
+                    "a tools/call request needs an `id`; a call without one is a notification and is not run",
+                )),
+            );
         }
-        None => crate::serve::audit::write(&state, &actor, "mcp", None, None, "ok").await,
-    }
+        let tool = request
+            .params
+            .get("name")
+            .and_then(|name| name.as_str())
+            .filter(|_| request.method == "tools/call")
+            .map(str::to_string);
+        let advertised = tool.as_ref().is_some_and(|name| {
+            crate::mcp::tools::tool_defs(&ctx)
+                .iter()
+                .any(|d| d.name == name)
+        });
+        let response = crate::mcp::dispatch(&ctx, request).await;
+        // The outcome is what the response says: a tool error or a JSON-RPC
+        // error is a failure, whichever way it was produced.
+        let failed = response.as_ref().is_some_and(|r| {
+            r.pointer("/result/isError").and_then(|e| e.as_bool()) == Some(true)
+                || r.get("error").is_some()
+        });
+        let result = if failed { "error" } else { "ok" };
+        match tool {
+            Some(name) if advertised => {
+                crate::serve::audit::write_target(
+                    &state,
+                    &actor,
+                    "mcp",
+                    format!("mcp:{name}"),
+                    result,
+                )
+                .await;
+            }
+            Some(name) => {
+                // Not a tool this server advertises: the name is the caller's
+                // text, so the audit row never stores it as a target.
+                let shown: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+                let detail = serde_json::json!({ "tool": shown }).to_string();
+                crate::serve::audit::write_target_detail(
+                    &state,
+                    &actor,
+                    "mcp",
+                    "mcp:<unknown>".to_string(),
+                    detail,
+                    result,
+                )
+                .await;
+            }
+            // A notification (no tool) runs nothing; it gets no tool row.
+            None => crate::serve::audit::write(&state, &actor, "mcp", None, None, result).await,
+        }
+        (StatusCode::OK, response)
+    });
+    let (status, response) = match task.await {
+        Ok(done) => done,
+        Err(_) => {
+            crate::serve::audit::write(&state, &actor, "mcp", None, None, "error").await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
 
     match response {
         Some(response) => (
+            status,
             [(header::CONTENT_TYPE, "application/json")],
             crate::mcp::render(response),
         )

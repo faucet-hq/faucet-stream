@@ -15,6 +15,7 @@
 //! context is constructed with `allow_mutations = true` (the `--allow-mutations`
 //! flag, ANDed with the caller's RBAC scope on the HTTP transport).
 
+pub mod args;
 pub mod protocol;
 pub mod tools;
 
@@ -249,7 +250,8 @@ const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Blank lines are skipped; notifications produce no output. Returns when the
 /// reader hits EOF. The `faucet mcp` stdio command wraps stdin/stdout with
 /// this; tests drive it with in-memory buffers. A message over 1 MiB ends the
-/// session with an invalid-data error.
+/// session with an invalid-data error; a line that is not UTF-8 is answered
+/// with a parse error and the session continues.
 pub async fn serve_stdio<R, W>(
     ctx: &McpContext,
     mut reader: R,
@@ -282,8 +284,18 @@ where
                 "MCP stdio message exceeds 1 MiB",
             ));
         }
-        let line = std::str::from_utf8(message)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        // A line that is not UTF-8 is a bad request, not the end of the
+        // session: answer a JSON-RPC parse error and read the next line.
+        let Ok(line) = std::str::from_utf8(message) else {
+            writer
+                .write_all(
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error: invalid UTF-8"}}"#,
+                )
+                .await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -514,5 +526,24 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "MCP stdio message exceeds 1 MiB");
         assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_non_utf8_line_is_answered_with_a_parse_error_and_the_session_goes_on() {
+        let mut input = b"\xff\xfe not utf8\n".to_vec();
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        input.push(b'\n');
+        let mut output = Vec::new();
+        serve_stdio(&ctx(), input.as_slice(), &mut output)
+            .await
+            .unwrap();
+        let lines: Vec<Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], 7);
     }
 }

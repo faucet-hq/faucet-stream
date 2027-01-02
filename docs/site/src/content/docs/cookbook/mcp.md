@@ -118,6 +118,29 @@ whole config. A `secret: true` param is echoed back as `"***"`.
 Every MCP call over HTTP is written to the audit log; secret material is
 redacted from any tool output.
 
+## Arguments, errors and notes
+
+- **Arguments are typed.** A present argument of the wrong JSON type is an
+  error (`invalid arguments: dry_run: expected boolean, got string`), never a
+  silent default: `"dry_run": "true"` does not start a real run. `params`
+  must be an object and every `env` value a string.
+- **A `tools/call` needs an `id`.** Without one it is a notification, which is
+  never answered, so the tool would not run: over HTTP it answers `400`
+  (`-32600`) and is audited as an error.
+- **A line that is not UTF-8** on stdio is answered with a `-32700` parse error
+  and the session goes on (a line over 1 MiB still ends it).
+- **Under `faucet mcp` (stdio, unix) stdout belongs to the protocol.** Anything
+  else that writes to stdout, such as a `stdout` sink, goes to stderr, so it can
+  never interleave with a frame.
+- **Failed runs say why.** A failed `run_pipeline` / `run_template` result lists
+  each failed invocation (`id`, redacted `error`, `error_kind`) and counts
+  `skipped` rows apart from `ok` ones.
+- **Audit (`faucet serve --mcp`).** Each call is audited `mcp:<tool>`; a name
+  the server does not advertise is audited as `mcp:<unknown>` with a capped
+  copy of the text in `detail`. The outcome follows the response (a tool error
+  or JSON-RPC error is `error`), and the call and its audit row complete even
+  when the client disconnects.
+
 ## Protocol
 
 A JSON-RPC 2.0 subset: `initialize`, `tools/list`, `tools/call`,

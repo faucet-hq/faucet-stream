@@ -36,7 +36,10 @@ pub async fn run(args: McpArgs) -> CliResult<()> {
     #[cfg(feature = "templates")]
     if let Some(url) = args.template_store.as_deref() {
         ctx = ctx.with_templates(crate::templates::resolve_store_url(url).await?);
-        tracing::info!(store = %url, "pipeline-template registry attached");
+        tracing::info!(
+            store = %faucet_core::util::redact_uri_credentials(url),
+            "pipeline-template registry attached"
+        );
     }
 
     tracing::info!(
@@ -44,11 +47,41 @@ pub async fn run(args: McpArgs) -> CliResult<()> {
         "faucet mcp stdio server started"
     );
 
-    let mut stdout = tokio::io::stdout();
+    let mut stdout = protect_protocol_stream()?;
     serve_stdio(&ctx, BufReader::new(tokio::io::stdin()), &mut stdout).await?;
 
     tracing::info!("faucet mcp stdio server stopped (stdin closed)");
     Ok(())
+}
+
+/// The writer the JSON-RPC frames go to, with fd 1 taken away from everything
+/// else (#1190 MCP-M3). A pipeline run through `run_pipeline` may write to
+/// stdout (a `stdout` sink, a connector's `println!`, a panic message); on the
+/// protocol stream that would interleave with a frame and corrupt the client's
+/// parse. So the protocol gets a private duplicate of fd 1 and fd 1 itself is
+/// pointed at stderr: every other writer lands on the client's log and can
+/// never touch a frame. Rows a `stdout` sink writes therefore appear on
+/// stderr under `faucet mcp`.
+#[cfg(unix)]
+#[allow(unsafe_code)] // dup/dup2 of the process's own fds; no memory is touched
+fn protect_protocol_stream() -> std::io::Result<tokio::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `dup` returns a fresh descriptor this function then owns
+    // (wrapped in a `File` that closes it); `dup2` only repoints fd 1.
+    let private = unsafe { libc::dup(1) };
+    if private < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(private) };
+    if unsafe { libc::dup2(2, 1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(tokio::fs::File::from_std(file))
+}
+
+#[cfg(not(unix))]
+fn protect_protocol_stream() -> std::io::Result<tokio::io::Stdout> {
+    Ok(tokio::io::stdout())
 }
 
 /// The stdio context: without `--allow-mutations` a client's configs are
