@@ -18,7 +18,13 @@ use std::collections::HashSet;
 /// object schema when `records` is empty or contains no objects.
 pub fn infer_schema(records: &[Value]) -> Value {
     let objects: Vec<&Map<String, Value>> = records.iter().filter_map(|r| r.as_object()).collect();
+    infer_schema_of_objects(&objects)
+}
 
+/// [`infer_schema`] over the object records of a page, already picked out
+/// (CORE-PIPE-L3: a caller holding borrowed or copy-on-write maps infers from
+/// them without building a `Value` page).
+pub(crate) fn infer_schema_of_objects(objects: &[&Map<String, Value>]) -> Value {
     if objects.is_empty() {
         return json!({"type": "object", "properties": {}});
     }
