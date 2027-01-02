@@ -924,16 +924,24 @@ impl CompiledCdcUnwrap {
 
     fn apply(&self, mut rec: Value) -> Result<Vec<Value>, FaucetError> {
         let s = &self.spec;
-        let op = rec
-            .get(&s.op_field)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let op = op.as_str();
-        if s.drop_ops.iter().any(|d| d == op) {
+        // The op is read through a borrow each time it is needed (it is a
+        // string, so moving the row images out never touches it).
+        let op_of = |rec: &Value| -> String {
+            rec.get(&s.op_field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let (is_drop, is_delete) = {
+            let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
+            (
+                s.drop_ops.iter().any(|d| d == op),
+                s.delete_ops.iter().any(|d| d == op),
+            )
+        };
+        if is_drop {
             return Ok(vec![]);
         }
-        let is_delete = s.delete_ops.iter().any(|d| d == op);
         // The row image is moved out of the envelope instead of cloned. The
         // `before` image and the `schema` / `table` names are read again later
         // for non-deletes, so an image configured under one of those names is
@@ -961,6 +969,7 @@ impl CompiledCdcUnwrap {
             take(&s.after_field)
         };
         let Some(Value::Object(mut map)) = row else {
+            let op = op_of(&rec);
             let what = if is_delete {
                 format!(
                     "a delete event (op {op:?}) has no `{}` object and no `{}` object to take its key from",
@@ -986,6 +995,7 @@ impl CompiledCdcUnwrap {
         };
         let elided = map.remove(CDC_UNCHANGED_TOAST_FIELD);
         if !is_delete {
+            let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
             self.complete_partial_row(&rec, &mut map, elided, op)?;
         }
         let marker = if is_delete { "d" } else { "u" };

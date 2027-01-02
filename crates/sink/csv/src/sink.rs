@@ -244,6 +244,10 @@ impl SinkDriver for CsvDriver {
     }
 }
 
+/// Pages of at least this many rows are written on a blocking thread, not in
+/// place (the same size `faucet_core` uses to offload a page's CPU work).
+const IN_PLACE_BELOW_ROWS: usize = 2048;
+
 impl CsvDriver {
     async fn write_records(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let state = Arc::clone(&self.state).lock_owned().await;
@@ -259,9 +263,12 @@ impl CsvDriver {
         }
 
         let config = Arc::clone(&self.config);
-        if faucet_core::stage::in_place_blocking_available() {
-            // Multi-thread runtime: write the borrowed page in place (FILES-L7).
-            // No await inside, so the state cannot be observed half written.
+        if records.len() < IN_PLACE_BELOW_ROWS && faucet_core::stage::in_place_blocking_available()
+        {
+            // Small page on a multi-thread runtime: write the borrowed page in
+            // place (FILES-L7). No await inside, so the state cannot be observed
+            // half written. A large page is copied for a blocking thread so the
+            // calling task stays free (cancel, sibling branches) while it writes.
             let mut state = state;
             return faucet_core::stage::run_in_place(|| {
                 run_locked(&mut state, "write", |state| {
@@ -1779,6 +1786,27 @@ mod tests {
         assert!(!faucet_core::stage::in_place_blocking_available());
         let (borrowed, cloned) = run_both_routes().await;
         assert_eq!(borrowed, cloned);
+    }
+
+    /// A page at the in-place threshold takes the detached route and writes
+    /// the same bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_large_page_writes_the_same_bytes_as_a_small_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.csv");
+        let small = dir.path().join("small.csv");
+        let rows: Vec<Value> = (0..IN_PLACE_BELOW_ROWS)
+            .map(|i| json!({"id": i, "name": format!("n{i}")}))
+            .collect();
+        let sink = CsvSink::new(CsvSinkConfig::new(big.to_str().unwrap()));
+        assert_eq!(sink.write_batch(&rows).await.unwrap(), rows.len());
+        sink.flush().await.unwrap();
+        let sink = CsvSink::new(CsvSinkConfig::new(small.to_str().unwrap()));
+        for chunk in rows.chunks(IN_PLACE_BELOW_ROWS - 1) {
+            sink.write_batch(chunk).await.unwrap();
+        }
+        sink.flush().await.unwrap();
+        assert_eq!(std::fs::read(big).unwrap(), std::fs::read(small).unwrap());
     }
 
     /// A failed in-place write poisons the sink exactly like the detached one.

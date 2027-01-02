@@ -405,22 +405,32 @@ pub fn convert_page_or_rows<E>(
     }
     // The whole page failed. Bisect to the rows that fail alone: a range that
     // converts is good as a whole, so one bad row costs about 2 log n
-    // conversions, not one per row.
+    // conversions, not one per row. Bisection pays only while failures are
+    // rare: a range of `PER_ROW_BELOW` rows or fewer, or any range once the
+    // failures found so far are dense, is converted row by row (the same
+    // outcome per row, without re-converting ranges that fail again).
+    const PER_ROW_BELOW: usize = 16;
     let mut failed = Vec::new();
     let mut good: Vec<&Value> = Vec::with_capacity(records.len());
     let mut ranges = vec![(0, records.len())];
     // Depth-first, lowest range first, so `failed` and `good` stay ascending.
     while let Some((lo, hi)) = ranges.pop() {
+        let seen = good.len() + failed.len();
+        let dense = failed.len() >= 4 && failed.len() * 8 > seen;
         let range = &records[lo..hi];
-        if hi - lo == 1 {
-            match convert(range) {
-                Ok(_) => good.push(&records[lo]),
-                Err(e) => failed.push((lo, e)),
-            }
+        // A range that converts whole is good (one call). Under dense failures
+        // the probe is skipped: it would fail again.
+        if !dense && hi - lo < records.len() && convert(range).is_ok() {
+            good.extend(range);
             continue;
         }
-        if hi - lo < records.len() && convert(range).is_ok() {
-            good.extend(range);
+        if hi - lo <= PER_ROW_BELOW || dense {
+            for i in lo..hi {
+                match convert(&records[i..=i]) {
+                    Ok(_) => good.push(&records[i]),
+                    Err(e) => failed.push((i, e)),
+                }
+            }
             continue;
         }
         let mid = lo + (hi - lo) / 2;
@@ -1892,7 +1902,47 @@ mod perf_1100_tests {
         assert_eq!(got.failed.len(), 1);
         assert_eq!(got.failed[0].0, 7_321);
         assert_eq!(got.batch.unwrap().num_rows(), 9_999);
-        assert!(calls.get() <= 2 * 14 + 2, "{} conversions", calls.get());
+        // Bisection down to 16 rows (about 2 conversions a level), then one
+        // conversion per row of that last range.
+        assert!(
+            calls.get() <= 2 * 10 + 16 + 2,
+            "{} conversions",
+            calls.get()
+        );
+    }
+
+    #[test]
+    fn scattered_failures_match_the_per_row_outcome_without_bisecting_blindly() {
+        let s = schema(vec![Field::new("n", DataType::Int64, true)]);
+        let records: Vec<Value> = (0..2_000)
+            .map(|i| {
+                if i % 7 == 3 || i % 97 == 0 {
+                    json!({"n": "x"})
+                } else {
+                    json!({"n": i})
+                }
+            })
+            .collect();
+        let calls = Cell::new(0usize);
+        let convert = |rows: &[Value]| {
+            calls.set(calls.get() + 1);
+            values_to_record_batch(rows, s.clone()).map_err(|e| e.to_string())
+        };
+        let got = convert_page_or_rows(&records, convert).unwrap();
+        let failed: Vec<usize> = got.failed.iter().map(|(i, _)| *i).collect();
+        calls.set(0);
+        let expected = failed_rows_one_by_one(&records, convert);
+        assert_eq!(failed, expected);
+        assert_eq!(
+            got.batch.map_or(0, |b| b.num_rows()),
+            records.len() - expected.len()
+        );
+        // Dense failures fall back to one conversion per row: about n, not n
+        // times the bisection depth.
+        let per_row = calls.get();
+        calls.set(0);
+        let _ = convert_page_or_rows(&records, convert).unwrap();
+        assert!(calls.get() <= 2 * per_row, "{} conversions", calls.get());
     }
 
     #[test]

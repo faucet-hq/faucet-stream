@@ -56,7 +56,11 @@ impl Sink for ProfilingSink {
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch(records).await?;
-        self.observe_accepted(crate::accounting::AcceptedRows::from_count(records, n));
+        self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+            records,
+            n,
+            self.inner.dedups_by_key(),
+        ));
         Ok(n)
     }
 
@@ -110,7 +114,11 @@ impl Sink for ProfilingSink {
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        self.observe_accepted(crate::accounting::AcceptedRows::from_count(records, n));
+        self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+            records,
+            n,
+            self.inner.dedups_by_key(),
+        ));
         Ok(n)
     }
 
@@ -136,7 +144,11 @@ impl Sink for ProfilingSink {
     ) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch_columnar(batch).await?;
         if let Ok(values) = crate::columnar::record_batch_to_values(batch) {
-            self.observe_accepted(crate::accounting::AcceptedRows::from_count(&values, n));
+            self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+                &values,
+                n,
+                self.inner.dedups_by_key(),
+            ));
         }
         Ok(n)
     }

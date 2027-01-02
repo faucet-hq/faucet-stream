@@ -173,6 +173,18 @@ impl<'a> AcceptedRows<'a> {
         }
     }
 
+    /// [`from_count`](Self::from_count) for a sink that may merge rows: a keyed
+    /// sink (`dedups_by_key`) that reports fewer rows than it was offered has
+    /// coalesced duplicate keys (their data is in the destination), the way
+    /// [`from_report`](Self::from_report) counts them, so the whole page landed.
+    pub fn from_count_for(records: &'a [Value], written: usize, dedups_by_key: bool) -> Self {
+        if dedups_by_key {
+            Self::All(records)
+        } else {
+            Self::from_count(records, written)
+        }
+    }
+
     /// The rows known to have landed (empty for [`Partial`](Self::Partial)).
     pub fn rows(&self) -> &'a [Value] {
         match self {
@@ -416,6 +428,22 @@ pub(crate) fn unaccounted_metric(labels: (&str, &str, &str), n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keyed_shortfall_on_a_count_only_path_is_coalescing_not_loss() {
+        let rows = vec![serde_json::json!({"k": 1}); 3];
+        assert_eq!(
+            AcceptedRows::from_count_for(&rows, 1, true),
+            AcceptedRows::All(&rows)
+        );
+        assert!(matches!(
+            AcceptedRows::from_count_for(&rows, 1, false),
+            AcceptedRows::Partial {
+                offered: 3,
+                accepted: 1
+            }
+        ));
+    }
 
     #[test]
     fn report_accounts_for_coalesced_rows() {

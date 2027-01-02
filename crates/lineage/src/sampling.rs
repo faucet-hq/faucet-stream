@@ -368,8 +368,10 @@ impl Sink for SamplingSink {
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch(records).await?;
         self.state
-            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(
-                records, n,
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count_for(
+                records,
+                n,
+                self.inner.dedups_by_key(),
             ));
         Ok(n)
     }
@@ -398,8 +400,10 @@ impl Sink for SamplingSink {
             .write_batch_idempotent(records, scope, token)
             .await?;
         self.state
-            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count(
-                records, n,
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count_for(
+                records,
+                n,
+                self.inner.dedups_by_key(),
             ));
         Ok(n)
     }
