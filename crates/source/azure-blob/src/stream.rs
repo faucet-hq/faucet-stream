@@ -215,6 +215,26 @@ impl AzureBlobSource {
             // Server-side `prefix=` (one request per page of the prefix's own
             // blobs), not every blob under the prefix's directory (FILES-M5).
             let raw = (!effective_prefix.is_empty()).then_some(effective_prefix);
+            // object_store reads a prefix as a directory and drops a blob whose
+            // name equals it, so `prefix: data/file.avro` would list nothing.
+            // That one blob is probed by name, and sorts before every other
+            // blob under the prefix.
+            if let Some(exact) = raw.filter(|p| !p.ends_with('/')) {
+                match self
+                    .store
+                    .head(&object_path(exact))
+                    .within(&self.calls, "head")
+                    .await?
+                {
+                    Ok(meta) => {
+                        if !take(meta, &mut names) {
+                            return Ok(names);
+                        }
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(list_err(&e)),
+                }
+            }
             let mut token: Option<String> = None;
             let mut seen = std::collections::HashSet::new();
             'pages: loop {

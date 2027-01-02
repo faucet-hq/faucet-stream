@@ -274,8 +274,17 @@ async fn source_lists_a_partial_name_prefix() {
     put_object(&store, "data/2026-04-30.jsonl", b"{\"id\":3}\n".to_vec()).await;
     put_object(&store, "events-2026-a.jsonl", b"{\"id\":4}\n".to_vec()).await;
     put_object(&store, "other/x.jsonl", b"{\"id\":5}\n".to_vec()).await;
+    put_object(&store, "exact.jsonl", b"{\"id\":6}\n".to_vec()).await;
+    put_object(&store, "exact.jsonl.bak", b"{\"id\":7}\n".to_vec()).await;
 
-    for (prefix, want) in [("data/2026-05-", vec![1, 2]), ("events-2026", vec![4])] {
+    // A prefix naming one whole blob reads that blob (object_store itself drops
+    // a blob whose name equals the prefix), plus anything longer under it.
+    for (prefix, want) in [
+        ("data/2026-05-", vec![1, 2]),
+        ("events-2026", vec![4]),
+        ("exact.jsonl", vec![6, 7]),
+        ("data/2026-05-01.jsonl", vec![1]),
+    ] {
         let source = AzureBlobSource::new(source_config(port).prefix(prefix))
             .await
             .expect("source new");
