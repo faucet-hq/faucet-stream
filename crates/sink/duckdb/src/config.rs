@@ -120,6 +120,12 @@ impl DuckdbSinkConfig {
 }
 
 impl DuckdbSinkConfig {
+    /// The checks the constructor makes before it opens the database, so
+    /// `faucet validate` reports them instead of the first run.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size).map(|_| ())
+    }
+
     /// What a failed batch write leaves behind (#737): every chunk of a batch runs in one transaction.
     pub fn batch_atomicity(&self) -> faucet_core::BatchAtomicity {
         faucet_core::BatchAtomicity::Atomic

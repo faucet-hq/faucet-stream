@@ -833,38 +833,7 @@ impl SqlExecutor for PgConn<'_> {
 impl PostgresSink {
     /// Create a new PostgreSQL sink. Establishes a connection pool.
     pub async fn new(config: PostgresSinkConfig) -> Result<Self, FaucetError> {
-        faucet_core::config::validate_pool_size(
-            "postgres sink",
-            "max_connections",
-            config.max_connections,
-        )?;
-        config.write.validate()?;
-        if matches!(
-            config.write.write_mode,
-            faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-        ) && !matches!(config.column_mapping, PostgresColumnMapping::AutoMap)
-        {
-            return Err(FaucetError::Config(
-                "postgres sink: write_mode upsert/delete requires column_mapping: auto_map \
-                 (key columns must be real columns, not inside a JSONB blob)"
-                    .into(),
-            ));
-        }
-        // COPY has no ON CONFLICT, so it cannot express upsert/delete. It IS
-        // fine for overwrite, whose writes are a plain append into the staging
-        // table (the atomic swap is separate DDL).
-        if matches!(config.write_method, PostgresWriteMethod::Copy)
-            && matches!(
-                config.write.write_mode,
-                faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-            )
-        {
-            return Err(FaucetError::Config(format!(
-                "postgres sink: write_method: copy is append-only (COPY has no ON CONFLICT); \
-                 it cannot be combined with write_mode: {} — use write_method: insert",
-                config.write.write_mode.as_str()
-            )));
-        }
+        config.validate()?;
 
         faucet_core::ensure_crypto_provider();
         let opts = connect_options(&config.connection_url)?;

@@ -271,6 +271,45 @@ impl PostgresSinkConfig {
 }
 
 impl PostgresSinkConfig {
+    /// The checks the constructor makes before it connects, so `faucet
+    /// validate` reports them instead of the first run.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        use faucet_core::FaucetError;
+        faucet_core::config::validate_pool_size(
+            "postgres sink",
+            "max_connections",
+            self.max_connections,
+        )?;
+        self.write.validate()?;
+        if matches!(
+            self.write.write_mode,
+            faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
+        ) && !matches!(self.column_mapping, PostgresColumnMapping::AutoMap)
+        {
+            return Err(FaucetError::Config(
+                "postgres sink: write_mode upsert/delete requires column_mapping: auto_map \
+                 (key columns must be real columns, not inside a JSONB blob)"
+                    .into(),
+            ));
+        }
+        // COPY has no ON CONFLICT, so it cannot express upsert/delete. It IS
+        // fine for overwrite, whose writes are a plain append into the staging
+        // table (the atomic swap is separate DDL).
+        if matches!(self.write_method, PostgresWriteMethod::Copy)
+            && matches!(
+                self.write.write_mode,
+                faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
+            )
+        {
+            return Err(FaucetError::Config(format!(
+                "postgres sink: write_method: copy is append-only (COPY has no ON CONFLICT); \
+                 it cannot be combined with write_mode: {} — use write_method: insert",
+                self.write.write_mode.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     /// What a failed batch write leaves behind (#737): appends are autocommit statements (one per chunk), keyed writes are transactional only when journaled for rollback.
     pub fn batch_atomicity(&self) -> faucet_core::BatchAtomicity {
         let atomic = if self.write.dedups_by_key() {

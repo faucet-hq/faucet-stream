@@ -15,7 +15,9 @@
     feature = "source-parquet",
     feature = "source-grpc",
     feature = "source-sqlite",
-    feature = "sink-sqlite"
+    feature = "sink-sqlite",
+    feature = "sink-postgres",
+    feature = "sink-mysql"
 ))]
 
 use std::time::Duration;
@@ -124,6 +126,28 @@ fn cases() -> Vec<Case> {
                 "database_url": "sqlite::memory:",
                 "table_name": "t",
                 "column_mapping": {"json": {"column": "data"}},
+                "write_mode": "upsert",
+                "key": ["id"],
+            }),
+            fragment: "requires column_mapping: auto_map",
+        },
+        Case {
+            sink: true,
+            kind: "postgres",
+            config: json!({
+                "connection_url": "postgres://127.0.0.1:1/d",
+                "table_name": "t",
+                "write_mode": "upsert",
+                "key": ["id"],
+            }),
+            fragment: "requires column_mapping: auto_map",
+        },
+        Case {
+            sink: true,
+            kind: "mysql",
+            config: json!({
+                "connection_url": "mysql://127.0.0.1:1/d",
+                "table_name": "t",
                 "write_mode": "upsert",
                 "key": ["id"],
             }),

@@ -1162,23 +1162,7 @@ async fn strict_session(conn: &mut sqlx::MySqlConnection) -> Result<(), sqlx::Er
 impl MysqlSink {
     /// Create a new MySQL sink. Establishes a connection pool.
     pub async fn new(config: MysqlSinkConfig) -> Result<Self, FaucetError> {
-        faucet_core::config::validate_pool_size(
-            "mysql sink",
-            "max_connections",
-            config.max_connections,
-        )?;
-        config.write.validate()?;
-        if matches!(
-            config.write.write_mode,
-            faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-        ) && !matches!(config.column_mapping, MysqlColumnMapping::AutoMap)
-        {
-            return Err(FaucetError::Config(
-                "mysql sink: write_mode upsert/delete requires column_mapping: auto_map \
-                 (key columns must be real columns, not inside a JSON blob)"
-                    .into(),
-            ));
-        }
+        config.validate()?;
 
         faucet_core::ensure_crypto_provider();
         let pool = MySqlPoolOptions::new()
