@@ -93,20 +93,50 @@ impl faucet_core::file_format::parquet_io::RangeRead for BlobRange {
         Result<faucet_core::file_format::parquet_io::Bytes, FaucetError>,
     > {
         use futures::FutureExt as _;
+        async move { self.get_pinned(range).await }.boxed()
+    }
+
+    /// Merged ranges run [`RANGE_CONCURRENCY`](faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+    /// at a time, every one with the ETag pin, so an object replaced
+    /// mid-read still fails the read.
+    fn read_ranges(
+        &mut self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Vec<faucet_core::file_format::parquet_io::Bytes>, FaucetError>,
+    > {
+        use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
+        let this = &*self;
         async move {
-            let opts = range_options(range, self.etag.clone());
-            let (store, path) = (&self.store, &self.path);
-            self.calls
-                .call_once("get", async move {
-                    let got = store
-                        .get_opts(path, opts)
-                        .await
-                        .map_err(|e| range_error(path, e))?;
-                    got.bytes().await.map_err(|e| range_error(path, e))
-                })
+            futures::stream::iter(ranges)
+                .map(|range| this.get_pinned(range))
+                .buffered(faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+                .try_collect()
                 .await
         }
         .boxed()
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl BlobRange {
+    /// One pinned `get` of `range` (shared by both read paths).
+    async fn get_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> Result<faucet_core::file_format::parquet_io::Bytes, FaucetError> {
+        let opts = range_options(range, self.etag.clone());
+        let (store, path) = (&self.store, &self.path);
+        self.calls
+            .call_once("get", async move {
+                let got = store
+                    .get_opts(path, opts)
+                    .await
+                    .map_err(|e| range_error(path, e))?;
+                got.bytes().await.map_err(|e| range_error(path, e))
+            })
+            .await
     }
 }
 

@@ -381,6 +381,30 @@ struct PinnedRange {
     etag: Option<String>,
 }
 
+impl PinnedRange {
+    /// One pinned `get` of `range` (shared by both read paths).
+    async fn get_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> Result<faucet_core::file_format::parquet_io::Bytes, FaucetError> {
+        let opts = object_store::GetOptions {
+            if_match: self.etag.clone(),
+            range: Some(object_store::GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        let err = |e: object_store::Error| match e {
+            object_store::Error::Precondition { .. } => FaucetError::Source(format!(
+                "parquet object '{}' was replaced while it was being read (its ETag no \
+                 longer matches); rerun to read the new version",
+                self.path
+            )),
+            e => FaucetError::Source(format!("parquet object '{}': {e}", self.path)),
+        };
+        let got = self.store.get_opts(&self.path, opts).await.map_err(err)?;
+        got.bytes().await.map_err(err)
+    }
+}
+
 impl RangeRead for PinnedRange {
     fn read_range(
         &mut self,
@@ -390,22 +414,26 @@ impl RangeRead for PinnedRange {
         Result<faucet_core::file_format::parquet_io::Bytes, FaucetError>,
     > {
         use futures::FutureExt as _;
+        async move { self.get_pinned(range).await }.boxed()
+    }
+
+    /// Merged ranges run `RANGE_CONCURRENCY` at a time, each with the ETag
+    /// pin, so an object replaced mid-read still fails the read.
+    fn read_ranges(
+        &mut self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Vec<faucet_core::file_format::parquet_io::Bytes>, FaucetError>,
+    > {
+        use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
+        let this = &*self;
         async move {
-            let opts = object_store::GetOptions {
-                if_match: self.etag.clone(),
-                range: Some(object_store::GetRange::Bounded(range)),
-                ..Default::default()
-            };
-            let err = |e: object_store::Error| match e {
-                object_store::Error::Precondition { .. } => FaucetError::Source(format!(
-                    "parquet object '{}' was replaced while it was being read (its ETag no \
-                     longer matches); rerun to read the new version",
-                    self.path
-                )),
-                e => FaucetError::Source(format!("parquet object '{}': {e}", self.path)),
-            };
-            let got = self.store.get_opts(&self.path, opts).await.map_err(err)?;
-            got.bytes().await.map_err(err)
+            futures::stream::iter(ranges)
+                .map(|range| this.get_pinned(range))
+                .buffered(faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+                .try_collect()
+                .await
         }
         .boxed()
     }
