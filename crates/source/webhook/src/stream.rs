@@ -37,12 +37,59 @@ struct AppState {
     /// Bodies being read for a request that can only be authenticated after
     /// the body has arrived (HMAC signatures); bounds pre-auth buffering.
     pre_auth: tokio::sync::Semaphore,
+    /// Pre-auth body reads now open per peer address, so one sender cannot
+    /// hold the shared permits above.
+    pre_auth_peers: std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
 }
 
 /// Longest a request body may take to arrive.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Concurrent signed-body reads allowed before authentication.
 const PRE_AUTH_BODIES: usize = 64;
+/// Of those, the most one peer address may hold at once.
+const PRE_AUTH_PER_PEER: usize = 4;
+/// Longest a body may take to arrive before its signature can be checked
+/// (shorter than [`BODY_READ_TIMEOUT`]: the sender is not yet authenticated).
+const PRE_AUTH_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One open pre-auth body read of a peer; released on drop.
+struct PeerSlot<'a> {
+    peers: &'a std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
+    peer: Option<crate::serve::Peer>,
+}
+
+impl<'a> PeerSlot<'a> {
+    /// `None` when the peer already holds [`PRE_AUTH_PER_PEER`] reads. A
+    /// request with no known peer is not counted.
+    fn take(
+        peers: &'a std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
+        peer: Option<crate::serve::Peer>,
+    ) -> Option<Self> {
+        if let Some(p) = peer {
+            let mut map = peers.lock().unwrap_or_else(|e| e.into_inner());
+            let n = map.entry(p).or_insert(0);
+            if *n >= PRE_AUTH_PER_PEER {
+                return None;
+            }
+            *n += 1;
+        }
+        Some(Self { peers, peer })
+    }
+}
+
+impl Drop for PeerSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.peer {
+            let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = map.get_mut(&p) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&p);
+                }
+            }
+        }
+    }
+}
 /// The replay cache is swept at most this often ...
 const SEEN_SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// ... or when it has grown by this many entries since the last sweep.
@@ -128,6 +175,7 @@ impl WebhookDriver {
             arrived: Notify::new(),
             abort: CancellationToken::new(),
             pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
+            pre_auth_peers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -360,6 +408,7 @@ async fn webhook_handler(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let (parts, req_body) = req.into_parts();
+    let peer = parts.extensions.get::<crate::serve::Peer>().copied();
     let headers = parts.headers;
     // Optional shared-secret check: accept either the raw token or
     // `Bearer <token>` in the Authorization header (#78/#26).
@@ -389,24 +438,32 @@ async fn webhook_handler(
     }
     // Only a signature can be checked after the body; everything else was
     // authenticated above (or is open), so only signed reads are bounded.
-    let _permit = if state.signature.is_some() && state.auth_token.is_none() {
+    let pre_auth = state.signature.is_some() && state.auth_token.is_none();
+    let (_permit, _slot) = if pre_auth {
+        let Some(slot) = PeerSlot::take(&state.pre_auth_peers, peer) else {
+            return retry_later();
+        };
         match state.pre_auth.try_acquire() {
-            Ok(p) => Some(p),
+            Ok(p) => (Some(p), Some(slot)),
             Err(_) => return retry_later(),
         }
     } else {
-        None
+        (None, None)
     };
     let max_body = state.max_body_bytes;
+    let read_timeout = if pre_auth {
+        PRE_AUTH_BODY_TIMEOUT
+    } else {
+        BODY_READ_TIMEOUT
+    };
     let body =
-        match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(req_body, max_body))
-            .await
-        {
+        match tokio::time::timeout(read_timeout, axum::body::to_bytes(req_body, max_body)).await {
             Ok(Ok(b)) => b,
             Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         };
     drop(_permit);
+    drop(_slot);
     let mut replay_key: Option<(String, u64, u64)> = None;
     if let Some(sig) = &state.signature {
         if !signature_ok(sig, &headers, &body, now) {

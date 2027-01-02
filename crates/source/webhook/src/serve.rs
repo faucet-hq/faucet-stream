@@ -23,6 +23,11 @@ use tokio::sync::watch;
 /// How long a connection may take to send a complete request head.
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The address of the connection a request arrived on, added to every
+/// request's extensions so a handler can bound what one peer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Peer(pub(crate) std::net::IpAddr);
+
 /// Whether an `accept` error belongs to the one connection that failed (the
 /// peer went away before it was accepted) rather than to the listener.
 fn is_connection_error(e: &std::io::Error) -> bool {
@@ -58,7 +63,7 @@ pub(crate) async fn serve_with(
             () = &mut stop => break,
         };
         let stream = match accepted {
-            Ok((stream, _)) => stream,
+            Ok((stream, peer)) => (stream, peer),
             Err(e) if is_connection_error(&e) => continue,
             Err(e) => {
                 tracing::warn!(error = %e, "webhook accept failed; retrying in 1 s");
@@ -67,7 +72,8 @@ pub(crate) async fn serve_with(
                 continue;
             }
         };
-        let service = TowerToHyperService::new(app.clone());
+        let (stream, peer) = stream;
+        let service = TowerToHyperService::new(app.clone().layer(axum::Extension(Peer(peer.ip()))));
         let mut shutdown = shutdown_rx.clone();
         let closed = closed_rx.clone();
         tokio::spawn(async move {
@@ -103,6 +109,35 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a = l.local_addr().unwrap();
         (l, a)
+    }
+
+    #[tokio::test]
+    async fn every_request_carries_its_peer_address() {
+        let (l, addr) = listener().await;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let app = Router::new().route(
+            "/",
+            axum::routing::get(|axum::Extension(p): axum::Extension<Peer>| async move {
+                p.0.to_string()
+            }),
+        );
+        let server = tokio::spawn(serve_with(
+            l,
+            app,
+            async {
+                let _ = stop_rx.await;
+            },
+            HEADER_READ_TIMEOUT,
+        ));
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        assert!(out.ends_with("127.0.0.1"), "{out}");
+        let _ = stop_tx.send(());
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

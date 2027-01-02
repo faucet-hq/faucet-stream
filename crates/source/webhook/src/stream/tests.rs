@@ -24,7 +24,35 @@ fn held_state(
         arrived: tokio::sync::Notify::new(),
         abort: faucet_core::CancellationToken::new(),
         pre_auth: tokio::sync::Semaphore::new(super::PRE_AUTH_BODIES),
+        pre_auth_peers: std::sync::Mutex::new(std::collections::HashMap::new()),
     })
+}
+
+#[test]
+fn one_peer_cannot_hold_more_than_its_share_of_pre_auth_reads() {
+    use crate::serve::Peer;
+    let peers = std::sync::Mutex::new(std::collections::HashMap::new());
+    let a = Some(Peer("192.0.2.1".parse().unwrap()));
+    let b = Some(Peer("192.0.2.2".parse().unwrap()));
+    let held: Vec<_> = (0..super::PRE_AUTH_PER_PEER)
+        .map(|_| super::PeerSlot::take(&peers, a).expect("within its share"))
+        .collect();
+    assert!(super::PeerSlot::take(&peers, a).is_none(), "share is spent");
+    assert!(
+        super::PeerSlot::take(&peers, b).is_some(),
+        "another peer is unaffected"
+    );
+    // A request whose peer is unknown is not counted.
+    assert!(super::PeerSlot::take(&peers, None).is_some());
+    drop(held);
+    assert!(
+        super::PeerSlot::take(&peers, a).is_some(),
+        "released slots are reusable"
+    );
+    assert!(
+        peers.lock().unwrap().len() <= 1,
+        "empty entries are removed"
+    );
 }
 
 #[test]
@@ -275,6 +303,7 @@ async fn handler_never_exceeds_cap_under_concurrent_posts() {
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
         pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
+        pre_auth_peers: Default::default(),
     });
 
     let mut handles = Vec::new();
@@ -329,6 +358,7 @@ async fn webhook_collects_payloads() {
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
         pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
+        pre_auth_peers: Default::default(),
     });
 
     let server_state = Arc::clone(&state);
@@ -445,6 +475,7 @@ async fn webhook_handles_non_json_body() {
         arrived: Notify::new(),
         abort: faucet_core::CancellationToken::new(),
         pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
+        pre_auth_peers: Default::default(),
     });
 
     let server_state = Arc::clone(&state);
@@ -594,6 +625,7 @@ async fn on_commit_bounds_unacknowledged_bytes_and_keeps_the_window_open() {
         arrived: tokio::sync::Notify::new(),
         abort: faucet_core::CancellationToken::new(),
         pre_auth: tokio::sync::Semaphore::new(super::PRE_AUTH_BODIES),
+        pre_auth_peers: Default::default(),
     });
     let _first = tokio::spawn(send_payload(s.clone()));
     while s.inbox.lock().await.held.is_empty() {
