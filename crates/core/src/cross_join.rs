@@ -68,6 +68,18 @@ pub struct CrossJoinSpec {
     /// exceed this many rows. Default [`DEFAULT_MAX_PRODUCT`].
     #[serde(default = "default_max_product")]
     pub max_product: usize,
+    /// Fail if one page's total output would exceed this many rows — an
+    /// out-of-memory guard across the whole page; `max_product` stays the limit
+    /// for a single record. Default [`DEFAULT_MAX_PAGE_ROWS`].
+    #[serde(default = "default_max_page_rows")]
+    pub max_page_rows: usize,
+}
+
+/// The default for [`CrossJoinSpec::max_page_rows`].
+pub const DEFAULT_MAX_PAGE_ROWS: usize = 100_000;
+
+fn default_max_page_rows() -> usize {
+    DEFAULT_MAX_PAGE_ROWS
 }
 
 impl CrossJoinSpec {
@@ -81,9 +93,9 @@ impl CrossJoinSpec {
     pub fn into_stage(&self) -> Result<TransformStage, FaucetError> {
         let compiled = self.compile()?;
         Ok(TransformStage::PageFn(Arc::new(move |page: Vec<Value>| {
-            let mut out = Vec::with_capacity(page.len().min(compiled.spec.max_product));
+            let mut out = Vec::with_capacity(page.len().min(compiled.spec.max_page_rows));
             for rec in page {
-                let remaining = compiled.spec.max_product - out.len();
+                let remaining = compiled.spec.max_page_rows.saturating_sub(out.len());
                 out.extend(compiled.apply_with_remaining(rec, remaining)?);
             }
             Ok(out)
@@ -122,6 +134,11 @@ impl CompiledCrossJoin {
                 "cross_join: `max_product` must be greater than 0".into(),
             ));
         }
+        if spec.max_page_rows == 0 {
+            return Err(FaucetError::Config(
+                "cross_join: `max_page_rows` must be greater than 0".into(),
+            ));
+        }
         Ok(Self { spec: spec.clone() })
     }
 
@@ -133,7 +150,7 @@ impl CompiledCrossJoin {
     /// existing one (a parent field, or a field of an earlier array) is an error
     /// too — set `prefix: true` to keep both (CORE-33).
     pub fn apply(&self, rec: Value) -> Result<Vec<Value>, FaucetError> {
-        self.apply_with_remaining(rec, self.spec.max_product)
+        self.apply_with_remaining(rec, usize::MAX)
     }
 
     fn apply_with_remaining(
@@ -143,8 +160,8 @@ impl CompiledCrossJoin {
     ) -> Result<Vec<Value>, FaucetError> {
         let page_limit_error = || {
             FaucetError::Transform(format!(
-                "cross_join: page output exceeds max_product={}",
-                self.spec.max_product
+                "cross_join: page output exceeds max_page_rows={}",
+                self.spec.max_page_rows
             ))
         };
         let Value::Object(obj) = rec else {
@@ -233,9 +250,15 @@ impl CompiledCrossJoin {
         let mut rows: Vec<Map<String, Value>> = vec![parent];
         for (name, elems) in &sets {
             let mut next = Vec::with_capacity(rows.len() * elems.len());
-            for base in &rows {
-                for elem in *elems {
-                    let mut row = base.clone();
+            for base in rows {
+                let mut base = Some(base);
+                for (i, elem) in elems.iter().enumerate() {
+                    // The last element takes the base itself instead of a copy.
+                    let mut row = if i + 1 == elems.len() {
+                        base.take().unwrap_or_default()
+                    } else {
+                        base.clone().unwrap_or_default()
+                    };
                     merge_element(&mut row, name, elem, self.spec.prefix)?;
                     next.push(row);
                 }
@@ -294,22 +317,37 @@ mod tests {
             on_empty: OnEmpty::Skip,
             drop_arrays: true,
             max_product: DEFAULT_MAX_PRODUCT,
+            max_page_rows: DEFAULT_MAX_PAGE_ROWS,
         }
     }
 
     #[test]
     fn stage_caps_cumulative_output_and_counts_passthroughs() {
         let mut spec = spec(&["a", "b"]);
-        spec.max_product = 3;
+        spec.max_page_rows = 3;
         let stage = crate::stage::compile_stage(&spec.into_stage().unwrap()).unwrap();
         let two = json!({"a": [1, 2], "b": [3]});
         let skipped = json!({"a": [], "b": [3]});
         let run = |page| crate::stage::apply_stages_to_page(page, std::slice::from_ref(&stage));
         assert_eq!(run(vec![two.clone(), json!(0), skipped]).unwrap().len(), 3);
         assert!(
-            matches!(run(vec![two.clone(), two]), Err(FaucetError::Transform(message)) if message.contains("page output exceeds max_product=3"))
+            matches!(run(vec![two.clone(), two]), Err(FaucetError::Transform(message)) if message.contains("page output exceeds max_page_rows=3"))
         );
         assert!(run(vec![json!(0); 4]).is_err());
+    }
+
+    /// GAP7-L2: `max_product` bounds one record; a page of many small products
+    /// is bounded only by `max_page_rows`.
+    #[test]
+    fn many_small_products_fit_one_page() {
+        let stage = crate::stage::compile_stage(&spec(&["a", "b"]).into_stage().unwrap()).unwrap();
+        let rec = json!({"a": [1, 2, 3, 4], "b": [1, 2, 3]});
+        let page = vec![rec; 1000]; // 12,000 rows, each record 12 <= max_product
+        let out = crate::stage::apply_stages_to_page(page, std::slice::from_ref(&stage)).unwrap();
+        assert_eq!(out.len(), 12_000);
+        let mut tight = spec(&["a", "b"]);
+        tight.max_product = 5;
+        assert!(tight.compile().unwrap().apply(json!({"a": [1, 2, 3], "b": [1, 2]})).is_err());
     }
 
     #[test]
