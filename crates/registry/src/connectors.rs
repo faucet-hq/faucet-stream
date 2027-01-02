@@ -548,9 +548,7 @@ async fn build_source_inner(
     // config can reach a run without passing through validate (serve
     // submission, a template trigger, `run --from-env`), and a silently-ignored
     // key is the failure this gate exists to stop (#654 H9).
-    if let Ok(schema) = source_schema(kind) {
-        reject_unknown_config_keys("source", kind, kind, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("source", kind, kind, &config)?;
     let auth_ref = auth_catalog::auth_ref(&config);
     match kind {
         #[cfg(feature = "source-rest")]
@@ -958,9 +956,7 @@ async fn build_sink_inner(
         reject_unknown_config_keys("sink", kind, kind, &config, &(entry.schema)())?;
         return (entry.factory)(config);
     }
-    if let Ok(schema) = sink_schema(kind) {
-        reject_unknown_config_keys("sink", kind, kind, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("sink", kind, kind, &config)?;
     let auth_ref = auth_catalog::auth_ref(&config);
     match kind {
         #[cfg(feature = "sink-bigquery")]
@@ -2105,7 +2101,17 @@ fn reject_unknown_config_keys(
     let Some((unknown, hint)) = unknown_config_keys(config, schema) else {
         return Ok(());
     };
-    Err(RegistryError::InvalidConnectorConfig {
+    Err(unknown_keys_error(role, kind, name, &unknown, &hint))
+}
+
+fn unknown_keys_error(
+    role: &'static str,
+    kind: &str,
+    name: &str,
+    unknown: &str,
+    hint: &str,
+) -> RegistryError {
+    RegistryError::InvalidConnectorConfig {
         kind: if role == "source" { "source" } else { "sink" },
         name: name.to_owned(),
         message: format!(
@@ -2114,7 +2120,68 @@ fn reject_unknown_config_keys(
              set while doing nothing — run `faucet schema {role} {kind}` for the full list."
         ),
         path: None,
-    })
+    }
+}
+
+/// The unknown-key gate for a built-in kind. Its declared keys are a pure
+/// function of the compiled crates, so they are walked out of the schema once
+/// per process (PLATFORM-L5) instead of on every build and validate; the answer
+/// is the one [`reject_unknown_config_keys`] gives over the same schema. A kind
+/// whose schema cannot be read, declares a catch-all or declares no keys is not
+/// checked, as before (and is not remembered).
+fn reject_unknown_builtin_keys(
+    role: &'static str,
+    kind: &str,
+    name: &str,
+    config: &Value,
+) -> RegistryResult<()> {
+    let Some(known) = builtin_known_keys(role, kind) else {
+        return Ok(());
+    };
+    let Some(given) = config.as_object() else {
+        return Ok(());
+    };
+    match unknown_keys_against(given, &known) {
+        Some((unknown, hint)) => Err(unknown_keys_error(role, kind, name, &unknown, &hint)),
+        None => Ok(()),
+    }
+}
+
+/// The keys a built-in kind's schema declares, remembered per (role, kind);
+/// `None` when the gate does not apply to it (also remembered: the schema
+/// cannot change). A schema that cannot be read is not remembered.
+fn builtin_known_keys(role: &'static str, kind: &str) -> Option<Arc<BTreeSet<String>>> {
+    use std::sync::{LazyLock, Mutex};
+    type Cache = Mutex<HashMap<(&'static str, String), Option<Arc<BTreeSet<String>>>>>;
+    static CACHE: LazyLock<Cache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.get(&(role, kind.to_owned()))
+    {
+        return hit.clone();
+    }
+    let schema = if role == "source" {
+        source_schema(kind)
+    } else {
+        sink_schema(kind)
+    }
+    .ok()?;
+    let known = schema_known_keys(&schema).map(Arc::new);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .entry((role, kind.to_owned()))
+            .or_insert_with(|| known.clone());
+    }
+    known
+}
+
+/// Every top-level key `schema` declares; `None` when it declares a catch-all
+/// or no key at all (the gate then does not apply).
+fn schema_known_keys(schema: &Value) -> Option<BTreeSet<String>> {
+    let mut known = BTreeSet::new();
+    if !collect_schema_keys(schema, schema, &mut known, 0) || known.is_empty() {
+        return None;
+    }
+    Some(known)
 }
 
 /// Keys of `config` its JSON Schema does not declare, rendered as a
@@ -2122,10 +2189,14 @@ fn reject_unknown_config_keys(
 /// or the schema declares a catch-all.
 pub fn unknown_config_keys(config: &Value, schema: &Value) -> Option<(String, String)> {
     let given = config.as_object()?;
-    let mut known = BTreeSet::new();
-    if !collect_schema_keys(schema, schema, &mut known, 0) || known.is_empty() {
-        return None;
-    }
+    let known = schema_known_keys(schema)?;
+    unknown_keys_against(given, &known)
+}
+
+fn unknown_keys_against(
+    given: &serde_json::Map<String, Value>,
+    known: &BTreeSet<String>,
+) -> Option<(String, String)> {
     let unknown: Vec<&str> = given
         .keys()
         .map(String::as_str)
@@ -2411,9 +2482,7 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
         reject_unknown_config_keys("source", kind, name, &config, &(entry.schema)())?;
         return (entry.factory)(config).map(|_| ());
     }
-    if let Ok(schema) = source_schema(kind) {
-        reject_unknown_config_keys("source", kind, name, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("source", kind, name, &config)?;
     match kind {
         #[cfg(feature = "source-rest")]
         "rest" => {
@@ -2869,9 +2938,7 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
         reject_unknown_config_keys("sink", kind, name, &config, &(entry.schema)())?;
         return (entry.factory)(config).map(|_| ());
     }
-    if let Ok(schema) = sink_schema(kind) {
-        reject_unknown_config_keys("sink", kind, name, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("sink", kind, name, &config)?;
     match kind {
         #[cfg(feature = "sink-bigquery")]
         "bigquery" => check_with::<faucet_sink_bigquery::BigQuerySinkConfig, _, _>(
