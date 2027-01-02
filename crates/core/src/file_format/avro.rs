@@ -469,10 +469,15 @@ fn to_json(
                 Schema::Record(r) => Some(r),
                 _ => None,
             };
-            let pushed = rec.map(|r| r.name.fullname(None));
-            if let Some(n) = &pushed {
-                stack.push(n.clone());
-            }
+            // The stack only guards recursion on the Arrow path; elsewhere no
+            // name is built. One `String` per nested record, not two.
+            let pushed = match (mode, rec) {
+                (Mode::Arrow, Some(r)) => {
+                    stack.push(r.name.fullname(None));
+                    true
+                }
+                _ => false,
+            };
             let mut out = Map::new();
             for (name, fv) in fields {
                 let fs = rec
@@ -480,7 +485,7 @@ fn to_json(
                     .unwrap_or(&Schema::Null);
                 out.insert(name.clone(), to_json(fv, fs, names, mode, stack)?);
             }
-            if pushed.is_some() {
+            if pushed {
                 stack.pop();
             }
             Value::Object(out)
@@ -790,6 +795,42 @@ fn sign_extend(bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, String> {
 
 /// Encode records into one OCF, against `opts.schema` or an inferred schema.
 pub fn encode(records: &[Value], opts: &AvroOptions) -> Result<Vec<u8>, FaucetError> {
+    with_truncation(opts.allow_truncation, || encode_records(records, opts))
+}
+
+thread_local! {
+    /// Whether the conversions running on this thread may round a value down
+    /// to the schema's time unit. Set only around a synchronous encode.
+    static ALLOW_TRUNCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with sub-unit truncation allowed or refused; the previous setting
+/// comes back afterwards, including when `f` panics.
+fn with_truncation<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALLOW_TRUNCATION.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ALLOW_TRUNCATION.with(|c| c.replace(allow)));
+    f()
+}
+
+/// The error for a value finer than the schema's unit, unless truncation is
+/// allowed (`avro.allow_truncation`).
+fn refuse_truncation(t: &str, remainder: i128) -> Result<(), String> {
+    if remainder != 0 && !ALLOW_TRUNCATION.with(std::cell::Cell::get) {
+        return Err(format!(
+            "{} has digits finer than the schema's time unit; set `avro.allow_truncation: true` \
+             to round it down",
+            shown_text(t)
+        ));
+    }
+    Ok(())
+}
+
+fn encode_records(records: &[Value], opts: &AvroOptions) -> Result<Vec<u8>, FaucetError> {
     let schema = match opts.parsed_schema()? {
         Some(s) => s,
         None => infer_schema(records)?,
@@ -1195,6 +1236,7 @@ fn time_from(v: &Value, nanos_per_unit: i64) -> Result<i64, String> {
                 .map_err(|_| format!("{} is not HH:MM:SS[.fff]", shown_text(t)))?;
             let nanos = i64::from(parsed.num_seconds_from_midnight()) * 1_000_000_000
                 + i64::from(parsed.nanosecond());
+            refuse_truncation(t, i128::from(nanos.rem_euclid(nanos_per_unit)))?;
             Ok(nanos.div_euclid(nanos_per_unit))
         }
         other => other
@@ -1233,6 +1275,7 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
             i128::from(dt.and_utc().timestamp()) * 1_000_000_000
                 + i128::from(dt.and_utc().timestamp_subsec_nanos())
         });
+    refuse_truncation(t, nanos.rem_euclid(i128::from(nanos_per_unit)))?;
     // Floor, so a value before the epoch rounds down rather than toward zero.
     i64::try_from(nanos.div_euclid(i128::from(nanos_per_unit)))
         .map_err(|_| format!("{} is out of range", shown_text(t)))
@@ -1244,13 +1287,22 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
 pub fn infer_schema(records: &[Value]) -> Result<Schema, FaucetError> {
     let json_schema = crate::schema::infer_schema(records);
     let order = super::header_union(records);
+    // Generated record names must be unique across the whole schema, or
+    // `Schema::parse` refuses it (`a_item` beside an array item of `a`).
+    let mut used: HashSet<String> = HashSet::from([INFERRED_RECORD_NAME.to_string()]);
     let avro =
-        record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order)).map_err(FaucetError::Sink)?;
+        record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order), &mut used)
+            .map_err(FaucetError::Sink)?;
     Schema::parse(&avro)
         .map_err(|e| FaucetError::Sink(format!("avro: inferred schema is invalid: {e}")))
 }
 
-fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value, String> {
+fn record_json(
+    name: &str,
+    js: &Value,
+    order: Option<&[String]>,
+    used: &mut HashSet<String>,
+) -> Result<Value, String> {
     let props = js
         .get("properties")
         .and_then(Value::as_object)
@@ -1277,7 +1329,7 @@ fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value
                 "avro: fields {prev:?} and {key:?} both sanitize to the Avro name {clean:?}"
             ));
         }
-        let (ty, nullable) = type_json(&props[&key], &format!("{name}_{clean}"))?;
+        let (ty, nullable) = type_json(&props[&key], &format!("{name}_{clean}"), used)?;
         let mut f = Map::new();
         f.insert("name".into(), Value::String(clean.clone()));
         if nullable {
@@ -1294,7 +1346,11 @@ fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value
     Ok(json!({"type": "record", "name": name, "fields": fields}))
 }
 
-fn type_json(js: &Value, name: &str) -> Result<(Value, bool), String> {
+fn type_json(
+    js: &Value,
+    name: &str,
+    used: &mut HashSet<String>,
+) -> Result<(Value, bool), String> {
     let types: HashSet<&str> = match js.get("type") {
         Some(Value::String(t)) => std::iter::once(t.as_str()).collect(),
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
@@ -1311,14 +1367,24 @@ fn type_json(js: &Value, name: &str) -> Result<(Value, bool), String> {
         ["array"] => {
             let items = match js.get("items") {
                 Some(i) => {
-                    let (t, n) = type_json(i, &format!("{name}_item"))?;
+                    let (t, n) = type_json(i, &format!("{name}_item"), used)?;
                     if n { json!(["null", t]) } else { t }
                 }
                 None => json!(["null", "string"]),
             };
             json!({"type": "array", "items": items})
         }
-        ["object"] => record_json(name, js, None)?,
+        ["object"] => {
+            // The first use of a generated name keeps it; a later one gets a
+            // numeric suffix, in the fixed field order.
+            let mut unique = name.to_string();
+            let mut n = 2;
+            while !used.insert(unique.clone()) {
+                unique = format!("{name}_{n}");
+                n += 1;
+            }
+            record_json(&unique, js, None, used)?
+        }
         _ => json!("string"),
     };
     Ok((ty, nullable))
@@ -1783,6 +1849,7 @@ mod tests {
             let opts = AvroOptions {
                 schema: Some(logical_schema()),
                 codec,
+                ..Default::default()
             };
             let bytes = encode(&[logical_record()], &opts).expect("encode");
             let back = decode(&bytes, &AvroOptions::default()).expect("decode");
@@ -2134,10 +2201,58 @@ mod tests {
         let datum = datum_from_json(&json!({"s": null}), &schema).unwrap();
         assert_eq!(datum_to_json(&datum, &schema).unwrap()["s"], Value::Null);
         // 1969-12-31T23:59:59.9995Z to milliseconds is -1, not 0.
+        assert!(
+            ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).is_err(),
+            "a sub-unit value is refused by default"
+        );
         assert_eq!(
-            ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).unwrap(),
+            with_truncation(true, || ts_from(
+                &json!("1969-12-31T23:59:59.9995Z"),
+                1_000_000,
+                true
+            ))
+            .unwrap(),
             -1
         );
+    }
+
+    #[test]
+    fn generated_record_names_stay_unique_across_the_inferred_schema() {
+        // `a: [{x}]` names its item record `faucet_record_a_item`, the same
+        // name the object field `a_item` would get.
+        let recs = vec![json!({"a": [{"x": 1}], "a_item": {"y": "s"}})];
+        let bytes = encode(&recs, &AvroOptions::default()).expect("infers and parses");
+        let back = decode(&bytes, &AvroOptions::default()).unwrap();
+        assert_eq!(back, recs);
+    }
+
+    #[test]
+    fn a_value_finer_than_the_time_unit_is_refused_unless_truncation_is_allowed() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "t", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+            {"name": "d", "type": {"type": "int", "logicalType": "time-millis"}}
+        ]});
+        let fine = json!({"t": "2024-01-02T03:04:05.123456Z", "d": "12:00:00.123456"});
+        let exact = json!({"t": "2024-01-02T03:04:05.123Z", "d": "12:00:00.123"});
+        let strict = AvroOptions {
+            schema: Some(schema.clone()),
+            ..Default::default()
+        };
+        let err = encode(&[fine.clone()], &strict).unwrap_err().to_string();
+        assert!(err.contains("allow_truncation"), "{err}");
+        assert!(!err.contains("123456"), "no data in the message: {err}");
+        assert!(encode(&[exact.clone()], &strict).is_ok());
+        let lenient = AvroOptions {
+            schema: Some(schema),
+            allow_truncation: true,
+            ..Default::default()
+        };
+        let bytes = encode(&[fine], &lenient).expect("allowed");
+        let back = decode(&bytes, &AvroOptions::default()).unwrap();
+        assert_eq!(back[0]["d"], json!("12:00:00.123"));
+        // The setting is restored after the encode.
+        assert!(encode(&[exact], &strict).is_ok());
+        assert!(!ALLOW_TRUNCATION.with(std::cell::Cell::get));
     }
 
     #[test]

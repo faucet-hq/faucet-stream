@@ -187,6 +187,7 @@ mod containers {
             &AvroOptions {
                 schema: None,
                 codec: AvroCodec::Deflate,
+                ..Default::default()
             },
         )
         .expect("encode avro")

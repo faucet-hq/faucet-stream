@@ -933,6 +933,7 @@ async fn avro_and_orc_objects_decode_on_both_paths() {
             &AvroOptions {
                 schema: None,
                 codec: AvroCodec::Zstd,
+                ..Default::default()
             },
         )
         .expect("encode avro")

@@ -257,6 +257,7 @@ async fn sink_writes_avro_objects() {
             .avro(faucet_core::AvroOptions {
                 schema: None,
                 codec: faucet_core::AvroCodec::Deflate,
+                ..Default::default()
             })
             .file_extension(".avro")
             .auth(GcsCredentials::Anonymous)

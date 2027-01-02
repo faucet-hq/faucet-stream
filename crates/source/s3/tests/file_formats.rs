@@ -209,6 +209,7 @@ mod containers {
             &AvroOptions {
                 schema: None,
                 codec,
+                ..Default::default()
             },
         )
         .expect("encode avro")

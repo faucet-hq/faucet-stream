@@ -181,6 +181,7 @@ fn the_avro_block_reaches_the_encoder() {
     .avro(faucet_core::AvroOptions {
         schema: None,
         codec: faucet_core::AvroCodec::Snappy,
+        ..Default::default()
     });
     assert_eq!(cfg.format.shared(), faucet_core::FileFormat::Avro);
     assert_eq!(

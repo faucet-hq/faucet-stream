@@ -1067,6 +1067,11 @@ For Avro reads across files, `ContainerDecoder` checks the inferred reader
 schema for fields that could be dropped at any depth. An explicit
 `avro.schema` enables the projection that it declares. References to named
 fixed Avro types retain their decimal precision and scale or UUID type.
+When writing, a timestamp or time value with digits finer than the schema's
+unit (`12:00:00.123456` into `time-millis`) is refused unless
+`avro.allow_truncation: true`; a missing key on a nullable field with a
+declared default writes the default; generated record names of an inferred
+schema are kept unique (`_2`, `_3`, ...).
 
 The shared XML codec accepts UTF-8 and BOM-marked UTF-16. A custom
 `xml.record_element` selects the outermost matching descendants in document

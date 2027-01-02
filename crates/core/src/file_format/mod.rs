@@ -396,6 +396,13 @@ pub struct AvroOptions {
     /// `zstd`. Reading detects the codec from the file header.
     #[serde(default)]
     pub codec: AvroCodec,
+    /// Sink only. Allow a timestamp or time value with digits finer than the
+    /// schema's unit (`12:00:00.123456` into `time-millis`) to be rounded down
+    /// to that unit. Off by default: such a value is refused, because the
+    /// written file would silently differ from the record. Pre-epoch values
+    /// round down either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_truncation: bool,
 }
 
 /// ORC read options.
