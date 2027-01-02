@@ -57,6 +57,15 @@ Values are compared by what they hold, not as raw text:
   bookmark. A page's bookmark follows its most common kind. Keep a cursor to
   one kind.
 
+### File state permissions
+
+A state directory the file store creates is mode `0700` and its files `0600`. An
+existing directory and its existing files keep their modes (so a shared,
+group-readable state volume keeps working), new files in a directory you
+created follow the umask, and a symlink planted at a predictable path (`.key`,
+`.json.lock`) is refused rather than followed. A state directory that other
+users can write to is warned about at start.
+
 ### Pushing the bookmark into a nested request body
 
 A `replication_bind` with `into: body` writes the bookmark into the JSON request
