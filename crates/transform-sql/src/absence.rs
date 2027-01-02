@@ -232,6 +232,26 @@ pub(crate) fn marker_unobservable(query: &str) -> bool {
         return false;
     }
 
+    // Rule 2b: `batch` is declared only as `FROM batch` / `JOIN batch`
+    // (unqualified, with an optional alias). A schema-qualified `main.batch x`
+    // or a comma-joined `FROM batch b1, batch b2` is a shape whose aliases the
+    // scan below would miss, so the whole query fails closed.
+    let first_from = toks
+        .iter()
+        .position(|t| matches!(t, Tok::Word(w) if w == "from"));
+    for (i, t) in toks.iter().enumerate() {
+        if name(t) != Some("batch") {
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|p| toks.get(p));
+        if matches!(prev, Some(Tok::Punct('.'))) {
+            return false;
+        }
+        if matches!(prev, Some(Tok::Punct(','))) && first_from.is_some_and(|f| i > f) {
+            return false;
+        }
+    }
+
     // Rule 3: aliases of `batch`.
     let mut aliases: Vec<String> = vec!["batch".to_string()];
     for i in 0..toks.len() {
@@ -314,6 +334,21 @@ mod tests {
         ] {
             assert!(ok(q), "{q}");
         }
+    }
+
+    #[test]
+    fn comma_joined_and_schema_qualified_batch_lose_it() {
+        for q in [
+            "SELECT to_json(b2) FROM batch b1, batch b2",
+            "SELECT hash(x) FROM main.batch x",
+            "SELECT * FROM batch b1, batch b2",
+            "SELECT * FROM memory.main.batch",
+            "SELECT * FROM batch, batch AS other",
+        ] {
+            assert!(!ok(q), "{q}");
+        }
+        // A select item called `batch` before the FROM list is unaffected.
+        assert!(ok("SELECT a, batch FROM batch"));
     }
 
     #[test]

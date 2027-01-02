@@ -129,12 +129,18 @@ impl PostgresDriver {
             r.map(|_| ())
         }
         .await;
-        if let Err(e) = done {
-            tracing::warn!(
+        match done {
+            Ok(()) => tracing::warn!(
+                "the rollback journal now stamps UTC; entries journaled before this release \
+                 carry the writing session's zone, so the conflict check of an upsert rollback \
+                 is approximate across runs from before and after the upgrade when that zone \
+                 was not UTC (use `--force` only after checking the listed conflicts)"
+            ),
+            Err(e) => tracing::warn!(
                 error = %e,
                 "could not switch the rollback journal's clock default to UTC; \
                  new entries keep the session's time zone"
-            );
+            ),
         }
     }
 
