@@ -213,8 +213,8 @@ fn open_connection(rt: &TenantsRuntime, c: &ConnectionRecord) -> Result<(Value, 
         );
     }
     let values = collect_secret_values(&spec);
-    secrets::warn_if_over_limits(&c.tenant, &c.name, &values);
-    secrets::set_connection(&c.tenant, &c.name, values);
+    secrets::warn_if_over_limits(&c.tenant, &c.name, &spec);
+    secrets::hold_for_run(&c.tenant, &c.name, values);
     Ok((spec, hosted))
 }
 
@@ -273,6 +273,9 @@ fn connection_provider(
     spec: &Value,
 ) -> Result<SharedAuthProvider, FaucetError> {
     use sha2::{Digest, Sha256};
+    // A connection deleted or replaced while this tenant had runs in flight
+    // keeps its values redacted until they are done (E-S-3).
+    secrets::release_when_idle(state, tenant);
     static SHARED: std::sync::LazyLock<DashMap<String, std::sync::Weak<ReauthWatch>>> =
         std::sync::LazyLock::new(DashMap::new);
     let digest = Sha256::digest(spec.to_string().as_bytes());

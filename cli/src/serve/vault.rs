@@ -144,22 +144,21 @@ impl Vault {
         }
     }
 
-    /// A keyed tag over `data` under `context` (SHA-256 of the current
-    /// vault key, the context and the data, hex, 32 characters). Callers bind
-    /// fixed-length data, so the prefix construction is not extendable.
+    /// A keyed tag over `data` under `context`: HMAC-SHA256 under a subkey
+    /// derived from the current vault key for tagging (never the raw key),
+    /// hex, 32 characters. The context and data are separated by a zero byte,
+    /// and callers bind fixed-length data.
     pub fn tag(&self, context: &str, data: &str) -> String {
         Self::tag_under(&self.secrets[0], context, data)
     }
 
     fn tag_under(secret: &str, context: &str, data: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(secret.as_bytes());
-        h.update([0u8]);
-        h.update(context.as_bytes());
-        h.update([0u8]);
-        h.update(data.as_bytes());
-        h.finalize()
+        let subkey = hmac_sha256(secret.as_bytes(), b"faucet-derive/vault-tag");
+        let mut message = Vec::with_capacity(context.len() + data.len() + 1);
+        message.extend_from_slice(context.as_bytes());
+        message.push(0);
+        message.extend_from_slice(data.as_bytes());
+        hmac_sha256(&subkey, &message)
             .iter()
             .take(16)
             .map(|b| format!("{b:02x}"))
@@ -183,6 +182,25 @@ impl Vault {
     }
 }
 
+/// HMAC-SHA256 (RFC 2104) over `message` under `key`.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
 /// Minimum vault key length, in bytes.
 pub const MIN_KEY_BYTES: usize = 32;
 
@@ -193,6 +211,39 @@ mod tests {
 
     const OLD: &str = "0000000000000000000000000000000000000000000000000000000000000001";
     const NEW: &str = "0000000000000000000000000000000000000000000000000000000000000002";
+
+    /// RFC 4231 test case 2 pins the HMAC; the tag is a keyed MAC, not the
+    /// bare hash of the key, and a tag made under a previous key stays valid.
+    #[test]
+    fn the_tag_is_an_hmac_under_a_derived_subkey() {
+        use std::fmt::Write as _;
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex = mac.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let v = Vault::new(NEW, &[OLD.into()]).unwrap();
+        let tag = v.tag("ctx", "data");
+        assert_eq!(tag.len(), 32);
+        assert!(v.tag_is_valid("ctx", "data", &tag));
+        assert!(!v.tag_is_valid("ctx", "other", &tag));
+        assert!(!v.tag_is_valid("other", "data", &tag));
+        // The old bare-hash form is not accepted: flows started by a release
+        // before this one restart (they live ten minutes).
+        use sha2::{Digest, Sha256};
+        let bare: String = Sha256::digest(format!("{NEW}\0ctx\0data"))
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(!v.tag_is_valid("ctx", "data", &bare));
+        let rotated = Vault::new(OLD, &[NEW.into()]).unwrap();
+        assert!(rotated.tag_is_valid("ctx", "data", &tag));
+    }
 
     #[test]
     fn bound_values_open_only_under_their_context() {
