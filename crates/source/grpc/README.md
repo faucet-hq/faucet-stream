@@ -111,6 +111,7 @@ faucet run pipeline.yaml
 | `connect_timeout` | int (seconds) \| null | `10` | Time allowed to open the connection. `null` waits indefinitely. |
 | `timeout` | int (seconds) \| null | `30` | Time allowed for a unary call, or for a server-streaming call to start. A timed-out stream start is retried. `null` waits indefinitely. |
 | `idle_timeout` | int (seconds) \| null | `300` | Server-streaming only. Time allowed between messages before the stream is treated as stalled and reopened. `null` waits indefinitely (a half-open connection then hangs the run). |
+| `idempotent` | bool | `false` | Declares the unary RPC safe to run twice. `false`: every unary call dials its own connection, so a failure never leaves it unknown whether the server saw the request. `true`: one connection per endpoint is kept and reused (no TCP/TLS handshake per call in a fan-out), and a reused connection that fails `UNAVAILABLE` (e.g. closed by the server while idle) is redialled and the call sent once more. Set it only for a method with no side effects or one that tolerates a repeat. Server-streaming calls always dial their own connection. |
 
 ### Batching & limits
 
@@ -353,7 +354,7 @@ Pipeline::new(&stream, &my_sink).run().await?;
 
 1. `new()` loads and parses the `FileDescriptorSet`, resolves the service/method, and builds the tonic channel **once** (TLS auto-detected from the scheme unless `tls` overrides it).
 2. The JSON `request` is mapped onto the protobuf request message via reflection; any configured `max_encoding_message_size` is applied.
-3. **Unary:** a single response is decoded to JSON; `records_path` (if set) extracts records, otherwise the whole response is one record.
+3. **Unary:** (one connection per call, or one reused per endpoint with `idempotent: true`) a single response is decoded to JSON; `records_path` (if set) extracts records, otherwise the whole response is one record.
 4. **Server-streaming:** the response stream is consumed message-by-message; each `DynamicMessage` is decoded, JSON-converted, and `records_path`-flattened, with reconnect/backoff wrapping the consume loop.
 5. A page is emitted each time `batch_size` records accumulate, while the stream is still open; `max_decoding_message_size` bounds each inbound message.
 

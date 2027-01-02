@@ -31661,6 +31661,21 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "idempotent": {
+                          "description": "Declares the unary RPC safe to run twice. Defaults to `false`: every\nunary call dials its own connection, so a failure never leaves it\nunknown whether the server saw the request. When `true`, one connection\nper endpoint is kept and reused across calls (saves the TCP/TLS\nhandshake of each call in a fan-out), and a reused connection that\nfails `UNAVAILABLE` (for example one the server closed while idle) is\nredialled and the call sent once more. Set it only when the method has\nno side effects or tolerates a repeat. Server-streaming calls always\ndial their own connection.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       },
                       "additionalProperties": true
@@ -48814,6 +48829,21 @@
                                   ],
                                   "format": "uint64",
                                   "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "idempotent": {
+                              "description": "Declares the unary RPC safe to run twice. Defaults to `false`: every\nunary call dials its own connection, so a failure never leaves it\nunknown whether the server saw the request. When `true`, one connection\nper endpoint is kept and reused across calls (saves the TCP/TLS\nhandshake of each call in a fan-out), and a reused connection that\nfails `UNAVAILABLE` (for example one the server closed while idle) is\nredialled and the call sent once more. Set it only when the method has\nno side effects or tolerates a repeat. Server-streaming calls always\ndial their own connection.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"

@@ -31,7 +31,14 @@ pub struct GrpcStream {
     /// The run's cancel token, taken by the next server-streaming read so a
     /// cancel flushes the buffered tail (R94).
     cancel: std::sync::Mutex<Option<faucet_core::CancellationToken>>,
+    /// Unary channels kept per endpoint, only when the config declares the RPC
+    /// `idempotent` (API-CONN-L7). Empty (and never filled) otherwise.
+    channels: std::sync::Mutex<std::collections::HashMap<String, Channel>>,
 }
+
+/// Most endpoints one source keeps a cached channel for; a fan-out that
+/// resolves more distinct endpoints drops the cache rather than growing it.
+const MAX_CACHED_CHANNELS: usize = 16;
 
 impl GrpcStream {
     /// Create a new gRPC stream. Loads the `FileDescriptorSet` from disk.
@@ -66,6 +73,7 @@ impl GrpcStream {
             auth_provider: None,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
             cancel: std::sync::Mutex::new(None),
+            channels: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -140,13 +148,20 @@ impl GrpcStream {
         request_bytes: Vec<u8>,
     ) -> Result<Vec<Value>, FaucetError> {
         let mut reauthed = false;
+        // A reused channel that fails `Unavailable` is redialled and the call
+        // resent once; only ever with the declared `idempotent` opt-in.
+        let mut redialed = false;
         loop {
-            let channel = self.connect_channel(endpoint).await?;
+            let (channel, reused) = self.unary_channel(endpoint).await?;
             let mut grpc_client = self.configure_client(tonic::client::Grpc::new(channel));
-            grpc_client
-                .ready()
-                .await
-                .map_err(|e| FaucetError::Source(format!("gRPC channel not ready: {e}")))?;
+            if let Err(e) = grpc_client.ready().await {
+                if reused && !redialed {
+                    redialed = true;
+                    self.evict_channel(endpoint);
+                    continue;
+                }
+                return Err(FaucetError::Source(format!("gRPC channel not ready: {e}")));
+            }
 
             let (request, sent) = self.build_grpc_request(request_bytes.clone()).await?;
             let call = grpc_client.unary(
@@ -158,6 +173,11 @@ impl GrpcStream {
                 match with_timeout(self.config.timeout, call).await {
                     Some(Ok(r)) => r,
                     Some(Err(status)) => {
+                        if reused && !redialed && status.code() == tonic::Code::Unavailable {
+                            redialed = true;
+                            self.evict_channel(endpoint);
+                            continue;
+                        }
                         if !reauthed && self.reauth(&status, sent.as_ref()).await? {
                             reauthed = true;
                             continue;
@@ -522,6 +542,29 @@ impl GrpcStream {
             tls = tls.domain_name(name.clone());
         }
         Ok(tls)
+    }
+
+    /// The channel for one unary call and whether it was reused from the cache.
+    /// Without `idempotent` every call dials its own (today's behaviour).
+    async fn unary_channel(&self, endpoint: &str) -> Result<(Channel, bool), FaucetError> {
+        if !self.config.idempotent {
+            return Ok((self.connect_channel(endpoint).await?, false));
+        }
+        if let Some(channel) = self.channels.lock().unwrap().get(endpoint) {
+            return Ok((channel.clone(), true));
+        }
+        let channel = self.connect_channel(endpoint).await?;
+        let mut cache = self.channels.lock().unwrap();
+        if cache.len() >= MAX_CACHED_CHANNELS {
+            cache.clear();
+        }
+        cache.insert(endpoint.to_string(), channel.clone());
+        Ok((channel, false))
+    }
+
+    /// Forget the cached channel of `endpoint` (it failed; the next call dials).
+    fn evict_channel(&self, endpoint: &str) {
+        self.channels.lock().unwrap().remove(endpoint);
     }
 
     /// Connect a tonic `Channel`, honouring the configured TLS mode.
