@@ -190,16 +190,21 @@ fn record_to_object(
 ) -> Result<Map<String, Value>, String> {
     let mut obj = Map::new();
     for (i, field) in rec.iter().enumerate() {
-        let key = headers
-            .and_then(|h| h.get(i).cloned())
-            .unwrap_or_else(|| format!("column_{i}"));
+        let key = match headers.and_then(|h| h.get(i)) {
+            Some(h) => h.clone(),
+            None => format!("column_{i}"),
+        };
         let value = if null_values.iter().any(|n| n == field) {
             Value::Null
         } else {
             Value::String(field.to_string())
         };
-        if obj.insert(key.clone(), value).is_some() {
-            return Err(key);
+        // One allocation per cell; the key is cloned only to report a clash.
+        match obj.entry(key) {
+            serde_json::map::Entry::Occupied(taken) => return Err(taken.key().clone()),
+            serde_json::map::Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
         }
     }
     Ok(obj)
