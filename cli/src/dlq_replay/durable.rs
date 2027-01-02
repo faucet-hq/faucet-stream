@@ -81,6 +81,7 @@ pub(crate) fn publish(tmp: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// Write `bytes` to `tmp` (new, private) and sync it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_new(tmp: &Path, like: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut f = create_like(tmp, like)?;

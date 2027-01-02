@@ -26,7 +26,7 @@ pub enum UnitOutcome {
         #[serde(default)]
         error: String,
     },
-    /// Not a unit: the entry a version 2 marker carries under [`V2_SENTINEL`]
+    /// Not a unit: the entry a version 2 marker carries under `V2_SENTINEL`
     /// so a release that does not know the compact layout refuses the marker
     /// (an unknown `status`) instead of reading it as having no finished units.
     SeeDoneSpans,
@@ -44,7 +44,7 @@ const V2_SENTINEL: &str = "~v2";
 /// sentinel entry an older release refuses instead of misreading.
 const COMPACT_AFTER: usize = 512;
 
-/// Finished time units past [`COMPACT_AFTER`] are stored as merged intervals:
+/// Finished time units past `COMPACT_AFTER` are stored as merged intervals:
 /// one `[start, end)` per contiguous run of finished units, not one entry per
 /// unit, so a marker for 10,000 contiguous units stays a few bytes and each
 /// per-unit rewrite stays cheap (CLI-CMD-L12). The instants are UTC, so they
@@ -57,7 +57,7 @@ pub struct DoneSpan {
 
 /// The durable backfill marker. Version 1 (one `units` entry per finished
 /// unit) is written while the range is small; once more than
-/// [`COMPACT_AFTER`] units have finished the compact version 2 is written.
+/// `COMPACT_AFTER` units have finished the compact version 2 is written.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackfillState {
     /// Identity of the backfill, used to validate the progress marker key.
@@ -190,7 +190,7 @@ impl BackfillState {
     }
 
     /// Record a finished unit with the end it was planned with. Units are
-    /// recorded one by one (version 1); past [`COMPACT_AFTER`] of them the
+    /// recorded one by one (version 1); past `COMPACT_AFTER` of them the
     /// finished time units fold into intervals (version 2).
     pub fn mark_done_range(&mut self, unit: &BackfillUnit) {
         self.units.insert(
@@ -506,7 +506,7 @@ mod tests {
         assert!(v.get("done_spans").is_none() && v["units"].get("~v2").is_none());
     }
 
-    /// Past [`COMPACT_AFTER`] finished units the marker switches to the
+    /// Past `COMPACT_AFTER` finished units the marker switches to the
     /// compact version 2: merged intervals, a sentinel entry an older release
     /// refuses, and the plan fingerprint.
     #[test]

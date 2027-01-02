@@ -227,7 +227,11 @@ pub(crate) fn placeholder_nodes(
     if crate::topology::is_topology(&cfg) {
         return Ok((cfg, None));
     }
-    let nodes = crate::expand::expand(&crate::partition::offline(&cfg))?;
+    // A rows listing is a planning view, not a refusal point: a `state.config`
+    // key the backend ignores is warned about (validate, register and submit
+    // refuse it).
+    let nodes =
+        crate::expand::lenient_keys(|| crate::expand::expand(&crate::partition::offline(&cfg)))?;
     Ok((cfg, Some(nodes)))
 }
 

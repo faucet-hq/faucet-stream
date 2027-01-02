@@ -15,7 +15,7 @@ fn is_unsafe(c: char) -> bool {
                 | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
 }
 
-/// `s` with every [`is_unsafe`] character replaced by a space. Borrowed when
+/// `s` with every `is_unsafe` character replaced by a space. Borrowed when
 /// nothing needed replacing. `--json` output is never passed through this: it
 /// is escaped by the serializer and must stay byte-exact.
 pub fn safe(s: &str) -> Cow<'_, str> {

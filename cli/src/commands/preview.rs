@@ -6,11 +6,17 @@
 //! the child at a `${file:...}` fixture if you need to drive it standalone.
 
 use crate::cli::PreviewArgs;
-use crate::config::PipelineConfig;
 use crate::error::{CliError, CliResult};
+// Used only by the `sink-stdout` build's `run` (the other build refuses).
+#[cfg(feature = "sink-stdout")]
+use crate::config::PipelineConfig;
+#[cfg(feature = "sink-stdout")]
 use crate::expand::{NodeRole, expand};
+#[cfg(feature = "sink-stdout")]
 use crate::registry::build_source;
+#[cfg(feature = "sink-stdout")]
 use crate::transforms::compile_transforms;
+#[cfg(feature = "sink-stdout")]
 use faucet_core::stage::compile_stage;
 
 #[cfg(feature = "sink-stdout")]

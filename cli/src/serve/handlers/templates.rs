@@ -418,6 +418,9 @@ pub enum ListView {
 pub(crate) async fn cached_list(
     state: &ServerState,
 ) -> Result<std::sync::Arc<Vec<TemplateSummary>>, ServeError> {
+    // A cached registry view is never served while the history is degraded:
+    // the registry is not served from the empty in-memory fallback.
+    refuse_registry_while_degraded(state)?;
     let store = store(state);
     state
         .caches()
@@ -428,6 +431,17 @@ pub(crate) async fn cached_list(
                 .map_err(map_err)
         })
         .await
+}
+
+/// Refuse a registry read answered from a cache while the history is
+/// degraded (a cache hit would otherwise hide that the store is unreachable).
+pub(crate) fn refuse_registry_while_degraded(state: &ServerState) -> Result<(), ServeError> {
+    if state.history().degraded() {
+        return Err(ServeError::Unavailable(
+            crate::runtime::server::HISTORY_UNAVAILABLE.into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Most launch rows `?view=launches` returns.
@@ -449,6 +463,7 @@ async fn list_launches(
     limit: Option<usize>,
 ) -> Result<Json<Value>, ServeError> {
     let limit = limit.unwrap_or(LAUNCHES_DEFAULT).clamp(1, LAUNCHES_MAX);
+    refuse_registry_while_degraded(state)?;
     // One launch-log read per launched template, so the composed answer is
     // kept for a few seconds per limit and rebuilt at once by a registry
     // write made through this process (a display read; E-P-3).

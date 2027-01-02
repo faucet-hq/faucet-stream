@@ -147,6 +147,7 @@ pub async fn build_state_store(spec: &StateStoreSpec) -> CliResult<Arc<dyn State
 
 /// Names of every state-store backend compiled into this build.
 pub fn available_state_kinds() -> Vec<&'static str> {
+    #[allow(unused_mut)] // pushed to only when a state backend feature is on
     let mut v = vec!["memory", "file"];
     #[cfg(feature = "state-redis")]
     v.push("redis");

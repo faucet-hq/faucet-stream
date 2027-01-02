@@ -37,7 +37,9 @@
 //! credentials and the system trees stay out of reach for every origin.
 
 use crate::serve::load::BodyOrigin;
-use faucet_core::resolve::{ListenRange, ReferencePolicy, ResourceRef, annotated_resources};
+use faucet_core::resolve::{ListenRange, ReferencePolicy};
+#[cfg(feature = "lineage")]
+use faucet_core::resolve::{ResourceRef, annotated_resources};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};

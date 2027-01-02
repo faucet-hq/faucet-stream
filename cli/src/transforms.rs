@@ -14,6 +14,8 @@ use faucet_core::{
 };
 #[cfg(any(feature = "transforms", feature = "transform-cdc-unwrap"))]
 use faucet_core::{JsonSchema, schema_for};
+// `RecordTransform` is named only by the per-transform features' arms.
+#[allow(unused_imports)]
 use faucet_core::{RecordTransform, TransformStage};
 #[cfg(any(feature = "transforms", feature = "transform-cdc-unwrap"))]
 use serde::Deserialize;

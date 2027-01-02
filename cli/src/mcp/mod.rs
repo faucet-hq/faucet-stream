@@ -261,7 +261,7 @@ const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
 /// (it is never dropped).
 const MAX_IN_FLIGHT: usize = 8;
 
-/// Requests that may wait for one of the [`MAX_IN_FLIGHT`] slots. The reader
+/// Requests that may wait for one of the `MAX_IN_FLIGHT` slots. The reader
 /// never stops (a `notifications/cancelled` must be seen while every slot is
 /// busy), so the waiting line is bounded here instead: past it a request is
 /// answered at once with a server-busy error, never silently dropped.
@@ -335,7 +335,7 @@ where
 
 /// [`serve_stdio`] with a process cancellation token (SIGINT / SIGTERM).
 ///
-/// Requests are handled concurrently, at most [`MAX_IN_FLIGHT`] at a time, so
+/// Requests are handled concurrently, at most `MAX_IN_FLIGHT` at a time, so
 /// a long `run_pipeline` does not stop a `ping` or `tools/list` from being
 /// answered; every frame is written by this one task, so responses never
 /// interleave (they may arrive out of order, which JSON-RPC allows: the id

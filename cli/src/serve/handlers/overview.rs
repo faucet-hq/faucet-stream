@@ -302,6 +302,7 @@ pub struct ReadyTemplate {
 }
 
 /// How many ready-to-launch templates [`TemplateCounts::ready`] names.
+#[cfg(feature = "templates")]
 const READY_LISTED: usize = 5;
 
 #[cfg(feature = "templates")]
@@ -465,17 +466,26 @@ async fn attention(state: &ServerState, actor: &AuthContext, tenant: Option<&str
     {
         // Read once per 10 s for every open Overview, rebuilt at once by a
         // registry write (a display value; E-P-2).
-        let cached = state
-            .caches()
-            .failing_templates
-            .get_within(
-                crate::templates::generation(),
-                crate::serve::read_cache::BUILD_LIMIT,
-                || ServeError::Unavailable("the template tests could not be read in time".into()),
-                || failing_templates(state),
-            )
-            .await
-            .map(|g| g.as_ref().clone());
+        let degraded = crate::serve::handlers::templates::refuse_registry_while_degraded(state);
+        let cached = async {
+            degraded?;
+            state
+                .caches()
+                .failing_templates
+                .get_within(
+                    crate::templates::generation(),
+                    crate::serve::read_cache::BUILD_LIMIT,
+                    || {
+                        ServeError::Unavailable(
+                            "the template tests could not be read in time".into(),
+                        )
+                    },
+                    || failing_templates(state),
+                )
+                .await
+                .map(|g| g.as_ref().clone())
+        }
+        .await;
         out.failing_templates = soft("failing_templates", cached);
     }
     #[cfg(feature = "tenants")]

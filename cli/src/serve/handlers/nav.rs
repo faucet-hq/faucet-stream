@@ -40,6 +40,13 @@ pub async fn nav_counts(
         actor.role,
         actor.tenant.is_some()
     );
+    // While the history is degraded the counts are read fresh, never from the
+    // cache: a cached template count would hide that the registry is down.
+    if state.history().degraded() {
+        return Ok(Json(
+            Box::pin(compute(&state, &actor, tenant.as_deref())).await,
+        ));
+    }
     let counts = state
         .caches()
         .nav_counts
@@ -48,7 +55,11 @@ pub async fn nav_counts(
             0,
             crate::serve::read_cache::BUILD_LIMIT,
             || ServeError::Unavailable("the counts could not be read in time".into()),
-            || async { Ok::<_, ServeError>(compute(&state, &actor, tenant.as_deref()).await) },
+            || async {
+                // Boxed: the chain under `compute` is deep enough to overflow
+                // the compiler's auto-trait evaluation when inlined.
+                Ok::<_, ServeError>(Box::pin(compute(&state, &actor, tenant.as_deref())).await)
+            },
         )
         .await?;
     Ok(Json(counts.as_ref().clone()))

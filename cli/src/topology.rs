@@ -1472,7 +1472,7 @@ pub const MCP_PREVIEW_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// A topology preview for the MCP `preview` tool, bounded in all three ways a
 /// many-source graph could otherwise exhaust a server: at most
 /// [`MCP_PREVIEW_MAX_SOURCES`] nodes (the rest are listed as `skipped`),
-/// [`MCP_PREVIEW_CONCURRENCY`] sampled at once, and an overall deadline
+/// `MCP_PREVIEW_CONCURRENCY` sampled at once, and an overall deadline
 /// (#1190 MCP-L19). Returns `(sampled, skipped)` in node-id order.
 pub async fn preview_bounded(
     cfg: &PipelineConfig,
