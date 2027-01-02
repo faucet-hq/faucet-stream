@@ -155,7 +155,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
         let labels = crate::observability::Labels::new(pipeline_name, row, specs.run_id);
         let heavy = heavy(records.len());
         crate::stage::run_blocking(heavy, || {
-            crate::observability::instrumented_apply_masking(records, m, &labels).records
+            crate::observability::instrumented_apply_masking_records(records, m, &labels)
         })
     } else {
         records

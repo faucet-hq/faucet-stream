@@ -342,6 +342,6 @@ pub use contract::{
 
 #[cfg(feature = "masking")]
 pub use masking::{
-    CompiledMasking, Detector, MaskAction, MaskHit, MaskRule, MaskingOutcome, MaskingSpec,
-    MatchSpec, apply_masking,
+    CompiledMasking, CountedMasking, Detector, MaskAction, MaskCount, MaskHit, MaskRule,
+    MaskingOutcome, MaskingSpec, MatchSpec, apply_masking, apply_masking_counted,
 };

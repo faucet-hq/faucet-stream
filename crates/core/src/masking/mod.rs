@@ -49,6 +49,50 @@ pub struct MaskingOutcome {
     pub hits: Vec<MaskHit>,
 }
 
+/// How many fields one rule masked on a page, by the way the field matched.
+/// The counted form of [`MaskHit`]: one entry per distinct
+/// `(rule, action, detector)`, not one per masked field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MaskCount {
+    /// The rule's stable label.
+    pub rule: std::sync::Arc<str>,
+    /// The action applied (`redact` / `hash` / `tokenize` / `partial`).
+    pub action: &'static str,
+    /// The value detector that matched, if the match was value-based.
+    pub detector: Option<&'static str>,
+    /// Fields masked.
+    pub count: u64,
+}
+
+/// Result of masking one page, counted ([`apply_masking_counted`]).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CountedMasking {
+    /// The page with every matching field rewritten in place.
+    pub records: Vec<Value>,
+    /// Masked-field counts, by rule in declared order (name matches before
+    /// value-detector matches of the same rule); zero counts are omitted.
+    pub counts: Vec<MaskCount>,
+}
+
+/// Where a pass records its masked fields: one [`MaskHit`] each, or a counter
+/// per rule and match kind (no allocation per field).
+enum Tally {
+    Hits(Vec<MaskHit>),
+    /// Per rule: `[name matches, value-detector matches]`.
+    Counts(Vec<[u64; 2]>),
+}
+
+impl Tally {
+    fn record(&mut self, index: usize, rule: &CompiledRule, detector: Option<&'static str>) {
+        match self {
+            Tally::Hits(hits) => hits.push(hit(rule, detector)),
+            Tally::Counts(counts) => counts[index][usize::from(detector.is_some())] += 1,
+        }
+    }
+}
+
 #[cfg(feature = "arrow")]
 impl CompiledMasking {
     pub(crate) fn checks_values(&self) -> bool {
@@ -73,14 +117,51 @@ impl CompiledMasking {
 /// `redact` replaces it wholesale and the hash/tokenize/partial actions rewrite
 /// every scalar leaf inside it. Value detectors operate on scalar leaves.
 pub fn apply_masking(records: Vec<Value>, masking: &CompiledMasking) -> MaskingOutcome {
-    let mut out = MaskingOutcome {
-        records: Vec::with_capacity(records.len()),
-        hits: Vec::new(),
+    let mut tally = Tally::Hits(Vec::new());
+    let records = mask_page(records, masking, &mut tally);
+    let Tally::Hits(hits) = tally else {
+        unreachable!("the tally was built as a list of hits")
     };
+    MaskingOutcome { records, hits }
+}
+
+/// [`apply_masking`] that counts what it masked instead of listing each
+/// field: the records are identical and `counts` equals the tally of the hits
+/// `apply_masking` reports, with no allocation per masked field.
+pub fn apply_masking_counted(records: Vec<Value>, masking: &CompiledMasking) -> CountedMasking {
+    let mut tally = Tally::Counts(vec![[0; 2]; masking.rules.len()]);
+    let records = mask_page(records, masking, &mut tally);
+    let Tally::Counts(slots) = tally else {
+        unreachable!("the tally was built as counters")
+    };
+    let mut counts = Vec::new();
+    for (rule, [named, detected]) in masking.rules.iter().zip(slots) {
+        if named > 0 {
+            counts.push(MaskCount {
+                rule: rule.shared_label.clone(),
+                action: rule.action_label,
+                detector: None,
+                count: named,
+            });
+        }
+        if detected > 0 {
+            counts.push(MaskCount {
+                rule: rule.shared_label.clone(),
+                action: rule.action_label,
+                detector: rule.value_detector.map(detector_label),
+                count: detected,
+            });
+        }
+    }
+    CountedMasking { records, counts }
+}
+
+fn mask_page(records: Vec<Value>, masking: &CompiledMasking, tally: &mut Tally) -> Vec<Value> {
+    let mut out = Vec::with_capacity(records.len());
     let mut memo = NameMemo::default();
     for mut rec in records {
-        mask_node(&mut rec, "", masking, &mut out.hits, &mut memo);
-        out.records.push(rec);
+        mask_node(&mut rec, "", masking, tally, &mut memo);
+        out.push(rec);
     }
     out
 }
@@ -91,28 +172,29 @@ fn mask_node(
     node: &mut Value,
     path: &str,
     m: &CompiledMasking,
-    hits: &mut Vec<MaskHit>,
+    hits: &mut Tally,
     memo: &mut NameMemo,
 ) {
     if node.is_null() {
         return;
     }
     // 1. Does a rule match this node as a whole?
-    if let Some((rule, detector)) = first_match(node, path, m, Some(memo)) {
+    if let Some((index, detector)) = first_match_index(node, path, m, Some(memo)) {
+        let rule = &m.rules[index];
         match &rule.action {
             MaskAction::Redact { mask } => {
                 *node = mask.clone();
-                hits.push(hit(rule, detector));
+                hits.record(index, rule, detector);
                 return; // replaced wholesale — do not recurse
             }
             action => {
                 if let Some(s) = scalar_to_string(node) {
                     *node = Value::String(apply_scalar_action(action, &s, &m.hasher));
-                    hits.push(hit(rule, detector));
+                    hits.record(index, rule, detector);
                     return;
                 }
                 if matches!(node, Value::Object(_) | Value::Array(_)) {
-                    mask_leaves(node, rule, action, &m.hasher, hits);
+                    mask_leaves(node, index, rule, action, &m.hasher, hits);
                     return;
                 }
             }
@@ -148,26 +230,27 @@ fn mask_node(
 /// Apply a scalar-only action to every scalar leaf of a name-matched subtree.
 fn mask_leaves(
     node: &mut Value,
+    index: usize,
     rule: &CompiledRule,
     action: &MaskAction,
     hasher: &hash::Hasher,
-    hits: &mut Vec<MaskHit>,
+    hits: &mut Tally,
 ) {
     match node {
         Value::Object(map) => {
             for v in map.values_mut() {
-                mask_leaves(v, rule, action, hasher, hits);
+                mask_leaves(v, index, rule, action, hasher, hits);
             }
         }
         Value::Array(items) => {
             for v in items.iter_mut() {
-                mask_leaves(v, rule, action, hasher, hits);
+                mask_leaves(v, index, rule, action, hasher, hits);
             }
         }
         leaf => {
             if let Some(s) = scalar_to_string(leaf) {
                 *leaf = Value::String(apply_scalar_action(action, &s, hasher));
-                hits.push(hit(rule, None));
+                hits.record(index, rule, None);
             }
         }
     }
@@ -206,12 +289,23 @@ fn name_rule(path: &str, m: &CompiledMasking) -> Option<usize> {
 /// Rules are tried in declared order, each by name and then by value detector.
 /// So the winner is the first rule *before* the first name match whose
 /// detector fires, else the first name match itself.
+#[cfg(any(feature = "arrow", test))]
 fn first_match<'a>(
     node: &Value,
     path: &str,
     m: &'a CompiledMasking,
     memo: Option<&mut NameMemo>,
 ) -> Option<(&'a CompiledRule, Option<&'static str>)> {
+    first_match_index(node, path, m, memo).map(|(i, detector)| (&m.rules[i], detector))
+}
+
+/// [`first_match`] answering with the rule's position in the policy.
+fn first_match_index(
+    node: &Value,
+    path: &str,
+    m: &CompiledMasking,
+    memo: Option<&mut NameMemo>,
+) -> Option<(usize, Option<&'static str>)> {
     let named = match memo {
         Some(memo) if m.needs_paths => match memo.by_path.get(path) {
             Some(found) => *found,
@@ -228,14 +322,14 @@ fn first_match<'a>(
     let before = named.unwrap_or(m.rules.len());
     // Value-based: strings through every detector, numbers through the card
     // detector only.
-    for rule in &m.rules[..before] {
+    for (i, rule) in m.rules[..before].iter().enumerate() {
         if let Some(det) = rule.value_detector
             && detect::detects_value(det, node)
         {
-            return Some((rule, Some(detector_label(det))));
+            return Some((i, Some(detector_label(det))));
         }
     }
-    named.map(|i| (&m.rules[i], None))
+    named.map(|i| (i, None))
 }
 
 fn apply_scalar_action(action: &MaskAction, value: &str, hasher: &hash::Hasher) -> String {
@@ -597,6 +691,190 @@ mod tests {
             }
         }
         None
+    }
+
+    /// `apply_masking` as it was before the tally could be counted: the oracle
+    /// for the differential test (masking is the PII guarantee, so the masked
+    /// records and the hit list must not move).
+    mod reference {
+        use super::super::*;
+
+        pub fn apply_masking(records: Vec<Value>, masking: &CompiledMasking) -> MaskingOutcome {
+            let mut out = MaskingOutcome {
+                records: Vec::with_capacity(records.len()),
+                hits: Vec::new(),
+            };
+            let mut memo = NameMemo::default();
+            for mut rec in records {
+                mask_node(&mut rec, "", masking, &mut out.hits, &mut memo);
+                out.records.push(rec);
+            }
+            out
+        }
+
+        fn mask_node(
+            node: &mut Value,
+            path: &str,
+            m: &CompiledMasking,
+            hits: &mut Vec<MaskHit>,
+            memo: &mut NameMemo,
+        ) {
+            if node.is_null() {
+                return;
+            }
+            if let Some((rule, detector)) = first_match(node, path, m, Some(memo)) {
+                match &rule.action {
+                    MaskAction::Redact { mask } => {
+                        *node = mask.clone();
+                        hits.push(hit(rule, detector));
+                        return;
+                    }
+                    action => {
+                        if let Some(s) = scalar_to_string(node) {
+                            *node = Value::String(apply_scalar_action(action, &s, &m.hasher));
+                            hits.push(hit(rule, detector));
+                            return;
+                        }
+                        if matches!(node, Value::Object(_) | Value::Array(_)) {
+                            mask_leaves(node, rule, action, &m.hasher, hits);
+                            return;
+                        }
+                    }
+                }
+            }
+            match node {
+                Value::Object(map) => {
+                    for (k, v) in map.iter_mut() {
+                        if m.needs_paths {
+                            mask_node(v, &child_path(path, k), m, hits, memo);
+                        } else {
+                            mask_node(v, UNTRACKED_PATH, m, hits, memo);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, v) in items.iter_mut().enumerate() {
+                        if m.needs_paths {
+                            mask_node(v, &child_path(path, &i.to_string()), m, hits, memo);
+                        } else {
+                            mask_node(v, UNTRACKED_PATH, m, hits, memo);
+                        }
+                    }
+                }
+                Value::Number(n) if m.stringify_numbers => *node = Value::String(n.to_string()),
+                _ => {}
+            }
+        }
+
+        fn mask_leaves(
+            node: &mut Value,
+            rule: &CompiledRule,
+            action: &MaskAction,
+            hasher: &hash::Hasher,
+            hits: &mut Vec<MaskHit>,
+        ) {
+            match node {
+                Value::Object(map) => {
+                    for v in map.values_mut() {
+                        mask_leaves(v, rule, action, hasher, hits);
+                    }
+                }
+                Value::Array(items) => {
+                    for v in items.iter_mut() {
+                        mask_leaves(v, rule, action, hasher, hits);
+                    }
+                }
+                leaf => {
+                    if let Some(s) = scalar_to_string(leaf) {
+                        *leaf = Value::String(apply_scalar_action(action, &s, hasher));
+                        hits.push(hit(rule, None));
+                    }
+                }
+            }
+        }
+    }
+
+    /// CORE-DATA-L20: the list form and the counted form mask exactly as the
+    /// original did, and the counts are the tally of the original's hits, for
+    /// policies that interleave name rules, detectors, each action and
+    /// duplicate labels, over nested records with arrays and every scalar kind.
+    #[test]
+    fn masking_and_its_counts_equal_the_original_hit_list() {
+        let policies = [
+            json!([
+                {"name": "mail", "match": {"value_detector": "email"}, "action": {"type": "redact"}},
+                {"name": "by_name", "match": {"field_pattern": "(?i)mail"}, "action": {"type": "hash"}},
+                {"match": {"fields": ["user.ssn", "user.phones"]}, "action": {"type": "partial", "keep_last": 2}},
+                {"name": "ssn", "match": {"value_detector": "ssn"}, "action": {"type": "tokenize", "prefix": "t_"}}
+            ]),
+            json!([
+                {"name": "dup", "match": {"field_pattern": "^a\\."}, "action": {"type": "hash"}},
+                {"name": "dup", "match": {"fields": ["a.b", "c"]}, "action": {"type": "hash"}},
+                {"name": "ip", "match": {"value_detector": "ipv4"}, "action": {"type": "redact", "mask": null}},
+                {"match": {"field_pattern": "b$"}, "action": {"type": "redact", "mask": "XX"}}
+            ]),
+            json!([
+                {"name": "card", "match": {"value_detector": "credit_card"}, "action": {"type": "redact"}},
+                {"name": "phone", "match": {"value_detector": "phone"}, "action": {"type": "hash"}}
+            ]),
+            json!([{"match": {"fields": ["x", "tags"]}, "action": {"type": "tokenize"}}]),
+        ];
+        let strings = [
+            "a@b.com", "123-45-6789", "10.0.0.1", "plain", "+14155552671", "4111111111111111", "",
+        ];
+        let mut state = 0x1234_5678_9ABC_DEFu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        fn build(next: &mut dyn FnMut() -> usize, depth: usize, strings: &[&str]) -> Value {
+            let names = ["mail", "email", "a", "b", "c", "x", "tags", "user", "ssn", "phones", "ip"];
+            match next() % if depth >= 3 { 6 } else { 8 } {
+                0 => Value::Null,
+                1 => json!(next() % 2 == 0),
+                2 => json!(next() as u64 % 10_000),
+                3 => json!(4111111111111111u64),
+                4 | 5 => json!(strings[next() % strings.len()]),
+                6 => Value::Array((0..next() % 4).map(|_| build(next, depth + 1, strings)).collect()),
+                _ => {
+                    let mut m = serde_json::Map::new();
+                    for _ in 0..1 + next() % 4 {
+                        m.insert(names[next() % names.len()].to_owned(), build(next, depth + 1, strings));
+                    }
+                    Value::Object(m)
+                }
+            }
+        }
+        let mut total_hits = 0usize;
+        for rules in &policies {
+            let m = compile(json!({"key": "k", "rules": rules}));
+            for _ in 0..300 {
+                let page: Vec<Value> = (0..1 + next() % 6).map(|_| build(&mut next, 0, &strings)).collect();
+                let old = reference::apply_masking(page.clone(), &m);
+                let listed = apply_masking(page.clone(), &m);
+                assert_eq!(listed.records, old.records, "{page:?}");
+                assert_eq!(listed.hits, old.hits, "{page:?}");
+                total_hits += old.hits.len();
+                let counted = apply_masking_counted(page.clone(), &m);
+                assert_eq!(counted.records, old.records, "{page:?}");
+                // The counts are the tally of the original's hits.
+                let mut want: std::collections::BTreeMap<(String, &str, Option<&str>), u64> =
+                    std::collections::BTreeMap::new();
+                for h in &old.hits {
+                    *want.entry((h.rule.clone(), h.action, h.detector)).or_default() += 1;
+                }
+                let mut got: std::collections::BTreeMap<(String, &str, Option<&str>), u64> =
+                    std::collections::BTreeMap::new();
+                for c in &counted.counts {
+                    assert!(c.count > 0);
+                    *got.entry((c.rule.to_string(), c.action, c.detector)).or_default() += c.count;
+                }
+                assert_eq!(got, want, "{page:?}");
+            }
+        }
+        assert!(total_hits > 500, "the corpus must mask something: {total_hits}");
     }
 
     #[test]
