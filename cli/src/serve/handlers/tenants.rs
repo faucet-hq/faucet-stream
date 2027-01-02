@@ -378,8 +378,33 @@ async fn store_connection(
     )?;
     faucet_auth::build_provider(&provider)
         .map_err(|e| ServeError::BadConfig(format!("provider: {e}")))?;
-    tenants::register_secrets(&provider);
+    tenants::secrets::check_new_spec(tenant, name, &provider).map_err(|m| {
+        if m.starts_with("credential capacity") {
+            ServeError::Unavailable(m)
+        } else {
+            ServeError::Unprocessable {
+                message: m,
+                details: None,
+            }
+        }
+    })?;
     let history = state.history();
+    if must_be_new {
+        let held = history
+            .connection_list(tenant)
+            .await
+            .map_err(store_err)?
+            .len();
+        if held >= tenants::secrets::MAX_CONNECTIONS_PER_TENANT {
+            return Err(ServeError::Unprocessable {
+                message: format!(
+                    "tenant '{tenant}' already has {held} connections; the limit is {}",
+                    tenants::secrets::MAX_CONNECTIONS_PER_TENANT
+                ),
+                details: None,
+            });
+        }
+    }
     let existing = if must_be_new {
         None
     } else {
@@ -420,6 +445,13 @@ async fn store_connection(
             "tenant '{tenant}' already has a connection '{name}' (use PUT to replace it)"
         )));
     }
+    // The stored record now holds these values: keep them redacted (and free
+    // what a replaced record held).
+    tenants::secrets::set_connection(
+        tenant,
+        name,
+        tenants::secrets::collect_secret_values(&provider),
+    );
     tenants::metrics::refresh_connection_gauges(state).await;
     crate::serve::audit::write_target(
         state,
@@ -495,6 +527,7 @@ pub async fn delete_connection(
     {
         return Err(ServeError::NotFound);
     }
+    tenants::secrets::clear_connection(&tenant, &name);
     tenants::metrics::refresh_connection_gauges(&state).await;
     crate::serve::audit::write_target(
         &state,
@@ -739,6 +772,7 @@ pub async fn fan_out(
     let (targets, mut results) = resolve_tenants(state, &body.tenants).await?;
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut set = tokio::task::JoinSet::new();
+    let mut names: std::collections::HashMap<tokio::task::Id, String> = Default::default();
     for tenant in targets {
         let permit = sem
             .clone()
@@ -756,7 +790,8 @@ pub async fn fan_out(
         if let Some(k) = &trigger.idempotency_key {
             trigger.idempotency_key = Some(format!("{k}:{tenant}"));
         }
-        set.spawn(async move {
+        let name = tenant.clone();
+        let handle = set.spawn(async move {
             let _permit = permit;
             let outcome = trigger_template(
                 state,
@@ -792,15 +827,42 @@ pub async fn fan_out(
                 },
             }
         });
+        names.insert(handle.id(), name);
     }
-    while let Some(r) = set.join_next().await {
-        match r {
-            Ok(res) => results.push(res),
-            Err(e) => tracing::error!(error = %e, "fan-out task panicked"),
-        }
-    }
+    collect_fanout(set, names, &mut results).await;
     results.sort_by(|a, b| a.tenant.cmp(&b.tenant));
     Ok(results)
+}
+
+/// Drain a fan-out's tasks into `results`. A task that did not finish (a
+/// panic) still yields its tenant's row: its run may or may not have been
+/// accepted, so the row says so (the per-tenant idempotency key makes a retry
+/// safe) instead of the tenant silently missing from the answer.
+async fn collect_fanout(
+    mut set: tokio::task::JoinSet<FanoutResult>,
+    names: std::collections::HashMap<tokio::task::Id, String>,
+    results: &mut Vec<FanoutResult>,
+) {
+    while let Some(r) = set.join_next_with_id().await {
+        match r {
+            Ok((_, res)) => results.push(res),
+            Err(e) => {
+                tracing::error!(error = %e, "fan-out task did not finish");
+                let tenant = names.get(&e.id()).cloned().unwrap_or_default();
+                results.push(FanoutResult {
+                    tenant,
+                    status: "failed".into(),
+                    run_id: None,
+                    change_id: None,
+                    reason: Some(
+                        "internal error: outcome unknown, the task for this tenant did not \
+                         finish; check its runs (retrying with the same idempotency key is safe)"
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
 }
 
 pub async fn fanout_template(
@@ -859,5 +921,34 @@ mod tests {
             (s.status.as_str(), s.reason.as_deref()),
             ("skipped", Some("why"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_fanout_task_still_reports_its_tenant() {
+        let mut set = tokio::task::JoinSet::new();
+        let mut names = std::collections::HashMap::new();
+        let ok = set.spawn(async { FanoutResult::skipped("good", "fine") });
+        names.insert(ok.id(), "good".to_string());
+        let bad = set.spawn(async {
+            if true {
+                panic!("boom");
+            }
+            FanoutResult::skipped("bad", "unreachable")
+        });
+        names.insert(bad.id(), "bad".to_string());
+        let mut results = Vec::new();
+        collect_fanout(set, names, &mut results).await;
+        results.sort_by(|a, b| a.tenant.cmp(&b.tenant));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].tenant, "bad");
+        assert_eq!(results[0].status, "failed");
+        assert!(
+            results[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("outcome unknown")
+        );
+        assert_eq!(results[1].tenant, "good");
     }
 }

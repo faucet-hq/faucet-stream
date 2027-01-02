@@ -373,7 +373,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
         .post(
             "op-tok",
             "/v1/tenants/acme/connections",
-            json!({"name": "api", "provider": {"type": "static", "config": {"token": "x"}}}),
+            json!({"name": "api", "provider": {"type": "static", "config": {"token": "x-secret-value"}}}),
         )
         .await;
     assert_eq!(code, 409, "a second create of the same name conflicts");
@@ -956,7 +956,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
         .post(
             "op-tok",
             "/v1/tenants/acme/connections",
-            json!({"name": "scratch", "provider": {"type": "static", "config": {"token": "s"}}}),
+            json!({"name": "scratch", "provider": {"type": "static", "config": {"token": "s-secret-value"}}}),
         )
         .await;
     assert_eq!(code, 201);
@@ -1150,7 +1150,7 @@ async fn a_schedule_fans_a_template_out_to_every_tenant() {
             .post(
                 "op-tok",
                 &format!("/v1/tenants/{t}/connections"),
-                json!({"name": "api", "provider": {"type": "static", "config": {"token": "t"}}}),
+                json!({"name": "api", "provider": {"type": "static", "config": {"token": "t-secret-value"}}}),
             )
             .await;
         assert_eq!(code, 201);
@@ -1224,7 +1224,7 @@ async fn a_failing_tenant_does_not_stop_a_scheduled_fan_out() {
             .post(
                 "op-tok",
                 &format!("/v1/tenants/{t}/connections"),
-                json!({"name": "api", "provider": {"type": "static", "config": {"token": "t"}}}),
+                json!({"name": "api", "provider": {"type": "static", "config": {"token": "t-secret-value"}}}),
             )
             .await;
         assert_eq!(code, 201);
@@ -1314,6 +1314,81 @@ async fn a_tenant_over_its_concurrency_limit_is_refused_with_429() {
         .post("admin-tok", &format!("/v1/runs/{run_id}/cancel"), json!({}))
         .await;
     assert!(code == 202 || code == 200, "cancel returned {code}");
+}
+
+/// #1190 SERVE-API-M1 + L3: a connection is bounded (credential length, count)
+/// and its values are redacted while it exists and freed when it is deleted;
+/// the public connect callback refuses a state this server did not issue
+/// before it touches the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_bounded_redacted_then_freed_and_forged_states_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = spawn(dir.path(), None, "http://127.0.0.1:1").await;
+    let (code, t) = api
+        .post("admin-tok", "/v1/tenants", json!({"id": "bounded"}))
+        .await;
+    assert_eq!(code, 201, "{t}");
+    let make = |name: &str, token: &str| json!({"name": name, "provider": {"type": "static", "config": {"token": token}}});
+    // A credential that short cannot be redacted: refused, nothing stored.
+    let (code, body) = api
+        .post(
+            "op-tok",
+            "/v1/tenants/bounded/connections",
+            make("short", "abc1234"),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert!(body.to_string().contains("shorter than 8"), "{body}");
+    let (code, _) = api
+        .get("admin-tok", "/v1/tenants/bounded/connections/short")
+        .await;
+    assert_eq!(code, 404);
+
+    // A good one is redacted while it exists and freed with it.
+    let value = "bounded-credential-value-1";
+    let (code, body) = api
+        .post(
+            "op-tok",
+            "/v1/tenants/bounded/connections",
+            make("api", value),
+        )
+        .await;
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(
+        faucet_cli::secrets::registry::redact(&format!("leak {value}")),
+        "leak ***"
+    );
+    let (code, _) = api
+        .send(
+            reqwest::Method::DELETE,
+            "op-tok",
+            "/v1/tenants/bounded/connections/api",
+            None,
+        )
+        .await;
+    assert_eq!(code, 204);
+    assert_eq!(
+        faucet_cli::secrets::registry::redact(&format!("leak {value}")),
+        format!("leak {value}")
+    );
+
+    // A state without a valid tag is refused without a store lookup.
+    for st in [
+        "x",
+        &"a".repeat(64),
+        &format!("{}.{}", "a".repeat(64), "b".repeat(32)),
+    ] {
+        let resp = api
+            .client
+            .get(format!(
+                "{}/v1/connect/callback?state={st}&code=abc",
+                api.base
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400, "forged state {st}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2384,7 +2459,7 @@ async fn a_tenant_sees_only_its_own_errors_of_a_fan_out() {
         .post(
             "op-tok",
             "/v1/tenants/acme/connections",
-            json!({"name": "api", "provider": {"type": "static", "config": {"token": "t"}}}),
+            json!({"name": "api", "provider": {"type": "static", "config": {"token": "t-secret-value"}}}),
         )
         .await;
     assert_eq!(code, 201);
@@ -2680,7 +2755,7 @@ async fn a_connect_callback_after_the_connection_was_replaced_keeps_the_newer_on
             .post(
                 "admin-tok",
                 "/v1/tenants/acme/connections",
-                json!({"name": "crm", "provider": {"type": "static", "config": {"token": "x"}}}),
+                json!({"name": "crm", "provider": {"type": "static", "config": {"token": "x-secret-value"}}}),
             )
             .await;
         assert_eq!(code, 409);
@@ -2688,7 +2763,7 @@ async fn a_connect_callback_after_the_connection_was_replaced_keeps_the_newer_on
             .put(
                 "admin-tok",
                 "/v1/tenants/nobody/connections/crm",
-                json!({"provider": {"type": "static", "config": {"token": "x"}}}),
+                json!({"provider": {"type": "static", "config": {"token": "x-secret-value"}}}),
             )
             .await;
         assert_eq!(code, 404);
@@ -2696,7 +2771,7 @@ async fn a_connect_callback_after_the_connection_was_replaced_keeps_the_newer_on
             .post(
                 "admin-tok",
                 "/v1/tenants/nobody/connections",
-                json!({"name": "crm", "provider": {"type": "static", "config": {"token": "x"}}}),
+                json!({"name": "crm", "provider": {"type": "static", "config": {"token": "x-secret-value"}}}),
             )
             .await;
         assert_eq!(code, 404);

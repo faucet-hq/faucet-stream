@@ -76,6 +76,52 @@ pub struct InspectSummary {
     pub by_reason: BTreeMap<String, usize>,
     pub by_error_kind: BTreeMap<String, usize>,
     pub sample: Vec<EnvelopeSummary>,
+    /// A byte or time limit stopped sampling: the counts are complete, the
+    /// sample is not (only set for a bounded inspect, e.g. over HTTP).
+    #[serde(default)]
+    pub samples_truncated: bool,
+}
+
+/// Bounds on what one [`inspect_limited`] call may collect. The CLI reads the
+/// operator's own files and passes [`InspectLimits::unlimited`]; the server
+/// bounds a caller-chosen request.
+#[derive(Debug, Clone, Copy)]
+pub struct InspectLimits {
+    /// At most this many sampled envelopes.
+    pub max_samples: usize,
+    /// At most this many bytes of sampled payload (serialized size).
+    pub max_sample_bytes: usize,
+    /// Sampling stops after this long (counting continues).
+    pub deadline: Option<std::time::Duration>,
+}
+
+impl InspectLimits {
+    /// The server's ceiling for one request.
+    pub const MAX_INSPECT_SAMPLES: usize = 1_000;
+    /// The server's payload byte budget.
+    pub const MAX_INSPECT_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+    /// The server's sampling deadline.
+    pub const INSPECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// No bound beyond the sample count.
+    pub fn unlimited(max_samples: usize) -> Self {
+        Self {
+            max_samples,
+            max_sample_bytes: usize::MAX,
+            deadline: None,
+        }
+    }
+
+    /// The server's bounds for a request asking for `requested` samples
+    /// (`0` = the default 5, clamped to [`Self::MAX_INSPECT_SAMPLES`]).
+    pub fn server(requested: usize) -> Self {
+        let n = if requested == 0 { 5 } else { requested };
+        Self {
+            max_samples: n.min(Self::MAX_INSPECT_SAMPLES),
+            max_sample_bytes: Self::MAX_INSPECT_SAMPLE_BYTES,
+            deadline: Some(Self::INSPECT_DEADLINE),
+        }
+    }
 }
 
 /// Outcome of a [`replay`] run.
@@ -119,6 +165,26 @@ pub fn inspect(
     sample_limit: usize,
     dec: &DlqDecryptor,
 ) -> CliResult<InspectSummary> {
+    inspect_limited(
+        location,
+        reason,
+        dec,
+        InspectLimits::unlimited(sample_limit),
+    )
+}
+
+/// [`inspect`] under explicit [`InspectLimits`]: a limit stops sampling, never
+/// counting, and sets `samples_truncated`.
+pub fn inspect_limited(
+    location: &str,
+    reason: Option<&str>,
+    dec: &DlqDecryptor,
+    limits: InspectLimits,
+) -> CliResult<InspectSummary> {
+    let started = std::time::Instant::now();
+    let mut sample_bytes = 0usize;
+    let mut truncated = false;
+    let sample_limit = limits.max_samples;
     let reason = validate_reason(reason)?;
     let files = expand_location(location)?;
     let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
@@ -136,8 +202,15 @@ pub fn inspect(
         *by_error_kind
             .entry(e.error_kind.clone().unwrap_or_else(|| "unknown".into()))
             .or_default() += 1;
-        if sample.len() < sample_limit {
-            sample.push(EnvelopeSummary::from(&e));
+        if sample.len() < sample_limit && !truncated {
+            let size = e.payload.to_string().len();
+            let out_of_time = limits.deadline.is_some_and(|d| started.elapsed() > d);
+            if out_of_time || sample_bytes.saturating_add(size) > limits.max_sample_bytes {
+                truncated = true;
+            } else {
+                sample_bytes += size;
+                sample.push(EnvelopeSummary::from(&e));
+            }
         }
         Ok(())
     })?;
@@ -153,6 +226,7 @@ pub fn inspect(
         by_reason,
         by_error_kind,
         sample,
+        samples_truncated: truncated,
     })
 }
 

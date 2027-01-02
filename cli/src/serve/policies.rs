@@ -668,42 +668,65 @@ pub struct DiffLine {
     pub text: String,
 }
 
-/// A line diff of `before` → `after` (longest common subsequence).
+/// Most LCS table cells a [`line_diff`] allocates; a bigger middle falls back
+/// to one removed block and one added block.
+pub const MAX_DIFF_CELLS: usize = 4_000_000;
+
+/// A line diff of `before` → `after`: the common prefix and suffix are kept,
+/// the middle uses a longest common subsequence while it fits in
+/// [`MAX_DIFF_CELLS`] and is otherwise one removed block then one added block
+/// (coarser, still a true difference: applying it reproduces the draft).
 pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
     let a: Vec<&str> = before.lines().collect();
     let b: Vec<&str> = after.lines().collect();
-    let (n, m) = (a.len(), b.len());
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
     let line = |op: char, t: &str| DiffLine {
         op,
         text: t.to_string(),
     };
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push(line(' ', a[i]));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            out.push(line('-', a[i]));
-            i += 1;
-        } else {
-            out.push(line('+', b[j]));
-            j += 1;
-        }
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
     }
-    out.extend(a[i..].iter().map(|t| line('-', t)));
-    out.extend(b[j..].iter().map(|t| line('+', t)));
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let (ma, mb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let mut out: Vec<DiffLine> = a[..pre].iter().map(|t| line(' ', t)).collect();
+    let (n, m) = (ma.len(), mb.len());
+    if n.saturating_mul(m) > MAX_DIFF_CELLS {
+        out.extend(ma.iter().map(|t| line('-', t)));
+        out.extend(mb.iter().map(|t| line('+', t)));
+    } else {
+        let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i][j] = if ma[i] == mb[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if ma[i] == mb[j] {
+                out.push(line(' ', ma[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                out.push(line('-', ma[i]));
+                i += 1;
+            } else {
+                out.push(line('+', mb[j]));
+                j += 1;
+            }
+        }
+        out.extend(ma[i..].iter().map(|t| line('-', t)));
+        out.extend(mb[j..].iter().map(|t| line('+', t)));
+    }
+    out.extend(a[a.len() - suf..].iter().map(|t| line(' ', t)));
     out
 }
 

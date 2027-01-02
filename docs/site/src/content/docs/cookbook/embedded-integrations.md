@@ -97,6 +97,17 @@ credentials are registered with the redaction registry, so they never reach a
 log line or an error body. `PUT …/connections/{name}` replaces one (that is how
 a tenant reconnects), `DELETE` removes it.
 
+**Limits.** A credential value (a token, secret, password, key) must be at
+least 8 characters: a shorter one cannot be redacted without rewriting ordinary
+words in every message, so it is refused with `422` (a connection stored before
+this limit keeps working, with a warning in the log). A connection holds at
+most 32 credential values and a 16 KiB spec, a tenant at most 100 connections
+and 4,096 distinct credential values across them (`503` "credential capacity"
+when full). The values a connection holds are redacted while it exists and
+released when it is deleted, replaced or its tenant is deleted; a value two
+connections share stays redacted until both are gone. Keys that name where a
+credential is (`*_path`, `*_url`, `*_field`, `*_name`) are not credentials.
+
 **Refresh-token rotation.** An `oauth2_refresh` connection writes every
 rotated refresh token back into its sealed record, so the next run — on any
 cluster instance — presents the current one.

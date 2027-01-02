@@ -10329,7 +10329,8 @@ macro_rules! impl_sql_history {
                 let body: String = row.try_get("body").map_err(backend)?;
                 let mut ds: catalog::CatalogDataset =
                     sql::decode_json(&body, "catalog dataset")?;
-                catalog::apply_annotation(&mut ds, annotation);
+                catalog::apply_annotation_checked(&mut ds, annotation)
+                    .map_err($crate::serve::history::HistoryError::Rejected)?;
                 sqlx::query(&self.stmts.catalog_upsert_dataset)
                     .bind(&ds.id)
                     .bind(&ds.uri)

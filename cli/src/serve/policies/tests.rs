@@ -164,6 +164,21 @@ fn parse_draft_reports_the_line() {
 }
 
 #[test]
+fn a_huge_middle_falls_back_to_one_removed_and_one_added_block() {
+    let before: String = (0..3000).map(|i| format!("a{i}\n")).collect();
+    let after: String = (0..3000).map(|i| format!("b{i}\n")).collect();
+    let d = line_diff(
+        &format!("head\n{before}tail\n"),
+        &format!("head\n{after}tail\n"),
+    );
+    assert_eq!(d.len(), 2 + 6000);
+    assert_eq!(d[0].op, ' ');
+    assert!(d[1..3001].iter().all(|l| l.op == '-'));
+    assert!(d[3001..6001].iter().all(|l| l.op == '+'));
+    assert_eq!(d.last().unwrap().text, "tail");
+}
+
+#[test]
 fn line_diff_marks_changes() {
     let d = line_diff("a\nb\nc\n", "a\nc\nd\n");
     let ops: String = d.iter().map(|l| l.op).collect();

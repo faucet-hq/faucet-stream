@@ -214,6 +214,10 @@ impl From<crate::serve::history::HistoryError> for ServeError {
                 ..
             } => ServeError::Unavailable(format!("history unavailable: {e}; retry shortly")),
             HistoryError::VersionNotFound { .. } => ServeError::NotFound,
+            HistoryError::Rejected(m) => ServeError::Unprocessable {
+                message: m,
+                details: None,
+            },
             HistoryError::TemplateKindConflict { .. }
             | HistoryError::StaleEvidence(_)
             | HistoryError::LaunchRaced { .. } => ServeError::Conflict(e.to_string()),

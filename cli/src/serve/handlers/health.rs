@@ -32,9 +32,21 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    // Anonymous endpoint: a trigger's name is replaced by an opaque id (the
+    // named list is behind the token on `GET /v1/triggers`).
     #[cfg(feature = "triggers")]
-    let triggers =
-        serde_json::to_value(state.triggers().snapshot()).unwrap_or(serde_json::Value::Null);
+    let triggers = {
+        let mut v =
+            serde_json::to_value(state.triggers().snapshot()).unwrap_or(serde_json::Value::Null);
+        if let Some(items) = v.as_array_mut() {
+            for t in items {
+                if let Some(name) = t["name"].as_str().map(crate::serve::feeds::opaque_id) {
+                    t["name"] = serde_json::Value::String(name);
+                }
+            }
+        }
+        v
+    };
     #[cfg(not(feature = "triggers"))]
     let triggers = serde_json::Value::Array(vec![]);
     let degraded = if state.history().degraded() {

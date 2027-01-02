@@ -384,7 +384,10 @@ async fn annotate(args: CatalogAnnotateArgs) -> CliResult<()> {
         .store
         .catalog_annotate(&id, &annotation)
         .await
-        .map_err(|e| CliError::Internal(format!("catalog write: {e}")))?;
+        .map_err(|e| match e {
+            crate::serve::history::HistoryError::Rejected(m) => CliError::Config(m),
+            e => CliError::Internal(format!("catalog write: {e}")),
+        })?;
     let updated = resolve_dataset(&handle, &id, false)
         .await?
         .ok_or_else(|| CliError::Internal("dataset vanished while annotating".to_string()))?;

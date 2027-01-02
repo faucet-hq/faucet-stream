@@ -1223,6 +1223,11 @@ pub enum HistoryError {
         expected: Option<u32>,
         found: Option<u32>,
     },
+    /// The write was refused because its content breaks a stored-size rule
+    /// (a catalog annotation past its caps); nothing was written. The caller
+    /// sent something it must change, so retrying the same call cannot help.
+    #[error("{0}")]
+    Rejected(String),
 }
 
 impl HistoryError {

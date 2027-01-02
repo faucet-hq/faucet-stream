@@ -275,6 +275,94 @@ pub fn apply_annotation(ds: &mut CatalogDataset, ann: &CatalogAnnotation) {
     }
 }
 
+/// Most owners a dataset can name.
+pub const MAX_OWNERS: usize = 50;
+/// Longest owner string.
+pub const MAX_OWNER_LEN: usize = 256;
+/// Most consumers one dataset can hold.
+pub const MAX_CONSUMERS: usize = 200;
+/// Longest consumer name.
+pub const MAX_CONSUMER_NAME_LEN: usize = 128;
+/// Longest consumer kind.
+pub const MAX_CONSUMER_KIND_LEN: usize = 64;
+/// Longest consumer contact.
+pub const MAX_CONSUMER_CONTACT_LEN: usize = 256;
+/// Most columns one consumer can list.
+pub const MAX_CONSUMER_COLUMNS: usize = 500;
+/// Longest column name a consumer lists.
+pub const MAX_CONSUMER_COLUMN_LEN: usize = 128;
+
+/// Check the merged dataset against the annotation caps. An already over-cap
+/// record can only shrink: the check applies to the result of the merge.
+pub fn validate_annotated(ds: &CatalogDataset) -> Result<(), String> {
+    if ds.owners.len() > MAX_OWNERS {
+        return Err(format!("a dataset can name at most {MAX_OWNERS} owners"));
+    }
+    if let Some(o) = ds.owners.iter().find(|o| o.chars().count() > MAX_OWNER_LEN) {
+        return Err(format!(
+            "an owner is longer than {MAX_OWNER_LEN} characters ({} …)",
+            o.chars().take(16).collect::<String>()
+        ));
+    }
+    if ds.consumers.len() > MAX_CONSUMERS {
+        return Err(format!(
+            "a dataset can hold at most {MAX_CONSUMERS} consumers"
+        ));
+    }
+    for c in &ds.consumers {
+        let label = c.name.chars().take(32).collect::<String>();
+        if c.name.chars().count() > MAX_CONSUMER_NAME_LEN {
+            return Err(format!(
+                "a consumer name is longer than {MAX_CONSUMER_NAME_LEN} characters ({label} …)"
+            ));
+        }
+        if c.kind
+            .as_deref()
+            .is_some_and(|k| k.chars().count() > MAX_CONSUMER_KIND_LEN)
+        {
+            return Err(format!(
+                "consumer '{label}': kind is longer than {MAX_CONSUMER_KIND_LEN} characters"
+            ));
+        }
+        if c.contact
+            .as_deref()
+            .is_some_and(|k| k.chars().count() > MAX_CONSUMER_CONTACT_LEN)
+        {
+            return Err(format!(
+                "consumer '{label}': contact is longer than {MAX_CONSUMER_CONTACT_LEN} characters"
+            ));
+        }
+        if c.columns.len() > MAX_CONSUMER_COLUMNS {
+            return Err(format!(
+                "consumer '{label}': at most {MAX_CONSUMER_COLUMNS} columns"
+            ));
+        }
+        if c.columns
+            .iter()
+            .any(|x| x.chars().count() > MAX_CONSUMER_COLUMN_LEN)
+        {
+            return Err(format!(
+                "consumer '{label}': a column name is longer than {MAX_CONSUMER_COLUMN_LEN} characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`apply_annotation`] then [`validate_annotated`]: the merge is applied to a
+/// copy, and the dataset is replaced only when the result is within the caps
+/// (a shrinking replace of an over-cap record passes once it is within them).
+pub fn apply_annotation_checked(
+    ds: &mut CatalogDataset,
+    ann: &CatalogAnnotation,
+) -> Result<(), String> {
+    let mut merged = ds.clone();
+    apply_annotation(&mut merged, ann);
+    validate_annotated(&merged)?;
+    *ds = merged;
+    Ok(())
+}
+
 /// One schema-timeline entry. Appended only when the observed schema's content
 /// hash differs from the previous entry, so the timeline stays compact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1856,6 +1944,78 @@ mod tests {
         assert!(d2.iter().all(|e| e.src_uri != "x"));
         // Unknown root: nothing.
         assert!(lineage_slice(edges, Some("nope"), 3).is_empty());
+    }
+
+    fn consumer(name: &str) -> CatalogConsumer {
+        CatalogConsumer {
+            name: name.into(),
+            kind: None,
+            contact: None,
+            columns: Vec::new(),
+            registered_by: "t".into(),
+            registered_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn annotation_caps_refuse_each_oversize_part() {
+        let mut d = ds("s3://b/x", "s3", Utc::now());
+        let too_many_owners = CatalogAnnotation {
+            owners: Some((0..=MAX_OWNERS).map(|i| format!("o{i}")).collect()),
+            ..Default::default()
+        };
+        assert!(apply_annotation_checked(&mut d, &too_many_owners).is_err());
+        assert!(
+            d.owners.is_empty(),
+            "a refused merge leaves the record alone"
+        );
+
+        let long_owner = CatalogAnnotation {
+            owners: Some(vec!["x".repeat(MAX_OWNER_LEN + 1)]),
+            ..Default::default()
+        };
+        assert!(apply_annotation_checked(&mut d, &long_owner).is_err());
+
+        let mut c = consumer(&"n".repeat(MAX_CONSUMER_NAME_LEN + 1));
+        let ann = |c: CatalogConsumer| CatalogAnnotation {
+            consumers: vec![c],
+            ..Default::default()
+        };
+        assert!(apply_annotation_checked(&mut d, &ann(c.clone())).is_err());
+        c = consumer("ok");
+        c.kind = Some("k".repeat(MAX_CONSUMER_KIND_LEN + 1));
+        assert!(apply_annotation_checked(&mut d, &ann(c.clone())).is_err());
+        c.kind = None;
+        c.contact = Some("c".repeat(MAX_CONSUMER_CONTACT_LEN + 1));
+        assert!(apply_annotation_checked(&mut d, &ann(c.clone())).is_err());
+        c.contact = None;
+        c.columns = (0..=MAX_CONSUMER_COLUMNS)
+            .map(|i| format!("c{i}"))
+            .collect();
+        assert!(apply_annotation_checked(&mut d, &ann(c.clone())).is_err());
+        c.columns = vec!["z".repeat(MAX_CONSUMER_COLUMN_LEN + 1)];
+        assert!(apply_annotation_checked(&mut d, &ann(c)).is_err());
+        assert!(d.consumers.is_empty());
+    }
+
+    #[test]
+    fn the_201st_consumer_is_refused_and_a_replace_can_shrink() {
+        let mut d = ds("s3://b/y", "s3", Utc::now());
+        d.consumers = (0..MAX_CONSUMERS)
+            .map(|i| consumer(&format!("c{i}")))
+            .collect();
+        let extra = CatalogAnnotation {
+            consumers: vec![consumer("one-more")],
+            ..Default::default()
+        };
+        assert!(apply_annotation_checked(&mut d, &extra).is_err());
+        let shrink = CatalogAnnotation {
+            consumers: vec![consumer("only")],
+            replace_consumers: true,
+            ..Default::default()
+        };
+        apply_annotation_checked(&mut d, &shrink).unwrap();
+        assert_eq!(d.consumers.len(), 1);
     }
 }
 

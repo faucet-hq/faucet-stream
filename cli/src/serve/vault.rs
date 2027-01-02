@@ -144,6 +144,39 @@ impl Vault {
         }
     }
 
+    /// A keyed tag over `data` under `context` (SHA-256 of the current
+    /// vault key, the context and the data, hex, 32 characters). Callers bind
+    /// fixed-length data, so the prefix construction is not extendable.
+    pub fn tag(&self, context: &str, data: &str) -> String {
+        Self::tag_under(&self.secrets[0], context, data)
+    }
+
+    fn tag_under(secret: &str, context: &str, data: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(secret.as_bytes());
+        h.update([0u8]);
+        h.update(context.as_bytes());
+        h.update([0u8]);
+        h.update(data.as_bytes());
+        h.finalize()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Whether `tag` is [`tag`](Self::tag) of `data` under the current key or
+    /// any previous one (so a rotation keeps in-flight values valid).
+    pub fn tag_is_valid(&self, context: &str, data: &str, tag: &str) -> bool {
+        self.secrets.iter().any(|s| {
+            crate::serve::auth::constant_time_eq(
+                Self::tag_under(s, context, data).as_bytes(),
+                tag.as_bytes(),
+            )
+        })
+    }
+
     /// The binding context of a tenant connection's credentials.
     pub fn connection_context(tenant: &str, name: &str) -> String {
         format!("connection:{tenant}/{name}")

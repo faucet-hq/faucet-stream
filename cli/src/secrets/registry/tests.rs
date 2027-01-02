@@ -508,3 +508,54 @@ fn a_secret_is_scrubbed_as_soon_as_it_is_registered_under_churn() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     churn.join().unwrap();
 }
+
+/// #1190 SERVE-API-M1: tenant-connection holds are counted and releasable, and
+/// a release never removes what the server pinned, what another registrar
+/// protected, or (it restores) what an ordinary registration displaced.
+#[test]
+#[serial]
+fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
+    for s in [
+        "hold-shared-value",
+        "hold-pinned-value",
+        "hold-plain-value",
+        "hold-owned-value",
+    ] {
+        unregister(s);
+    }
+    // Two connections share a value: one release keeps it, the last drops it.
+    hold_protected("hold-shared-value");
+    hold_protected("hold-shared-value");
+    release_protected("hold-shared-value");
+    assert_eq!(redact("x hold-shared-value"), "x ***");
+    release_protected("hold-shared-value");
+    assert_eq!(redact("x hold-shared-value"), "x hold-shared-value");
+
+    // A pinned (server) value is never removed by a release.
+    register_pinned("hold-pinned-value");
+    hold_protected("hold-pinned-value");
+    release_protected("hold-pinned-value");
+    assert_eq!(redact("hold-pinned-value"), "***");
+
+    // An ordinary registration the hold displaced is restored on release.
+    register("hold-plain-value");
+    hold_protected("hold-plain-value");
+    release_protected("hold-plain-value");
+    assert_eq!(redact("hold-plain-value"), "***");
+
+    // Another registrar taking ownership keeps it past the release.
+    hold_protected("hold-owned-value");
+    register_protected("hold-owned-value");
+    release_protected("hold-owned-value");
+    assert_eq!(redact("hold-owned-value"), "***");
+    // A release with no hold is a no-op.
+    release_protected("hold-never-held");
+    for s in [
+        "hold-shared-value",
+        "hold-pinned-value",
+        "hold-plain-value",
+        "hold-owned-value",
+    ] {
+        unregister(s);
+    }
+}

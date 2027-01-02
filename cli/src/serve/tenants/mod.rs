@@ -11,6 +11,7 @@
 
 pub mod connect;
 pub mod metrics;
+pub mod secrets;
 pub use crate::serve::vault;
 
 use crate::auth_catalog::AuthCatalog;
@@ -211,26 +212,10 @@ fn open_connection(rt: &TenantsRuntime, c: &ConnectionRecord) -> Result<(Value, 
             Value::String(provider.client_secret.clone()),
         );
     }
-    register_secrets(&spec);
+    let values = collect_secret_values(&spec);
+    secrets::warn_if_over_limits(&c.tenant, &c.name, &values);
+    secrets::set_connection(&c.tenant, &c.name, values);
     Ok((spec, hosted))
-}
-
-/// Whether a provider-config key holds a credential.
-fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if k.ends_with("_url") || k == "client_id" || k == "token_type" {
-        return false;
-    }
-    [
-        "secret",
-        "token",
-        "password",
-        "key",
-        "credential",
-        "assertion",
-    ]
-    .iter()
-    .any(|needle| k.contains(needle))
 }
 
 /// The shortest tenant-supplied string once registered for redaction.
@@ -239,36 +224,17 @@ fn is_secret_key(key: &str) -> bool {
 )]
 pub const MIN_TENANT_SECRET_LEN: usize = 12;
 
-/// Values under a credential-looking key that are not credentials, and would
-/// mask that word in every tenant's and admin's output if registered (the
-/// redaction set is process-wide).
-const NOT_SECRETS: &[&str] = &[
-    "http", "https", "true", "false", "null", "none", "bearer", "basic", "token", "secret",
-    "password", "default", "client", "admin", "user", "test", "oauth", "oauth2",
-];
+#[cfg(test)]
+use secrets::plausible_secret;
+use secrets::{collect_secret_values, is_secret_key};
 
-/// Whether a credential-keyed value is worth redacting: anything the
-/// registry accepts except a common word.
-fn plausible_secret(s: &str) -> bool {
-    let t = s.trim();
-    !NOT_SECRETS.iter().any(|w| t.eq_ignore_ascii_case(w))
-}
-
-/// Register every credential-looking string in a provider spec for redaction.
+/// Hold every credential-looking string in a provider spec for redaction for
+/// the life of the process (no owning connection; used where a spec is not
+/// stored, and by tests). Connections go through [`secrets::set_connection`].
 pub fn register_secrets(value: &Value) {
-    fn walk(v: &Value, secret: bool) {
-        match v {
-            Value::String(s) if secret && plausible_secret(s) => {
-                crate::secrets::registry::register_protected(s)
-            }
-            Value::Object(m) => m
-                .iter()
-                .for_each(|(k, v)| walk(v, secret || is_secret_key(k))),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, secret)),
-            _ => {}
-        }
+    for v in collect_secret_values(value) {
+        crate::secrets::registry::register_protected(&v);
     }
-    walk(value, false);
 }
 
 fn catalog_builder(state: ServerState, tenant: String, names: BTreeSet<String>) -> CatalogBuilder {
@@ -1428,6 +1394,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     }
 
     history.tenant_delete(tenant).await.map_err(store_err)?;
+    secrets::clear_tenant(tenant);
     metrics::refresh_connection_gauges(state).await;
     Ok(report)
 }
@@ -1590,6 +1557,37 @@ mod tests {
         ));
         let v = state.tenants().vault.clone().unwrap();
         (state, v)
+    }
+
+    /// #1190 SERVE-API-L25: a connection sealed under another key blocks only
+    /// the rows that name it; the tenant's other connections still open.
+    #[tokio::test]
+    async fn an_unopenable_connection_blocks_only_its_own_name() {
+        let (state, v) = state_with_vault();
+        state
+            .history()
+            .tenant_insert(&tenant("acme"))
+            .await
+            .unwrap();
+        let good = serde_json::json!({"type": "static", "config": {"token": "abcdefgh-good"}});
+        state
+            .history()
+            .connection_upsert(&conn(&v, "acme", "good", good))
+            .await
+            .unwrap();
+        let other = Vault::new("fedcba9876543210fedcba9876543210", &[]).unwrap();
+        let bad = serde_json::json!({"type": "static", "config": {"token": "abcdefgh-bad"}});
+        state
+            .history()
+            .connection_upsert(&conn(&other, "acme", "bad", bad))
+            .await
+            .unwrap();
+        let scope = scope(&state, "acme").await.expect("the tenant still loads");
+        assert!(scope.connections.contains_key("good"));
+        assert!(!scope.connections.contains_key("bad"));
+        let why = scope.blocked.get("bad").expect("the bad one is blocked");
+        assert!(why.contains("cannot be opened"), "{why}");
+        assert!(!why.contains("abcdefgh"), "no secret in the reason: {why}");
     }
 
     /// Reads a connection as it was before a concurrent reconnect.

@@ -252,6 +252,10 @@ pub struct BackfillSubmitResponse {
     pub descriptor: String,
     pub planned: usize,
     pub submitted: usize,
+    /// `true` when a unit was refused and the rest were not submitted: re-POST
+    /// the same request with `resume: true` (the unit keys make that safe).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
     pub units: Vec<BackfillUnitRun>,
 }
 
@@ -421,16 +425,16 @@ pub async fn submit_backfill(
     let planned = units.len();
     let mut reports = Vec::with_capacity(planned);
     let mut submitted = 0usize;
-    let mut queue_full = false;
+    let mut stopped: Option<String> = None;
     for unit in units {
-        if queue_full {
+        if let Some(why) = &stopped {
             reports.push(BackfillUnitRun {
                 unit: unit.id.clone(),
                 start: unit.start.to_rfc3339(),
                 end: unit.end.to_rfc3339(),
                 status: "not_submitted".into(),
                 run_id: None,
-                error: Some(QUEUE_FULL.into()),
+                error: Some(why.clone()),
             });
             continue;
         }
@@ -509,7 +513,7 @@ pub async fn submit_backfill(
             Err(ServeError::QueueFull { .. }) => {
                 // Deterministic idempotency keys make the whole request
                 // re-POSTable: submitted units replay, the rest submit then.
-                queue_full = true;
+                stopped = Some(QUEUE_FULL.to_string());
                 reports.push(BackfillUnitRun {
                     unit: unit.id.clone(),
                     start: unit.start.to_rfc3339(),
@@ -517,6 +521,24 @@ pub async fn submit_backfill(
                     status: "not_submitted".into(),
                     run_id: None,
                     error: Some(QUEUE_FULL.into()),
+                });
+            }
+            // Units already submitted keep their runs: a later refusal must not
+            // turn the whole answer into a bare error that loses their ids.
+            // The same deterministic keys make a re-POST resume the rest.
+            Err(other) if submitted > 0 && resumable_refusal(&other) => {
+                let why = format!(
+                    "{} — re-POST the same request with `\"resume\": true` to continue",
+                    other
+                );
+                stopped = Some(why.clone());
+                reports.push(BackfillUnitRun {
+                    unit: unit.id.clone(),
+                    start: unit.start.to_rfc3339(),
+                    end: unit.end.to_rfc3339(),
+                    status: "not_submitted".into(),
+                    run_id: None,
+                    error: Some(why),
                 });
             }
             Err(other) => return Err(other),
@@ -530,9 +552,22 @@ pub async fn submit_backfill(
             descriptor,
             planned,
             submitted,
+            resume: stopped.is_some(),
             units: reports,
         }),
     ))
+}
+
+/// A refusal that can clear on its own (or by the caller fixing one unit's
+/// input), so the units already submitted stay reported and a re-POST resumes.
+fn resumable_refusal(e: &ServeError) -> bool {
+    matches!(
+        e,
+        ServeError::Draining
+            | ServeError::Unavailable(_)
+            | ServeError::TooManyRequests(_)
+            | ServeError::Unprocessable { .. }
+    )
 }
 
 const QUEUE_FULL: &str =

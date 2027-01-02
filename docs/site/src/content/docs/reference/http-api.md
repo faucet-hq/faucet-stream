@@ -72,6 +72,12 @@ principals:
 faucet serve --auth-config auth.yaml
 ```
 
+The `Bearer` scheme name is matched case-insensitively (RFC 9110). Denials of
+an authenticated principal are audited once per (principal, action) and minute:
+the row of the next window carries `detail: {"suppressed": n}` for the denials
+that were counted but not written (`faucet_serve_audit_suppressed_total`), and
+at most 120 denial rows are written per minute across principals.
+
 Tokens resolve `${env:VAR}`, `${file:PATH}`, `${secret:VAR}` and secret-manager
 references (`${vault:…}`, `${aws-sm:…}`, …) when the server starts; a variable
 or file that does not resolve refuses the start, and a token that still holds
@@ -209,7 +215,10 @@ Two entries are POSTs a **read** token can reach, because they change nothing:
   caller-supplied, so a read token can ask the server to read a path on its
   filesystem. That is the same trust boundary as run logs (which carry record
   data), and the reason the control plane is not meant to face the public
-  internet.
+  internet. The request is bounded: `limit` is clamped to 1,000 samples (0 = 5),
+  sampled payloads to 4 MiB and the sampling to 60 seconds; counts stay
+  complete and `samples_truncated` says when a limit cut the sample. Every
+  inspect is audited as `dlq.inspect` (location, reason, counts; no payload).
 
 A request whose role lacks the route's required permission gets `403 forbidden`
 (and a `denied` audit record). `--auth-config` is mutually exclusive with
@@ -743,7 +752,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `GET` | `/v1/overview` | `200` | Fleet trends over the run history for the console's Overview page (`since`, `until`, `bucket`, `pipeline`, `pool`, `label`, `tenant`, `stale_after`, `top`) — viewer / `RunRead` |
 | `GET` | `/v1/runs/{id}/config` | `200` | The run's stored config (`{format, body, redacted}`); masked below an unscoped admin; `404` when none was stored (only clustered runs store one) — `RunRead`, audit `run.config` |
 | `GET` | `/v1/runs/{id}/logs` | `200` | Stream the run's logs (`text/event-stream`), or read persisted logs with `?format=jsonl\|text` |
-| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator) |
+| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator). When a unit is refused after others were submitted (draining, history unavailable, a per-unit limit or validation), the answer is still `202` with every unit's report, the rest `not_submitted`, and `resume: true`; re-POST the same request with `resume: true` to continue |
 | `GET` | `/v1/audit` | `200` | Read the audit log — **admin only** (RBAC). Filters: `principal`, `action`, `result`, `tenant`, `since`, `until`, `limit`; page with `before=<next_before>`. Each entry's `target` names what was touched (`template:<id>@<version>`, `connection:<tenant>/<name>`, `origin:<name>`, `mcp:<tool>`); an MCP tool call is one entry per call, under the calling principal, `result: error` when the tool failed |
 | `GET` | `/v1/audit/{id}` | `200` | One audit entry; `404` once purged — **admin only** |
 | `POST` | `/v1/reload` | `200` / `422` | Hot-reload the `--default-config` merge base — **admin only** (RBAC). No-op (`reloaded:false`) if no default-config; `422` (old config kept) if the new one is invalid. A reload answers `{reloaded, path, loaded_at}`. Like startup it protects the environment variables, files and state directory the new file names from caller-submitted configs |
@@ -796,7 +805,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `GET` | `/v1/triggers` | `200` | The `--triggers` file's triggers with live health, `last_fire`, `fired_total` / `errors_total` since start, and for a webhook its `methods`, `debounce_secs`, `dedupe_header` and accepted `content_types` (viewer / `StatusRead`; `triggers` feature) |
 | `GET` | `/healthz` | `200` | Liveness (unauthenticated) |
 | `GET` | `/v1/cluster` | `200` | The live cluster members (instance id, listen address, pools, capabilities, clock offset, running and maximum runs) for the console's Settings page — viewer / `RunRead`, not for a tenant-scoped principal |
-| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated, aggregates only: the members are read through `GET /v1/cluster`); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
+| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated, aggregates only: the members are read through `GET /v1/cluster`; the `feeds` and `triggers` lists carry opaque ids, never names, with `*_count` beside them); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
 | `GET` | `/metrics` | `200` | Prometheus exposition (unauthenticated) |
 
 ### `POST /v1/runs`
@@ -1282,7 +1291,10 @@ with the same exactly-once rules as [`faucet state`](/faucet-stream/reference/cl
 is named the same way, and its pipeline name must equal `{pipeline}`. A
 mutation answers `409` while the row's run lease is live or this server has a
 run of the pipeline in flight, unless `force`. Every call is admin-only and
-audited (`state.get` / `state.set` / `state.reset`; status as `status`).
+audited (`state.get` / `state.set` / `state.reset`; status as `status`); a set or
+reset row names its target (`state:<pipeline>/<row>`) and flags (`dry_run`,
+`force`, `kind`), never the bookmark value. `dlq.discard` and the local-output
+delete and cleanup rows likewise carry their target and a detail object.
 
 ### Mirror status
 

@@ -2029,6 +2029,7 @@ paths:
                   descriptor: { type: string }
                   planned: { type: integer }
                   submitted: { type: integer }
+                  resume: { type: boolean, description: "Present and true when a unit was refused and the rest were not submitted: re-POST the same request with `resume: true`" }
                   units:
                     type: array
                     items:
@@ -4141,7 +4142,7 @@ paths:
                     items:
                       type: object
                       properties:
-                        name: { type: string }
+                        name: { type: string, description: "An opaque id (the first 12 hex digits of the SHA-256 of the trigger's name): this endpoint is anonymous. The named list is `GET /v1/triggers`." }
                         healthy: { type: boolean, description: "false when the watcher is in error backoff." }
                   feeds:
                     type: object
@@ -4151,8 +4152,14 @@ paths:
                       started: { type: boolean, description: "Whether this server runs the feed scheduler (it starts when the first feed exists)." }
                       store_ok: { type: boolean, description: "false when a feed store could not be opened or read on the last pass." }
                       feeds: { type: integer }
-                      stalled: { type: array, items: { type: string }, description: "`<feed>/<delivery>` of every stalled delivery." }
-                      held: { type: array, items: { type: string }, description: "`<feed>/<delivery>` of every held delivery." }
+                      stalled: { type: array, items: { type: string }, description: "An opaque id (first 12 hex digits of the SHA-256 of `<tenant>/<feed>/<delivery>`) of every stalled delivery; the names are behind the token on `GET /v1/feeds`." }
+                      stalled_count: { type: integer }
+                      held: { type: array, items: { type: string }, description: "Opaque ids of every held delivery (as `stalled`)." }
+                      held_count: { type: integer }
+                      secret_unreadable: { type: array, items: { type: string }, description: "Opaque ids of feeds whose signature secret cannot be opened; omitted when none." }
+                      secret_unreadable_count: { type: integer }
+                      store_moved: { type: array, items: { type: string }, description: "Opaque ids of feeds whose events are in another store; omitted when none." }
+                      store_moved_count: { type: integer }
         "503":
           description: Not ready (history degraded or queue full).
           content:

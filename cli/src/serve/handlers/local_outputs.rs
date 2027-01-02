@@ -298,7 +298,22 @@ async fn audit(state: &ServerState, actor: &AuthContext, action: &str, report: &
     } else {
         format!("deleted={} skipped={}", report.deleted, report.skipped)
     };
-    crate::serve::audit::write(state, actor, action, None, None, &result).await;
+    let detail = serde_json::json!({
+        "scope": report.scope,
+        "deleted": report.deleted,
+        "skipped": report.skipped,
+        "bytes": report.bytes,
+    })
+    .to_string();
+    crate::serve::audit::write_target_detail(
+        state,
+        actor,
+        action,
+        format!("local_output:{}", report.scope),
+        detail,
+        &result,
+    )
+    .await;
 }
 
 /// The server's configured default retention window, in days (`0` = the

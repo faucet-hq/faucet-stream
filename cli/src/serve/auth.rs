@@ -28,6 +28,12 @@ pub const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED: usize = 10_000;
 /// `auth.failed` audit records written per window across all addresses.
 const MAX_AUDITS_PER_WINDOW: u32 = 60;
+/// Window over which repeated denials of one (principal, action) are coalesced.
+pub const DENIAL_WINDOW: Duration = Duration::from_secs(60);
+/// (principal, action) pairs tracked at once.
+const MAX_DENIAL_KEYS: usize = 10_000;
+/// Denial audit rows written per window across all principals.
+pub const MAX_DENIAL_AUDITS_PER_WINDOW: u32 = 120;
 /// A token shorter than this draws a startup warning.
 pub const MIN_TOKEN_LEN: usize = 16;
 
@@ -39,7 +45,11 @@ struct Window {
 
 impl Window {
     fn open(&self, now: Instant) -> bool {
-        now.duration_since(self.start) < FAILURE_WINDOW
+        self.open_for(now, FAILURE_WINDOW)
+    }
+
+    fn open_for(&self, now: Instant, window: Duration) -> bool {
+        now.duration_since(self.start) < window
     }
 }
 
@@ -49,6 +59,29 @@ impl Window {
 pub struct FailedAuth {
     by_source: Mutex<HashMap<String, Window>>,
     audits: Mutex<Option<Window>>,
+    denials: Mutex<DenialBook>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DenialWindow {
+    start: Instant,
+    suppressed: u64,
+}
+
+#[derive(Debug, Default)]
+struct DenialBook {
+    by_key: HashMap<(String, String), DenialWindow>,
+    written: Option<Window>,
+}
+
+/// What recording one authenticated denial decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialAudit {
+    /// Write an audit row; `suppressed_before` denials of the previous window
+    /// were counted but not written, and the row says so.
+    Write { suppressed_before: u64 },
+    /// Counted into the open window; the next window's row reports it.
+    Skip,
 }
 
 /// What recording one failed attempt decided.
@@ -112,6 +145,69 @@ impl FailedAuth {
         drop(map);
         Failure {
             audit: notable && self.audit_budget(now),
+        }
+    }
+
+    /// Decide whether an authenticated denial of `action` for `principal`
+    /// gets its own audit row. The first denial of a (principal, action) in a
+    /// [`DENIAL_WINDOW`] is written; later ones are counted, and the row of
+    /// the next window carries that count, so none is lost silently. A global
+    /// budget of [`MAX_DENIAL_AUDITS_PER_WINDOW`] rows bounds distinct keys.
+    pub fn record_denial(&self, principal: &str, action: &str, now: Instant) -> DenialAudit {
+        self.record_denial_capped(principal, action, now, MAX_DENIAL_KEYS)
+    }
+
+    fn record_denial_capped(
+        &self,
+        principal: &str,
+        action: &str,
+        now: Instant,
+        cap: usize,
+    ) -> DenialAudit {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (principal.to_string(), action.to_string());
+        let open = |w: &DenialWindow| now.duration_since(w.start) < DENIAL_WINDOW;
+        if let Some(w) = book.by_key.get_mut(&key)
+            && open(w)
+        {
+            w.suppressed = w.suppressed.saturating_add(1);
+            return DenialAudit::Skip;
+        }
+        if book.by_key.len() >= cap && !book.by_key.contains_key(&key) {
+            book.by_key.retain(|_, w| open(w));
+            if book.by_key.len() >= cap {
+                return DenialAudit::Skip;
+            }
+        }
+        let carried = book.by_key.get(&key).map_or(0, |w| w.suppressed);
+        let budget = match book.written.as_mut() {
+            Some(w) if w.open_for(now, DENIAL_WINDOW) => w,
+            _ => book.written.insert(Window {
+                start: now,
+                failures: 0,
+            }),
+        };
+        if budget.failures >= MAX_DENIAL_AUDITS_PER_WINDOW {
+            // Over the global budget: keep the count for this key's next row.
+            book.by_key.insert(
+                key,
+                DenialWindow {
+                    start: now,
+                    suppressed: carried.saturating_add(1),
+                },
+            );
+            return DenialAudit::Skip;
+        }
+        budget.failures += 1;
+        book.by_key.insert(
+            key,
+            DenialWindow {
+                start: now,
+                suppressed: 0,
+            },
+        );
+        DenialAudit::Write {
+            suppressed_before: carried,
         }
     }
 
@@ -189,6 +285,32 @@ fn extract_run_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/v1/runs/")?;
     let id = rest.split('/').next()?;
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Audit an authenticated denial, coalesced per (principal, action) and
+/// window (see [`FailedAuth::record_denial`]). The 403 does not depend on it.
+async fn audit_denial(
+    state: &ServerState,
+    ctx: &rbac::AuthContext,
+    action: &str,
+    run_id: Option<String>,
+) {
+    match state
+        .failed_auth()
+        .record_denial(&ctx.principal, action, Instant::now())
+    {
+        DenialAudit::Write {
+            suppressed_before: 0,
+        } => audit::write(state, ctx, action, run_id, None, "denied").await,
+        DenialAudit::Write { suppressed_before } => {
+            let detail = serde_json::json!({ "suppressed": suppressed_before }).to_string();
+            audit::write_detail(state, ctx, action, run_id, detail, "denied").await;
+        }
+        DenialAudit::Skip => {
+            metrics::counter!("faucet_serve_audit_suppressed_total", "kind" => "denied")
+                .increment(1);
+        }
+    }
 }
 
 /// Axum middleware enforcing bearer auth + RBAC on `/v1/*`. Under `--no-auth`
@@ -269,7 +391,7 @@ pub async fn require_auth(
                     .as_deref()
                     .map(|mp| rbac::audit_action(&method, mp))
                     .unwrap_or("unknown");
-                audit::write(&state, &ctx, action, None, None, "denied").await;
+                audit_denial(&state, &ctx, action, None).await;
                 return Err(ServeError::Forbidden(format!(
                     "principal '{}' is confined to tenant '{scoped}' and may not perform \
                      this action",
@@ -289,7 +411,7 @@ pub async fn require_auth(
             principal = %ctx.principal, role = ctx.role.as_str(), action,
             "RBAC denied a control-plane action"
         );
-        audit::write(&state, &ctx, action, run_id, None, "denied").await;
+        audit_denial(&state, &ctx, action, run_id).await;
         return Err(ServeError::Forbidden(format!(
             "principal '{}' (role {}) is not permitted to perform this action",
             ctx.principal,
@@ -317,6 +439,70 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn repeated_denials_are_coalesced_and_the_next_window_reports_the_count() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            f.record_denial("v", "run.submit", t0),
+            DenialAudit::Write {
+                suppressed_before: 0
+            }
+        );
+        for _ in 0..499 {
+            assert_eq!(f.record_denial("v", "run.submit", t0), DenialAudit::Skip);
+        }
+        // Another action or principal is its own key.
+        assert!(matches!(
+            f.record_denial("v", "run.cancel", t0),
+            DenialAudit::Write { .. }
+        ));
+        assert!(matches!(
+            f.record_denial("w", "run.submit", t0),
+            DenialAudit::Write { .. }
+        ));
+        assert_eq!(
+            f.record_denial("v", "run.submit", t0 + DENIAL_WINDOW),
+            DenialAudit::Write {
+                suppressed_before: 499
+            }
+        );
+    }
+
+    #[test]
+    fn distinct_denial_keys_are_bounded_by_a_write_budget_and_a_map_cap() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        let mut written = 0;
+        for i in 0..(MAX_DENIAL_AUDITS_PER_WINDOW + 50) {
+            if matches!(
+                f.record_denial(&format!("p{i}"), "a", t0),
+                DenialAudit::Write { .. }
+            ) {
+                written += 1;
+            }
+        }
+        assert_eq!(written, MAX_DENIAL_AUDITS_PER_WINDOW);
+        // A key refused by the budget reports its count in the next window.
+        assert_eq!(
+            f.record_denial(
+                &format!("p{}", MAX_DENIAL_AUDITS_PER_WINDOW),
+                "a",
+                t0 + DENIAL_WINDOW
+            ),
+            DenialAudit::Write {
+                suppressed_before: 1
+            }
+        );
+        // The map is capped: a full, all-open book tracks no new key.
+        let g = FailedAuth::default();
+        assert!(matches!(
+            g.record_denial_capped("a", "x", t0, 1),
+            DenialAudit::Write { .. }
+        ));
+        assert_eq!(g.record_denial_capped("b", "x", t0, 1), DenialAudit::Skip);
+    }
 
     #[test]
     fn failed_attempts_lock_a_source_for_the_window() {

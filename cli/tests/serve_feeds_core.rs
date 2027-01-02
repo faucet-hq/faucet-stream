@@ -2128,8 +2128,12 @@ async fn a_started_server_delivers_a_feeds_file_and_reports_feeds_in_readyz() {
     }
     assert_eq!(body["feeds"]["started"], true, "{body}");
     assert_eq!(body["feeds"]["store_ok"], true, "{body}");
+    // The anonymous endpoint reports opaque ids and counts, never names. (The
+    // old assertions only pinned empty lists; the lists stay arrays.)
     assert_eq!(body["feeds"]["stalled"], json!([]));
     assert_eq!(body["feeds"]["held"], json!([]));
+    assert_eq!(body["feeds"]["stalled_count"], 0);
+    assert_eq!(body["feeds"]["held_count"], 0);
     assert_eq!(body["status"], "ready");
 
     // Events appended to the store are delivered by the server's own loop.

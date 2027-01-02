@@ -6,7 +6,7 @@
 #![cfg(all(feature = "catalog", feature = "source-csv", feature = "sink-jsonl"))]
 #![allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 #[path = "support/ports.rs"]
@@ -424,4 +424,72 @@ async fn dataset_detail_carries_column_profiles() {
         .await
         .unwrap();
     assert!(source_detail.get("profile").is_none(), "{source_detail}");
+}
+
+/// #1190 SERVE-API-L13: a dataset holds at most 200 consumers; the 201st is a
+/// 422, and a replacing annotation can shrink the list again.
+#[tokio::test(flavor = "multi_thread")]
+async fn annotations_are_capped_and_a_replace_can_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.jsonl");
+    let port = free_port();
+    spawn_server(port, dir.path()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    std::fs::write(&input, "id,name\n1,alice\n").unwrap();
+    run_pipeline(
+        &base,
+        &client,
+        &input.display().to_string(),
+        &output.display().to_string(),
+    )
+    .await;
+    let page: Value = client
+        .get(format!("{base}/v1/catalog/datasets"))
+        .bearer_auth("viewer-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = page["datasets"][0]["id"].as_str().unwrap().to_string();
+    let url = format!("{base}/v1/catalog/datasets/{id}/consumers");
+    let consumers: Vec<Value> = (0..200).map(|i| json!({"name": format!("c{i}")})).collect();
+    let full = client
+        .post(&url)
+        .bearer_auth("admin-tok")
+        .json(&json!({ "consumers": consumers }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status().as_u16(), 200);
+    let over = client
+        .post(&url)
+        .bearer_auth("admin-tok")
+        .json(&json!({ "consumers": [{"name": "one-more"}] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        over.status().as_u16(),
+        422,
+        "{}",
+        over.text().await.unwrap()
+    );
+    let shrink = client
+        .post(&url)
+        .bearer_auth("admin-tok")
+        .json(&json!({ "consumers": [{"name": "only"}], "replace": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shrink.status().as_u16(), 200);
+    let detail: Value = shrink.json().await.unwrap();
+    let listed = detail["consumers"]
+        .as_array()
+        .or_else(|| detail["dataset"]["consumers"].as_array())
+        .unwrap_or_else(|| panic!("no consumers in {detail}"));
+    assert_eq!(listed.len(), 1, "{detail}");
 }
