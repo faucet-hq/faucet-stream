@@ -2347,10 +2347,13 @@ mod api_l_trusted_hosts_tests {
             )
             .unwrap();
             let err = cfg.validate().unwrap_err().to_string();
-            assert!(
-                err.contains(bad) && err.contains("can never match"),
-                "{err}"
-            );
+            assert!(err.contains("can never match"), "{err}");
+            // An entry holding `@` may carry credentials: it is never echoed.
+            if bad.contains('@') {
+                assert!(!err.contains(bad), "{err}");
+            } else {
+                assert!(err.contains(bad), "{err}");
+            }
         }
         let ok: RestStreamConfig = serde_json::from_value(serde_json::json!({
             "base_url": "http://x", "trusted_hosts": ["files.example.com", "*.cdn.example.com", "https://a.b:8443"],
