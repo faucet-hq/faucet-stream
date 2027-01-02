@@ -5193,3 +5193,117 @@ async fn a_feed_caps_its_usable_tokens_and_purges_retired_ones() {
         "the 50 usable tokens, the revoked first one and the recent revoked one"
     );
 }
+
+/// MSG-L5: the undelivered-bytes counter may answer a store's limit only while
+/// every live member keeps it; the lease tick switches each opened store.
+#[tokio::test]
+async fn the_lease_tick_enables_the_bytes_counter_only_while_every_member_keeps_it() {
+    use faucet_cli::serve::history::InstanceHeartbeat;
+    use faucet_common_feed::{ClaimOwner, DeliveryUid, Start, StoreLimits};
+    let dir = tempfile::tempdir().unwrap();
+    let feeds = dir.path().join("feeds.yaml");
+    std::fs::write(
+        &feeds,
+        "version: 1\nfeeds:\n  - name: orders\n    ingest: { auth: { tokens: managed } }\n",
+    )
+    .unwrap();
+    let history = format!("sqlite:{}", dir.path().join("history.db").display());
+    let mut cfg = config(dir.path(), &history, &["--feeds", feeds.to_str().unwrap()]);
+    // Membership is what the gate reads; the SQLite store is refused by a
+    // real `--cluster`, so the flag is set on the parsed config.
+    cfg.cluster.enabled = true;
+    let srv = Srv::over(&cfg).await;
+    let store: Arc<dyn FeedStore> = Arc::new(
+        faucet_common_feed::SqliteFeedStore::open(
+            dir.path().join("counter.db"),
+            &faucet_common_feed::SqliteOptions::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    srv.state
+        .feeds()
+        .stores()
+        .install("default", store.clone())
+        .await;
+
+    // A feed whose next append nears the limit with the backlog delivered: the
+    // counter (when on) answers "room" instead of the exact sum.
+    let room_answers = |store: Arc<dyn FeedStore>| async move {
+        let feed = FeedUid::generate();
+        store
+            .ensure_feed(
+                &store_calls(),
+                &feed,
+                None,
+                &StoreLimits::new().undelivered_max_bytes(50),
+            )
+            .await
+            .unwrap();
+        let delivery = DeliveryUid::generate(feed.clone());
+        let calls = store_calls();
+        store
+            .ensure_delivery(&calls, &delivery, Start::Earliest)
+            .await
+            .unwrap();
+        let bytes = |n: usize| NewEvent::new("application/octet-stream", vec![b'x'; n]);
+        store.append(&calls, &feed, vec![bytes(40)]).await.unwrap();
+        let owner = ClaimOwner::new("test:counter").unwrap();
+        let claim = store
+            .claim(
+                &calls,
+                &delivery,
+                Seq(1),
+                Seq(2),
+                &owner,
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .expect("the claim is granted");
+        let holder = store.attach(&calls, &claim.id).await.unwrap();
+        store.commit(&calls, &holder, Seq(1), Seq(2)).await.unwrap();
+        store.release(&calls, &claim.id).await.unwrap();
+        let before = faucet_common_feed::undelivered_hint_answers();
+        store.append(&calls, &feed, vec![bytes(30)]).await.unwrap();
+        faucet_common_feed::undelivered_hint_answers() - before
+    };
+
+    assert_eq!(
+        room_answers(store.clone()).await,
+        0,
+        "off until a tick proves the members"
+    );
+    srv.state.feeds().lease_tick(&srv.state).await;
+    assert!(
+        room_answers(store.clone()).await >= 1,
+        "every member keeps the counter"
+    );
+
+    // A member that predates the counter is live.
+    let old = InstanceHeartbeat {
+        started_at: chrono::Utc::now(),
+        listen: None,
+        max_concurrent: 1,
+        in_flight: 0,
+        state_format: faucet_core::state_version::STATE_FORMAT,
+        pools: faucet_cli::serve::pools::default_only(),
+        capabilities: Vec::new(),
+        clock_offset_ms: None,
+    };
+    srv.state.history().heartbeat_instance(&old).await.unwrap();
+    // What the lease loop's membership refresh does before the feeds tick.
+    let live = srv
+        .state
+        .history()
+        .live_instances(Duration::from_secs(60))
+        .await
+        .unwrap();
+    srv.state.cluster().set_live_members(live);
+    srv.state.feeds().lease_tick(&srv.state).await;
+    assert_eq!(
+        room_answers(store.clone()).await,
+        0,
+        "back to the exact sum"
+    );
+}

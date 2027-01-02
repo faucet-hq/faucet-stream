@@ -10,7 +10,12 @@ use std::future::Future;
 use std::time::Duration;
 
 /// The newest store format this release reads and the one it writes.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// 2 adds the undelivered-bytes counter (`faucet_feed_heads.appended_bytes` /
+/// `counter_from`, `faucet_feed_events.cum_bytes`, all nullable): a release
+/// that predates it never writes them, and the counter detects that (see
+/// `counter_for_append`).
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub(crate) const INSERT_CHUNK: usize = 500;
 pub(crate) const KEY_CHUNK: usize = 500;
@@ -43,6 +48,30 @@ impl Dialect {
         match self {
             Dialect::Sqlite => "BLOB",
             Dialect::Postgres => "BYTEA",
+        }
+    }
+
+    /// A query counting the columns named `column` in `table`. Asked before
+    /// every `ALTER`, so a store that has the column takes no exclusive table
+    /// lock at startup.
+    pub(crate) fn column_probe(self, table: &str, column: &str) -> String {
+        match self {
+            Dialect::Sqlite => {
+                format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'")
+            }
+            Dialect::Postgres => format!(
+                "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = \
+                 current_schema() AND table_name = '{table}' AND column_name = '{column}'"
+            ),
+        }
+    }
+
+    pub(crate) fn add_column(self, table: &str, column: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("ALTER TABLE {table} ADD COLUMN {column} BIGINT"),
+            Dialect::Postgres => {
+                format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} BIGINT")
+            }
         }
     }
 
@@ -93,18 +122,28 @@ impl Dialect {
 pub(crate) const META_DDL: &str =
     "CREATE TABLE IF NOT EXISTS faucet_feed_meta (k TEXT PRIMARY KEY, v BIGINT NOT NULL)";
 
+/// Columns added after the first format, with the table that holds them. A
+/// store created by an older release lacks them; `CREATE TABLE IF NOT EXISTS`
+/// never alters a table, so the migration adds each missing one.
+pub(crate) const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("faucet_feed_heads", "appended_bytes"),
+    ("faucet_feed_heads", "counter_from"),
+    ("faucet_feed_events", "cum_bytes"),
+];
+
 pub(crate) const DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS faucet_feed_heads (\
         feed TEXT PRIMARY KEY, tenant TEXT, head BIGINT NOT NULL, bytes BIGINT NOT NULL, \
         max_age_ms BIGINT NOT NULL, dedupe_window_ms BIGINT NOT NULL, tenant_max_bytes BIGINT, \
         undelivered_max_events BIGINT, undelivered_max_bytes BIGINT, \
-        undelivered_max_age_ms BIGINT, maintenance_owner TEXT, maintenance_expires_at BIGINT)",
+        undelivered_max_age_ms BIGINT, maintenance_owner TEXT, maintenance_expires_at BIGINT, \
+        appended_bytes BIGINT, counter_from BIGINT)",
     "CREATE INDEX IF NOT EXISTS faucet_feed_heads_tenant ON faucet_feed_heads (tenant)",
     "CREATE TABLE IF NOT EXISTS faucet_feed_events (\
         feed TEXT NOT NULL, lane INTEGER NOT NULL DEFAULT 0, seq BIGINT NOT NULL, \
         id TEXT NOT NULL, received_at BIGINT NOT NULL, stored_at BIGINT NOT NULL, \
         content_type TEXT NOT NULL, headers TEXT NOT NULL, payload {blob} NOT NULL, \
-        size BIGINT NOT NULL, sealed BOOLEAN NOT NULL, dedupe_key TEXT, \
+        size BIGINT NOT NULL, sealed BOOLEAN NOT NULL, dedupe_key TEXT, cum_bytes BIGINT, \
         PRIMARY KEY (feed, lane, seq))",
     "CREATE TABLE IF NOT EXISTS faucet_feed_deliveries (\
         feed TEXT NOT NULL, delivery TEXT NOT NULL, epoch BIGINT NOT NULL, \
@@ -225,6 +264,69 @@ pub(crate) struct HeadRow {
     pub undelivered_max_events: Option<i64>,
     pub undelivered_max_bytes: Option<i64>,
     pub undelivered_max_age_ms: Option<i64>,
+    /// The undelivered-bytes counter (`None`: not established).
+    pub appended_bytes: Option<i64>,
+    pub counter_from: Option<i64>,
+}
+
+/// The counter an append writes with its rows: `base` before the append and
+/// the first seq whose rows carry a valid `cum_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counter {
+    pub base: i64,
+    pub from: i64,
+}
+
+/// What the counter says about the backlog from `lowest`, given the first
+/// retained row at or above it (`None`: nothing is retained there) as
+/// `(seq, cum_bytes, size)`. `None` means "cannot say": the exact sum decides.
+pub(crate) fn hinted_backlog(
+    counter: Counter,
+    first: Option<(i64, Option<i64>, i64)>,
+) -> Option<i64> {
+    let Some((seq, cum, size)) = first else {
+        return Some(0);
+    };
+    let cum = cum?;
+    if seq < counter.from {
+        return None;
+    }
+    let before = cum.checked_sub(size)?;
+    if before < 0 || before > counter.base {
+        return None;
+    }
+    Some(counter.base - before)
+}
+
+/// Decide the counter for an append from what is stored: the head's counter
+/// and the `cum_bytes` of the row at `head.head` (`None`: that row is gone,
+/// every retained row was trimmed; `Some(None)`: the row carries no cum).
+/// A counter that is absent, does not end at the last row (a release without
+/// the counter appended after it), or would overflow, starts over at the next
+/// seq, so rows from `from` on always form one gap-free, valid run.
+pub(crate) fn counter_for_append(
+    head: i64,
+    appended: Option<i64>,
+    from: Option<i64>,
+    last_cum: Option<Option<i64>>,
+    new_bytes: i64,
+) -> Counter {
+    let fresh = Counter {
+        base: 0,
+        from: head.saturating_add(1),
+    };
+    let (Some(base), Some(from)) = (appended, from) else {
+        return fresh;
+    };
+    if base < 0 || base.checked_add(new_bytes).is_none() {
+        return fresh;
+    }
+    match last_cum {
+        // Nothing retained: the run is empty, the counter carries on.
+        None => Counter { base, from },
+        Some(Some(cum)) if cum == base && head >= from => Counter { base, from },
+        _ => fresh,
+    }
 }
 
 macro_rules! stmt {
@@ -302,10 +404,26 @@ macro_rules! impl_feed_store {
                         .await
                         .map_err(Self::be)?;
                 }
+                for (table, column) in $crate::sql::ADDED_COLUMNS {
+                    let present: i64 = sqlx::query(&Self::D.column_probe(table, column))
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(Self::be)?
+                        .try_get(0)
+                        .map_err(Self::be)?;
+                    if present > 0 {
+                        continue;
+                    }
+                    sqlx::query(&Self::D.add_column(table, column))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(Self::be)?;
+                }
                 sqlx::query(stmt!(
                     Self::D,
                     "INSERT INTO faucet_feed_meta (k, v) VALUES ('schema_version', ?) \
-                     ON CONFLICT (k) DO NOTHING"
+                     ON CONFLICT (k) DO UPDATE SET v = excluded.v \
+                     WHERE faucet_feed_meta.v < excluded.v"
                 ))
                 .bind(SCHEMA_VERSION)
                 .execute(&mut *tx)
@@ -338,7 +456,8 @@ macro_rules! impl_feed_store {
                 let row = sqlx::query(stmt!(
                     Self::D,
                     "SELECT tenant, head, bytes, max_age_ms, dedupe_window_ms, tenant_max_bytes, \
-                     undelivered_max_events, undelivered_max_bytes, undelivered_max_age_ms \
+                     undelivered_max_events, undelivered_max_bytes, undelivered_max_age_ms, \
+                     appended_bytes, counter_from \
                      FROM faucet_feed_heads WHERE feed = ?"
                 ))
                 .bind(feed.as_str())
@@ -356,6 +475,8 @@ macro_rules! impl_feed_store {
                     undelivered_max_events: row.try_get(6).map_err(Self::be)?,
                     undelivered_max_bytes: row.try_get(7).map_err(Self::be)?,
                     undelivered_max_age_ms: row.try_get(8).map_err(Self::be)?,
+                    appended_bytes: row.try_get(9).map_err(Self::be)?,
+                    counter_from: row.try_get(10).map_err(Self::be)?,
                 })
             }
 
@@ -651,9 +772,10 @@ macro_rules! impl_feed_store {
                 head: &$crate::sql::HeadRow,
                 new_events: i64,
                 new_bytes: i64,
+                counter: Option<$crate::sql::Counter>,
             ) -> $crate::Result<()> {
                 use sqlx::Row;
-                use $crate::sql::{count_of, stmt};
+                use $crate::sql::{count_of, hinted_backlog, stmt};
                 use $crate::{FeedError, FullLimit};
                 let full = |limit: FullLimit, max: i64, actual: i64| FeedError::Full {
                     feed: feed.clone(),
@@ -704,20 +826,49 @@ macro_rules! impl_feed_store {
                 if let Some(max) = head.undelivered_max_bytes
                     && head.bytes.saturating_add(new_bytes) > max
                 {
-                    let row = sqlx::query(stmt!(
-                        Self::D,
-                        "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM faucet_feed_events \
-                         WHERE feed = ? AND lane = 0 AND seq >= ?"
-                    ))
-                    .bind(feed.as_str())
-                    .bind(lowest)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(Self::be)?;
-                    let backlog: i64 = row.try_get(0).map_err(Self::be)?;
-                    let actual = backlog.saturating_add(new_bytes);
-                    if actual > max {
-                        return Err(full(FullLimit::UndeliveredBytes, max, actual));
+                    // The counter may only say "there is room": a refusal
+                    // always rests on the exact sum below.
+                    let mut roomy = false;
+                    if let Some(counter) = counter {
+                        let first = sqlx::query(stmt!(
+                            Self::D,
+                            "SELECT seq, cum_bytes, size FROM faucet_feed_events \
+                             WHERE feed = ? AND lane = 0 AND seq >= ? ORDER BY seq LIMIT 1"
+                        ))
+                        .bind(feed.as_str())
+                        .bind(lowest)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(Self::be)?;
+                        let first = match first {
+                            Some(row) => Some((
+                                row.try_get::<i64, _>(0).map_err(Self::be)?,
+                                row.try_get::<Option<i64>, _>(1).map_err(Self::be)?,
+                                row.try_get::<i64, _>(2).map_err(Self::be)?,
+                            )),
+                            None => None,
+                        };
+                        roomy = hinted_backlog(counter, first)
+                            .is_some_and(|backlog| backlog.saturating_add(new_bytes) <= max);
+                    }
+                    if roomy {
+                        $crate::store::note_hint_answer();
+                    } else {
+                        let row = sqlx::query(stmt!(
+                            Self::D,
+                            "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM faucet_feed_events \
+                             WHERE feed = ? AND lane = 0 AND seq >= ?"
+                        ))
+                        .bind(feed.as_str())
+                        .bind(lowest)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(Self::be)?;
+                        let backlog: i64 = row.try_get(0).map_err(Self::be)?;
+                        let actual = backlog.saturating_add(new_bytes);
+                        if actual > max {
+                            return Err(full(FullLimit::UndeliveredBytes, max, actual));
+                        }
                     }
                 }
                 if let Some(max) = head.undelivered_max_age_ms {
@@ -827,9 +978,48 @@ macro_rules! impl_feed_store {
                     fresh.push((event, seq, uuid::Uuid::now_v7().to_string()));
                 }
 
+                // The undelivered-bytes counter this append continues (or
+                // starts over): read under the feed lock, so no other writer
+                // can change it between the check and the write.
+                let mut cums: Vec<i64> = Vec::new();
+                let mut counter = $crate::sql::Counter { base: 0, from: head.head + 1 };
                 if !fresh.is_empty() {
-                    Self::check_limits(&mut tx, feed, &head, clamp(fresh.len() as u64), new_bytes)
-                        .await?;
+                    let last = sqlx::query(stmt!(
+                        Self::D,
+                        "SELECT cum_bytes FROM faucet_feed_events \
+                         WHERE feed = ? AND lane = 0 AND seq = ?"
+                    ))
+                    .bind(feed.as_str())
+                    .bind(head.head)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(Self::be)?;
+                    let last = match last {
+                        Some(row) => Some(row.try_get::<Option<i64>, _>(0).map_err(Self::be)?),
+                        None => None,
+                    };
+                    counter = $crate::sql::counter_for_append(
+                        head.head,
+                        head.appended_bytes,
+                        head.counter_from,
+                        last,
+                        new_bytes,
+                    );
+                    let mut running = counter.base;
+                    for (event, _, _) in &fresh {
+                        running = running.saturating_add(clamp(event.size()));
+                        cums.push(running);
+                    }
+                    let hint = self.undelivered_hint.load(std::sync::atomic::Ordering::Relaxed);
+                    Self::check_limits(
+                        &mut tx,
+                        feed,
+                        &head,
+                        clamp(fresh.len() as u64),
+                        new_bytes,
+                        hint.then_some(counter),
+                    )
+                    .await?;
                 }
 
                 let mut acked: Vec<(i64, String)> = Vec::with_capacity(fresh.len());
@@ -837,10 +1027,10 @@ macro_rules! impl_feed_store {
                 let mut pending = fresh.into_iter().peekable();
                 while pending.peek().is_some() {
                     let chunk: Vec<_> = pending.by_ref().take(INSERT_CHUNK).collect();
-                    const ROW: &str = "(?, 0, ?, ?, ?, {now}, ?, ?, ?, ?, ?, ?)";
+                    const ROW: &str = "(?, 0, ?, ?, ?, {now}, ?, ?, ?, ?, ?, ?, ?)";
                     const HEAD: &str = "INSERT INTO faucet_feed_events (feed, lane, seq, id, \
                         received_at, stored_at, content_type, headers, payload, size, sealed, \
-                        dedupe_key) VALUES ";
+                        dedupe_key, cum_bytes) VALUES ";
                     let many;
                     let sql: &str = if chunk.len() == 1 {
                         stmt!(Self::D, &format!("{HEAD}{ROW}"))
@@ -857,6 +1047,7 @@ macro_rules! impl_feed_store {
                     };
                     let mut query = sqlx::query(sql);
                     for (event, seq, id) in chunk {
+                        let cum = cums[acked.len()];
                         let headers = serde_json::to_string(&event.headers)
                             .map_err(|e| FeedError::Invalid(format!("event headers: {e}")))?;
                         let size = clamp(event.size());
@@ -873,7 +1064,8 @@ macro_rules! impl_feed_store {
                             .bind(event.payload.as_slice())
                             .bind(size)
                             .bind(event.sealed)
-                            .bind(event.dedupe_key.as_deref());
+                            .bind(event.dedupe_key.as_deref())
+                            .bind(cum);
                         acked.push((seq, id));
                     }
                     query.execute(&mut *tx).await.map_err(Self::be)?;
@@ -909,10 +1101,13 @@ macro_rules! impl_feed_store {
                 if let Some((last, _)) = acked.last() {
                     sqlx::query(stmt!(
                         Self::D,
-                        "UPDATE faucet_feed_heads SET head = ?, bytes = bytes + ? WHERE feed = ?"
+                        "UPDATE faucet_feed_heads SET head = ?, bytes = bytes + ?, \
+                         appended_bytes = ?, counter_from = ? WHERE feed = ?"
                     ))
                     .bind(*last)
                     .bind(new_bytes)
+                    .bind(counter.base + new_bytes)
+                    .bind(counter.from)
                     .bind(feed.as_str())
                     .execute(&mut *tx)
                     .await
@@ -1857,6 +2052,11 @@ macro_rules! impl_feed_store {
                 Some(self.store_id)
             }
 
+            fn set_undelivered_hint(&self, enabled: bool) {
+                self.undelivered_hint
+                    .store(enabled, std::sync::atomic::Ordering::Relaxed);
+            }
+
             async fn ensure_feed(
                 &self,
                 calls: &faucet_core::io::CallContext,
@@ -2146,5 +2346,75 @@ mod tests {
             assert!(!Dialect::Postgres.transient(code), "{code}");
         }
         assert!(Dialect::Sqlite.transient("5") && !Dialect::Sqlite.transient("19"));
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    const C: Counter = Counter { base: 100, from: 5 };
+
+    #[test]
+    fn the_backlog_is_the_counter_minus_what_came_before_the_first_row() {
+        // Row 7 carried the counter to 60 with 20 bytes: 40 came before it.
+        assert_eq!(hinted_backlog(C, Some((7, Some(60), 20))), Some(60));
+        assert_eq!(hinted_backlog(C, Some((5, Some(10), 10))), Some(100));
+    }
+
+    #[test]
+    fn nothing_retained_is_a_backlog_of_zero() {
+        assert_eq!(hinted_backlog(C, None), Some(0));
+    }
+
+    #[test]
+    fn a_row_without_the_counter_or_before_its_run_cannot_answer() {
+        assert_eq!(hinted_backlog(C, Some((7, None, 20))), None);
+        assert_eq!(hinted_backlog(C, Some((4, Some(60), 20))), None);
+    }
+
+    #[test]
+    fn an_impossible_counter_cannot_answer() {
+        // cum below its own size, or more bytes before the row than ever appended.
+        assert_eq!(hinted_backlog(C, Some((7, Some(10), 20))), None);
+        assert_eq!(hinted_backlog(C, Some((7, Some(150), 20))), None);
+    }
+
+    #[test]
+    fn a_counter_that_ends_at_the_last_row_carries_on() {
+        let kept = counter_for_append(9, Some(100), Some(5), Some(Some(100)), 10);
+        assert_eq!(kept, Counter { base: 100, from: 5 });
+        // Every retained row was trimmed: the run is empty, not broken.
+        assert_eq!(counter_for_append(9, Some(100), Some(5), None, 10), kept);
+    }
+
+    #[test]
+    fn a_missing_or_broken_counter_starts_over_after_the_last_row() {
+        let fresh = Counter { base: 0, from: 10 };
+        assert_eq!(counter_for_append(9, None, None, Some(None), 10), fresh);
+        assert_eq!(
+            counter_for_append(9, Some(100), None, Some(Some(100)), 10),
+            fresh
+        );
+        // The last row carries no counter (an older release appended it).
+        assert_eq!(
+            counter_for_append(9, Some(100), Some(5), Some(None), 10),
+            fresh
+        );
+        // The last row's counter is not the head's.
+        assert_eq!(
+            counter_for_append(9, Some(100), Some(5), Some(Some(90)), 10),
+            fresh
+        );
+        // The head is before the run it claims.
+        assert_eq!(
+            counter_for_append(3, Some(100), Some(5), Some(Some(100)), 10),
+            Counter { base: 0, from: 4 }
+        );
+        // It would overflow.
+        assert_eq!(
+            counter_for_append(9, Some(i64::MAX), Some(5), Some(Some(i64::MAX)), 1),
+            fresh
+        );
     }
 }

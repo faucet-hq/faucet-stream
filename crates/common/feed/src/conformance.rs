@@ -32,6 +32,15 @@ pub trait Backend: Send + Sync {
 
     /// Overwrite the format version the storage records.
     async fn set_schema_version(&self, version: i64) -> Result<()>;
+
+    /// Append one event of `size` bytes at `seq` (the feed's next) the way a
+    /// release that predates the undelivered-bytes counter does: the row and
+    /// the head, in one transaction under the feed's lock, with no counter
+    /// columns. `false` when the backend cannot (the checks that need it
+    /// skip).
+    async fn older_release_append(&self, _feed: &FeedUid, _seq: Seq, _size: u64) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 type CheckFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -86,6 +95,8 @@ checks!(
     state_survives_a_restart,
     a_newer_schema_is_refused,
     one_maintenance_holder,
+    a_release_without_the_counter_never_makes_it_lie,
+    the_undelivered_bytes_limit_ignores_the_counter,
 );
 
 /// Run every check in [`CHECKS`] against `backend`.
@@ -1783,4 +1794,154 @@ pub async fn one_maintenance_holder(backend: &dyn Backend) {
             .await,
         Err(FeedError::FeedNotFound(_))
     ));
+}
+
+/// Whether an append of `events` into `feed` is stored (`true`) or refused for
+/// the undelivered bytes (`false`); any other outcome panics.
+async fn stored_or_refused(f: &Fixture, feed: &FeedUid, events: Vec<NewEvent>) -> bool {
+    match f.store.append(&f.calls, feed, events).await {
+        Ok(_) => true,
+        Err(FeedError::Full {
+            limit: FullLimit::UndeliveredBytes,
+            ..
+        }) => false,
+        other => panic!("expected stored or an undelivered-bytes refusal, got {other:?}"),
+    }
+}
+
+/// A release that predates the undelivered-bytes counter appends rows without
+/// keeping it; the next append of a release that has it must notice, and the
+/// limit stays exact (never a refusal the backlog does not justify, never an
+/// acceptance it does not allow), with the counter on.
+pub async fn a_release_without_the_counter_never_makes_it_lie(backend: &dyn Backend) {
+    let f = Fixture::open(backend).await;
+    f.store.set_undelivered_hint(true);
+    let probe = f.feed(StoreLimits::new()).await;
+    if !backend
+        .older_release_append(&probe, Seq(1), 1)
+        .await
+        .expect("older_release_append")
+    {
+        return;
+    }
+
+    // Legacy rows first: a feed whose events predate the counter.
+    let legacy = f.feed(StoreLimits::new().undelivered_max_bytes(100)).await;
+    let reader = f.delivery(&legacy, Start::Earliest).await;
+    assert!(
+        backend
+            .older_release_append(&legacy, Seq(1), 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stored_or_refused(&f, &legacy, vec![sized(50)]).await,
+        "60 legacy bytes + 50 is over 100"
+    );
+    assert!(stored_or_refused(&f, &legacy, vec![sized(40)]).await);
+    assert!(!stored_or_refused(&f, &legacy, vec![sized(1)]).await);
+    f.advance(&reader, Seq(2)).await;
+    assert!(
+        stored_or_refused(&f, &legacy, vec![sized(50)]).await,
+        "the legacy row is delivered; 40 + 50 fits"
+    );
+
+    // The counter is established; an older release appends behind it.
+    let feed = f.feed(StoreLimits::new().undelivered_max_bytes(100)).await;
+    f.delivery(&feed, Start::Earliest).await;
+    assert!(stored_or_refused(&f, &feed, vec![sized(40)]).await);
+    assert!(stored_or_refused(&f, &feed, vec![sized(5)]).await);
+    assert!(
+        backend
+            .older_release_append(&feed, Seq(3), 40)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stored_or_refused(&f, &feed, vec![sized(30)]).await,
+        "40 + 5 + 40 + 30 is over 100 although the counter only saw 45"
+    );
+    assert!(stored_or_refused(&f, &feed, vec![sized(10)]).await);
+    assert!(!stored_or_refused(&f, &feed, vec![sized(10)]).await);
+}
+
+/// The counter only ever changes what an append costs: the same script of
+/// appends (some by a release without the counter), deliveries and refusals
+/// gives the same answers with the counter on as with it off, and the counter
+/// is actually consulted.
+pub async fn the_undelivered_bytes_limit_ignores_the_counter(backend: &dyn Backend) {
+    let on = Fixture::open(backend).await;
+    let off = Fixture::open(backend).await;
+    on.store.set_undelivered_hint(true);
+    off.store.set_undelivered_hint(false);
+    let limits = StoreLimits::new().undelivered_max_bytes(200);
+    let (fa, fb) = (on.feed(limits.clone()).await, off.feed(limits).await);
+    let (da, db) = (
+        on.delivery(&fa, Start::Earliest).await,
+        off.delivery(&fb, Start::Earliest).await,
+    );
+    let old_appends = backend
+        .older_release_append(&on.feed(StoreLimits::new()).await, Seq(1), 1)
+        .await
+        .expect("older_release_append");
+
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |n: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let before = crate::undelivered_hint_answers();
+    let (mut stored, mut refused) = (0u32, 0u32);
+    for step in 0..300 {
+        match next(10) {
+            0..=4 => {
+                let sizes: Vec<usize> = (0..1 + next(3)).map(|_| 1 + next(60) as usize).collect();
+                let a =
+                    stored_or_refused(&on, &fa, sizes.iter().map(|s| sized(*s)).collect()).await;
+                let b =
+                    stored_or_refused(&off, &fb, sizes.iter().map(|s| sized(*s)).collect()).await;
+                assert_eq!(a, b, "step {step}: appending {sizes:?}");
+                if a {
+                    stored += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            5..=6 if old_appends => {
+                let size = 1 + next(40);
+                let (ha, hb) = (on.head(&fa).await, off.head(&fb).await);
+                assert_eq!(ha.watermark, hb.watermark, "step {step}");
+                // An older release ignores the limit; both feeds get the row.
+                let seq = ha.watermark.next();
+                assert!(backend.older_release_append(&fa, seq, size).await.unwrap());
+                assert!(backend.older_release_append(&fb, seq, size).await.unwrap());
+            }
+            _ => {
+                let (ha, hb) = (on.head(&fa).await, off.head(&fb).await);
+                assert_eq!(
+                    (ha.watermark, ha.bytes),
+                    (hb.watermark, hb.bytes),
+                    "step {step}"
+                );
+                let cursor = on.cursor(&da).await;
+                assert_eq!(cursor, off.cursor(&db).await, "step {step}");
+                let room = ha.watermark.get() + 1 - cursor.get();
+                if room > 0 {
+                    let to = Seq(cursor.get() + 1 + next(room));
+                    on.advance(&da, to).await;
+                    off.advance(&db, to).await;
+                }
+            }
+        }
+    }
+    assert!(
+        stored > 20 && refused > 20,
+        "stored {stored}, refused {refused}"
+    );
+    assert!(
+        crate::undelivered_hint_answers() > before,
+        "the counter was never consulted"
+    );
 }

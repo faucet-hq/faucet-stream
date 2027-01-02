@@ -53,6 +53,9 @@ impl SqliteOptions {
 pub struct SqliteFeedStore {
     pool: SqlitePool,
     store_id: i64,
+    /// Whether the undelivered-bytes counter may answer "there is room"
+    /// (off until the server proves no peer writes without it).
+    undelivered_hint: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SqliteFeedStore {
@@ -72,7 +75,11 @@ impl SqliteFeedStore {
             .connect_with(connect)
             .await
             .map_err(|e| backend(Dialect::Sqlite, e))?;
-        let mut store = Self { pool, store_id: 0 };
+        let mut store = Self {
+            pool,
+            store_id: 0,
+            undelivered_hint: std::sync::Arc::default(),
+        };
         match store.migrate().await {
             Ok(id) => store.store_id = id,
             Err(e) => {

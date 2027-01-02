@@ -46,6 +46,8 @@ pub use execution::{
     FeedBinding, FeedExecution, OpenError, PayloadOpener, current, inherit, scope, sealing_context,
 };
 pub use store::FeedStore;
+#[doc(hidden)]
+pub use store::undelivered_hint_answers;
 pub use types::{
     AppendAck, Appended, Batch, BatchLimits, Claim, ClaimId, ClaimInfo, ClaimOwner, DeliveryHead,
     DeliveryState, DeliveryUid, Epoch, FeedUid, FullLimit, Gap, Head, Holder, Move, NewEvent,

@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use faucet_common_feed::conformance::{self, Backend, CHECKS};
-use faucet_common_feed::{FeedError, FeedStore, Result, SqliteFeedStore, SqliteOptions};
+use faucet_common_feed::{
+    FeedError, FeedStore, FeedUid, Result, Seq, SqliteFeedStore, SqliteOptions,
+};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -64,6 +66,38 @@ impl Backend for SqliteBackend {
             .await
             .map_err(|e| FeedError::Backend(e.to_string()))
     }
+
+    async fn older_release_append(&self, feed: &FeedUid, seq: Seq, size: u64) -> Result<bool> {
+        let mut conn = self.raw().await?;
+        let be = |e: sqlx::Error| FeedError::Backend(e.to_string());
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut conn)
+            .await
+            .map_err(be)?;
+        sqlx::query(
+            "INSERT INTO faucet_feed_events (feed, lane, seq, id, received_at, stored_at, \
+             content_type, headers, payload, size, sealed, dedupe_key) \
+             VALUES (?, 0, ?, ?, 0, 0, 'application/octet-stream', '{}', ?, ?, 0, NULL)",
+        )
+        .bind(feed.as_str())
+        .bind(seq.get() as i64)
+        .bind(format!("old-{}-{feed}", seq.get()))
+        .bind(vec![b'x'; size as usize])
+        .bind(size as i64)
+        .execute(&mut conn)
+        .await
+        .map_err(be)?;
+        sqlx::query("UPDATE faucet_feed_heads SET head = ?, bytes = bytes + ? WHERE feed = ?")
+            .bind(seq.get() as i64)
+            .bind(size as i64)
+            .bind(feed.as_str())
+            .execute(&mut conn)
+            .await
+            .map_err(be)?;
+        sqlx::query("COMMIT").execute(&mut conn).await.map_err(be)?;
+        conn.close().await.map_err(be)?;
+        Ok(true)
+    }
 }
 
 const COVERED: &[&str] = &[
@@ -85,6 +119,8 @@ const COVERED: &[&str] = &[
     "state_survives_a_restart",
     "a_newer_schema_is_refused",
     "one_maintenance_holder",
+    "a_release_without_the_counter_never_makes_it_lie",
+    "the_undelivered_bytes_limit_ignores_the_counter",
 ];
 
 macro_rules! conformance {
@@ -116,6 +152,8 @@ conformance!(
     state_survives_a_restart,
     a_newer_schema_is_refused,
     one_maintenance_holder,
+    a_release_without_the_counter_never_makes_it_lie,
+    the_undelivered_bytes_limit_ignores_the_counter,
 );
 
 #[test]
@@ -460,7 +498,7 @@ async fn the_stored_format_is_frozen() {
     });
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/sqlite-store-v1.json"
+        "/tests/fixtures/sqlite-store-v2.json"
     );
     if std::env::var_os("FAUCET_FEED_WRITE_FIXTURES").is_some() {
         let text = serde_json::to_string_pretty(&found).expect("json") + "\n";
@@ -491,4 +529,100 @@ async fn a_store_that_keeps_no_identity_or_byte_totals_reports_none() {
             .unwrap(),
         None
     );
+}
+
+/// A store written by the first release (format 1: no counter columns) opens
+/// under this one: the columns are added, the version moves to 2, the old
+/// rows keep working, and the undelivered-bytes limit stays exact while the
+/// counter is on and the backlog still holds rows without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_format_1_store_is_migrated_and_its_old_rows_fall_back_to_the_exact_sum() {
+    use faucet_common_feed::{NewEvent, Seq, Start, StoreLimits};
+    use faucet_core::io::CallContext;
+    let backend = SqliteBackend::new();
+    let feed = FeedUid::generate();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&backend.path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .expect("a connection");
+    for ddl in [
+        "CREATE TABLE faucet_feed_meta (k TEXT PRIMARY KEY, v BIGINT NOT NULL)",
+        "CREATE TABLE faucet_feed_heads (feed TEXT PRIMARY KEY, tenant TEXT, head BIGINT NOT NULL, \
+         bytes BIGINT NOT NULL, max_age_ms BIGINT NOT NULL, dedupe_window_ms BIGINT NOT NULL, \
+         tenant_max_bytes BIGINT, undelivered_max_events BIGINT, undelivered_max_bytes BIGINT, \
+         undelivered_max_age_ms BIGINT, maintenance_owner TEXT, maintenance_expires_at BIGINT)",
+        "CREATE TABLE faucet_feed_events (feed TEXT NOT NULL, lane INTEGER NOT NULL DEFAULT 0, \
+         seq BIGINT NOT NULL, id TEXT NOT NULL, received_at BIGINT NOT NULL, \
+         stored_at BIGINT NOT NULL, content_type TEXT NOT NULL, headers TEXT NOT NULL, \
+         payload BLOB NOT NULL, size BIGINT NOT NULL, sealed BOOLEAN NOT NULL, dedupe_key TEXT, \
+         PRIMARY KEY (feed, lane, seq))",
+        "INSERT INTO faucet_feed_meta (k, v) VALUES ('schema_version', 1), ('store_id', 7)",
+    ] {
+        sqlx::query(ddl)
+            .execute(&mut conn)
+            .await
+            .expect("v1 schema");
+    }
+    sqlx::query(
+        "INSERT INTO faucet_feed_heads (feed, head, bytes, max_age_ms, dedupe_window_ms, \
+         undelivered_max_bytes) VALUES (?, 2, 90, 86400000, 0, 100)",
+    )
+    .bind(feed.as_str())
+    .execute(&mut conn)
+    .await
+    .expect("a v1 feed");
+    for (seq, size) in [(1i64, 60i64), (2, 30)] {
+        sqlx::query(
+            "INSERT INTO faucet_feed_events (feed, lane, seq, id, received_at, stored_at, \
+             content_type, headers, payload, size, sealed) \
+             VALUES (?, 0, ?, ?, 0, 0, 'application/octet-stream', '{}', ?, ?, 0)",
+        )
+        .bind(feed.as_str())
+        .bind(seq)
+        .bind(format!("v1-{seq}"))
+        .bind(vec![b'x'; size as usize])
+        .bind(size)
+        .execute(&mut conn)
+        .await
+        .expect("a v1 event");
+    }
+    conn.close().await.expect("close");
+
+    let store = backend.open().await.expect("a format 1 store opens");
+    store.set_undelivered_hint(true);
+    assert_eq!(backend.schema_version().await.unwrap(), 2);
+    assert_eq!(store.store_id(), Some(7), "the identity is kept");
+    let calls = CallContext::new();
+    let delivery = faucet_common_feed::DeliveryUid::generate(feed.clone());
+    store
+        .ensure_delivery(&calls, &delivery, Start::Earliest)
+        .await
+        .expect("ensure_delivery");
+    let event = |n: usize| NewEvent::new("application/octet-stream", vec![b'y'; n]);
+    store
+        .append(&calls, &feed, vec![event(5)])
+        .await
+        .expect("95 of 100");
+    let refused = store.append(&calls, &feed, vec![event(10)]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(FeedError::Full {
+                limit: faucet_common_feed::FullLimit::UndeliveredBytes,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let read = store
+        .read(&calls, &feed, Seq(1), Seq(10))
+        .await
+        .expect("read");
+    assert_eq!(read.events.len(), 3, "the old rows are intact");
+    // Reopening the migrated store changes nothing.
+    drop(backend.open().await.expect("reopen"));
+    assert_eq!(backend.schema_version().await.unwrap(), 2);
+    let _ = StoreLimits::new();
 }

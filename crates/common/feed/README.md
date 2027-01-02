@@ -115,9 +115,23 @@ version (`SCHEMA_VERSION`); a store written by a newer release is refused with
 `FeedError::NewerSchema`. The events table carries a reserved `lane` column
 (always `0`) in its primary key `(feed, lane, seq)`.
 
-The tables are frozen per format version in `tests/fixtures/<backend>-store-v1.json`;
-a test fails when they change, so a new shape means a new version, a migration
-and a new fixture.
+The tables are frozen per format version in `tests/fixtures/<backend>-store-v<N>.json`
+(the v1 files are kept; the current format is 2); a test fails when they
+change, so a new shape means a new version, a migration and a new fixture.
+
+Format 2 adds a running undelivered-bytes counter (`faucet_feed_heads.appended_bytes`
+and `counter_from`, `faucet_feed_events.cum_bytes`, all nullable, added by the
+open-time migration). With `FeedStore::set_undelivered_hint(true)` an append
+that nears `undelivered_max_bytes` reads the backlog from two primary-key
+lookups instead of summing every undelivered row. The counter only ever says
+"there is room": every refusal still rests on the exact sum. Every append
+checks, under the feed lock, that the counter ends at the feed's last row; a
+row written by a release without the counter breaks that, and the counter then
+starts over, so rows from `counter_from` on are always a valid run. Rows that
+predate the counter, and a store with the switch off (the default), use the
+exact sum. A release that predates format 2 refuses a store stamped 2 when it
+starts (`NewerSchema`); to go back, set `faucet_feed_meta.v` of
+`schema_version` to 1 (the added columns are ignored).
 
 ## The run-scoped handle
 
@@ -179,7 +193,9 @@ expired row and under concurrent retries; quota and undelivered-limit
 refusals; claim exclusivity; claim expiry; holder fencing; commit bounds;
 cursor moves, epochs and gaps; trim against age, cursors and claimed ranges;
 `bound`, `seq_at` and `heads`; delivery start positions, delete and purge;
-restart durability; the newer-format refusal; the maintenance claim.
+restart durability; the newer-format refusal; the maintenance claim; the
+undelivered-bytes limit with and without the counter, including rows appended
+by a release that lacks it (`Backend::older_release_append`).
 
 ## License
 
