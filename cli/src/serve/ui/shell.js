@@ -125,7 +125,7 @@ export function setCrumbs(parts) {
   el.innerHTML = v(join(parts.map((p, i) => {
     const label = typeof p === "string" ? p : p.label;
     if (i === n - 1) return html`<b title="${label}">${label}</b>`;
-    return p.href ? html`<a href="${p.href}">${label}</a><span class="faint">/</span>` : html`${label}<span class="faint">/</span>`;
+    return p.href ? html`<a class="crumb-parent" href="${p.href}">${label}</a><span class="faint crumb-parent">/</span>` : html`<span class="crumb-parent">${label}</span><span class="faint crumb-parent">/</span>`;
   }), " "));
   const last = parts[n - 1];
   document.title = `${typeof last === "string" ? last : last.label} · faucet console`;

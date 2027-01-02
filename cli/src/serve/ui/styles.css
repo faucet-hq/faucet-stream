@@ -463,6 +463,17 @@ td .mono { font-size: var(--fs-sm); }
   .top .right .chip { display: none; }
 }
 
+/* On a phone the top bar's controls must not run off the edge: tighter gaps,
+   narrower selects, the expand toggle (useless at this width) hidden. */
+@media (max-width: 560px) {
+  .top { gap: 8px; padding: 0 10px; }
+  .top .right { gap: 6px; min-width: 0; }
+  .top .right .select, .top .select { max-width: 84px; min-width: 0; text-overflow: ellipsis; }
+  .top .right #expand-btn, .top .right [data-act="expand"] { display: none; }
+  /* Keep the page's own name; the group and parent crumbs would squeeze it to nothing. */
+  .crumb .crumb-parent { display: none; }
+}
+
 
 /* ---- live behaviour: real elements, hover, focus, overlays ----
    The mockups draw static states (.hov, .kb, .open); these rules give the real
