@@ -275,7 +275,9 @@ fn connection_provider(
     use sha2::{Digest, Sha256};
     // A connection deleted or replaced while this tenant had runs in flight
     // keeps its values redacted until they are done (E-S-3).
-    secrets::release_when_idle(state, tenant);
+    if secrets::has_retired(tenant) {
+        secrets::watch_until_idle(state, tenant);
+    }
     static SHARED: std::sync::LazyLock<DashMap<String, std::sync::Weak<ReauthWatch>>> =
         std::sync::LazyLock::new(DashMap::new);
     let digest = Sha256::digest(spec.to_string().as_bytes());

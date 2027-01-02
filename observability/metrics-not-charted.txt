@@ -84,3 +84,4 @@ faucet_serve_connection_refused_total: connections answered 503 over --max-conne
 faucet_serve_dataset_trigger_rate_limited_total: a dataset_updated fire waited for the 60-a-minute guard (#1190); alerted on by FaucetServeDatasetTriggerRateLimited
 faucet_auth_shared_failure_total: callers queued behind a failed token fetch that were answered with its failure instead of running their own (#1190)
 faucet_serve_audit_suppressed_total: authenticated denials coalesced into their window's summary row (detail.suppressed); a flood counter for investigation, nothing to trend
+faucet_serve_tenant_short_credentials_total: a one-time per-connection notice (counted once per process) that a stored connection predates the credential-length limit; the log warning names the connection and nothing needs alerting

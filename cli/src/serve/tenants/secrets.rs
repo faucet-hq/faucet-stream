@@ -245,13 +245,27 @@ pub fn release_retired(tenant: &str) {
 const RETIRE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
 const RETIRE_MAX_POLLS: u32 = 2 * 60 * 24;
 
-/// Release `tenant`'s retired values once it has no run in flight, polling in
-/// the background (one task per tenant); after a day they are released anyway.
-pub fn release_when_idle(state: &crate::serve::state::ServerState, tenant: &str) {
-    static WATCHING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+/// Release `tenant`'s retired values at once when it has no run in flight, else
+/// once it has none, polling in the background (one task per tenant); after a day they are released anyway.
+pub async fn release_when_idle(state: &crate::serve::state::ServerState, tenant: &str) {
     if !has_retired(tenant) {
         return;
     }
+    // No run in flight: nothing can still be using the old values.
+    if matches!(
+        crate::serve::tenants::active_run_count(state, tenant).await,
+        Ok(0)
+    ) {
+        release_retired(tenant);
+        return;
+    }
+    watch_until_idle(state, tenant);
+}
+
+/// Poll in the background until `tenant` has no run in flight, then release
+/// its retired values (one task per tenant).
+pub fn watch_until_idle(state: &crate::serve::state::ServerState, tenant: &str) {
+    static WATCHING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let watching = WATCHING.get_or_init(Default::default);
     if !watching
         .lock()

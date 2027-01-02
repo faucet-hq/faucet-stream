@@ -517,7 +517,7 @@ async fn store_connection(
         name,
         tenants::secrets::collect_secret_values(&provider),
     );
-    tenants::secrets::release_when_idle(state, tenant);
+    tenants::secrets::release_when_idle(state, tenant).await;
     touched();
     tenants::metrics::request_connection_gauge_refresh(state);
     crate::serve::audit::write_target(
@@ -595,7 +595,7 @@ pub async fn delete_connection(
         return Err(ServeError::NotFound);
     }
     tenants::secrets::clear_connection(&tenant, &name);
-    tenants::secrets::release_when_idle(&state, &tenant);
+    tenants::secrets::release_when_idle(&state, &tenant).await;
     touched();
     tenants::metrics::request_connection_gauge_refresh(&state);
     crate::serve::audit::write_target(
