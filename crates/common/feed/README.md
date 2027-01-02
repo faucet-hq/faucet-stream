@@ -116,7 +116,7 @@ version (`SCHEMA_VERSION`); a store written by a newer release is refused with
 (always `0`) in its primary key `(feed, lane, seq)`.
 
 The tables are frozen per format version in `tests/fixtures/<backend>-store-v<N>.json`
-(the v1 files are kept; the current format is 2); a test fails when they
+(the v1 files are kept; the current table shape is format 2, stored as version 1); a test fails when they
 change, so a new shape means a new version, a migration and a new fixture.
 
 Format 2 adds a running undelivered-bytes counter (`faucet_feed_heads.appended_bytes`
@@ -129,9 +129,9 @@ checks, under the feed lock, that the counter ends at the feed's last row; a
 row written by a release without the counter breaks that, and the counter then
 starts over, so rows from `counter_from` on are always a valid run. Rows that
 predate the counter, and a store with the switch off (the default), use the
-exact sum. A release that predates format 2 refuses a store stamped 2 when it
-starts (`NewerSchema`); to go back, set `faucet_feed_meta.v` of
-`schema_version` to 1 (the added columns are ignored).
+exact sum. The stored `schema_version` stays 1, so a release that predates the
+counter keeps opening the store during a rolling upgrade (its appends are
+detected by the counter; the added columns are ignored by it).
 
 ## The run-scoped handle
 

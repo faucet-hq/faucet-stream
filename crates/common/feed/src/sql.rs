@@ -9,13 +9,17 @@ use faucet_core::io::CallContext;
 use std::future::Future;
 use std::time::Duration;
 
-/// The newest store format this release reads and the one it writes.
+/// The newest store version this release reads and the one it writes.
 ///
-/// 2 adds the undelivered-bytes counter (`faucet_feed_heads.appended_bytes` /
-/// `counter_from`, `faucet_feed_events.cum_bytes`, all nullable): a release
-/// that predates it never writes them, and the counter detects that (see
-/// `counter_for_append`).
-pub const SCHEMA_VERSION: i64 = 2;
+/// It stays 1 although the tables gained the undelivered-bytes counter
+/// (`faucet_feed_heads.appended_bytes` / `counter_from`,
+/// `faucet_feed_events.cum_bytes`, all nullable, added by the open-time
+/// migration): a release that predates the counter never reads or writes those
+/// columns and the counter detects its appends (see `counter_for_append`), so
+/// raising the version would only stop such a release from opening the store
+/// during a rolling upgrade. Raise it for a change an older release cannot
+/// work with.
+pub const SCHEMA_VERSION: i64 = 1;
 
 pub(crate) const INSERT_CHUNK: usize = 500;
 pub(crate) const KEY_CHUNK: usize = 500;
@@ -829,7 +833,10 @@ macro_rules! impl_feed_store {
                     // The counter may only say "there is room": a refusal
                     // always rests on the exact sum below.
                     let mut roomy = false;
-                    if let Some(counter) = counter {
+                    // A counter whose run starts above the lowest undelivered
+                    // seq cannot answer (rows below it carry no counter): go
+                    // straight to the exact sum, without the extra lookup.
+                    if let Some(counter) = counter.filter(|c| c.from <= lowest) {
                         let first = sqlx::query(stmt!(
                             Self::D,
                             "SELECT seq, cum_bytes, size FROM faucet_feed_events \

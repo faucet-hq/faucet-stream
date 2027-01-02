@@ -592,7 +592,10 @@ async fn a_format_1_store_is_migrated_and_its_old_rows_fall_back_to_the_exact_su
 
     let store = backend.open().await.expect("a format 1 store opens");
     store.set_undelivered_hint(true);
-    assert_eq!(backend.schema_version().await.unwrap(), 2);
+    // The stored version is the one the previous release supports: it keeps
+    // opening the store while replicas are upgraded one by one.
+    const PREVIOUS_RELEASE_SUPPORTS: i64 = 1;
+    assert!(backend.schema_version().await.unwrap() <= PREVIOUS_RELEASE_SUPPORTS);
     assert_eq!(store.store_id(), Some(7), "the identity is kept");
     let calls = CallContext::new();
     let delivery = faucet_common_feed::DeliveryUid::generate(feed.clone());
@@ -623,6 +626,6 @@ async fn a_format_1_store_is_migrated_and_its_old_rows_fall_back_to_the_exact_su
     assert_eq!(read.events.len(), 3, "the old rows are intact");
     // Reopening the migrated store changes nothing.
     drop(backend.open().await.expect("reopen"));
-    assert_eq!(backend.schema_version().await.unwrap(), 2);
+    assert!(backend.schema_version().await.unwrap() <= PREVIOUS_RELEASE_SUPPORTS);
     let _ = StoreLimits::new();
 }
