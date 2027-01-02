@@ -619,6 +619,14 @@ async fn run_plan(
         marker.bookmark_clock = Some(units[0].start);
     }
 
+    if !marker.record_plan(&units) && !fresh {
+        tracing::warn!(
+            "the unit boundaries planned for this backfill differ from the ones its progress \
+             marker was written against (the window, the range or the time-zone data changed); \
+             finished intervals still count only where they contain a whole window, so no data \
+             is skipped, but some units may run again"
+        );
+    }
     let planned = units.len();
     let zone = match &opts.range {
         BackfillRange::Time { tz, .. } => tz.zone(),

@@ -437,6 +437,8 @@ pub async fn submit_backfill(
     let mut reports = Vec::with_capacity(planned);
     let mut submitted = 0usize;
     let mut stopped: Option<String> = None;
+    // The refusal that stopped the range will be repeated by a re-POST.
+    let mut permanent = false;
     for unit in units {
         if let Some(why) = &stopped {
             reports.push(BackfillUnitRun {
@@ -538,10 +540,20 @@ pub async fn submit_backfill(
             // turn the whole answer into a bare error that loses their ids.
             // The same deterministic keys make a re-POST resume the rest.
             Err(other) if submitted > 0 && resumable_refusal(&other) => {
-                let why = format!(
-                    "{} — re-POST the same request with `\"resume\": true` to continue",
-                    other
-                );
+                let transient = !matches!(other, ServeError::Unprocessable { .. });
+                let why = if transient {
+                    format!(
+                        "{other} — re-POST the same request with `\"resume\": true` to continue"
+                    )
+                } else {
+                    // A policy, budget or config refusal applies to this unit
+                    // every time: a re-POST stops here again until it is fixed.
+                    format!(
+                        "{other} — this unit is refused until that is fixed; the units already \
+                         submitted keep their runs"
+                    )
+                };
+                permanent = !transient;
                 stopped = Some(why.clone());
                 reports.push(BackfillUnitRun {
                     unit: unit.id.clone(),
@@ -563,14 +575,16 @@ pub async fn submit_backfill(
             descriptor,
             planned,
             submitted,
-            resume: stopped.is_some(),
+            resume: stopped.is_some() && !permanent,
             units: reports,
         }),
     ))
 }
 
-/// A refusal that can clear on its own (or by the caller fixing one unit's
-/// input), so the units already submitted stay reported and a re-POST resumes.
+/// A refusal after some units were submitted: the units already submitted stay
+/// reported. A transient one (`resume: true` in the answer) clears on its own
+/// and a re-POST resumes; a 422 is permanent until the caller fixes it, so the
+/// answer does not invite a retry.
 fn resumable_refusal(e: &ServeError) -> bool {
     matches!(
         e,
@@ -743,6 +757,7 @@ mod tests {
         assert!(resumable_refusal(&ServeError::Draining));
         assert!(resumable_refusal(&ServeError::Unavailable("x".into())));
         assert!(resumable_refusal(&ServeError::TooManyRequests("x".into())));
+        // Reported with the submitted ids, but never as a retry invitation.
         assert!(resumable_refusal(&ServeError::Unprocessable {
             message: "x".into(),
             details: None
