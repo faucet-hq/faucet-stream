@@ -112,14 +112,6 @@ jobs:
               - 'scripts/**'
               - 'deploy/**'
               - 'rust-toolchain.toml'
-            # Anything that runs or builds code. A `release-plz-*` branch that
-            # touches any of it is not treated as a release PR (#1190 DIST-L1).
-            src:
-              - '.github/**'
-              - 'scripts/**'
-              - 'Dockerfile'
-              - '**/*.rs'
-              - '**/build.rs'
       # The release-plz "chore: release" PR is auto-updated on every push to main
       # (version + changelog bumps), which would otherwise re-run the full CI on
       # it after every normal merge. Force `code=false` for that PR so all heavy
@@ -131,16 +123,21 @@ jobs:
       - id: gate
         env:
           RAW_CODE: ${{ steps.filter.outputs.code }}
-          # Only a same-repository `release-plz-<id>` branch that changes no
-          # source, workflow or script counts; a fork or a lookalike branch
-          # that edits code runs everything (#1190 DIST-L1).
+          # Only a same-repository `release-plz-<id>` branch counts, and only
+          # when scripts/release-pr-only-bumps.py proves the diff against the
+          # base is nothing but version numbers and changelogs (a manifest that
+          # gains a dependency, a lockfile that moves a registry crate, any
+          # source, workflow, script or config file runs everything; #1190
+          # DIST-L1, review round 1 E-C-1).
           IS_RELEASE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-') }}
-          TOUCHES_SOURCE: ${{ steps.docsync.outputs.src }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HAS_RELEASE_CI: ${{ contains(github.event.pull_request.labels.*.name, 'release-ci') }}
         run: |
           code="$RAW_CODE"
           IS_RELEASE_PR=false
-          if [ "$IS_RELEASE_BRANCH" = "true" ] && [ "$TOUCHES_SOURCE" != "true" ]; then
+          if [ "$IS_RELEASE_BRANCH" = "true" ] \
+             && [ "$(python3 scripts/release-pr-only-bumps.py "$BASE_SHA" "$HEAD_SHA")" = "true" ]; then
             IS_RELEASE_PR=true
           fi
           if [ "$IS_RELEASE_PR" = "true" ] && [ "$HAS_RELEASE_CI" != "true" ]; then
