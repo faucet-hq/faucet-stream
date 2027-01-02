@@ -249,6 +249,7 @@ async fn submit(
                 changes: None,
                 submitted: Some(state.caller_origin()),
                 approval_required: Vec::new(),
+                protect_stdout: false,
                 server: Some(crate::mcp::ChangeProposer {
                     state: state.clone(),
                     actor: alice(tenant),
@@ -695,6 +696,7 @@ async fn an_inline_overlay_is_screened_as_caller_input_on_every_adapter() {
         changes: None,
         submitted: Some(state.caller_origin()),
         approval_required: Vec::new(),
+        protect_stdout: false,
         server: Some(crate::mcp::ChangeProposer {
             state: state.clone(),
             actor: alice(None),
@@ -810,6 +812,7 @@ async fn trigger_params(adapter: ParamAdapter, state: &ServerState, out: &str) -
         changes: None,
         submitted: Some(state.caller_origin()),
         approval_required: Vec::new(),
+        protect_stdout: false,
         server: Some(crate::mcp::ChangeProposer {
             state: state.clone(),
             actor: alice(None),

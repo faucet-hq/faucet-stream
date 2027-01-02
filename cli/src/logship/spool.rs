@@ -284,7 +284,10 @@ impl Spool {
             .unwrap_or_else(|e| e.into_inner())
             .get(run_id)
             .filter(|c| c.offset == offset && c.file == file && len >= c.end && c.end >= offset)
-            .cloned();
+            .cloned()
+            // A segment rewritten in place keeps its inode and can be as long
+            // as before; a cached scan must still end on a line boundary.
+            .filter(|c| self.ends_on_line(run_id, c.end, c.offset));
         let (count, end, first_ts) = match cached {
             Some(c) if len == c.end => return (c.count, c.first_ts),
             Some(c) => {
@@ -305,6 +308,20 @@ impl Spool {
             },
         );
         (count, first_ts)
+    }
+
+    /// Whether the byte before `end` in the segment is a newline (or `end` is
+    /// where the scan started): a cheap proof the cached scan still describes
+    /// this file's content (E-P-13).
+    fn ends_on_line(&self, run_id: &str, end: u64, start: u64) -> bool {
+        if end <= start || end == 0 {
+            return true;
+        }
+        let Ok(mut f) = File::open(self.segment(run_id)) else {
+            return false;
+        };
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(end - 1)).is_ok() && f.read_exact(&mut b).is_ok() && b[0] == b'\n'
     }
 
     /// Forget scans of runs that are no longer in the spool.
@@ -764,7 +781,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Everything `process_run` learned before the export, or the whole report when
 /// another process owns the run.
 enum Prepared {
-    Elsewhere(RunReport),
+    Elsewhere(Box<RunReport>),
     Ready(Box<Ready>),
 }
 
@@ -801,7 +818,7 @@ async fn process_run(
         blocking(move || prepare_run(&spool, &id, opts, now, drop, export)).await
     };
     let mut ready = match prep {
-        Prepared::Elsewhere(r) => return Some(r),
+        Prepared::Elsewhere(r) => return Some(*r),
         Prepared::Ready(r) => r,
     };
 
@@ -890,7 +907,7 @@ fn prepare_run(
     let Some((lock, shared)) = RunLock::acquire_detect(spool.lock_path(id)) else {
         let c = spool.read_cursor(id);
         let (pending, _) = spool.count_from(id, c.offset);
-        return Prepared::Elsewhere(RunReport {
+        return Prepared::Elsewhere(Box::new(RunReport {
             run_id: id.to_string(),
             view: derive_view(true, &delivery_state(&meta, &c, pending)),
             meta,
@@ -898,7 +915,7 @@ fn prepare_run(
             removed: false,
             notify_failure: false,
             notify_drop: false,
-        });
+        }));
     };
     if !shared && meta.ended_at.is_none() {
         // Nobody holds the run's lock, so the process writing it is gone.
@@ -1220,6 +1237,19 @@ mod tests {
         assert_eq!(spool.count_from("r", 0), (1, Some("n1".into())));
         // Removed: zero, and the run's cache entry goes with it.
         spool.remove_run("r");
+        assert_eq!(spool.count_from("r", 0), (0, None));
+    }
+
+    /// A segment rewritten in place to the same length keeps its inode; the
+    /// cached count must not be reused when its boundary no longer holds (E-P-13).
+    #[test]
+    fn a_segment_rewritten_in_place_is_rescanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let line = "{\"seq\":1,\"ts\":\"t1\",\"level\":\"INFO\",\"body\":\"x\"}\n";
+        std::fs::write(spool.segment("r"), line.repeat(2)).unwrap();
+        assert_eq!(spool.count_from("r", 0).0, 2);
+        std::fs::write(spool.segment("r"), "y".repeat(line.len() * 2)).unwrap();
         assert_eq!(spool.count_from("r", 0), (0, None));
     }
 

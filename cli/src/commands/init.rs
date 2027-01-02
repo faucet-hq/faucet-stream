@@ -273,10 +273,6 @@ fn inert_directives(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// A user- or tap-supplied string as a double-quoted YAML scalar (JSON string
-/// syntax is valid YAML) with `${` escaped, so it can neither break the
-/// document structure nor become a directive.
-#[cfg(feature = "source-singer")]
 /// A name that is written into a generated config unquoted must be a plain
 /// slug (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`): a colon, newline or `#` would
 /// change the document (#1190 G-CLI-CMD-L6).
@@ -297,6 +293,10 @@ fn check_slug(what: &str, value: &str) -> CliResult<()> {
     }
 }
 
+/// A user- or tap-supplied string as a double-quoted YAML scalar (JSON string
+/// syntax is valid YAML) with `${` escaped, so it can neither break the
+/// document structure nor become a directive.
+#[cfg(feature = "source-singer")]
 fn yaml_scalar(s: &str) -> String {
     serde_json::Value::String(s.replace("${", "$${")).to_string()
 }
