@@ -788,3 +788,126 @@ pipeline:
     );
     server.abort();
 }
+
+/// SERVE-API-L21: a refusal part-way through a range does not turn the answer
+/// into a bare error that loses the units already submitted. With one slot and
+/// a one-deep queue, the first units are accepted and the rest are reported
+/// `not_submitted` in a 202 that says to re-POST with `resume`; after the runs
+/// finish, the resume submits exactly the units that were left, replaying the
+/// ones that ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_mid_range_keeps_the_submitted_units_and_a_resume_finishes_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out").display().to_string();
+    // Each unit run is slow enough that the slot and the queue stay full while
+    // the rest of the range is submitted.
+    let config = format!(
+        r#"
+version: 1
+name: slowrange
+pipeline:
+  source:
+    type: sqlite
+    config:
+      database_url: "sqlite::memory:"
+      query: >-
+        WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 12000000)
+        SELECT count(*) AS n, '${{backfill.start_date}}' AS d FROM c
+  sink:
+    type: jsonl
+    config:
+      path: "{out_dir}/part-${{backfill.unit}}.jsonl"
+"#
+    );
+    let (url, client, server) = boot_with(1, 1).await;
+    let post = |extra: Value| {
+        let client = client.clone();
+        let url = url.clone();
+        let mut b = json!({
+            "config": config,
+            "from": "2026-06-01",
+            "to": "2026-06-07",
+            "window": "1d",
+        });
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        async move {
+            let r = client
+                .post(format!("{url}/v1/backfill"))
+                .json(&b)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+
+    let (status, first) = post(json!({})).await;
+    assert_eq!(status, 202, "{first}");
+    assert_eq!(first["planned"], 6, "{first}");
+    let submitted = first["submitted"].as_u64().unwrap();
+    assert!(
+        (1..6).contains(&submitted),
+        "some units are accepted and some refused: {first}"
+    );
+    assert_eq!(first["resume"], true, "{first}");
+    let units = first["units"].as_array().unwrap();
+    assert_eq!(units.len(), 6, "every planned unit is reported: {first}");
+    let done: Vec<&Value> = units
+        .iter()
+        .filter(|u| u["status"] == "submitted")
+        .collect();
+    let left: Vec<&Value> = units
+        .iter()
+        .filter(|u| u["status"] == "not_submitted")
+        .collect();
+    assert_eq!(done.len() as u64, submitted, "{first}");
+    assert!(!left.is_empty(), "{first}");
+    assert!(
+        left.iter()
+            .all(|u| u["error"].as_str().unwrap().contains("re-POST")),
+        "a refused unit says how to continue: {first}"
+    );
+    let ids: Vec<String> = done
+        .iter()
+        .map(|u| u["run_id"].as_str().unwrap().to_string())
+        .collect();
+
+    // Resume once the slot and queue have drained: the submitted units replay
+    // (same run ids), the left-over ones are submitted.
+    wait_completed(&client, &url, ids.len()).await;
+    let mut resumed = json!(null);
+    for _ in 0..20 {
+        let (status, body) = post(json!({"resume": true})).await;
+        assert_eq!(status, 202, "{body}");
+        resumed = body;
+        // `resume` is left out of the answer once nothing is left to continue.
+        if resumed["resume"] != true {
+            break;
+        }
+        wait_completed(
+            &client,
+            &url,
+            resumed["submitted"].as_u64().unwrap() as usize,
+        )
+        .await;
+    }
+    assert_ne!(resumed["resume"], true, "the range finishes: {resumed}");
+    assert!(
+        resumed["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["status"] == "submitted"),
+        "{resumed}"
+    );
+    for (u, id) in resumed["units"].as_array().unwrap().iter().zip(&ids) {
+        assert_eq!(
+            u["run_id"],
+            id.as_str(),
+            "a submitted unit replays: {resumed}"
+        );
+    }
+    server.abort();
+}

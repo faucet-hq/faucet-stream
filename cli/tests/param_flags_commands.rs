@@ -47,7 +47,15 @@ async fn commands_bind_a_required_param_from_the_flag() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["rollback", "--list", "--no-env-file", &cfg],
         vec!["verify", "--no-env-file", &cfg],
-        vec!["backfill", "--from", "2026-01-01", "--to", "2026-01-02", "--no-env-file", &cfg],
+        vec![
+            "backfill",
+            "--from",
+            "2026-01-01",
+            "--to",
+            "2026-01-02",
+            "--no-env-file",
+            &cfg,
+        ],
         vec!["mirror", "--no-env-file", &cfg],
         vec!["discover", "--no-env-file", &cfg],
         vec!["profiling", "show", "--no-env-file", &cfg],
