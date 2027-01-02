@@ -280,45 +280,72 @@ pub(crate) fn write_atomically(path: &Path, contents: &str) -> CliResult<()> {
 /// added lines are `+`. Not a git-grade diff, but deterministic and enough to
 /// point a reviewer at the reordering.
 fn unified_diff(old: &str, new: &str) -> String {
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    // LCS table.
+    let all_a: Vec<&str> = old.lines().collect();
+    let all_b: Vec<&str> = new.lines().collect();
+    // The common head and tail are context and need no table (#1190
+    // CLI-CMD-L13): a file that differs in a few lines costs a few lines.
+    let head = all_a.iter().zip(&all_b).take_while(|(x, y)| x == y).count();
+    let tail = all_a[head..]
+        .iter()
+        .rev()
+        .zip(all_b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let a = &all_a[head..all_a.len() - tail];
+    let b = &all_b[head..all_b.len() - tail];
     let (n, m) = (a.len(), b.len());
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
     let mut out = String::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push_str(&format!("  {}\n", a[i]));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+    for line in &all_a[..head] {
+        out.push_str(&format!("  {line}\n"));
+    }
+    if n.saturating_mul(m) > MAX_DIFF_CELLS {
+        // Too large for an exact diff: say so instead of allocating a table
+        // sized by the input.
+        out.push_str(&format!(
+            "~ the files differ in {n} line(s) of the old and {m} of the new; too large to show line by line\n"
+        ));
+    } else {
+        let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i][j] = if a[i] == b[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a[i] == b[j] {
+                out.push_str(&format!("  {}\n", a[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                out.push_str(&format!("- {}\n", a[i]));
+                i += 1;
+            } else {
+                out.push_str(&format!("+ {}\n", b[j]));
+                j += 1;
+            }
+        }
+        while i < n {
             out.push_str(&format!("- {}\n", a[i]));
             i += 1;
-        } else {
+        }
+        while j < m {
             out.push_str(&format!("+ {}\n", b[j]));
             j += 1;
         }
     }
-    while i < n {
-        out.push_str(&format!("- {}\n", a[i]));
-        i += 1;
-    }
-    while j < m {
-        out.push_str(&format!("+ {}\n", b[j]));
-        j += 1;
+    for line in &all_a[all_a.len() - tail..] {
+        out.push_str(&format!("  {line}\n"));
     }
     out
 }
+
+/// The most cells of the line-diff table built for the differing middle.
+const MAX_DIFF_CELLS: usize = 4_000_000;
 
 #[cfg(test)]
 mod tests {
@@ -492,6 +519,17 @@ mod tests {
             2,
             "no temp left"
         );
+    }
+
+    #[test]
+    fn a_huge_differing_middle_is_summarised_not_tabled() {
+        let old: String = (0..3000).map(|i| format!("a{i}\n")).collect();
+        let new: String = (0..3000).map(|i| format!("b{i}\n")).collect();
+        let d = unified_diff(&format!("head\n{old}tail\n"), &format!("head\n{new}tail\n"));
+        assert!(d.starts_with("  head\n"), "{}", &d[..40]);
+        assert!(d.contains("~ the files differ in 3000 line(s)"), "summarised");
+        assert!(d.ends_with("  tail\n"));
+        assert_eq!(unified_diff("a\nb\n", "a\nb\n"), "  a\n  b\n");
     }
 
     #[test]
