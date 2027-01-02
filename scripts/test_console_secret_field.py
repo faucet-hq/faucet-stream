@@ -12,7 +12,7 @@ SECRETS = [
     "password", "key_password", "pkcs12_password", "token", "auth_token", "sas_token",
     "session_token", "client_secret", "hmac_secret", "secret", "secret_key",
     "secret_access_key", "access_key", "account_key", "service_account_key", "credential",
-    "api_key",
+    "api_key", "connection_url", "connection_string", "connection_uri", "dsn", "pg_dsn",
 ]
 NOT_SECRETS = [
     "next_token_path", "token_path", "token_url", "commit_token_topic", "secret_arn",

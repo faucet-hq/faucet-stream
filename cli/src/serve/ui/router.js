@@ -31,7 +31,12 @@ function match(path, query) {
     const m = path.match(r.re);
     if (m) {
       const params = { query };
-      r.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1])));
+      try {
+        r.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1])));
+      } catch {
+        // An undecodable segment (`%E0%A4%A`) names nothing: not found.
+        return null;
+      }
       return { r, params };
     }
   }
@@ -92,10 +97,30 @@ async function dispatch(container, force = false) {
   host.innerHTML = `<div class="detail"><div class="empty"><b>Page not found</b><span>Nothing lives at this address. <a class="lnk" href="#/overview">Go to the overview</a></span></div></div>`;
 }
 
+function showRenderError(container, e) {
+  const host = document.createElement("div");
+  host.className = "view-host";
+  const box = document.createElement("div");
+  box.className = "detail";
+  const inner = document.createElement("div");
+  inner.className = "empty";
+  const b = document.createElement("b");
+  b.textContent = "This page could not be shown";
+  const span = document.createElement("span");
+  span.textContent = (e && e.message) || String(e || "");
+  inner.append(b, span);
+  box.append(inner);
+  host.append(box);
+  container.replaceChildren(host);
+}
+
 export function startRouter(container) {
   rootContainer = container;
-  window.addEventListener("hashchange", () => dispatch(container));
-  dispatch(container);
+  // A view that throws while rendering must show an error, not leave the
+  // previous page under a new address (an unhandled rejection is invisible).
+  const run = () => dispatch(container).catch((e) => showRenderError(container, e));
+  window.addEventListener("hashchange", run);
+  run();
 }
 
 /** Re-render the current route in place (e.g. after a timezone-preference change). */

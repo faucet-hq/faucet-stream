@@ -102,17 +102,30 @@ export const errorAlert = (what, e) =>
 export function poll(fn, ms) {
   let timer = null;
   let stopped = false;
+  let running = false; // a tick is awaiting `fn()`: it re-arms the timer itself
+  let gen = 0; // a tick re-arms only if nothing superseded it meanwhile
+  const delay = () => (typeof ms === "function" ? ms() : ms);
   const tick = async () => {
-    if (stopped) return;
+    if (stopped || running) return;
+    const my = gen;
+    running = true;
     if (document.visibilityState === "visible") {
       try { await fn(); } catch { /* keep the last good state */ }
     }
-    if (!stopped) timer = setTimeout(tick, typeof ms === "function" ? ms() : ms);
+    running = false;
+    if (!stopped && my === gen) timer = setTimeout(tick, delay());
   };
-  timer = setTimeout(tick, typeof ms === "function" ? ms() : ms);
-  const onVis = () => { if (document.visibilityState === "visible" && !stopped) { clearTimeout(timer); tick(); } };
+  timer = setTimeout(tick, delay());
+  // Back to visible: tick now, unless a tick is already in flight (its own
+  // re-arm is the one chain; a second would run every poll twice).
+  const onVis = () => {
+    if (document.visibilityState !== "visible" || stopped || running) return;
+    gen++;
+    clearTimeout(timer);
+    tick();
+  };
   document.addEventListener("visibilitychange", onVis);
-  return () => { stopped = true; clearTimeout(timer); document.removeEventListener("visibilitychange", onVis); };
+  return () => { stopped = true; gen++; clearTimeout(timer); document.removeEventListener("visibilitychange", onVis); };
 }
 
 /** Replace `el`'s markup only when it changed, keeping scroll and the focused

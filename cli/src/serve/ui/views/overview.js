@@ -117,7 +117,7 @@ export async function renderOverview(host, params) {
       out.push({ tone: "warn", what: html`${lnk(datasetName(d.uri), href.dataset(d.id), false, d.uri)} stale · no success since ${fmtAge(d.last_success)}`, where: "dataset", at: d.last_success, go: btn("Open", { cls: "sm", href: href.dataset(d.id) }) });
     }
     for (const c of (a.pending_changes && a.pending_changes.items) || []) {
-      out.push({ tone: "warn", what: html`${lnk(`${c.kind.replace("_", " ")} by ${c.requester}`, href.change(c.id))} awaits approval`, where: "change", at: c.created_at, go: btn("Review", { cls: "sm", href: href.change(c.id) }) });
+      out.push({ tone: "warn", what: html`${lnk(`${c.kind.replace(/_/g, " ")} by ${c.requester}`, href.change(c.id))} awaits approval`, where: "change", at: c.created_at, go: btn("Review", { cls: "sm", href: href.change(c.id) }) });
     }
     for (const t of (a.unhealthy_triggers && a.unhealthy_triggers.items) || []) {
       out.push({ tone: "warn", what: html`${lnk(t.name, href.trigger(t.name))} ${t.kind} trigger failing · ${fmtInt(t.consecutive_failures)}×`, where: "trigger", at: null, go: btn("Open", { cls: "sm", href: href.trigger(t.name) }) });
@@ -188,7 +188,7 @@ export async function renderOverview(host, params) {
       ? html`<div class="ov-rows">${cs.slice(0, 3).map((c) => {
           const [t, s] = tone[c.status] || ["", ""];
           const votes = c.required_approvals ? `${fmtInt((c.approvals || []).length)} of ${fmtInt(c.required_approvals)} approvals` : "";
-          return row(ring(t, s), c.reason || `${c.kind.replace("_", " ")} ${c.id.slice(0, 8)}`, since(c.created_at), meta(c.status === "pending" ? "needs approval" : c.status, c.status === "pending" ? votes : c.kind.replace("_", " "), c.requester ? `by ${c.requester}` : ""), { href: href.change(c.id), id: c.id });
+          return row(ring(t, s), c.reason || `${c.kind.replace(/_/g, " ")} ${c.id.slice(0, 8)}`, since(c.created_at), meta(c.status === "pending" ? "needs approval" : c.status, c.status === "pending" ? votes : c.kind.replace(/_/g, " "), c.requester ? `by ${c.requester}` : ""), { href: href.change(c.id), id: c.id });
         })}</div>`
       : html`<div class="empty-line">No change requests. Runs and template launches that need approval wait here.</div>`;
     return card({ icon: "changes", title: "Change requests", right: lnk("Changes", href.changes()), body });

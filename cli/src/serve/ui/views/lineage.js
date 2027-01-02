@@ -63,7 +63,9 @@ function layoutGraph(ids, edges, heightOf = () => H) {
   for (let it = 0; it < 3; it++) {
     for (let l = 1; l < cols.length; l++) {
       const bc = (i) => { const p = preds.get(i).filter((x) => layer.get(x) < l); return p.length ? p.reduce((a, x) => a + order.get(x), 0) / p.length : order.get(i); };
-      cols[l].sort((a, b) => bc(a) - bc(b) || a.localeCompare(b)).forEach((i, k) => order.set(i, k));
+      // Each node's barycentre once per pass, not once per comparison.
+      const centre = new Map(cols[l].map((i) => [i, bc(i)]));
+      cols[l].sort((a, b) => centre.get(a) - centre.get(b) || a.localeCompare(b)).forEach((i, k) => order.set(i, k));
     }
   }
   const pos = new Map();
@@ -78,8 +80,20 @@ function layoutGraph(ids, edges, heightOf = () => H) {
   return { pos, layers: cols.length, bounds: { x: 0, y: 0, w: PAD * 2 + Math.max(0, cols.length - 1) * CW + W, h: Math.max(maxY, PAD * 2 + H) } };
 }
 
+/** Edges by destination and by source, built once per edge list so a walk
+ *  reads the neighbours of a node instead of filtering every edge. */
+function indexEdges(edges) {
+  const into = new Map();
+  const out = new Map();
+  for (const e of edges) {
+    (into.get(e.dst_id) || into.set(e.dst_id, []).get(e.dst_id)).push(e);
+    (out.get(e.src_id) || out.set(e.src_id, []).get(e.src_id)).push(e);
+  }
+  return { into, out };
+}
+
 /** Datasets within `depth` hops of `root` (up, down or both). */
-function neighbourhood(edges, root, depth, dir) {
+function neighbourhood(adj, root, depth, dir) {
   const keep = new Set([root]);
   // Each direction keeps its own visited set: a dataset reached upstream is
   // still walked through downstream.
@@ -92,19 +106,19 @@ function neighbourhood(edges, root, depth, dir) {
       frontier = nf;
     }
   };
-  if (dir !== "down") walk(root, (n) => edges.filter((e) => e.dst_id === n).map((e) => e.src_id));
-  if (dir !== "up") walk(root, (n) => edges.filter((e) => e.src_id === n).map((e) => e.dst_id));
+  if (dir !== "down") walk(root, (n) => (adj.into.get(n) || []).map((e) => e.src_id));
+  if (dir !== "up") walk(root, (n) => (adj.out.get(n) || []).map((e) => e.dst_id));
   return keep;
 }
 
 /** Trace one column through the recorded column lineage, up and down. */
-function traceColumn(edges, node, col) {
+function traceColumn(adj, node, col) {
   const cells = new Set([`${node}\u0000${col}`]);
   const links = [];
   const up = [[node, col]];
   while (up.length) {
     const [n, c] = up.pop();
-    for (const e of edges.filter((x) => x.dst_id === n)) {
+    for (const e of adj.into.get(n) || []) {
       const from = (e.column_lineage && e.column_lineage.fields && e.column_lineage.fields[c]) || [];
       for (const s of from) {
         links.push({ e, sc: s, dc: c });
@@ -116,7 +130,7 @@ function traceColumn(edges, node, col) {
   const down = [[node, col]];
   while (down.length) {
     const [n, c] = down.pop();
-    for (const e of edges.filter((x) => x.src_id === n)) {
+    for (const e of adj.out.get(n) || []) {
       const f = (e.column_lineage && e.column_lineage.fields) || {};
       for (const [d, from] of Object.entries(f)) {
         if (!from.includes(c)) continue;
@@ -133,6 +147,7 @@ export async function renderLineage(host, params) {
   const L = layout(host, "canvas-panel");
   const body = document.getElementById("view");
   let edges = null;
+  let adj = null; // edges by source and destination, built when they load
   let meta = new Map();
   let err = null;
   let q = read(params);
@@ -159,7 +174,7 @@ export async function renderLineage(host, params) {
   // ── graph model for the current URL state ──
   function model() {
     let shown = edges.slice();
-    if (q.root) { const keep = neighbourhood(edges, q.root, q.depth, q.dir); shown = shown.filter((e) => keep.has(e.src_id) && keep.has(e.dst_id)); }
+    if (q.root) { const keep = neighbourhood(adj, q.root, q.depth, q.dir); shown = shown.filter((e) => keep.has(e.src_id) && keep.has(e.dst_id)); }
     if (q.kind) shown = shown.filter((e) => (meta.get(e.src_id) || {}).kind === q.kind || (meta.get(e.dst_id) || {}).kind === q.kind);
     if (!q.src) {
       const dsts = new Set(edges.map((e) => e.dst_id));
@@ -172,7 +187,7 @@ export async function renderLineage(host, params) {
     if (traceNode) {
       // The trace follows only the edges the focus, depth, direction and
       // kind controls show, so the drawing never contradicts them.
-      trace = traceColumn(shown, traceNode, q.col);
+      trace = traceColumn(indexEdges(shown), traceNode, q.col);
       const tn = new Set([traceNode, ...[...trace.cells].map((k) => k.split("\u0000")[0])]);
       ids = [...tn];
       shown = shown.filter((e) => tn.has(e.src_id) && tn.has(e.dst_id));
@@ -493,7 +508,32 @@ export async function renderLineage(host, params) {
     if (e.target.closest("[data-retry]")) return loadAll();
   });
   L.panel.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) setQuery({ sel: "", edge: "", col: "", ptab: "" }); });
-  L.detail.addEventListener("input", (e) => { if (e.target.name === "q") setQuery({ q: e.target.value }, { replace: true }); });
+  // Typing is debounced; a change of the search text alone only dims nodes and
+  // edges that do not match (no model, no markup rebuilt).
+  let searchTimer = null;
+  L.detail.addEventListener("input", (e) => {
+    if (e.target.name !== "q") return;
+    const value = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => setQuery({ q: value }, { replace: true }), 150);
+  });
+  function applyDim() {
+    const s = q.q.toLowerCase();
+    const match = (id) => !s || `${uriOf(id)} ${name(id)}`.toLowerCase().includes(s);
+    const sel = q.sel || q.root;
+    const nb = new Set();
+    if (q.sel) for (const e of graph.shown) { if (e.src_id === q.sel) nb.add(e.dst_id); if (e.dst_id === q.sel) nb.add(e.src_id); }
+    canvasEl.querySelectorAll(".gn[data-node]").forEach((n) => {
+      const id = n.dataset.node;
+      n.classList.toggle("dim", !!s && !match(id) && id !== sel && !nb.has(id));
+    });
+    canvasEl.querySelectorAll(".ge-g").forEach((g) => {
+      const path = g.querySelector("path.ge");
+      if (!path || path.classList.contains("sel") || path.classList.contains("on")) return;
+      const [a, b] = g.dataset.edge.split("~");
+      path.classList.toggle("dim", !!s && !(match(a) || match(b)));
+    });
+  }
   L.detail.addEventListener("keydown", (e) => {
     if (e.target.name === "q" && e.key === "Enter") {
       const s = e.target.value.toLowerCase();
@@ -528,6 +568,7 @@ export async function renderLineage(host, params) {
     try {
       const [lin, ds] = await Promise.all([api("/v1/catalog/lineage"), fetchAllDatasets().catch(() => [])]);
       edges = lin.edges || [];
+      adj = indexEdges(edges);
       meta = new Map(ds.map((d) => [d.id, d]));
     } catch (e) {
       err = e;
@@ -538,12 +579,14 @@ export async function renderLineage(host, params) {
   await loadAll();
 
   return {
-    teardown() { document.removeEventListener("keydown", onKey); window.removeEventListener("resize", onResize); },
+    teardown() { clearTimeout(searchTimer); document.removeEventListener("keydown", onKey); window.removeEventListener("resize", onResize); },
     update(p) {
       const prev = q;
       q = read(p);
       const reshape = prev.root !== q.root || prev.depth !== q.depth || prev.dir !== q.dir || prev.kind !== q.kind || prev.src !== q.src || prev.col !== q.col || (q.col && prev.sel !== q.sel);
-      renderAll(reshape);
+      const queryOnly = !reshape && prev.q !== q.q && ["root", "depth", "dir", "kind", "src", "sel", "edge", "col", "ptab"].every((k) => prev[k] === q[k]);
+      if (queryOnly && graph && canvasEl && !graph.trace) applyDim();
+      else renderAll(reshape);
     },
   };
 }

@@ -14,6 +14,7 @@ import { href } from "../links.js";
 import { can, whoami } from "../access.js";
 import { currentTenant, tenantList } from "../tenant.js";
 import { navigate } from "../router.js";
+import { parseTimeout, fmtTimeout, labelsText, labelsAmbiguous, splitLabels } from "../schedule-form.js";
 
 const enc = encodeURIComponent;
 const SEALED = "$sealed";
@@ -300,7 +301,7 @@ schedules:
     const pinned = verLabel(version(s)).startsWith("pin");
     const verSub = d.resolved_version == null ? "does not resolve now" : pinned ? "never moves" : `resolves to v${d.resolved_version} now`;
     const tplSub = [kindWord, s.template.sink ? `into ${s.template.sink}` : ""].filter(Boolean).join(" · ");
-    const facts = [kv("Template", lnk(s.template.id, href.template(s.template.id)), tplSub), kv("Version", html`<span class="mono">${version(s)}</span>`, verSub), kv("Pool", (s.run || {}).pool || "default"), kv("Timeout", (s.run || {}).timeout_secs ? `${Math.round((s.run || {}).timeout_secs / 60) || 1}m` : "none")];
+    const facts = [kv("Template", lnk(s.template.id, href.template(s.template.id)), tplSub), kv("Version", html`<span class="mono">${version(s)}</span>`, verSub), kv("Pool", (s.run || {}).pool || "default"), kv("Timeout", (s.run || {}).timeout_secs ? fmtTimeout((s.run || {}).timeout_secs) : "none")];
     if (s.template.overlay) facts.push(kv("Deployment", s.template.overlay, s.template.overlay_version || "stable"));
     return card({ icon: "tpl", title: "What it runs", right: lnk("open template", href.template(s.template.id)),
       body: html`${grid(2, facts)}${params.length ? html`<div class="pad" style="padding-top:0">${tbl(["Param", "Value"], params.map(([k, v]) => [html`<span class="mono">${k}</span>`, paramValue(v)]))}</div>` : ""}` });
@@ -435,9 +436,14 @@ schedules:
       runFor: s ? (s.tenants === "all" ? "all tenants" : Array.isArray(s.tenants) ? "selected" : "this server") : "this server",
       tenants: s && Array.isArray(s.tenants) ? [...s.tenants] : [],
       pool: s ? (s.run || {}).pool || "" : "",
-      timeout: s && (s.run || {}).timeout_secs ? `${Math.round((s.run || {}).timeout_secs / 60)}m` : "",
-      timeoutShown: s && (s.run || {}).timeout_secs ? `${Math.round((s.run || {}).timeout_secs / 60)}m` : "",
-      labels: s ? Object.entries((s.run || {}).labels || {}).map(([k, v]) => `${k}=${v}`).join(", ") : "",
+      // The timeout shows exactly (`1h30m`, `45s`): an untouched field keeps
+      // the stored value, and a touched one is parsed, never silently dropped.
+      timeout: s && (s.run || {}).timeout_secs ? fmtTimeout((s.run || {}).timeout_secs) : "",
+      timeoutShown: s && (s.run || {}).timeout_secs ? fmtTimeout((s.run || {}).timeout_secs) : "",
+      labels: s ? labelsText((s.run || {}).labels) : "",
+      labelsShown: s ? labelsText((s.run || {}).labels) : "",
+      // A stored value holding `, key=` cannot round-trip through the text.
+      labelsLocked: !!(s && labelsAmbiguous((s.run || {}).labels)),
       preview: null,
       tried: false,
       busy: false,
@@ -465,31 +471,39 @@ schedules:
     return form.vmode;
   }
 
+  let declaredSeq = 0;
   async function loadDeclared() {
     const id = form.template;
+    const mine = ++declaredSeq;
     if (!id) { form.declared = {}; return; }
     const v = versionSel() || "stable";
+    const stale = () => mine !== declaredSeq || !form || form.template !== id;
     try {
       const r = await api(`/v1/templates/${enc(id)}?version=${enc(v)}`);
-      if (form.template !== id) return;
+      if (stale()) return;
       const ps = { ...(r.params || {}) };
       for (const [extraId, extraV] of [[form.sink, form.sinkVersion], [form.overlay, "stable"]]) {
         if (!extraId) continue;
         try {
           const x = await api(`/v1/templates/${enc(extraId)}?version=${enc(extraV || "stable")}`);
+          if (stale()) return;
           for (const [k, p] of Object.entries(x.params || {})) if (!(k in ps)) ps[k] = p;
         } catch { /* the form still works without them */ }
       }
+      if (stale()) return;
       form.declared = ps;
       form.resolved = r.version ?? null;
       form.declaredErr = null;
     } catch (e) {
+      if (stale()) return;
       form.declared = null;
       form.declaredErr = e;
     }
+    if (stale()) return;
     if (kindOf(tplOf(id)) === "source-template" && form.sink) {
       try {
         const rows = await api(`/v1/templates/${enc(id)}/rows?${new URLSearchParams({ sink: form.sink })}`);
+        if (stale()) return;
         form.streams = (rows.rows || []).map((r) => r.id);
         if (!form.picked) form.picked = new Set((rows.rows || []).filter((r) => r.default_selected !== false).map((r) => r.id));
       } catch {
@@ -573,17 +587,21 @@ schedules:
     const run = {};
     if (origRun.name) run.name = origRun.name;
     if (form.pool.trim()) run.pool = form.pool.trim();
-    const m = /^\s*(\d+)\s*([smh]?)\s*$/.exec(form.timeout);
-    // The field shows the timeout rounded to minutes: an untouched field
-    // keeps the stored value exactly.
+    // The field shows the stored timeout exactly, so an untouched field keeps
+    // the stored value; a touched one is parsed (an unparseable value is an
+    // error in `formErrors`, never dropped here).
     if (orig && origRun.timeout_secs && form.timeout === form.timeoutShown) run.timeout_secs = origRun.timeout_secs;
-    else if (m) run.timeout_secs = Number(m[1]) * ({ s: 1, m: 60, h: 3600, "": 60 }[m[2]]);
-    const labels = {};
-    for (const pair of form.labels.split(",").map((x) => x.trim()).filter(Boolean)) {
-      const [k, ...rest] = pair.split("=");
-      if (k && rest.length) labels[k.trim()] = rest.join("=").trim();
+    else {
+      const t = parseTimeout(form.timeout);
+      if (t.secs) run.timeout_secs = t.secs;
     }
-    if (Object.keys(labels).length) run.labels = labels;
+    // Untouched labels stay exactly as stored; edited text is split on a comma
+    // only where a `key=` follows, so a comma inside a value survives.
+    if (orig && origRun.labels && (form.labelsLocked || form.labels === form.labelsShown)) run.labels = origRun.labels;
+    else {
+      const labels = splitLabels(form.labels);
+      if (Object.keys(labels).length) run.labels = labels;
+    }
     // Only the picked streams are edited here; exclusions, tags and the rest
     // of a stored selection stay as they were.
     const sameTarget = !!orig && form.template === orig.template.id;
@@ -610,6 +628,9 @@ schedules:
       if (e) errs[`p:${k}`] = e;
     }
     if (form.streams && form.picked && !form.picked.size) errs.streams = "Choose at least one stream.";
+    if (form.runFor === "selected" && !form.tenants.length && !tenantPrincipal() && !(form.edit && form.orig.tenant)) errs.tenants = "Pick at least one tenant.";
+    const to = parseTimeout(form.timeout);
+    if (to.error) errs.timeout = to.error;
     return errs;
   }
 
@@ -658,10 +679,10 @@ schedules:
     const allTenants = (data && data.tenants_all) || null;
     const ownerLocked = tenantPrincipal() || (form.edit && form.orig.tenant);
     const tenantsCard2 = ownerLocked ? "" : card({ icon: "tenants", title: "Tenants", aside: "operators only",
-      body: html`<div class="form one">${field("Run for", seg("runfor", ["this server", "all tenants", "selected"], form.runFor))}${form.runFor === "selected" ? html`<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${form.tenants.map((t) => html`<button type="button" class="chip x" data-untenant="${t}" title="Remove ${t}">${t}</button>`)}${(() => { const rest = (tenantList() || []).map((t) => t.id).filter((id) => !form.tenants.includes(id)); return rest.length ? select([["", "+ add"], ...rest.map((id) => [id, id])], "", { name: "f-addtenant", cls: "chip-add" }) : ""; })()}</div>` : ""}</div>`,
+      body: html`<div class="form one">${field("Run for", seg("runfor", ["this server", "all tenants", "selected"], form.runFor))}${form.runFor === "selected" && show("tenants") ? html`<div class="help bad">${show("tenants")}</div>` : ""}${form.runFor === "selected" ? html`<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${form.tenants.map((t) => html`<button type="button" class="chip x" data-untenant="${t}" title="Remove ${t}">${t}</button>`)}${(() => { const rest = (tenantList() || []).map((t) => t.id).filter((id) => !form.tenants.includes(id)); return rest.length ? select([["", "+ add"], ...rest.map((id) => [id, id])], "", { name: "f-addtenant", cls: "chip-add" }) : ""; })()}</div>` : ""}</div>`,
       note: "One run per tenant each tick, each admitted against that tenant’s limits." });
     void allTenants;
-    const opts = card({ title: "Run options", body: html`<div class="form three">${field("Pool", input(form.pool, { name: "f-pool", ph: "default" }))}${field("Timeout", input(form.timeout, { name: "f-timeout", ph: "45m" }))}${field("Labels", input(form.labels, { name: "f-labels", mono: true, ph: "team=data" }))}</div>` });
+    const opts = card({ title: "Run options", body: html`<div class="form three">${field("Pool", input(form.pool, { name: "f-pool", ph: "default" }))}${field("Timeout", input(form.timeout, { name: "f-timeout", ph: "45m", cls: show("timeout") ? "err" : "" }), { err: show("timeout"), help: "45s, 30m, 2h or 1h30m; a bare number is minutes" })}${field("Labels", input(form.labels, { name: "f-labels", mono: true, ph: "team=data", cls: form.labelsLocked ? "dis" : "", a: form.labelsLocked ? { readonly: true } : {} }), { help: form.labelsLocked ? "A label value holds a comma: edit these through the API" : "k=v, k2=v2" })}</div>` });
     const owner = tenantPrincipal() ? me().tenant : "";
     const limitAlert = owner && data ? alert(data.max_schedules != null ? `${owner} can have ${plural(data.max_schedules, "schedule")}; ${fmtInt(data.owned ?? 0)} ${(data.owned ?? 0) === 1 ? "is" : "are"} in use.` : `${owner}’s schedules run only for ${owner}.`, `Ticks fire at most every ${Math.round((data.tenant_min_interval_secs || 300) / 60)} minutes, and each run counts against ${owner}’s run limits.`, "") : "";
     let editNote = "";
@@ -676,6 +697,7 @@ schedules:
       cmp("template", `${before.template.id}@${version(before)}`, `${after.template.id}@${after.template.version || "stable"}`);
       cmp("params", before.template.params || {}, after.template.params || {});
       cmp("tenants", before.tenants || null, after.tenants || null);
+      cmp("timeout", fmtTimeout((before.run || {}).timeout_secs) || null, fmtTimeout((after.run || {}).timeout_secs) || null);
       if (!lines.length) lines.push([" ", "nothing changes yet"]);
       editNote = card({ icon: "diff", title: "What changes", body: diff(lines), note: "Takes effect from the next tick. A tick that already started keeps running." });
     }

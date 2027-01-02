@@ -208,19 +208,16 @@ export async function renderTemplates(host, params) {
       C.changes = [];
     }
   }
+  // The newest launches across templates: one read of the launch logs, not a
+  // full document per template.
   async function loadRegistryDetails() {
     if (C.regDetails || !C.all) return;
-    const ids = C.all.map((t) => t.id).slice(0, 60);
-    const out = new Map();
-    let i = 0;
-    await Promise.all(Array.from({ length: 6 }, async () => {
-      while (i < ids.length) {
-        const id = ids[i++];
-        const d = await loadDetail(id);
-        if (d) out.set(id, d);
-      }
-    }));
-    C.regDetails = out;
+    try {
+      const r = await api("/v1/templates?view=launches&limit=30");
+      C.regDetails = r.launches || [];
+    } catch {
+      C.regDetails = [];
+    }
   }
   const triggersFor = (id) => (C.triggers || []).filter((t) => t.template && (t.template === id || t.template.id === id));
   const findT = (id) => (C.all || []).find((t) => t.id === id);
@@ -1111,9 +1108,7 @@ export async function renderTemplates(host, params) {
       loadRegistryDetails().then(() => alive && !P.id && renderDetail());
       recent = html`<div class="pad">${skelRows(3)}</div>`;
     } else {
-      const ls = [];
-      for (const [id, d] of C.regDetails) for (const l of d.launches || []) ls.push({ id, ...l });
-      ls.sort((a, b) => Date.parse(b.launched_at) - Date.parse(a.launched_at));
+      const ls = C.regDetails.slice().sort((a, b) => Date.parse(b.launched_at) - Date.parse(a.launched_at));
       recent = ls.length ? html`<div class="log">${ls.slice(0, 6).map((l) => html`<div>${ago(l.launched_at, " ago")}&nbsp; <a class="lnk" href="${tHref(l.id)}">${l.id}</a> v${l.version} launched by <b>${l.launched_by || "cli"}</b></div>`)}</div>` : html`<div class="empty-line">Nothing launched yet.</div>`;
     }
     return html`${card({ icon: "layers", title: "Lifecycle", aside: "where every template stands", body: html`<div class="tpl-funnel">${funnel.map(([k, n, sub]) => html`<div><small>${k}</small><b>${n}</b>${meter((n / total) * 100)}<span class="muted" style="font-size:12px">${sub}</span></div>`)}</div>` })}

@@ -564,15 +564,20 @@ export async function renderChanges(host, params) {
     const p = withTenant(new URLSearchParams({ limit: String(LIMIT) }));
     const cp = withTenant(new URLSearchParams());
     try {
-      const pp = withTenant(new URLSearchParams({ limit: String(LIMIT), status: "pending" }));
-      const [rows, totals, open] = await Promise.all([api(`/v1/changes?${p}`), api(`/v1/changes/counts?${cp}`).catch(() => null), api(`/v1/changes?${pp}`).catch(() => null)]);
+      const [rows, totals] = await Promise.all([api(`/v1/changes?${p}`), api(`/v1/changes/counts?${cp}`).catch(() => null)]);
       const list = (x) => (Array.isArray(x) ? x : (x && x.changes) || []);
       changes = list(rows);
-      // Undecided requests older than the newest page are still listed:
-      // "Needs me" must not lose them to the cap.
-      const have = new Set(changes.map((c) => c.id));
-      const older = list(open).filter((c) => !have.has(c.id));
-      if (older.length) changes = changes.concat(older).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      // Undecided requests older than the newest page must not be lost to the
+      // cap ("Needs me"): they are read, in a second call, only when the totals
+      // say some pending request is not on the page.
+      const pending = totals && totals.counts ? totals.counts.pending || 0 : 0;
+      if (pending > changes.filter((c) => c.status === "pending").length) {
+        const pp = withTenant(new URLSearchParams({ limit: String(LIMIT), status: "pending" }));
+        const open = await api(`/v1/changes?${pp}`).catch(() => null);
+        const have = new Set(changes.map((c) => c.id));
+        const older = list(open).filter((c) => !have.has(c.id));
+        if (older.length) changes = changes.concat(older).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      }
       counts = totals ? totals.counts : null;
       truncated = list(rows).length >= LIMIT;
       loadErr = null;
@@ -595,7 +600,7 @@ export async function renderChanges(host, params) {
   const stop = poll(async () => {
     await load();
     if (state.id && current && ["pending", "approved"].includes(current.status)) await loadDetail(true);
-  }, 15000);
+  }, 30000);
 
   return {
     teardown: stop,

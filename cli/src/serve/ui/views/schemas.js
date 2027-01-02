@@ -10,6 +10,7 @@ import { setCrumbs } from "../shell.js";
 import { fmtInt, mdInline } from "../utils.js";
 import { href } from "../links.js";
 import { withTenant } from "../tenant.js";
+import { yamlScalar } from "../yaml-scalar.js";
 
 const KINDS = [["source", "Sources", "db"], ["sink", "Sinks", "db"], ["transform", "Transforms", "code"], ["block", "Pipeline blocks", "sliders"], ["state", "State stores", "key"]];
 const TAB_KIND = { Sources: "source", Sinks: "sink", Transforms: "transform", Blocks: "block", State: "state" };
@@ -73,7 +74,7 @@ function exampleYaml(kind, name, fields, schema, placement) {
     const val = f.secret ? `\${env:${f.name.toUpperCase()}}` : f.enumVals.length ? String(f.enumVals[0]) : f.type === "integer" || f.type === "number" ? "0" : f.type === "boolean" ? "false" : f.type === "array" ? "[]" : f.type === "object" || f.type === "one of" ? "{}" : '"…"';
     lines.push(`${ind}${f.name}: ${val}${" ".repeat(Math.max(1, 26 - f.name.length - String(val).length))}# required${f.secret ? ", secret" : ""}`);
   }
-  for (const f of fields.filter((x) => !x.required && x.def !== undefined && x.def !== null && typeof x.def !== "object")) lines.push(`${ind}${f.name}: ${f.def}`);
+  for (const f of fields.filter((x) => !x.required && x.def !== undefined && x.def !== null && typeof x.def !== "object")) lines.push(`${ind}${f.name}: ${yamlScalar(f.def)}`);
   for (const f of fields.filter((x) => !x.required && (x.def === undefined || x.def === null)).slice(0, 4)) lines.push(`${ind}# ${f.name}:`);
   return `${top}\n${lines.join("\n")}`;
 }

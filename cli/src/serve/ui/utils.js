@@ -33,13 +33,20 @@ export function fmtCompact(v) {
     [1e6, "M"],
     [1e3, "K"],
   ];
-  for (const [base, suf] of units) {
-    if (abs >= base) {
-      const val = n / base;
+  const digits = (val) => (val >= 100 ? 0 : val >= 10 ? 1 : 2);
+  for (let i = 0; i < units.length; i++) {
+    if (abs >= units[i][0]) {
+      // The unit follows the value after rounding: 999,999 is "1M", not "1000K".
+      let [base, suf] = units[i];
+      let val = n / base;
+      if (i > 0 && Math.abs(Number(val.toFixed(digits(Math.abs(val))))) >= 1000) {
+        [base, suf] = units[i - 1];
+        val = n / base;
+      }
       // Fewer decimals as the value grows; trim trailing zeros ONLY after a
       // decimal point (4.80→4.8, 4.00→4) — never from an integer (200 must stay
       // 200, not become 2).
-      let str = val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2);
+      let str = val.toFixed(digits(Math.abs(val)));
       if (str.includes(".")) str = str.replace(/0+$/, "").replace(/\.$/, "");
       return `${str}${suf}`;
     }
