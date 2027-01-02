@@ -392,6 +392,9 @@ struct ContentsEntry {
     url: String,
     #[serde(default)]
     sha: Option<String>,
+    /// The file's size in bytes, when the contents API reports it.
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 /// How long a GitHub connection may take to open.
@@ -598,9 +601,7 @@ impl GithubFetcher {
                     kind: if e.kind == "tree" { "dir" } else { "file" }.to_string(),
                     url: self.contents_url_in(dir, Some(name)),
                     sha: e.sha,
-                    // The tree listing carries no size here; the body read is
-                    // bounded by its content length.
-                    size: None,
+                    size: e.size,
                 })
             })
             .collect())
@@ -941,7 +942,7 @@ impl Fetcher for ObjectStoreFetcher {
                     [owner, file] if !owner.starts_with('.') => format!("{owner}/{file}"),
                     _ => return None,
                 };
-                is_candidate(&name).then_some((name, m.location, m.size as u64))
+                is_candidate(&name).then_some((name, m.location, m.size))
             })
             .collect();
         check_origin_limits(&self.label, wanted.len(), wanted.iter().map(|w| w.2).sum())?;

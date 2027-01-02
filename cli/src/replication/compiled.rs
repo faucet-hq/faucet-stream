@@ -650,8 +650,7 @@ mirror:
             );
             let c = cfg(&over);
             let err = CompiledReplication::compile(c.replication.as_ref().unwrap(), &c)
-                .err()
-                .expect("refused")
+                .expect_err("refused")
                 .to_string();
             assert!(err.contains(field) && err.contains("one year"), "{err}");
             let at =
