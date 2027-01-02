@@ -482,7 +482,16 @@ async fn a_symlinked_file_is_resolved_by_the_listing() {
         .expect("the link is followed");
     assert_eq!(records, vec![serde_json::json!({"id": 7})]);
 
+    // Selected from a directory, a dangling link is skipped like an entry
+    // that vanished (FILES-M4); it used to fail every run.
     let config = SftpSourceConfig::new(conn.clone(), "/data").glob("broken*");
+    let records = drain_result(&SftpSource::new(config).expect("config is valid"))
+        .await
+        .expect("a dangling link in a listing is skipped");
+    assert!(records.is_empty(), "{records:?}");
+
+    // Named directly, it is still an error.
+    let config = SftpSourceConfig::new(conn.clone(), "/data/broken.jsonl");
     let error = drain_result(&SftpSource::new(config).expect("config is valid"))
         .await
         .expect_err("a dangling link cannot be stat'ed");
