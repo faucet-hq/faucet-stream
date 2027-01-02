@@ -9948,7 +9948,7 @@
           ]
         },
         "heartbeat_interval": {
-          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,\nand then it must be greater than 0.",
           "default": 30,
           "anyOf": [
             {
@@ -10004,7 +10004,7 @@
                       ]
                     },
                     "timeout_secs": {
-                      "description": "Timeout of one POST, in seconds. Default 10.",
+                      "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                       "default": 10,
                       "anyOf": [
                         {
@@ -10176,7 +10176,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Timeout of one POST, in seconds. Default 10.",
+                          "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -12335,6 +12335,14 @@
             "string",
             "null"
           ]
+        },
+        "encode_path": {
+          "description": "`into: path` only: percent-encode the bookmark text before it is placed\nin the URL path (default `true`), so a value holding `/`, `?` or `#`\ncannot address another resource. `false` substitutes it as written.",
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true
         }
       },
       "additionalProperties": true
@@ -92821,7 +92829,7 @@
           ]
         },
         "heartbeat_interval": {
-          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,\nand then it must be greater than 0.",
           "default": 30,
           "anyOf": [
             {
@@ -92873,7 +92881,7 @@
                       ]
                     },
                     "timeout_secs": {
-                      "description": "Timeout of one POST, in seconds. Default 10.",
+                      "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                       "default": 10,
                       "anyOf": [
                         {

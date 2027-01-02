@@ -13,11 +13,11 @@
       "default": []
     },
     "key_name": {
-      "description": "Name of the emitted key column (holds the column name / entry key).",
+      "description": "Name of the emitted key column (holds the column name / entry key). Must\ndiffer from `value_name` and from every `id_fields` entry.",
       "type": "string"
     },
     "value_name": {
-      "description": "Name of the emitted value column (holds the cell / entry value).",
+      "description": "Name of the emitted value column (holds the cell / entry value). Must\ndiffer from `key_name` and from every `id_fields` entry.",
       "type": "string"
     },
     "columns": {

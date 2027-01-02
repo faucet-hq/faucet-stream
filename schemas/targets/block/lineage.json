@@ -69,7 +69,7 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+      "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,\nand then it must be greater than 0.",
       "default": 30,
       "x-faucet-unit": "seconds"
     }
@@ -106,7 +106,7 @@
                   "x-faucet-resource": "url"
                 },
                 "timeout_secs": {
-                  "description": "Timeout of one POST, in seconds. Default 10.",
+                  "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                   "type": "integer",
                   "format": "uint64",
                   "minimum": 0,

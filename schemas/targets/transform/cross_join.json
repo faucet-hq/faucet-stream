@@ -37,6 +37,13 @@
       "format": "uint",
       "minimum": 0,
       "default": 10000
+    },
+    "max_page_rows": {
+      "description": "Fail if one page's total output would exceed this many rows — an\nout-of-memory guard across the whole page; `max_product` stays the limit\nfor a single record. Default [`DEFAULT_MAX_PAGE_ROWS`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100000
     }
   },
   "additionalProperties": false,
