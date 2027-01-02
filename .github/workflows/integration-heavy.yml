@@ -202,7 +202,7 @@ jobs:
         run: |
           title="Nightly heavy integration suite failed"
           body="The nightly \`Integration (heavy)\` run failed: ${RUN_URL}"
-          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else

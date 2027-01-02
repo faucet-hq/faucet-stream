@@ -210,7 +210,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 scripts/test_schema_breaking.py
-          TAG=$(git ls-remote --tags --refs origin 'faucet-cli-v*' | sed 's#.*refs/tags/##' | sort -V | tail -1)
+          TAG=$(git ls-remote --tags --refs origin 'faucet-cli-v*' | sed 's#.*refs/tags/##' | grep -E '^faucet-cli-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           git fetch --no-tags --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
           if [ -n "$BASE_SHA" ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"

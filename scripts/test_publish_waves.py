@@ -20,6 +20,7 @@ crate="$3"
 echo "cargo $*" >> "$FAKE_LOG"
 case " ${FAKE_FAIL:-} " in *" $crate "*) echo "error: failed to publish: boom" >&2; exit 101 ;; esac
 case " ${FAKE_DUP:-} " in *" $crate "*) echo "error: crate version 1.0.0 is already uploaded"; exit 101 ;; esac
+case " ${FAKE_SIZE:-} " in *" $crate "*) echo "   Packaged 3 files, 429.3KiB (96.4KiB compressed)"; echo "error: failed to publish: boom" >&2; exit 101 ;; esac
 echo "$crate" >> "$FAKE_INDEX_ADDED"
 exit 0
 """
@@ -113,6 +114,14 @@ echo "FAILED=${{failed[*]:-}}"
         r = self.run_waves(crates, FAKE_FAIL="bbb-core")
         self.assertIn("FAILED=bbb-core@1.0.0", r.stdout)
         self.assertEqual(self.added.read_text().split(), ["aaa-core", "ccc-core"])
+
+    def test_a_package_size_containing_429_is_not_a_rate_limit(self):
+        # `Packaged 3 files, 429.3KiB` matched a bare `429` and was retried as a
+        # rate limit (a 900 s wait per attempt); only a 429 status is one.
+        r = self.run_waves(["aaa-core"], FAKE_SIZE="aaa-core")
+        self.assertIn("FAILED=aaa-core@1.0.0", r.stdout)
+        self.assertNotIn("rate limited", r.stderr)
+        self.assertEqual(self.sleeps(), [], r.stdout)
 
     def test_an_upload_already_in_flight_counts_as_published_for_the_wait(self):
         crates = [f"crate-{i:02d}" for i in range(6)]

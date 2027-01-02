@@ -14,6 +14,14 @@ per-run watermark only when the collector acknowledges the batch — see
 | [`collector-gcs.yaml`](collector-gcs.yaml) | The same to Google Cloud Storage through its S3-compatible API (HMAC key). |
 | [`collector-azure.yaml`](collector-azure.yaml) | OTLP → Azure Blob Storage. |
 
+**Durability.** faucet deletes its local copy of a log line when the collector
+acknowledges it, so every recipe persists before it acknowledges: the collector
+files use a `file_storage` extension as the exporter's `sending_queue` storage
+(mount a volume at `/var/lib/otelcol/queue`), a `memory_limiter` first and a
+`batch` of at least 15 seconds, and the Alloy file writes a Loki write-ahead
+log (`alloy-data` volume in the compose file). A recipe without a persistent
+queue loses lines when the collector crashes.
+
 Every collector file passes `otelcol-contrib validate`, the Alloy file
 `alloy fmt`, and the compose file `docker compose config`.
 

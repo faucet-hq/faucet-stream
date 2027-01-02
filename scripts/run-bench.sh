@@ -215,7 +215,7 @@ run_pg_scenarios() {
   log "Starting Postgres ($PG_IMAGE) for Scenarios B & C"
   docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=postgres \
-    -p 55432:5432 "$PG_IMAGE" >/dev/null || { echo "postgres container failed to start" >&2; return 1; }
+    -p 127.0.0.1:55432:5432 "$PG_IMAGE" >/dev/null || { echo "postgres container failed to start" >&2; return 1; }
   # Wait for readiness over TCP (the image's init phase answers on the unix
   # socket only, then restarts): two consecutive successes, or give up.
   local ok=0 ready=0

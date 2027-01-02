@@ -29,4 +29,10 @@ loki.write "default" {
   endpoint {
     url = "http://loki:3100/loki/api/v1/push"
   }
+  // faucet deletes its local copy of a line once Alloy acknowledges it, so
+  // what Alloy holds must survive a crash: write-ahead log on a volume.
+  wal {
+    enabled         = true
+    max_segment_age = "1h"
+  }
 }

@@ -340,6 +340,14 @@ shipper delivers it and advances a per-run delivery watermark only after the
 collector acknowledges the batch. Local copies are kept until delivered
 (bounded), then for a short window.
 
+**The collector must persist before it acknowledges.** faucet drops its local
+copy when the collector says it has the batch, so a collector that only holds
+it in memory loses lines when it crashes. The recipes in `deploy/otel/` give the
+exporter a persistent queue (`file_storage`, with a volume mounted at
+`/var/lib/otelcol/queue`), a `memory_limiter` first and a `batch` of at least 15
+seconds (so objects are not tiny), and the Alloy recipe writes a Loki
+write-ahead log. Keep those settings in a recipe of your own.
+
 ```yaml
 observability:
   otel:

@@ -650,12 +650,18 @@ serve:
       port: http
     initialDelaySeconds: 5
     periodSeconds: 10
+    # A busy 1-CPU pod under CFS throttling can answer slowly: one slow answer
+    # must not restart it (readiness still drops it from the Service quickly).
+    timeoutSeconds: 5
+    failureThreshold: 6
   readinessProbe:
     httpGet:
       path: /readyz
       port: http
     initialDelaySeconds: 5
     periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
 
   # Shutdown windows passed to the server (unset = the server defaults, 60 and
   # 30). terminationGracePeriodSeconds below must cover their sum plus 78 s; the
@@ -768,6 +774,8 @@ job:
   # which a TTL cannot harm) or this TTL together with acceptRerunAfterTtl.
   # A TTL (0 included) needs helmHook or acceptRerunAfterTtl: true.
   ttlSecondsAfterFinished: null
+  # Kill a run that takes longer than this many seconds (unset = no limit).
+  activeDeadlineSeconds: null
   # Acknowledge that the pipeline runs again on the first upgrade after the TTL
   # deleted the Job.
   acceptRerunAfterTtl: false
@@ -785,7 +793,9 @@ job:
   # that file re-runs the Job. The chart cannot read an
   # pipelineConfig.existingConfigMap: when you edit one, change
   # job.podAnnotations (e.g. a checksum of your own) to re-run it.
-  # A hook re-runs it on every install/upgrade instead. "" = no hook.
+  # A hook re-runs it on every install/upgrade instead. "" = no hook. A hook Job
+  # is deleted once it succeeds (and before the next one is created); a failed
+  # one stays for debugging.
   helmHook: ""   # e.g. post-install,post-upgrade
   # The run pod's working directory (serve.persistence.mountPath) is an
   # emptyDir, wiped after every run. A `state: {type: file}` store or local
@@ -811,6 +821,11 @@ cronjob:
   failedJobsHistoryLimit: 3
   suspend: false
   backoffLimit: 3
+  # Kill a run that takes longer than this many seconds. Unset by default: a
+  # default would kill a legitimately long pipeline. With concurrencyPolicy:
+  # Forbid (the default) a run that hangs blocks every later tick until it is
+  # killed, so set a deadline above your longest normal run.
+  activeDeadlineSeconds: null
   restartPolicy: Never
   extraArgs: []
   # The run pod's working directory (serve.persistence.mountPath) is an

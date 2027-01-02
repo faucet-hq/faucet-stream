@@ -15,8 +15,25 @@ receivers:
       http:
         endpoint: 0.0.0.0:4318
 
+extensions:
+  # faucet deletes its local copy of a log line once the collector acknowledges
+  # it, so the collector must persist before acknowledging: a persistent queue
+  # on the exporter keeps what has not been uploaded yet across a crash. Mount
+  # a volume at this directory (docker: -v otelcol-queue:/var/lib/otelcol/queue).
+  file_storage/queue:
+    directory: /var/lib/otelcol/queue
+
 processors:
-  batch: {}
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  # One object per batch: a long timeout and a large batch keep the objects
+  # from being tiny (a minute-partitioned bucket gets at most a few per minute).
+  batch:
+    timeout: 15s
+    send_batch_size: 8192
+    send_batch_max_size: 16384
 
 exporters:
   awss3:
@@ -28,10 +45,18 @@ exporters:
       s3_partition_format: "year=%Y/month=%m/day=%d/hour=%H/minute=%M"
       compression: gzip
     marshaler: otlp_json
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      queue_size: 10000
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0   # keep retrying: the line is only dropped when uploaded
 
 service:
+  extensions: [file_storage/queue]
   pipelines:
     logs:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [awss3]

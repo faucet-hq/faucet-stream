@@ -239,6 +239,15 @@ and upgrade, set `job.helmHook: post-install,post-upgrade`.
   template, so editing its content replaces the Job and runs it again. The chart
   cannot read a `pipelineConfig.existingConfigMap`: when you edit one, change
   `job.podAnnotations` (for example a checksum of your own) to re-run the Job.
+- `job.activeDeadlineSeconds` and `cronjob.activeDeadlineSeconds` kill a run that
+  takes longer than that many seconds; both are unset by default (a default
+  would kill a long pipeline). With the CronJob's default `concurrencyPolicy:
+  Forbid`, a run that hangs blocks every later tick until it is killed, so set a
+  deadline above your longest normal run. A `job.helmHook` Job is deleted once it
+  succeeds; a failed one stays for debugging.
+- The serve probes time out after 5 seconds and liveness tolerates 6 failures
+  (readiness 3), so a busy, CPU-throttled pod is not restarted for one slow
+  answer while readiness still drops it from the Service quickly.
 - `job.ttlSecondsAfterFinished` is unset by default. Once a TTL deletes the
   finished Job, the next `helm upgrade` creates it again and runs the pipeline
   again (an append sink duplicates its rows), so the chart refuses a TTL unless

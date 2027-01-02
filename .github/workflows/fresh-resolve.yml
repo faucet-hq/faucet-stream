@@ -103,7 +103,7 @@ jobs:
           body="The daily fresh-resolve build failed: ${RUN_URL}
 
           A clean resolve (what \`cargo install faucet-cli\` and docs.rs see) no longer builds with \`--all-features\`. The resolved lockfile is attached to the run. Find the release that broke it (diff against the committed \`Cargo.lock\`), then fix the code, pin around it, or ask upstream to yank."
-          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
@@ -118,7 +118,7 @@ jobs:
         run: |
           title="Published-binary chrono-tz resolution changed"
           body="The fresh-resolve job's published-binary check reported status ${STATUS} (error or 2: the check itself broke, for example the scratch resolve failed or the tree was unreadable; 10: the workspace patch leaked into the scratch build, so the check is broken; 11: the registry has a chrono-tz newer than the vendored fork; 12: chrono-tz is no longer in the graph): ${RUN_URL}"
-          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else

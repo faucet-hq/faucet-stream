@@ -99,7 +99,7 @@ publish_one() {
       continue
     fi
     # Rate limited - wait out the window and retry.
-    if grep -qiE "429|too many requests|rate limit" <<< "$log"; then
+    if grep -qiE "status 429|429 too many requests|too many requests|rate limit" <<< "$log"; then
       echo "  $crate: rate limited; waiting ${RATE_LIMIT_WAIT}s" >&2
       "$SLEEP" "$RATE_LIMIT_WAIT"
       attempt=$(( attempt + 1 ))
