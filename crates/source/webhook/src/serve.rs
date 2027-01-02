@@ -149,6 +149,7 @@ mod tests {
             let _ = stop_rx.await;
         }));
         let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        #[allow(clippy::disallowed_methods)] // the test drives time directly
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = stop_tx.send(());
         let done = tokio::time::timeout(Duration::from_secs(5), server).await;

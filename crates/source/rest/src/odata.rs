@@ -320,10 +320,10 @@ fn find_base(types: &[EdmEntityType], by_id: &HashMap<String, usize>, base: &str
 /// name when the document wrote it unqualified and exactly one type has it.
 /// Never a guess between two.
 fn type_of<'a>(types: &'a [EdmEntityType], set: &EdmEntitySet) -> Option<&'a EdmEntityType> {
-    if set.entity_type.contains('.') {
-        if let Some(t) = types.iter().find(|t| t.qualified() == set.entity_type) {
-            return Some(t);
-        }
+    if set.entity_type.contains('.')
+        && let Some(t) = types.iter().find(|t| t.qualified() == set.entity_type)
+    {
+        return Some(t);
     }
     let mut named = types.iter().filter(|t| t.name == set.type_name);
     match (named.next(), named.next()) {

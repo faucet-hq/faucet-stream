@@ -290,10 +290,11 @@ async fn a_cancelled_run_stays_cancelled_instead_of_a_partial_catalog() {
         .mount(&server)
         .await;
     let token = faucet_core::CancellationToken::new();
-    let mut source =
+    let source =
         ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "x")).unwrap();
     source.set_call_context(faucet_core::CallContext::new().with_cancel(token.clone()));
     let canceller = tokio::spawn(async move {
+        #[allow(clippy::disallowed_methods)] // the test drives time directly
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         token.cancel();
     });
