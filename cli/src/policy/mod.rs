@@ -340,9 +340,8 @@ fn labelled_columns(
 ) -> (Vec<ColumnFacts>, usize, bool) {
     let masking_present = masking_present(node);
     let ops = crate::lineage_glue::column_ops(&node.transforms, masking_present);
-    label_columns(policy, inputs, Some(&ops), &|column| {
-        masked_action(node, column)
-    })
+    let masked = masking_lookup_for(node);
+    label_columns(policy, inputs, Some(&ops), &masked)
 }
 
 /// Label a row's contract fields. They are the transforms' **outputs**, so
@@ -355,9 +354,8 @@ fn labelled_outputs(
 ) -> (Vec<ColumnFacts>, usize, bool) {
     let masking_present = masking_present(node);
     let ops = crate::lineage_glue::column_ops(&node.transforms, masking_present);
-    label_outputs(policy, outputs, Some(&ops), &|column| {
-        masked_action(node, column)
-    })
+    let masked = masking_lookup_for(node);
+    label_outputs(policy, outputs, Some(&ops), &masked)
 }
 
 /// Where an output column came from, walking `ops` backwards.
@@ -660,6 +658,38 @@ pub fn masked_action(_node: &ExpandedNode, _column: &str) -> Option<String> {
     None
 }
 
+/// [`masked_action_for`] with the masking policy compiled once: the static
+/// pass asks about every labelled column of every row, and recompiling the
+/// rules (their regexes included) per question cost columns x rules x rows
+/// (GAP3-L3). The answers are the same.
+#[cfg(feature = "masking")]
+fn masking_lookup(
+    spec: Option<&faucet_core::MaskingSpec>,
+    sink_ids: &[&str],
+) -> impl Fn(&str) -> Option<String> + use<> {
+    let compiled =
+        spec.and_then(|s| faucet_core::CompiledMasking::compile_for_sink(s, sink_ids).ok());
+    move |column: &str| {
+        compiled
+            .as_ref()
+            .and_then(|m| m.name_action_for(column))
+            .map(str::to_string)
+    }
+}
+
+/// [`masking_lookup`] for a row's own masking and sink ids.
+#[cfg(feature = "masking")]
+fn masking_lookup_for(node: &ExpandedNode) -> impl Fn(&str) -> Option<String> + use<> {
+    masking_lookup(
+        node.masking.as_ref(),
+        &[node.sink_ref.as_str(), node.sink.kind.as_str()],
+    )
+}
+#[cfg(not(feature = "masking"))]
+fn masking_lookup_for(_node: &ExpandedNode) -> impl Fn(&str) -> Option<String> {
+    |_column: &str| None
+}
+
 /// The static pass over a **topology** config (`pipeline.nodes` / `edges`,
 /// #71): one verdict per sink node. Columns come from the pipeline-level data
 /// contract; the graph's transform nodes are not column-lineage-analysed, so
@@ -724,8 +754,7 @@ pub fn evaluate_topology(spec: &PolicySpec, cfg: &PipelineConfig) -> CliResult<P
         let attributes = base.map(|b| b.attributes.clone()).unwrap_or_default();
         let sink_ids = [id.as_str(), template_name, sink_kind.as_str()];
         #[cfg(feature = "masking")]
-        let masked =
-            |column: &str| masked_action_for(cfg.pipeline.masking.as_ref(), &sink_ids, column);
+        let masked = masking_lookup(cfg.pipeline.masking.as_ref(), &sink_ids);
         #[cfg(not(feature = "masking"))]
         let masked = |_column: &str| -> Option<String> {
             let _ = &sink_ids;

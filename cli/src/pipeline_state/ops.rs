@@ -177,14 +177,20 @@ async fn collect_stored_keys(
         } else {
             derived_keys(target, store.as_ref()).await?
         };
-        for k in listed {
-            if k == reservation_key {
-                continue;
-            }
-            let Some(key) = classify(&k) else {
-                continue;
-            };
-            let Some(value) = store.get(&k).await? else {
+        let wanted: Vec<(String, ClassifiedKey)> = listed
+            .into_iter()
+            .filter(|k| *k != reservation_key)
+            .filter_map(|k| classify(&k).map(|key| (k, key)))
+            .collect();
+        // Bounded concurrency, order kept: one bookmark per parent made a
+        // serial get per key slow on a large fan-out (GAP3-L1).
+        let values = get_many(
+            store.as_ref(),
+            wanted.iter().map(|(k, _)| k.clone()).collect(),
+        )
+        .await?;
+        for ((k, key), value) in wanted.into_iter().zip(values) {
+            let Some(value) = value else {
                 continue;
             };
             if keys
@@ -198,6 +204,27 @@ async fn collect_stored_keys(
         }
     }
     Ok(keys.into_values().collect())
+}
+
+/// How many `get`s [`get_many`] keeps in flight.
+const GET_CONCURRENCY: usize = 16;
+
+/// `store.get` for each key, up to [`GET_CONCURRENCY`] at a time, results in
+/// the order of `keys`; the first error is returned. (Owned keys and a named
+/// async fn: a closure borrowing from the iterator is not `Send` across the
+/// axum handlers that reach this.)
+async fn get_many(store: &dyn StateStore, keys: Vec<String>) -> CliResult<Vec<Option<Value>>> {
+    use futures::StreamExt;
+    async fn one(store: &dyn StateStore, key: String) -> Result<Option<Value>, CliError> {
+        Ok(store.get(&key).await?)
+    }
+    futures::stream::iter(keys)
+        .map(|k| one(store, k))
+        .buffered(GET_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
 }
 
 /// The keys a config implies, for a store that cannot list: each row's
@@ -247,15 +274,21 @@ async fn collect_row_keys(
         derived_invocation_keys(base, store.as_ref()).await?
     };
     let classify = target.key_classifier();
-    let mut entries = Vec::new();
-    for key in listed {
-        if let Some(key) = classify(&key)
-            && key.row.as_deref() == Some(row.id.as_str())
-            && let Some(value) = store.get(&key.key).await?
-        {
-            entries.push(KeyEntry { key, value });
-        }
-    }
+    let wanted: Vec<ClassifiedKey> = listed
+        .iter()
+        .filter_map(|k| classify(k))
+        .filter(|key| key.row.as_deref() == Some(row.id.as_str()))
+        .collect();
+    let values = get_many(
+        store.as_ref(),
+        wanted.iter().map(|k| k.key.clone()).collect(),
+    )
+    .await?;
+    let mut entries: Vec<KeyEntry> = wanted
+        .into_iter()
+        .zip(values)
+        .filter_map(|(key, value)| value.map(|value| KeyEntry { key, value }))
+        .collect();
     entries.sort_by(|a, b| a.key.key.cmp(&b.key.key));
     Ok(entries)
 }
@@ -402,6 +435,14 @@ pub async fn show(
     } else {
         collect_keys(target, stores).await?
     };
+    // Entries grouped by row once, not the whole list scanned per row.
+    let mut by_row: std::collections::HashMap<&str, Vec<&KeyEntry>> =
+        std::collections::HashMap::new();
+    for e in &entries {
+        if let Some(row) = e.key.row.as_deref() {
+            by_row.entry(row).or_default().push(e);
+        }
+    }
     let mut rows = Vec::new();
     for r in &selected {
         let base = target.base_key(&r.id);
@@ -417,10 +458,7 @@ pub async fn show(
             markers: Vec::new(),
             running: None,
         };
-        for e in entries
-            .iter()
-            .filter(|e| e.key.row.as_deref() == Some(&r.id))
-        {
+        for e in by_row.get(r.id.as_str()).into_iter().flatten().copied() {
             match (&e.key.kind, &e.key.sub) {
                 (KeyKind::Bookmark, None) => {
                     let (bm, eo) = decode_bookmark(&e.value);
@@ -440,7 +478,9 @@ pub async fn show(
         }
         rows.push(state);
     }
-    let known = |row: &str| target.rows.iter().any(|r| r.id == row);
+    let known_rows: std::collections::HashSet<&str> =
+        target.rows.iter().map(|r| r.id.as_str()).collect();
+    let known = |row: &str| known_rows.contains(row);
     let (pipeline_keys, orphans) = if row.is_some() {
         (Vec::new(), Vec::new())
     } else {
@@ -678,6 +718,40 @@ pub async fn probe_watermark(
     auth: &AuthCatalog,
 ) -> CliResult<WatermarkProbe> {
     let sink = build_row_sink(row, auth).await?;
+    probe_watermark_with(sink.as_ref(), scope).await
+}
+
+/// A row's sink, built at most once however many watermarks a mutation reads
+/// (GAP3-L2): `reset` of a row with many exactly-once bookmarks built a sink
+/// and opened a connection per key.
+struct RowSink<'a> {
+    row: &'a RowTarget,
+    auth: &'a AuthCatalog,
+    sink: tokio::sync::OnceCell<Box<dyn faucet_core::Sink>>,
+}
+
+impl<'a> RowSink<'a> {
+    fn new(row: &'a RowTarget, auth: &'a AuthCatalog) -> Self {
+        Self {
+            row,
+            auth,
+            sink: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn get(&self) -> CliResult<&dyn faucet_core::Sink> {
+        self.sink
+            .get_or_try_init(|| build_row_sink(self.row, self.auth))
+            .await
+            .map(|b| b.as_ref())
+    }
+}
+
+#[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
+async fn probe_watermark_with(
+    sink: &dyn faucet_core::Sink,
+    scope: &str,
+) -> CliResult<WatermarkProbe> {
     let token = sink.last_committed_token(scope).await?;
     let (seq, bookmark) = match token.as_deref().and_then(parse_token_parts) {
         Some((s, b)) => (Some(s), b),
@@ -740,6 +814,16 @@ async fn envelope_seq(
     auth: &AuthCatalog,
     skip_watermark_check: bool,
 ) -> CliResult<EnvelopeAdjust> {
+    envelope_seq_with(&RowSink::new(row, auth), key, before, skip_watermark_check).await
+}
+
+async fn envelope_seq_with(
+    sink: &RowSink<'_>,
+    key: &str,
+    before: Option<&Value>,
+    skip_watermark_check: bool,
+) -> CliResult<EnvelopeAdjust> {
+    let row = sink.row;
     let state_seq = before.map(|v| unwrap_state(v).1).unwrap_or(0);
     if skip_watermark_check {
         return Ok(EnvelopeAdjust {
@@ -753,7 +837,11 @@ async fn envelope_seq(
                 .replace("{state_seq}", &state_seq.to_string()),
         });
     }
-    let probe = probe_watermark(row, key, auth).await.map_err(|e| {
+    let probed = async {
+        let built = sink.get().await?;
+        probe_watermark_with(built, key).await
+    };
+    let probe = probed.await.map_err(|e| {
         CliError::Config(format!(
             "row '{}' commits an exactly-once watermark with its data, and reading it failed: \
              {e}. Without it the change could be silently overridden by the sink's position — \
@@ -989,6 +1077,7 @@ pub async fn reset(
     };
 
     let alias_count = aliases.len();
+    let row_sink = RowSink::new(row, auth);
     let mut changes = aliases;
     let mut exactly_once = None;
     let mut rewind: Vec<String> = Vec::new();
@@ -1001,7 +1090,7 @@ pub async fn reset(
         if req.rewind_token {
             rewind.push(scope.clone());
         } else {
-            let adj = envelope_seq(row, &scope, None, auth, req.skip_watermark_check).await?;
+            let adj = envelope_seq_with(&row_sink, &scope, None, req.skip_watermark_check).await?;
             if adj.sink_seq.is_some() {
                 warnings.push(adj.note.clone());
                 changes.push(KeyChange {
@@ -1020,11 +1109,10 @@ pub async fn reset(
         let eo_bookmark =
             e.key.kind == KeyKind::Bookmark && (row.atomic_watermark || is_envelope(&e.value));
         if eo_bookmark && !req.rewind_token {
-            let adj = envelope_seq(
-                row,
+            let adj = envelope_seq_with(
+                &row_sink,
                 &e.key.key,
                 Some(&e.value),
-                auth,
                 req.skip_watermark_check,
             )
             .await?;
@@ -1062,8 +1150,8 @@ pub async fn reset(
         // Tokens go first: the state keys still name them if a rewind fails,
         // so running the reset again finishes it.
         if !rewind.is_empty() {
-            let sink = build_row_sink(row, auth).await?;
-            token_rewound = rewind_tokens(sink.as_ref(), &rewind, &reservation).await?;
+            let sink = row_sink.get().await?;
+            token_rewound = rewind_tokens(sink, &rewind, &reservation).await?;
         }
         for c in &changes[alias_count..] {
             check_admin(&reservation)?;
@@ -1623,6 +1711,34 @@ matrix:
         let one = show(&t, &s, Some("a"), now()).await.unwrap();
         assert_eq!(one.rows.len(), 1);
         assert!(one.orphans.is_empty() && one.pipeline_keys.is_empty());
+    }
+
+    /// GAP3-L1: values of a large fan-out are read concurrently and grouped per
+    /// row once; every key still lands under its row, in key order.
+    #[tokio::test]
+    async fn show_reads_a_large_fan_out_and_groups_it_by_row() {
+        let t = target("");
+        let (s, store) = stores(&t).await;
+        store.put("orders::a", &json!({"id": 1})).await.unwrap();
+        for i in 0..150 {
+            store
+                .put(&format!("orders::kid::{i:03}"), &json!({"c": i}))
+                .await
+                .unwrap();
+        }
+        let r = show(&t, &s, None, now()).await.unwrap();
+        assert_eq!(r.rows[0].bookmark, Some(json!({"id": 1})));
+        assert_eq!(r.rows[1].sub_bookmarks.len(), 150);
+        let keys: Vec<&str> = r.rows[1]
+            .sub_bookmarks
+            .iter()
+            .map(|e| e.key.key.as_str())
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "key order is kept");
+        let one = show(&t, &s, Some("kid"), now()).await.unwrap();
+        assert_eq!(one.rows[0].sub_bookmarks.len(), 150);
     }
 
     #[tokio::test]
