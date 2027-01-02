@@ -83,6 +83,8 @@ pub const SOURCE_HOOKS: &[&str] = &[
     "migrate_state",
     "supports_exactly_once",
     "consumes_destructively",
+    "scalar_batches_requested",
+    "legacy_state_keys_need_validation",
     "replay_guarantee",
     "capabilities",
     "is_shardable",
@@ -788,6 +790,14 @@ impl Source for HookSource {
         self.hit("consumes_destructively");
         true
     }
+    fn scalar_batches_requested(&self) -> bool {
+        self.hit("scalar_batches_requested");
+        true
+    }
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        self.hit("legacy_state_keys_need_validation");
+        true
+    }
     fn replay_guarantee(&self) -> ReplayGuarantee {
         self.hit("replay_guarantee");
         ReplayGuarantee::Deterministic
@@ -931,6 +941,11 @@ pub async fn assert_source_forwards_every_hook(
         "legacy_state_keys",
         source.legacy_state_keys() == ["hook-old"],
     );
+    answer(
+        &mut wrong,
+        "legacy_state_keys_need_validation",
+        source.legacy_state_keys_need_validation(),
+    );
     let _ = source.apply_start_bookmark(json!(1)).await;
     answer(
         &mut wrong,
@@ -949,6 +964,11 @@ pub async fn assert_source_forwards_every_hook(
         &mut wrong,
         "consumes_destructively",
         source.consumes_destructively(),
+    );
+    answer(
+        &mut wrong,
+        "scalar_batches_requested",
+        source.scalar_batches_requested(),
     );
     let _ = source.replay_guarantee();
     let _ = source.capabilities();
@@ -1006,6 +1026,9 @@ pub async fn assert_source_forwards_every_hook(
     let mut skip = skip.to_vec();
     if skip.contains(&"state_key") && !skip.contains(&"legacy_state_keys") {
         skip.push("legacy_state_keys");
+    }
+    if skip.contains(&"state_key") && !skip.contains(&"legacy_state_keys_need_validation") {
+        skip.push("legacy_state_keys_need_validation");
     }
     let skip = skip.as_slice();
     check_reached("Source", SOURCE_HOOKS, &probe.reached(), skip);

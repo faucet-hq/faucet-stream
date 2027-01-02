@@ -208,3 +208,9 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 
 The same check runs when the client is built, so a refused config fails with a config error naming the field.
 - The `copy` strategy's staging client uses `copy.credentials` (same variants as the S3 connector's, plus `anonymous`) and `copy.region`.
+
+## Unknown outcomes and staged uploads
+
+- A statement whose outcome is unknown (a lost answer, a timeout after the request was sent) fails the page as an `OutcomeUnknown` error: the rows are never dead-lettered or resent and the bookmark stays. Only a failure Redshift reported definitively yields per-row errors.
+- An S3 staging-upload failure precedes the `COPY`, so it is classified as not applied and never poisons the sink. Staged keys are recorded before their upload starts, so an object that landed but whose answer was lost is still deleted.
+- `copy.upload_concurrency` (default `1`, `1` to `32`) serializes and uploads that many staged chunks at once; the `COPY` still runs once after every part exists. Each in-flight chunk is held in memory. A failed or abandoned upload leaves its object under `staging_prefix` until the sink deletes it (best effort): give the prefix an S3 lifecycle rule to expire leftovers.

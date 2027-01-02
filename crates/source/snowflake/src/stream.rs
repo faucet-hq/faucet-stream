@@ -249,9 +249,9 @@ impl SnowflakeSource {
     }
 
     /// Mint the `Authorization` header and its token type for one request.
-    /// Called per request, never cached: key-pair JWTs expire after an hour
-    /// and shared OAuth providers rotate tokens, so a header minted at submit
-    /// time can be stale by the last partition of a long export.
+    /// Called per request: a key-pair JWT is reused for 50 minutes (it lives an hour)
+    /// and shared OAuth providers rotate tokens, so a header is never held across
+    /// a long export.
     async fn auth_headers(&self) -> Result<(String, &'static str), FaucetError> {
         let effective = self.resolve_auth().await?;
         let auth = authorization_header(&effective, &self.config.account)?;
@@ -395,6 +395,12 @@ impl SnowflakeSource {
             .map_err(|e| FaucetError::Source(format!("Snowflake request failed: {e}")))?;
 
         let status = resp.status();
+        if status.as_u16() == 401
+            && let Ok(effective) = self.resolve_auth().await
+        {
+            // A rejected token is not reused: the next request signs a fresh one.
+            faucet_common_snowflake::invalidate_authorization(&effective, &self.config.account);
+        }
         let async_pending = status.as_u16() == 202;
         if !status.is_success() && !async_pending {
             let text = faucet_core::http::bounded_error_text(

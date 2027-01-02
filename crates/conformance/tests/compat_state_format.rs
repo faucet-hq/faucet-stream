@@ -522,3 +522,35 @@ async fn a_bookmark_under_an_earlier_key_moves_to_the_current_one() {
         Some(fixture("bare-bookmark-v1.json"))
     );
 }
+
+#[tokio::test]
+async fn a_cdc_bookmark_under_an_identity_less_key_is_refused_not_adopted() {
+    use faucet_core::state::{MemoryStateStore, StateStore};
+    let store = MemoryStateStore::new();
+    store
+        .put(
+            "mysql-cdc:1001",
+            &fixture("cdc-legacy-key-bookmark-v1.json"),
+        )
+        .await
+        .unwrap();
+    let err = faucet_core::state_key::refuse_unvalidated_legacy(
+        &store,
+        "mysql-cdc:db1.example.com:3306:1001",
+        &["mysql-cdc:1001".to_string()],
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("mysql-cdc:1001") && err.contains("mysql-cdc:db1.example.com:3306:1001"),
+        "{err}"
+    );
+    assert!(
+        store
+            .get("mysql-cdc:db1.example.com:3306:1001")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

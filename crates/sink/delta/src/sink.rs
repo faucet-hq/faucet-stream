@@ -544,7 +544,35 @@ impl faucet_core::driver::ColumnarDriver for DeltaDriver {
         let mut state = self.state.lock().await;
         state.check_poisoned()?;
         if state.schema.is_none() {
-            state.schema = Some(batch.schema());
+            // An existing table's own schema wins (as on the row path): the
+            // batch is then projected onto it. Only when the table is to be
+            // created is the batch's own schema used.
+            if state.table.is_none() {
+                state.table = calls
+                    .call_once("open", self.config.connection.open_optional())
+                    .await?;
+            }
+            match &state.table {
+                Some(table) => {
+                    let existing = table
+                        .snapshot()
+                        .map_err(|e| {
+                            FaucetError::Sink(format!("delta: table has no snapshot: {e}"))
+                        })?
+                        .snapshot()
+                        .arrow_schema();
+                    state.integral = Some(
+                        faucet_common_delta::arrow_bridge::schema_from_delta(&existing).map_err(
+                            |e| match e {
+                                FaucetError::Source(m) => FaucetError::Sink(m),
+                                other => other,
+                            },
+                        )?,
+                    );
+                    state.schema = Some(existing);
+                }
+                None => state.schema = Some(batch.schema()),
+            }
         }
         let schema = state.schema.clone().expect("schema set above");
         self.ensure_table_writer(calls, &mut state, &schema).await?;
@@ -597,9 +625,14 @@ fn warn_on_unknown_fields(
     schema: &SchemaRef,
     records: &[Value],
 ) {
+    // Each distinct key is looked up once per page, not once per record.
+    let mut seen: HashSet<&str> = HashSet::new();
     for rec in records {
         if let Value::Object(map) = rec {
             for key in map.keys() {
+                if !seen.insert(key.as_str()) {
+                    continue;
+                }
                 if schema.field_with_name(key).is_err() && warned_fields.insert(key.clone()) {
                     tracing::warn!(
                         field = %key,

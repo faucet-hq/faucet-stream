@@ -141,6 +141,61 @@ async fn each_transaction_is_its_own_page() {
     assert_eq!(source.fetch_all().await.unwrap().len(), 2);
 }
 
+/// CDC-M1: small transactions are held and emitted as one page (under
+/// `batch_size`) whose bookmark is the position after the LAST transaction;
+/// the buffer is cut before the poll ends, so nothing is held across a wait.
+#[tokio::test]
+async fn small_transactions_coalesce_into_one_page_with_the_last_bookmark() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({"batch_size": 100})))
+        .await
+        .unwrap();
+    let got = pages(&source).await.unwrap();
+    let with_records: Vec<_> = got.iter().filter(|p| !p.records.is_empty()).collect();
+    assert_eq!(with_records.len(), 1, "{got:?}");
+    let page = with_records[0];
+    let ids: Vec<i64> = page
+        .records
+        .iter()
+        .map(|r| r["after"]["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 2], "commit order is preserved");
+    let mark = page.bookmark.as_ref().expect("a bookmark").to_string();
+    assert!(
+        mark.contains(LSN2),
+        "the bookmark is the last transaction's: {mark}"
+    );
+    // Nothing is left behind the last page: every later page only carries a bookmark.
+    let after = got.iter().skip_while(|p| p.records.is_empty()).skip(1);
+    assert!(after.into_iter().all(|p| p.records.is_empty()));
+}
+
+/// With `batch_size: 1` each transaction is due at once: two pages, each with
+/// its own transaction's bookmark, in commit order.
+#[tokio::test]
+async fn a_batch_size_of_one_keeps_a_page_per_transaction() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({"batch_size": 1})))
+        .await
+        .unwrap();
+    let got = pages(&source).await.unwrap();
+    let with_records: Vec<_> = got.iter().filter(|p| !p.records.is_empty()).collect();
+    assert_eq!(with_records.len(), 2, "{got:?}");
+    let marks: Vec<String> = with_records
+        .iter()
+        .map(|p| p.bookmark.as_ref().unwrap().to_string())
+        .collect();
+    assert!(
+        marks[0].contains(LSN1) && !marks[0].contains(LSN2),
+        "{marks:?}"
+    );
+    assert!(marks[1].contains(LSN2), "{marks:?}");
+}
+
 /// REAL, FLOAT and DECIMAL change cells keep their values exactly: a REAL
 /// renders its shortest decimal, a DECIMAL its digits at the column's scale.
 #[tokio::test]
@@ -466,14 +521,19 @@ async fn no_instance_is_marked_past_the_poll_s_upper_bound() {
     ))
     .await
     .unwrap();
-    let bounds = |max: &str| {
+    // dbo_t is planned against X, dbo_u against Y > X (one statement reads
+    // both instances; the planner still must not trust a later maximum for
+    // an instance whose own bound is lower).
+    server.on(
+        BOUNDS,
         nv(
             &["min_lsn", "max_lsn", "start_lsn"],
-            vec![vec![LSN1.into(), max.into(), LSN1.into()]],
-        )
-    };
-    // dbo_t is planned against X, dbo_u a moment later against Y > X.
-    server.on(BOUNDS, bounds(Y)).on_times(BOUNDS, bounds(X), 1);
+            vec![
+                vec![LSN1.into(), X.into(), LSN1.into()],
+                vec![LSN1.into(), Y.into(), LSN1.into()],
+            ],
+        ),
+    );
     let ctx = HashMap::new();
     let mut stream = source.stream_pages(&ctx, 1000);
     let first_poll: Vec<faucet_core::StreamPage> = {
@@ -629,7 +689,10 @@ async fn fresh_instances_are_anchored_in_one_page() {
             BOUNDS,
             nv(
                 &["min_lsn", "max_lsn", "start_lsn"],
-                vec![vec![LSN1.into(), LSN2.into(), LSN1.into()]],
+                vec![
+                    vec![LSN1.into(), LSN2.into(), LSN1.into()],
+                    vec![LSN1.into(), LSN2.into(), LSN1.into()],
+                ],
             ),
         );
     let source = MssqlCdcSource::new(cfg(
@@ -651,5 +714,94 @@ async fn fresh_instances_are_anchored_in_one_page() {
     assert!(
         bookmark.to_string().contains("dbo_t") && bookmark.to_string().contains("dbo_u"),
         "{bookmark}"
+    );
+}
+
+/// CDC-L10: the bounds of every capture instance come from one statement per
+/// poll, not one round trip each.
+#[tokio::test]
+async fn one_statement_reads_the_bounds_of_every_capture_instance() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(
+        CHANGE_TABLES,
+        nv(
+            &["ci", "src_schema", "src_table"],
+            vec![
+                vec!["dbo_t".into(), "dbo".into(), "t".into()],
+                vec!["dbo_u".into(), "dbo".into(), "u".into()],
+                vec!["dbo_v".into(), "dbo".into(), "v".into()],
+            ],
+        ),
+    );
+    let row = || vec![LSN1.into(), LSN2.into(), LSN1.into()];
+    server.on(
+        BOUNDS,
+        nv(
+            &["min_lsn", "max_lsn", "start_lsn"],
+            vec![row(), row(), row()],
+        ),
+    );
+    let cols = [
+        ("__faucet_lsn", TdsType::NVarChar),
+        ("__faucet_seqval", TdsType::NVarChar),
+        ("__$operation", TdsType::Int),
+        ("id", TdsType::BigInt),
+    ];
+    for ci in ["t", "u", "v"] {
+        server.on(
+            &format!("fn_cdc_get_all_changes_dbo_{ci}"),
+            Reply::rows(&cols, vec![]),
+        );
+    }
+    let source = MssqlCdcSource::new(cfg(
+        &server,
+        json!({"capture_instances": ["dbo_t", "dbo_u", "dbo_v"]}),
+    ))
+    .await
+    .unwrap();
+    pages(&source).await.unwrap();
+    let statements = server
+        .requests()
+        .iter()
+        .filter(|r| r.contains("fn_cdc_get_min_lsn") && r.contains("UNION ALL"))
+        .count();
+    assert!(statements >= 1, "bounds statement never ran");
+    let per_poll = server
+        .requests()
+        .iter()
+        .filter(|r| r.contains("fn_cdc_get_min_lsn"))
+        .all(|r| r.matches("SELECT 0 AS ord").count() == 1 && r.contains("@P3"));
+    assert!(
+        per_poll,
+        "each poll reads all three instances in one statement"
+    );
+}
+
+/// A reply with the wrong number of rows is an error, never a shifted bound.
+#[tokio::test]
+async fn a_bounds_reply_with_a_missing_row_fails_the_poll() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(
+        CHANGE_TABLES,
+        nv(
+            &["ci", "src_schema", "src_table"],
+            vec![
+                vec!["dbo_t".into(), "dbo".into(), "t".into()],
+                vec!["dbo_u".into(), "dbo".into(), "u".into()],
+            ],
+        ),
+    );
+    let source = MssqlCdcSource::new(cfg(
+        &server,
+        json!({"capture_instances": ["dbo_t", "dbo_u"]}),
+    ))
+    .await
+    .unwrap();
+    let err = pages(&source).await.unwrap_err();
+    assert!(
+        err.contains("LSN bounds query returned 1 row(s) for 2"),
+        "{err}"
     );
 }

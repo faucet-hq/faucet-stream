@@ -87,6 +87,33 @@ impl QueryRun {
         out
     }
 
+    /// Whether this run was stopped (cancelled, timed out or dropped).
+    fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    /// `Err(Cancelled)` once this run was stopped: checked before each probe
+    /// and before the real query, so a stop that DuckDB's one-shot interrupt
+    /// flag missed (it may clear between statements) still ends the work.
+    fn ensure_live(&self) -> Result<(), FaucetError> {
+        if self.is_stopped() {
+            Err(FaucetError::Cancelled {
+                operation: "duckdb query".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `e`, or `Cancelled` when the run was stopped: a probe or query that
+    /// fails because it was interrupted is a cancel, not a DuckDB failure.
+    fn map_err(&self, e: FaucetError) -> FaucetError {
+        match self.ensure_live() {
+            Ok(()) => e,
+            Err(cancelled) => cancelled,
+        }
+    }
+
     /// Stop this run's query: interrupt it if it is running, else keep it
     /// from starting. Never touches another call's query.
     fn interrupt(&self) {
@@ -460,13 +487,20 @@ fn describe_by_typeof(
 /// `false` to stop early.
 fn run_query(
     conn: &Connection,
+    run: &QueryRun,
     query: &str,
     binds: &[Value],
     mut sink: impl FnMut(&RecordBatch, &[String]) -> Result<bool, FaucetError>,
 ) -> Result<(), FaucetError> {
+    run.ensure_live()?;
     let params: Vec<DuckValue> = binds.iter().map(json_to_duck).collect();
-    let described =
-        describe(conn, query, &params).or_else(|| describe_by_typeof(conn, query, &params));
+    let described = describe(conn, query, &params).or_else(|| {
+        // A stopped run must not start the second probe.
+        (!run.is_stopped())
+            .then(|| describe_by_typeof(conn, query, &params))
+            .flatten()
+    });
+    run.ensure_live()?;
     let plan = match described {
         Some(columns) => plan_from_description(query, &columns)?,
         None => {
@@ -493,11 +527,18 @@ fn run_query(
             Ok(probe.schema())
         });
 
-    let mut stmt = conn.prepare(&plan.sql).map_err(source_err("prepare"))?;
+    run.ensure_live()?;
+    let mut stmt = conn
+        .prepare(&plan.sql)
+        .map_err(source_err("prepare"))
+        .map_err(|e| run.map_err(e))?;
     match schema {
         Ok(schema) => {
             check_unique(schema.fields().iter().map(|f| f.name().as_str()))?;
-            let stream = stmt.stream_arrow(bound()).map_err(source_err("query"))?;
+            let stream = stmt
+                .stream_arrow(bound())
+                .map_err(source_err("query"))
+                .map_err(|e| run.map_err(e))?;
             for batch in guarded(stream) {
                 if !sink(&batch?, &plan.duck_types)? {
                     break;
@@ -505,7 +546,10 @@ fn run_query(
             }
         }
         Err(_) => {
-            let arrow = stmt.query_arrow(bound()).map_err(source_err("query"))?;
+            let arrow = stmt
+                .query_arrow(bound())
+                .map_err(source_err("query"))
+                .map_err(|e| run.map_err(e))?;
             let mut checked = false;
             for batch in guarded(arrow) {
                 let batch = batch?;
@@ -570,7 +614,7 @@ fn collect_blocking(
         .map_err(|_| FaucetError::Source("duckdb connection mutex poisoned".into()))?;
     let mut out = Vec::new();
     run.run(|| {
-        run_query(&guard, query, binds, |batch, duck_types| {
+        run_query(&guard, run, query, binds, |batch, duck_types| {
             out.extend(convert::batch_to_values(batch, duck_types)?);
             Ok(true)
         })
@@ -628,7 +672,7 @@ fn stream_blocking(
     #[cfg(not(feature = "arrow"))]
     let _ = scalar;
     run.run(|| {
-        run_query(&guard, query, binds, |batch, duck_types| {
+        run_query(&guard, run, query, binds, |batch, duck_types| {
             #[cfg(feature = "arrow")]
             if let Some(reader) = reader.as_mut() {
                 for page in reader.feed(batch, duck_types)? {
@@ -824,6 +868,12 @@ impl faucet_core::Source for DuckdbSource {
     /// [`stream_pages`](faucet_core::Source::stream_pages) emits (values, key order, page
     /// boundaries, non-finite count); a statement or chunk that cannot be held
     /// exactly is read on rows.
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
+    }
+
     #[cfg(feature = "arrow")]
     fn stream_scalar_pages<'a>(
         &'a self,
@@ -1149,6 +1199,32 @@ mod tests {
             collect_blocking(&source.conn, "SELECT 1 AS n", &[], &next).unwrap()[0]["n"],
             json!(1)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_between_statements_ends_the_work_before_any_probe_runs() {
+        let source = DuckdbSource::new(DuckdbSourceConfig::new(":memory:", "SELECT 1"))
+            .await
+            .unwrap();
+        let run = QueryRun::new(source.interrupt.clone());
+        // `run_query` is entered directly (not through `QueryRun::run`), the
+        // way a stop can land between the probes of one call.
+        run.interrupt();
+        let guard = source.conn.lock().unwrap();
+        let mut sunk = 0;
+        let err = run_query(&guard, &run, "SELECT 1 AS n", &[], |_, _| {
+            sunk += 1;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Cancelled { .. }), "{err}");
+        assert_eq!(sunk, 0);
+        // a failure while stopped is a cancel, not "cannot prepare"
+        let err = run.map_err(FaucetError::Source("DuckDB prepare failed".into()));
+        assert!(matches!(err, FaucetError::Cancelled { .. }), "{err}");
+        let live = QueryRun::new(source.interrupt.clone());
+        let err = live.map_err(FaucetError::Source("boom".into()));
+        assert!(matches!(err, FaucetError::Source(_)), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

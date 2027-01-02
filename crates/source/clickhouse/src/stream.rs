@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use faucet_common_clickhouse::{apply_auth, query_params, quote_ident, sql_literal};
 use faucet_core::check::{CheckContext, CheckReport, Probe};
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, terminate_for_subquery};
 use faucet_core::util::{DEFAULT_ERROR_BODY_MAX_LEN, check_http_response};
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use futures::StreamExt;
@@ -69,7 +70,7 @@ fn cursor_wrap_with(
         return query;
     };
     let c = quote_ident(&ctx.column);
-    let inner = query.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+    let inner = terminate_for_subquery(&query, Lex::ClickHouse);
     if let Some(lit) = literal {
         return format!("SELECT * FROM ({inner}) AS q WHERE q.{c} >= {lit} ORDER BY q.{c}");
     }
@@ -191,7 +192,7 @@ impl ClickHouseSource {
         let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&ctx.start.value)? else {
             return Ok(None);
         };
-        let inner = query.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        let inner = terminate_for_subquery(query, Lex::ClickHouse);
         let describe = format!("DESCRIBE TABLE ({inner}) FORMAT JSONEachRow");
         let resp = self
             .client
@@ -353,6 +354,15 @@ impl ClickHouseSource {
         config.validate()?;
         let base_url = config.connection.base_url()?;
         let client = faucet_common_clickhouse::http_client(&config.connection)?;
+        // A build without `arrow` cannot read columns: say so once instead of
+        // silently reading rows (the other SQL sources do the same).
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                connector = "clickhouse",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
         Ok(Self {
             config,
             client,
@@ -371,7 +381,10 @@ impl ClickHouseSource {
 
     /// Build the POST request that runs `query` and returns typed compact JSON rows.
     fn request(&self, query: String) -> reqwest::RequestBuilder {
-        let params = query_params(&self.config.connection.database, crate::decode::SETTINGS);
+        let mut params = query_params(&self.config.connection.database, crate::decode::SETTINGS);
+        if self.config.http_compression {
+            params.push(("enable_http_compression".to_string(), "1".to_string()));
+        }
         let req = self.client.post(&self.base_url).query(&params).body(query);
         apply_auth(req, &self.config.connection)
     }
@@ -475,8 +488,12 @@ fn build_effective_query_with(
                 .unwrap_or_else(|| CursorBookmark::initial(initial_value.clone()));
             // The cursor also applies where the user wrote `@bookmark`; the
             // outer `>=` filter ([`cursor_wrap`]) always applies.
-            if template.contains(BOOKMARK_TOKEN) {
-                template = template.replace(BOOKMARK_TOKEN, &format!("{{{BOOKMARK_KEY}}}"));
+            let (rewritten, found) =
+                replace_code_token(&template, BOOKMARK_TOKEN, Lex::ClickHouse, |_| {
+                    format!("{{{BOOKMARK_KEY}}}")
+                });
+            if found > 0 {
+                template = rewritten;
                 literals.insert(
                     BOOKMARK_KEY.to_owned(),
                     Value::String(literal.map_or_else(|| sql_literal(&start.value), str::to_owned)),
@@ -567,8 +584,10 @@ fn append_chunk(
     url: &str,
 ) -> Result<usize, FaucetError> {
     let before = buf.len();
-    // Where the line that was still open before this chunk began.
-    let open_from = buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+    // Callers drain every complete line, so `buf` holds only the open line
+    // and never a newline: it begins at 0. (Scanning the tail for the last
+    // newline on every chunk made one huge line quadratic.)
+    let open_from = 0;
     buf.extend_from_slice(bytes);
     let complete = bytes
         .iter()
@@ -641,13 +660,31 @@ fn push_chunk(
 /// Derive a default state-store key from the connection host + a query
 /// fingerprint, stable across runs.
 fn default_state_key(config: &ClickHouseSourceConfig) -> String {
-    let host = config
+    let parsed = config
         .connection
         .base_url()
         .ok()
-        .and_then(|u| url::Url::parse(&u).ok())
+        .and_then(|u| url::Url::parse(&u).ok());
+    let host = parsed
+        .as_ref()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "clickhouse".to_string());
+    let port = parsed
+        .as_ref()
+        .and_then(url::Url::port_or_known_default)
+        .map_or_else(|| "0".to_string(), |p| p.to_string());
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let database = sanitize(&config.connection.database);
 
     // FNV-1a from core, NOT `DefaultHasher`: this value is part of a
     // **durable** state-store key, and `DefaultHasher`'s output is explicitly
@@ -655,17 +692,8 @@ fn default_state_key(config: &ClickHouseSourceConfig) -> String {
     // the bookmark, orphaning it and re-replicating the whole table on the
     // next run with a green exit code.
     let fingerprint = faucet_core::shard::shard_hash(&config.query);
-    let host: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("clickhouse:{host}:{fingerprint:016x}")
+    let host = sanitize(&host);
+    format!("clickhouse:{host}:{port}:{database}:{fingerprint:016x}")
 }
 
 #[async_trait]
@@ -703,6 +731,12 @@ impl Source for ClickHouseSource {
             #[cfg(feature = "arrow")]
             ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
         }))
+    }
+
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
     }
 
     #[cfg(feature = "arrow")]
@@ -1097,6 +1131,41 @@ mod tests {
     }
 
     #[test]
+    fn cursor_wrap_survives_a_trailing_comment_and_keeps_bookmark_lookalikes() {
+        let ctx = IncrementalCtx {
+            column: "c".into(),
+            start: CursorBookmark::initial(json!(5)),
+        };
+        for q in [
+            "SELECT 1 -- keep",
+            "SELECT 1 # keep",
+            "SELECT '-- x' /* y */",
+        ] {
+            let w = cursor_wrap(q.into(), Some(&ctx), true);
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep") && !w.contains("/* y"), "{w}");
+        }
+        let cfg = ClickHouseSourceConfig::new(
+            "http://h:8123",
+            "SELECT '@bookmark', @bookmark_old, @bookmark FROM t WHERE c >= @bookmark",
+        );
+        let mut cfg = cfg;
+        cfg.replication = ClickHouseReplication::Incremental {
+            column: "c".into(),
+            initial_value: json!(5),
+        };
+        let (q, _) = build_effective_query(&cfg, &HashMap::new(), None);
+        assert_eq!(
+            q,
+            "SELECT '@bookmark', @bookmark_old, 5 FROM t WHERE c >= 5"
+        );
+        // a query without the token gets no bookmark literal at all
+        cfg.query = "SELECT '@bookmark' FROM t".into();
+        let (q, _) = build_effective_query(&cfg, &HashMap::new(), None);
+        assert_eq!(q, "SELECT '@bookmark' FROM t");
+    }
+
+    #[test]
     fn cursor_wrap_filters_with_ge_and_orders() {
         let ctx = IncrementalCtx {
             column: "up`d".into(),
@@ -1104,7 +1173,7 @@ mod tests {
         };
         assert_eq!(
             cursor_wrap("SELECT * FROM t;".into(), Some(&ctx), true),
-            "SELECT * FROM (SELECT * FROM t) AS q WHERE q.\"up`d\" >= '2026-10-20 12:00:00' \
+            "SELECT * FROM (SELECT * FROM t\n) AS q WHERE q.\"up`d\" >= '2026-10-20 12:00:00' \
              ORDER BY q.\"up`d\""
         );
         assert_eq!(cursor_wrap("SELECT 1".into(), None, true), "SELECT 1");
@@ -1218,6 +1287,27 @@ mod tests {
         }
         assert_eq!(lines_in(b"").count(), 0);
         assert_eq!(lines_in(b"\n").collect::<Vec<_>>(), vec![b"" as &[u8]]);
+    }
+
+    /// A single line far larger than the chunk size is taken in linear time
+    /// and the limit still applies to it.
+    #[test]
+    fn a_huge_single_line_is_accumulated_and_limited() {
+        let line = vec![b'x'; 10 * 1024 * 1024];
+        let mut buf = Vec::new();
+        for chunk in line.chunks(16 * 1024) {
+            assert_eq!(
+                append_chunk(&mut buf, chunk, Some(64 * 1024 * 1024), "http://h").unwrap(),
+                0
+            );
+        }
+        assert_eq!(buf.len(), line.len());
+        let mut capped = Vec::new();
+        let err = line
+            .chunks(16 * 1024)
+            .map(|c| append_chunk(&mut capped, c, Some(1024 * 1024), "http://h"))
+            .find_map(Result::err);
+        assert!(err.is_some(), "the limit still bounds an open line");
     }
 
     /// R230: a line over the limit is refused whether its newline arrives with
@@ -1370,5 +1460,26 @@ mod tests {
         assert_eq!(a, mk("SELECT * FROM events"), "stable for one query");
         assert_ne!(a, mk("SELECT * FROM orders"), "scoped per query");
         assert!(a.contains("ch.example.com"), "host-scoped: {a}");
+    }
+
+    #[test]
+    fn default_state_key_names_the_port_and_database_and_offers_no_legacy_key() {
+        let mk = |url: &str, db: &str| {
+            let mut c = ClickHouseSourceConfig::new(url, "SELECT 1");
+            c.connection.database = db.into();
+            c.state_key = None;
+            default_state_key(&c)
+        };
+        let base = mk("http://ch:8123", "default");
+        assert_eq!(base, mk("http://ch:8123", "default"));
+        assert_ne!(base, mk("http://ch:9000", "default"), "port");
+        assert_ne!(base, mk("http://ch:8123", "analytics"), "database");
+        assert!(base.starts_with("clickhouse:ch:8123:default:"), "{base}");
+        faucet_core::state::validate_state_key(&base).unwrap();
+        // An orphaned old key re-reads from `initial_value` (duplicates);
+        // adopting it could resume a colliding source past rows (loss).
+        let src = ClickHouseSource::new(ClickHouseSourceConfig::new("http://ch:8123", "SELECT 1"))
+            .unwrap();
+        assert!(src.legacy_state_keys().is_empty());
     }
 }

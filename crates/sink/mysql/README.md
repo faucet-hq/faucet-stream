@@ -549,7 +549,11 @@ so a journaled page stays one transaction. Before-images keep binary columns as
 unwrapped base64 (any length), `BIT` as its integer and `DECIMAL` as exact text, and leave generated
 columns out, so a restore writes back exactly what was there. Rolling back an
 overwrite of a table with foreign keys or triggers puts the previous rows back
-in place rather than renaming.
+in place rather than renaming; that restore writes a `restored` row in the same
+transaction as the rows, so a retry after a crash between the restore and the
+drop of the kept table finishes the undo instead of reading the restored rows as
+a later run's conflict (an undo started by an earlier release has no such row and
+behaves as before).
 
 ## Value fidelity
 
@@ -589,3 +593,7 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 - **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
 - **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
 - `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.
+
+## Rollback details
+
+The kept previous table (`rollback.keep_previous`) is named within MySQL's 64-byte identifier limit (a long table name is cut and hashed). `rollback_run` and `forget_run` run their catalog probes on the connection they already hold, so a single-connection pool (`max_connections: 1`) cannot wait on itself.

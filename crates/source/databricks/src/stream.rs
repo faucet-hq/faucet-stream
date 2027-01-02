@@ -16,7 +16,9 @@ use faucet_common_databricks::{
     ErrorSide, StatementClient, StatementOptions, resolve_authorization, value_to_param_string,
 };
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, trim_statement};
 use faucet_core::{FaucetError, SharedAuthProvider, Source, Stream, StreamPage};
+use futures::StreamExt as _;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -355,9 +357,12 @@ impl DatabricksSource {
         // Incremental: `${bookmark}` → the `:_faucet_bookmark` named param,
         // and the outer `>=` cursor filter + order on the same param.
         if let Some(ctx) = incr {
-            sql = sql.replace(BOOKMARK_TOKEN, ":_faucet_bookmark");
+            sql = replace_code_token(&sql, BOOKMARK_TOKEN, Lex::Databricks, |_| {
+                ":_faucet_bookmark".to_owned()
+            })
+            .0;
             let c = quote_ident(&ctx.column);
-            let inner = sql.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+            let inner = trim_statement(&sql, Lex::Databricks);
             sql = match purpose {
                 Body::Describe => format!("SELECT * FROM ({inner}\n) AS q LIMIT 0"),
                 Body::Read(_) => format!(
@@ -490,6 +495,17 @@ impl DatabricksSource {
     /// stream. The link is a pre-signed cloud-storage URL, so it is fetched
     /// **without** an `Authorization` header (adding one breaks the signature).
     #[cfg(feature = "arrow")]
+    async fn fetch_arrow_link_owned(
+        &self,
+        url: Option<String>,
+    ) -> Result<Vec<arrow::array::RecordBatch>, FaucetError> {
+        match url {
+            Some(url) => self.fetch_arrow_link(&url).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    #[cfg(feature = "arrow")]
     async fn fetch_arrow_link(
         &self,
         url: &str,
@@ -587,11 +603,27 @@ impl DatabricksSource {
             walk.chunk(chunk.chunk_index, chunk.row_count, rows.len())?;
             return Ok(rows);
         }
-        for link in chunk.external_links.iter().flatten() {
-            let mut got = Vec::new();
-            if let Some(url) = link.external_link.as_deref() {
-                got = self.fetch_json_link(url).await?;
+        let links: Vec<&ExternalLink> = chunk.external_links.iter().flatten().collect();
+        // Downloads overlap `chunk_concurrency` at a time; the links are still
+        // consumed, checked and attributed in order.
+        let mut fetched = futures::stream::iter(
+            links
+                .iter()
+                .map(|l| l.external_link.clone())
+                .collect::<Vec<_>>(),
+        )
+        .map(|url| async move {
+            match url {
+                Some(url) => self.fetch_json_link(&url).await,
+                None => Ok(Vec::new()),
             }
+        })
+        .buffered(self.config.chunk_concurrency.max(1));
+        for link in links {
+            let Some(got) = fetched.next().await else {
+                break;
+            };
+            let got = got?;
             walk.chunk(link.chunk_index, link.row_count, got.len())?;
             rows.extend(got);
         }
@@ -736,9 +768,15 @@ impl Source for DatabricksSource {
             let mut total_pages = 0usize;
             while let Some(c) = chunk {
                 if let Some(links) = c.external_links.as_ref() {
+                    let mut downloads = futures::stream::iter(
+                        links.iter().map(|l| l.external_link.clone()).collect::<Vec<_>>(),
+                    )
+                    .map(|url| self.fetch_arrow_link_owned(url))
+                    .buffered(self.config.chunk_concurrency.max(1));
                     for link in links {
-                        if let Some(url) = link.external_link.as_deref() {
-                            let batches = self.fetch_arrow_link(url).await?;
+                        let Some(got) = downloads.next().await else { break };
+                        let batches = got?;
+                        if link.external_link.is_some() {
                             let mut link_rows = 0usize;
                             for batch in batches {
                                 link_rows += batch.num_rows();
@@ -789,9 +827,15 @@ impl Source for DatabricksSource {
                 let mut chunk = resp.result;
                 while let Some(c) = chunk {
                     if let Some(links) = c.external_links.as_ref() {
+                        let mut downloads = futures::stream::iter(
+                            links.iter().map(|l| l.external_link.clone()).collect::<Vec<_>>(),
+                        )
+                        .map(|url| self.fetch_arrow_link_owned(url))
+                        .buffered(self.config.chunk_concurrency.max(1));
                         for link in links {
-                            if let Some(url) = link.external_link.as_deref() {
-                                let batches = self.fetch_arrow_link(url).await?;
+                            let Some(got) = downloads.next().await else { break };
+                            let batches = got?;
+                            if link.external_link.is_some() {
                                 let link_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                                 walk.chunk(link.chunk_index, link.row_count, link_rows)?;
                                 for batch in &batches {
@@ -992,6 +1036,7 @@ mod tests {
             statement_timeout_secs: 3600,
             batch_size: 1000,
             arrow_native: false,
+            chunk_concurrency: 1,
             result_disposition: ResultDisposition::default(),
             replication: DatabricksReplication::Incremental {
                 column: "ts".into(),
@@ -1003,6 +1048,34 @@ mod tests {
 
     fn source(c: DatabricksSourceConfig) -> DatabricksSource {
         DatabricksSource::new(c).unwrap()
+    }
+
+    /// F15: the bookmark token is replaced only where it is code (not inside a
+    /// string literal or a comment), and a trailing `;` and line comment are
+    /// trimmed before the query is wrapped.
+    #[test]
+    fn the_lexer_decides_where_the_bookmark_token_and_trailing_text_are() {
+        let mut c = cfg();
+        c.sql = "SELECT '${bookmark}' AS lit, 1 AS ts -- ${bookmark}\nFROM t WHERE ts >= ${bookmark}; -- done"
+            .into();
+        let s = source(c);
+        let incr = s.incremental_ctx();
+        let body = s.build_body_for(&HashMap::new(), incr.as_ref(), Body::Describe);
+        let stmt = body["statement"].as_str().unwrap();
+        assert!(
+            stmt.contains("'${bookmark}' AS lit"),
+            "a string literal is data: {stmt}"
+        );
+        assert!(
+            stmt.contains("-- ${bookmark}"),
+            "a comment is not code: {stmt}"
+        );
+        assert!(stmt.contains("ts >= :_faucet_bookmark"), "{stmt}");
+        assert!(
+            !stmt.contains("; -- done") && !stmt.contains("done"),
+            "{stmt}"
+        );
+        assert!(stmt.ends_with("\n) AS q LIMIT 0"), "{stmt}");
     }
 
     #[test]

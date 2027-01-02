@@ -13,6 +13,7 @@ use faucet_core::{AuthSpec, CallSlot, FaucetError, SharedAuthProvider, WriteRepo
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 /// A sink that writes JSON records to a Snowflake table using the
@@ -33,10 +34,15 @@ pub(crate) struct SnowflakeDriver {
     /// The source's declared columns (#955).
     declared: faucet_core::DeclaredSlot,
     /// The target's columns, loaded once (`None` until then).
-    columns: std::sync::Mutex<Option<TableColumns>>,
+    columns: std::sync::Mutex<Option<Arc<TableColumns>>>,
     /// Records accumulated across `write_batch` calls (#617). Without this,
     /// each small page was its own warehouse query.
     pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
+    /// Arrow batches held for one Parquet file and one `COPY INTO` when
+    /// `commit_rows` / `commit_bytes` is set (WAREHOUSE-L9); unused (and empty)
+    /// otherwise, so the default keeps one batch in memory.
+    #[cfg(feature = "arrow")]
+    columnar_pending: tokio::sync::Mutex<ColumnarGroup>,
     /// Set once a statement's outcome is unknown (see `commit_or_restore`).
     poisoned: std::sync::OnceLock<String>,
     config: SnowflakeSinkConfig,
@@ -90,6 +96,9 @@ fn warn_if_oversized_statement(sql: &str) -> bool {
 /// What the sink knows about the target's columns.
 #[derive(Debug, Default)]
 struct TableColumns {
+    /// The ASCII-folded spelling of each column (built on first use, rebuilt
+    /// after a column is added), so a page does not re-index the table.
+    index: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
     /// `false` when the table could not be described (absent or not
     /// visible); no column checks apply then.
     known: bool,
@@ -97,6 +106,29 @@ struct TableColumns {
     /// `TIMESTAMP_NTZ` columns: offset-bearing values are converted to UTC
     /// before they land, since Snowflake's cast would drop the offset.
     ntz: std::collections::HashSet<String>,
+}
+
+impl Clone for TableColumns {
+    fn clone(&self) -> Self {
+        Self {
+            index: std::sync::OnceLock::new(),
+            known: self.known,
+            names: self.names.clone(),
+            ntz: self.ntz.clone(),
+        }
+    }
+}
+
+impl TableColumns {
+    /// Columns by their ASCII-lower-cased name, each list sorted.
+    fn folded(&self) -> &std::collections::HashMap<String, Vec<String>> {
+        self.index.get_or_init(|| {
+            fold_index(&self.names)
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().cloned().collect()))
+                .collect()
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -228,15 +260,27 @@ impl SnowflakeDriver {
         };
         let mut done = 0;
         for slice in rows.chunks(chunk) {
-            let parts = size_chunks(slice, MAX_PAYLOAD_BYTES);
-            if self.config.batch_size == 0 && parts.len() > 1 {
+            // The slice takes the table's column spelling once; each payload
+            // chunk is then serialized exactly once, as it is cut.
+            let slice = self.normalize_records(slice).map_err(|e| (done, e))?;
+            let slice: &[Value] = &slice;
+            let mut chunker = PayloadChunker::new(slice, MAX_PAYLOAD_BYTES);
+            let first = chunker.next_chunk().map_err(|e| (done, e))?;
+            let Some((first_range, first_payload)) = first else {
+                continue;
+            };
+            if self.config.batch_size == 0 && first_range.end < slice.len() {
                 // `batch_size: 0` promises one atomic statement per group; a
                 // group too large for one bind goes as one transaction.
-                let inserts = parts
-                    .iter()
-                    .map(|r| self.build_insert_inline(&slice[r.clone()]))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| (done, e))?;
+                let mut inserts = Vec::new();
+                let mut next = Some((first_range, first_payload));
+                while let Some((range, payload)) = next {
+                    let sql = self
+                        .insert_from(&slice[range], &idempotent::sql_string_literal(&payload))
+                        .map_err(|e| (done, e))?;
+                    inserts.push(sql);
+                    next = chunker.next_chunk().map_err(|e| (done, e))?;
+                }
                 let sql = format!("BEGIN;\n{};\nCOMMIT;", inserts.join(";\n"));
                 warn_if_oversized_statement(&sql);
                 let parameters =
@@ -247,14 +291,16 @@ impl SnowflakeDriver {
                 done += slice.len();
                 continue;
             }
-            for range in parts {
+            let mut next = Some((first_range, first_payload));
+            while let Some((range, payload)) = next {
                 let part = &slice[range];
-                let (sql, payload) = self.build_insert(part).map_err(|e| (done, e))?;
+                let sql = self.insert_from(part, "?").map_err(|e| (done, e))?;
                 let bindings = json!({ "1": { "type": "TEXT", "value": payload } });
                 self.execute_sql(calls, &sql, Some(bindings))
                     .await
                     .map_err(|e| (done, e))?;
                 done += part.len();
+                next = chunker.next_chunk().map_err(|e| (done, e))?;
             }
         }
         Ok(())
@@ -361,7 +407,7 @@ impl SnowflakeDriver {
         if !loaded {
             let cols = self.describe_table(calls).await?;
             if let Ok(mut slot) = self.columns.lock() {
-                slot.get_or_insert(cols);
+                slot.get_or_insert(Arc::new(cols));
             }
         }
         let missing = {
@@ -369,7 +415,9 @@ impl SnowflakeDriver {
                 return Ok(());
             };
             match slot.as_ref() {
-                Some(cols) if cols.known => missing_columns(records, &cols.names)?,
+                Some(cols) if cols.known => {
+                    missing_columns_in(records, &cols.names, cols.folded())?
+                }
                 _ => return Ok(()),
             }
         };
@@ -398,7 +446,11 @@ impl SnowflakeDriver {
             if let Ok(mut slot) = self.columns.lock()
                 && let Some(cols) = slot.as_mut()
             {
+                // Copy-on-write: a reader holding the old set keeps it.
+                let cols = Arc::make_mut(cols);
                 cols.names.insert(column.clone());
+                // The fold index was built before this column existed.
+                cols.index.take();
             }
         }
         Ok(())
@@ -430,50 +482,38 @@ impl SnowflakeDriver {
         &self,
         records: &'r [Value],
     ) -> Result<std::borrow::Cow<'r, [Value]>, FaucetError> {
-        let (names, ntz) = self
+        let cols = self
             .columns
             .lock()
             .ok()
-            .and_then(|c| {
-                c.as_ref()
-                    .filter(|c| c.known)
-                    .map(|c| (c.names.clone(), c.ntz.clone()))
-            })
-            .unwrap_or_default();
-        if names.is_empty() {
+            .and_then(|c| c.as_ref().filter(|c| c.known).cloned());
+        let Some(cols) = cols.filter(|c| !c.names.is_empty()) else {
             return Ok(std::borrow::Cow::Borrowed(records));
-        }
-        let index = fold_index(&names);
-        records
-            .iter()
-            .map(|r| {
-                let Some(obj) = r.as_object() else {
-                    return Ok(r.clone());
-                };
-                let mut out = serde_json::Map::with_capacity(obj.len());
-                for (key, value) in obj {
-                    let column = match resolve_in(key, &names, &index) {
-                        ColumnMatch::Folded(column) => column,
-                        _ => key.clone(),
-                    };
-                    if out.contains_key(&column) {
-                        return Err(FaucetError::Sink(format!(
-                            "snowflake: a record has two fields that both map to column \
-                             {column} (names differ only in case)"
-                        )));
-                    }
-                    let value = match value {
-                        Value::String(s) if ntz.contains(&column) => utc_wall_time(s)
-                            .map(Value::String)
-                            .unwrap_or_else(|| value.clone()),
-                        _ => value.clone(),
-                    };
-                    out.insert(column, value);
+        };
+        // Nothing is copied until a record actually needs a rename or a
+        // conversion; a page that needs none is returned as it came.
+        let mut out: Option<Vec<Value>> = None;
+        for (i, r) in records.iter().enumerate() {
+            let changed = match r.as_object() {
+                Some(obj) => normalize_object(obj, &cols)?.map(Value::Object),
+                None => None,
+            };
+            match (changed, out.as_mut()) {
+                (None, None) => {}
+                (None, Some(o)) => o.push(r.clone()),
+                (Some(v), Some(o)) => o.push(v),
+                (Some(v), None) => {
+                    let mut o = Vec::with_capacity(records.len());
+                    o.extend_from_slice(&records[..i]);
+                    o.push(v);
+                    out = Some(o);
                 }
-                Ok(Value::Object(out))
-            })
-            .collect::<Result<Vec<Value>, FaucetError>>()
-            .map(std::borrow::Cow::Owned)
+            }
+        }
+        Ok(match out {
+            Some(o) => std::borrow::Cow::Owned(o),
+            None => std::borrow::Cow::Borrowed(records),
+        })
     }
 
     fn new(config: SnowflakeSinkConfig) -> Result<Self, FaucetError> {
@@ -485,6 +525,7 @@ impl SnowflakeDriver {
         if let Some(stage) = config.bulk_load.as_mut() {
             stage.match_by_column_name =
                 crate::config::normalize_match_by_column_name(&stage.match_by_column_name)?;
+            stage.stage = crate::config::normalize_stage_name(&stage.stage)?;
         }
         // `bulk_load` (Arrow columnar COPY) only functions with the `arrow`
         // feature compiled in — reject a config that requests it otherwise so
@@ -501,6 +542,8 @@ impl SnowflakeDriver {
             table_ready: std::sync::atomic::AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
             poisoned: std::sync::OnceLock::new(),
+            #[cfg(feature = "arrow")]
+            columnar_pending: tokio::sync::Mutex::new(ColumnarGroup::default()),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -624,6 +667,12 @@ impl SnowflakeDriver {
         faucet_core::http::refuse_followed_redirect(&url, &resp)?;
 
         let status = resp.status();
+        if status.as_u16() == 401
+            && let Ok(effective) = self.resolve_auth().await
+        {
+            // A rejected token is not reused: the next request signs a fresh one.
+            faucet_common_snowflake::invalidate_authorization(&effective, &self.config.account);
+        }
         if !status.is_success() {
             let body_text = faucet_core::http::bounded_error_text(
                 resp,
@@ -846,19 +895,11 @@ impl SnowflakeDriver {
     /// Note: a record key whose target column is semi-structured (`VARIANT` /
     /// `OBJECT` / `ARRAY`) is stringified by the `::string` cast rather than
     /// stored as structured JSON; this sink maps records to scalar columns.
+    #[cfg(test)]
     fn build_insert(&self, records: &[Value]) -> Result<(String, String), FaucetError> {
         let records = self.normalize_records(records)?;
         let sql = self.insert_from(&records, "?")?;
         Ok((sql, payload_json(&records)?))
-    }
-
-    /// The page INSERT with its JSON payload inlined as an escaped string
-    /// literal, for the multi-statement exactly-once request where the SQL API
-    /// accepts no bindings (SQL-44).
-    fn build_insert_inline(&self, records: &[Value]) -> Result<String, FaucetError> {
-        let records = self.normalize_records(records)?;
-        let payload = payload_json(&records)?;
-        self.insert_from(&records, &idempotent::sql_string_literal(&payload))
     }
 
     /// `INSERT … SELECT … FROM TABLE(FLATTEN(input => PARSE_JSON(<input>)))`.
@@ -889,6 +930,48 @@ impl SnowflakeDriver {
     }
 }
 
+/// `obj` with its fields renamed to the table's spelling and offset-bearing
+/// `TIMESTAMP_NTZ` values converted; `None` when nothing changes (so the
+/// record is not copied).
+fn normalize_object(
+    obj: &serde_json::Map<String, Value>,
+    cols: &TableColumns,
+) -> Result<Option<serde_json::Map<String, Value>>, FaucetError> {
+    let index = cols.folded();
+    let mut out: Option<serde_json::Map<String, Value>> = None;
+    for (n, (key, value)) in obj.iter().enumerate() {
+        let column = match resolve_in(key, &cols.names, index) {
+            ColumnMatch::Folded(column) => Some(column),
+            _ => None,
+        };
+        let target = column.as_deref().unwrap_or(key);
+        let converted = match value {
+            Value::String(s) if cols.ntz.contains(target) => utc_wall_time(s).map(Value::String),
+            _ => None,
+        };
+        if column.is_none() && converted.is_none() && out.is_none() {
+            continue;
+        }
+        let map = out.get_or_insert_with(|| {
+            let mut m = serde_json::Map::with_capacity(obj.len());
+            for (k, v) in obj.iter().take(n) {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        });
+        let name = column.unwrap_or_else(|| key.clone());
+        if map.contains_key(&name) {
+            return Err(FaucetError::Sink(format!(
+                "snowflake: a record has two fields that both map to column \
+                 {name} (names differ only in case)"
+            )));
+        }
+        map.insert(name, converted.unwrap_or_else(|| value.clone()));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 /// The bytes `row` adds to a payload: its serialized JSON (escapes included)
 /// plus one more for every `'` or `\` a SQL string literal doubles, so the
 /// bound is right for both the bound and the inlined form.
@@ -897,9 +980,11 @@ fn payload_len(row: &Value) -> usize {
     serde_json::to_writer(&mut count, row).map_or(0, |()| count.0)
 }
 
+#[cfg(test)]
 /// A row's payload bytes; quotes and backslashes count twice.
 struct PayloadCount(usize);
 
+#[cfg(test)]
 impl std::io::Write for PayloadCount {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0 += buf.len() + buf.iter().filter(|b| matches!(b, b'\'' | b'\\')).count();
@@ -911,12 +996,75 @@ impl std::io::Write for PayloadCount {
     }
 }
 
+#[cfg(test)]
 /// `records` as the JSON array text the INSERT parses.
 fn payload_json(records: &[Value]) -> Result<String, FaucetError> {
     serde_json::to_string(records)
         .map_err(|e| FaucetError::Sink(format!("snowflake: cannot serialize the page: {e}")))
 }
 
+/// Cuts rows into payloads that stay within a byte bound, serializing each
+/// row once: the text that was measured is the text that is sent. The bound is
+/// [`size_chunks`]'s (quotes and backslashes count twice, a row larger than
+/// the bound is a chunk of its own).
+struct PayloadChunker<'a> {
+    rows: &'a [Value],
+    next: usize,
+    max_bytes: usize,
+    /// The row that overflowed the last chunk, already serialized (its text and
+    /// measured length), so it is not serialized a second time.
+    carried: Option<(String, usize)>,
+}
+
+impl<'a> PayloadChunker<'a> {
+    fn new(rows: &'a [Value], max_bytes: usize) -> Self {
+        Self {
+            rows,
+            next: 0,
+            max_bytes,
+            carried: None,
+        }
+    }
+
+    /// The next `(rows, JSON array text)`, or `None` after the last row.
+    fn next_chunk(&mut self) -> Result<Option<(std::ops::Range<usize>, String)>, FaucetError> {
+        if self.next >= self.rows.len() {
+            return Ok(None);
+        }
+        let start = self.next;
+        let mut bytes = 2usize;
+        let mut text = String::from("[");
+        let mut i = start;
+        while i < self.rows.len() {
+            let (row, len) = match self.carried.take() {
+                Some(carried) => carried,
+                None => {
+                    let row = serde_json::to_string(&self.rows[i]).map_err(|e| {
+                        FaucetError::Sink(format!("snowflake: cannot serialize the page: {e}"))
+                    })?;
+                    let len =
+                        row.len() + row.bytes().filter(|b| matches!(b, b'\'' | b'\\')).count() + 1;
+                    (row, len)
+                }
+            };
+            if i > start && bytes + len > self.max_bytes {
+                self.carried = Some((row, len));
+                break;
+            }
+            if i > start {
+                text.push(',');
+            }
+            text.push_str(&row);
+            bytes += len;
+            i += 1;
+        }
+        text.push(']');
+        self.next = i;
+        Ok(Some((start..i, text)))
+    }
+}
+
+#[cfg(test)]
 /// Split `rows` into consecutive ranges whose serialized JSON stays within
 /// `max_bytes` (a single row larger than that is a range of its own).
 fn size_chunks(rows: &[Value], max_bytes: usize) -> Vec<std::ops::Range<usize>> {
@@ -969,30 +1117,44 @@ fn fold_index(
     index
 }
 
-fn resolve_in(
+fn resolve_in<S: AsRef<str>>(
     key: &str,
     names: &std::collections::HashSet<String>,
-    index: &std::collections::HashMap<String, Vec<&String>>,
+    index: &std::collections::HashMap<String, Vec<S>>,
 ) -> ColumnMatch {
     if names.contains(key) {
         return ColumnMatch::Exact;
     }
-    match index.get(&key.to_ascii_lowercase()).map(Vec::as_slice) {
+    let folded = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(key.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    };
+    match index.get(folded.as_ref()).map(Vec::as_slice) {
         None | Some([]) => ColumnMatch::Missing,
-        Some([one]) => ColumnMatch::Folded((*one).clone()),
-        Some(many) => ColumnMatch::Ambiguous(many.iter().map(|c| (*c).clone()).collect()),
+        Some([one]) => ColumnMatch::Folded(one.as_ref().to_string()),
+        Some(many) => ColumnMatch::Ambiguous(many.iter().map(|c| c.as_ref().to_string()).collect()),
     }
 }
 
 /// Fields of `records` that match no column of the table, exactly or ignoring
 /// case, in first-seen order. A field matching several columns only by case
 /// is an error: picking one would be a guess.
+#[cfg(test)]
 fn missing_columns(
     records: &[Value],
     names: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, FaucetError> {
+    missing_columns_in(records, names, &fold_index(names))
+}
+
+/// [`missing_columns`] against an index the caller keeps.
+fn missing_columns_in<S: AsRef<str>>(
+    records: &[Value],
+    names: &std::collections::HashSet<String>,
+    index: &std::collections::HashMap<String, Vec<S>>,
+) -> Result<Vec<String>, FaucetError> {
     let mut missing: Vec<String> = Vec::new();
-    let index = fold_index(names);
     let mut seen = std::collections::HashSet::new();
     for key in records
         .iter()
@@ -1000,7 +1162,7 @@ fn missing_columns(
         .flat_map(|o| o.keys())
         .filter(|k| seen.insert(k.as_str()))
     {
-        match resolve_in(key, names, &index) {
+        match resolve_in(key, names, index) {
             ColumnMatch::Missing if !missing.contains(key) => missing.push(key.clone()),
             ColumnMatch::Ambiguous(columns) => {
                 return Err(FaucetError::Sink(format!(
@@ -1160,6 +1322,8 @@ impl SnowflakeDriver {
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
         self.check_poison()?;
+        #[cfg(feature = "arrow")]
+        self.flush_columnar(calls).await?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -1502,10 +1666,15 @@ impl CommitTokenDriver for SnowflakeDriver {
             );
             (sql, idempotent::GUARDED_COMMIT_ONLY_STATEMENT_COUNT)
         } else {
-            let inserts = size_chunks(records, MAX_PAYLOAD_BYTES)
-                .into_iter()
-                .map(|r| self.build_insert_inline(&records[r]))
-                .collect::<Result<Vec<_>, _>>()?;
+            let records = self.normalize_records(records)?;
+            let records: &[Value] = &records;
+            let mut chunker = PayloadChunker::new(records, MAX_PAYLOAD_BYTES);
+            let mut inserts = Vec::new();
+            while let Some((range, payload)) = chunker.next_chunk()? {
+                inserts.push(
+                    self.insert_from(&records[range], &idempotent::sql_string_literal(&payload))?,
+                );
+            }
             let sql = idempotent::build_guarded_transaction_statement_inline_multi(
                 &inserts,
                 &self.config.database,
@@ -1573,11 +1742,12 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
         if batch.num_rows() == 0 {
             return Ok(0);
         }
-        let stage = self.config.bulk_load.as_ref().ok_or_else(|| {
-            FaucetError::Sink(
+        if self.config.bulk_load.is_none() {
+            return Err(FaucetError::Sink(
                 "Snowflake columnar write requested with no `bulk_load` stage configured".into(),
-            )
-        })?;
+            ));
+        }
+        self.check_poison()?;
 
         // The row path's table checks apply here too: `MATCH_BY_COLUMN_NAME`
         // silently skips a Parquet column the table lacks, so a missing
@@ -1603,23 +1773,186 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
             .unwrap_or_default();
         let batch = faucet_core::columns::canonical_batch(batch, &table_names)
             .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?;
-        let batch = &batch;
+        let rows = batch.num_rows();
 
-        // Parquet encode is CPU-bound — keep it off the async runtime.
-        let batch_owned = batch.clone();
-        let bytes = tokio::task::spawn_blocking(move || crate::bulk::encode_parquet(&batch_owned))
+        // Without `commit_rows` / `commit_bytes` every batch is its own file
+        // and `COPY`, as before (one batch in memory). With either, batches
+        // accumulate into groups (WAREHOUSE-L9), committed at the threshold
+        // and at `flush`, which the pipeline calls before any bookmark.
+        if self.config.commit_rows.is_none() && self.config.commit_bytes.is_none() {
+            self.commit_batches(calls, std::slice::from_ref(&batch))
+                .await
+                .map_err(|(_, e)| e)?;
+            return Ok(rows);
+        }
+        self.accumulate_batch(calls, batch).await?;
+        Ok(rows)
+    }
+}
+
+/// Arrow batches held for one file (WAREHOUSE-L9).
+#[cfg(feature = "arrow")]
+#[derive(Default)]
+struct ColumnarGroup {
+    batches: Vec<arrow::array::RecordBatch>,
+    rows: usize,
+    bytes: usize,
+}
+
+#[cfg(feature = "arrow")]
+impl ColumnarGroup {
+    fn push(&mut self, batch: arrow::array::RecordBatch) {
+        self.rows += batch.num_rows();
+        self.bytes += batch.get_array_memory_size();
+        self.batches.push(batch);
+    }
+
+    /// Put batches whose commit failed back at the front.
+    fn restore(&mut self, mut earlier: Vec<arrow::array::RecordBatch>) {
+        for b in &earlier {
+            self.rows += b.num_rows();
+            self.bytes += b.get_array_memory_size();
+        }
+        earlier.append(&mut self.batches);
+        self.batches = earlier;
+    }
+
+    /// Whether a configured threshold is reached (`0` = no limit on an axis).
+    fn full(&self, rows: Option<usize>, bytes: Option<usize>) -> bool {
+        rows.is_some_and(|r| r > 0 && self.rows >= r)
+            || bytes.is_some_and(|b| b > 0 && self.bytes >= b)
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl SnowflakeDriver {
+    /// Add `batch` to the open group and commit the group when it is full. A
+    /// batch whose schema differs closes the open group first (one Parquet
+    /// file has one schema).
+    async fn accumulate_batch(
+        &self,
+        calls: &CallSlot,
+        batch: arrow::array::RecordBatch,
+    ) -> Result<(), FaucetError> {
+        let stale = {
+            let mut g = self.columnar_pending.lock().await;
+            (!g.batches.is_empty() && g.batches[0].schema() != batch.schema())
+                .then(|| std::mem::take(&mut *g))
+        };
+        if let Some(old) = stale {
+            // Every batch of the stale group was accepted by an earlier call, so
+            // a definitive failure puts all of them back: the retry commits
+            // this group first again instead of losing it.
+            let keep = old.batches.len();
+            self.commit_group_or_restore(calls, old.batches, keep)
+                .await?;
+        }
+        let full = {
+            let mut g = self.columnar_pending.lock().await;
+            g.push(batch);
+            g.full(self.config.commit_rows, self.config.commit_bytes)
+                .then(|| std::mem::take(&mut *g))
+        };
+        if let Some(group) = full {
+            // The batch just added is this call's; earlier ones were accepted
+            // by earlier calls and must survive a definitive failure.
+            let keep = group.batches.len() - 1;
+            self.commit_group_or_restore(calls, group.batches, keep)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Commit whatever is open (the `flush` path).
+    async fn flush_columnar(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        let group = {
+            let mut g = self.columnar_pending.lock().await;
+            std::mem::take(&mut *g)
+        };
+        if group.batches.is_empty() {
+            return Ok(());
+        }
+        let keep = group.batches.len();
+        self.commit_group_or_restore(calls, group.batches, keep)
             .await
-            .map_err(|e| FaucetError::Sink(format!("parquet encode task panicked: {e}")))??;
+    }
+
+    /// Commit `batches` as one file. On a failure that provably changed nothing
+    /// the first `keep` batches go back into the open group (so a retried write
+    /// or `flush` commits them); on one that may have been applied the sink is
+    /// poisoned and nothing is put back, exactly as the row path does.
+    async fn commit_group_or_restore(
+        &self,
+        calls: &CallSlot,
+        batches: Vec<arrow::array::RecordBatch>,
+        keep: usize,
+    ) -> Result<(), FaucetError> {
+        match self.commit_batches(calls, &batches).await {
+            Ok(_) => Ok(()),
+            Err((unknown, e)) => {
+                if unknown {
+                    self.poison(&e);
+                } else if keep > 0 {
+                    let mut earlier = batches;
+                    earlier.truncate(keep);
+                    self.columnar_pending.lock().await.restore(earlier);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Encode `batches` as one Parquet file, stage it and `COPY` it into the
+    /// table, checking the loaded row count. The error carries whether the
+    /// table may have changed.
+    async fn commit_batches(
+        &self,
+        calls: &CallSlot,
+        batches: &[arrow::array::RecordBatch],
+    ) -> Result<usize, (bool, FaucetError)> {
+        let stage = self.config.bulk_load.as_ref().ok_or_else(|| {
+            (
+                false,
+                FaucetError::Sink(
+                    "Snowflake columnar write requested with no `bulk_load` stage configured"
+                        .into(),
+                ),
+            )
+        })?;
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        // Concatenating a group copies all of it and the Parquet encode is
+        // CPU-bound: both stay off the async runtime (the batches are
+        // reference-counted, so moving them in is cheap).
+        let owned: Vec<arrow::array::RecordBatch> = batches.to_vec();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let one = if owned.len() == 1 {
+                owned[0].clone()
+            } else {
+                arrow::compute::concat_batches(&owned[0].schema(), owned.iter())
+                    .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?
+            };
+            crate::bulk::encode_parquet(&one)
+        })
+        .await
+        .map_err(|e| {
+            (
+                false,
+                FaucetError::Sink(format!("parquet encode task panicked: {e}")),
+            )
+        })?
+        .map_err(|e| (false, e))?;
 
         // Resolve (once) the stage's object store, then upload the file.
         let store = self
             .bulk_store
             .get_or_try_init(|| async { crate::bulk::resolve_store(stage) })
-            .await?;
+            .await
+            .map_err(|e| (false, e))?;
         let file = format!("faucet-{}.parquet", uuid::Uuid::new_v4());
         calls
             .call_once("stage", crate::bulk::upload(store, &file, bytes))
-            .await?;
+            .await
+            .map_err(|e| (false, e))?;
 
         // Load the staged Parquet file into the target table.
         let sql = crate::bulk::build_copy_into(
@@ -1629,18 +1962,29 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
             stage,
             &file,
         );
-        let resp = self.execute_statement(calls, &sql, None, None).await?;
+        let resp = self
+            .execute_statement(calls, &sql, None, None)
+            .await
+            .map_err(|e| {
+                (
+                    snowflake_fate(&e) == faucet_core::io::OutcomeFate::Unknown,
+                    e,
+                )
+            })?;
         // A COPY that found no file (a stage whose location differs from
         // `bulk_load.url`) or skipped rows still succeeds: count what loaded.
+        // Some rows may have landed, so the outcome is unknown.
         let loaded = copy_rows_loaded(&resp);
-        if loaded != batch.num_rows() as u64 {
-            return Err(FaucetError::Sink(format!(
-                "Snowflake COPY INTO loaded {loaded} of {} row(s) from staged file {file} \
-                 ({}); check that stage {} reads `bulk_load.url`",
-                batch.num_rows(),
-                copy_outcome_text(&resp),
-                stage.stage
-            )));
+        if loaded != total as u64 {
+            return Err((
+                true,
+                FaucetError::Sink(format!(
+                    "Snowflake COPY INTO loaded {loaded} of {total} row(s) from staged file \
+                     {file} ({}); check that stage {} reads `bulk_load.url`",
+                    copy_outcome_text(&resp),
+                    stage.stage
+                )),
+            ));
         }
 
         tracing::info!(
@@ -1648,11 +1992,12 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
                 "{}.{}.{}",
                 self.config.database, self.config.schema, self.config.table
             ),
-            rows = batch.num_rows(),
+            rows = total,
+            batches = batches.len(),
             file = %file,
             "Snowflake columnar bulk-load COPY complete"
         );
-        Ok(batch.num_rows())
+        Ok(total)
     }
 }
 
@@ -1899,7 +2244,7 @@ mod tests {
             SnowflakeAuth::OAuth { token: "t".into() },
         ))
         .unwrap();
-        *sink.driver().columns.lock().unwrap() = Some(cols);
+        *sink.driver().columns.lock().unwrap() = Some(Arc::new(cols));
         let out = sink
             .normalize_records(&[
                 json!({"id": 1, "amount": "9.99", "created": "2024-01-02T03:04:05Z"}),
@@ -1922,6 +2267,140 @@ mod tests {
             sql.contains("(\"ID\") SELECT value:\"ID\"::string"),
             "{sql}"
         );
+    }
+
+    /// The pre-WH-L8 implementation, kept as the oracle.
+    fn normalize_reference(
+        cols: &TableColumns,
+        records: &[Value],
+    ) -> Result<Vec<Value>, FaucetError> {
+        let index = fold_index(&cols.names);
+        records
+            .iter()
+            .map(|r| {
+                let Some(obj) = r.as_object() else {
+                    return Ok(r.clone());
+                };
+                let mut out = serde_json::Map::with_capacity(obj.len());
+                for (key, value) in obj {
+                    let column = match resolve_in(key, &cols.names, &index) {
+                        ColumnMatch::Folded(column) => column,
+                        _ => key.clone(),
+                    };
+                    if out.contains_key(&column) {
+                        return Err(FaucetError::Sink(format!(
+                            "snowflake: a record has two fields that both map to column \
+                             {column} (names differ only in case)"
+                        )));
+                    }
+                    let value = match value {
+                        Value::String(s) if cols.ntz.contains(&column) => utc_wall_time(s)
+                            .map(Value::String)
+                            .unwrap_or_else(|| value.clone()),
+                        _ => value.clone(),
+                    };
+                    out.insert(column, value);
+                }
+                Ok(Value::Object(out))
+            })
+            .collect()
+    }
+
+    /// WH-L8: the borrow-when-unchanged normalization equals the old
+    /// always-copy one over generated pages (renames, ntz conversions, case
+    /// collisions, non-objects), and returns the page itself when nothing
+    /// changes.
+    #[test]
+    fn normalization_equals_the_reference_and_borrows_when_unchanged() {
+        let cols = table_columns(vec![
+            vec![json!("ID"), json!("NUMBER")],
+            vec![json!("AMOUNT"), json!("NUMBER")],
+            vec![json!("Mixed"), json!("TEXT")],
+            vec![json!("MIXED"), json!("TEXT")],
+            vec![json!("CREATED"), json!("TIMESTAMP_NTZ")],
+            vec![json!("lower"), json!("TEXT")],
+        ]);
+        let sink = SnowflakeSink::new(SnowflakeSinkConfig::new(
+            "acct",
+            "wh",
+            "db",
+            "schema",
+            "ORDERS",
+            SnowflakeAuth::OAuth { token: "t".into() },
+        ))
+        .unwrap();
+        *sink.driver().columns.lock().unwrap() = Some(Arc::new(cols.clone()));
+        let keys = [
+            "ID", "id", "Id", "AMOUNT", "amount", "Mixed", "mixed", "MIXED", "CREATED", "created",
+            "lower", "LOWER", "other",
+        ];
+        let values = [
+            json!(1),
+            json!("x"),
+            json!("2024-01-02T03:04:05Z"),
+            json!("2024-01-02T03:04:05"),
+            json!(null),
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..400 {
+            let page: Vec<Value> = (0..1 + next(5))
+                .map(|_| {
+                    if next(12) == 0 {
+                        return json!(next(9));
+                    }
+                    let mut m = serde_json::Map::new();
+                    for _ in 0..next(6) {
+                        m.insert(
+                            keys[next(keys.len())].into(),
+                            values[next(values.len())].clone(),
+                        );
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            let want = normalize_reference(&cols, &page);
+            let got = sink.driver().normalize_records(&page);
+            match (want, got) {
+                (Ok(w), Ok(g)) => {
+                    assert_eq!(w, g.as_ref(), "{page:?}");
+                    if w == page {
+                        assert!(matches!(g, std::borrow::Cow::Borrowed(_)), "{page:?}");
+                    }
+                }
+                (Err(w), Err(g)) => assert_eq!(w.to_string(), g.to_string()),
+                (w, g) => panic!("diverged on {page:?}: {w:?} vs {g:?}"),
+            }
+        }
+    }
+
+    /// WH-L8: the chunker cuts exactly where `size_chunks` does and its text is
+    /// `payload_json` of the same rows.
+    #[test]
+    fn payload_chunks_match_size_chunks_and_payload_json() {
+        let rows: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "s": "it's \\ a 'q' ".repeat(i % 5)}))
+            .collect();
+        for max in [2, 30, 64, 120, 300, 5000, usize::MAX] {
+            let ranges = size_chunks(&rows, max);
+            let mut chunker = PayloadChunker::new(&rows, max);
+            let mut got = Vec::new();
+            while let Some((range, text)) = chunker.next_chunk().unwrap() {
+                assert_eq!(
+                    text,
+                    payload_json(&rows[range.clone()]).unwrap(),
+                    "max {max}"
+                );
+                got.push(range);
+            }
+            assert_eq!(got, ranges, "max {max}");
+        }
+        assert!(PayloadChunker::new(&[], 10).next_chunk().unwrap().is_none());
     }
 
     #[test]

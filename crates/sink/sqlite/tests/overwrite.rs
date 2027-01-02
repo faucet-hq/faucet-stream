@@ -527,3 +527,33 @@ async fn a_foreign_key_added_after_staging_refuses_the_swap() {
         .unwrap();
     assert_eq!(v, "old", "the destination is unchanged");
 }
+
+/// SQLite table names are case-insensitive: a config spelling `Users` over an
+/// existing `users` finds it (no "missing table" refusal with `create_table:
+/// false`, and an overwrite stages and swaps the existing table).
+#[tokio::test]
+async fn a_table_name_in_another_case_finds_the_existing_table() {
+    let (_dir, url) = fresh_db("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").await;
+    seed(&url, "INSERT INTO users (id, name) VALUES (1, 'old_a')").await;
+
+    let mut cfg = overwrite_config(&url, SqliteColumnMapping::AutoMap);
+    cfg.table_name = "Users".to_string();
+    cfg.write = WriteSpec::default();
+    cfg.create_table = false;
+    let sink = SqliteSink::new(cfg).await.unwrap();
+    sink.write_batch(&[json!({"id": 2, "name": "new_b"})])
+        .await
+        .expect("the existing table is found despite the case");
+    sink.flush().await.unwrap();
+    assert_eq!(names(&url, "users").await, vec!["old_a", "new_b"]);
+
+    let mut cfg = overwrite_config(&url, SqliteColumnMapping::AutoMap);
+    cfg.table_name = "USERS".to_string();
+    let sink = SqliteSink::new(cfg).await.unwrap();
+    sink.begin_overwrite().await.unwrap();
+    sink.write_batch(&[json!({"id": 9, "name": "only"})])
+        .await
+        .unwrap();
+    sink.commit_overwrite().await.unwrap();
+    assert_eq!(names(&url, "users").await, vec!["only"]);
+}

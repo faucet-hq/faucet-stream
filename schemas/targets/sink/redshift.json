@@ -569,6 +569,14 @@
         "credentials": {
           "description": "How the S3 client that stages the files authenticates (default: the\nAWS default chain, i.e. the identity of the host faucet runs on).\n`access_key` names keys in the config.",
           "$ref": "#/$defs/S3Credentials"
+        },
+        "upload_concurrency": {
+          "description": "Staged objects serialized and uploaded at the same time (default `1`,\n`1` to `32`). Each upload is one idempotent `PutObject` under a unique\nkey and the `COPY` still runs once after every part exists, so the group\nlands or fails as a unit. Raising it holds that many serialized chunks\nin memory at once (about `batch_size` rows each) and is an opt-in for a\nhigh-latency link to the staging bucket. A failed or abandoned upload\nleaves its object under `staging_prefix` until the sink deletes it (best\neffort); give that prefix an S3 lifecycle rule to expire leftovers.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1,
+          "x-faucet-caller-max": 4
         }
       },
       "additionalProperties": false

@@ -946,3 +946,46 @@ async fn oracle_legacy_watermark_is_adopted_refused_or_ignored() {
     })
     .await;
 }
+
+/// p3-L14: an overwrite run of a long-named table stages under a bounded name
+/// (the unbounded `<table>__faucet_ovw_<token>` exceeds 128 bytes and the
+/// database refuses it); the swap completes and no staging is left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_overwrite_of_a_long_table_name_uses_a_bounded_staging_name() {
+    let Some((_container, conn)) = common::start_oracle().await else {
+        return;
+    };
+    let table = format!("LONG_{}", "X".repeat(110));
+    common::exec(
+        &conn,
+        &[format!("CREATE TABLE {table} (ID NUMBER)").as_str()],
+    )
+    .await;
+    common::exec(&conn, &[format!("INSERT INTO {table} VALUES (7)").as_str()]).await;
+    let cfg = OracleSinkConfig {
+        write: WriteSpec {
+            write_mode: WriteMode::Overwrite,
+            ..Default::default()
+        },
+        ..OracleSinkConfig::new(conn.clone(), &table)
+    };
+    let token = faucet_core::idempotency::new_overwrite_run_token();
+    let sink = OracleSink::new(cfg)
+        .await
+        .unwrap()
+        .with_overwrite_run(&token)
+        .unwrap();
+    sink.begin_overwrite().await.expect("begin");
+    sink.write_batch(&[json!({"ID": 1}), json!({"ID": 2})])
+        .await
+        .expect("write");
+    assert_eq!(count(&conn, &table).await, 1, "untouched until commit");
+    sink.commit_overwrite().await.expect("commit");
+    assert_eq!(count(&conn, &table).await, 2);
+    let left = common::query_strings(
+        &conn,
+        "SELECT TO_CHAR(COUNT(*)) FROM USER_TABLES WHERE LOWER(TABLE_NAME) LIKE '%faucet_ovw%'",
+    )
+    .await;
+    assert_eq!(left[0].as_deref(), Some("0"), "no staging is left behind");
+}

@@ -40,6 +40,12 @@ pub(crate) struct ClickHouseDriver {
     /// Set once a statement's outcome is unknown (see `commit_or_restore`).
     poisoned: std::sync::OnceLock<String>,
     known_columns: tokio::sync::Mutex<Option<Option<ColumnTypes>>>,
+    /// Columns the server computes (`MATERIALIZED` / `ALIAS`): an `INSERT` that
+    /// names one is refused as an unknown field, so their values are dropped.
+    /// Read with the column types.
+    computed_columns: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Computed columns already warned about (once each).
+    computed_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) config: ClickHouseSinkConfig,
     pub(crate) client: faucet_core::http::Client,
     /// Resolved once in [`ClickHouseSink::new`] so the hot path never re-parses.
@@ -144,7 +150,7 @@ fn columns_query(table: &str) -> String {
         None => ("currentDatabase()".to_string(), table),
     };
     format!(
-        "SELECT name, type FROM system.columns WHERE database = {db} AND table = {} FORMAT JSONEachRow",
+        "SELECT name, type, default_kind FROM system.columns WHERE database = {db} AND table = {} FORMAT JSONEachRow",
         faucet_common_clickhouse::sql_literal(&Value::String(name.to_string()))
     )
 }
@@ -162,6 +168,85 @@ fn parse_columns(body: &str) -> ColumnTypes {
                 .to_owned();
             Some((name, ty))
         })
+        .collect()
+}
+
+/// The columns of a [`columns_query`] response the server computes
+/// (`default_kind` `MATERIALIZED` or `ALIAS`): never written, so a value for
+/// one cannot be inserted (`EPHEMERAL` and `DEFAULT` columns can).
+fn parse_computed(body: &str) -> std::collections::HashSet<String> {
+    body.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            matches!(
+                v.get("default_kind").and_then(Value::as_str),
+                Some("MATERIALIZED" | "ALIAS")
+            )
+        })
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// `records` without the values of computed columns, borrowed when none carries
+/// one. A record that carried only computed columns would insert a row of pure
+/// defaults, so it is refused instead. Each computed column is warned about
+/// once through `warn`.
+fn without_computed<'a>(
+    records: &'a [Value],
+    computed: &std::collections::HashSet<String>,
+    mut warn: impl FnMut(&str),
+) -> Result<std::borrow::Cow<'a, [Value]>, FaucetError> {
+    if computed.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(records));
+    }
+    let carries = |o: &serde_json::Map<String, Value>| o.keys().any(|k| computed.contains(k));
+    if !records.iter().filter_map(Value::as_object).any(carries) {
+        return Ok(std::borrow::Cow::Borrowed(records));
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for (i, r) in records.iter().enumerate() {
+        match r.as_object() {
+            Some(o) if carries(o) => {
+                let kept: serde_json::Map<String, Value> = o
+                    .iter()
+                    .filter(|(k, _)| !computed.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for k in o.keys().filter(|k| computed.contains(k.as_str())) {
+                    warn(k);
+                }
+                if kept.is_empty() {
+                    return Err(FaucetError::Sink(format!(
+                        "clickhouse: record {i} carries only columns the table computes \
+                         (MATERIALIZED / ALIAS), so nothing of it can be inserted"
+                    )));
+                }
+                out.push(Value::Object(kept));
+            }
+            _ => out.push(r.clone()),
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Positions of the records that carry only columns the table computes: such a
+/// record has nothing to insert, so the per-row path fails exactly that row
+/// (DLQ-routable) instead of the whole page.
+fn generated_only_rows(
+    records: &[Value],
+    computed: &std::collections::HashSet<String>,
+) -> Vec<usize> {
+    if computed.is_empty() {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.as_object()
+                .is_some_and(|o| !o.is_empty() && o.keys().all(|k| computed.contains(k.as_str())))
+        })
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -240,10 +325,47 @@ fn add_column_sql(table: &str, column: &faucet_core::PlannedColumn) -> String {
         .expect("clickhouse ADD COLUMN")
 }
 
+/// Lengths of the consecutive chunks of `rows` whose estimated serialized
+/// size stays within `max_bytes`; a row larger than the budget ships alone.
+fn chunk_lens_by_bytes(rows: &[Value], max_bytes: usize) -> Vec<usize> {
+    let mut lens = Vec::new();
+    let (mut count, mut bytes) = (0usize, 0usize);
+    for row in rows {
+        let size = faucet_core::usage::estimate_json_bytes(row) as usize;
+        if count > 0 && bytes + size > max_bytes {
+            lens.push(count);
+            count = 0;
+            bytes = 0;
+        }
+        count += 1;
+        bytes += size;
+    }
+    if count > 0 {
+        lens.push(count);
+    }
+    lens
+}
+
 impl ClickHouseDriver {
-    /// Insert one accumulated group, still re-chunked to `batch_size` so a
-    /// single HTTP request stays a reasonable size (#617).
+    /// Insert one accumulated group, split by estimated bytes
+    /// (`max_insert_bytes`) so a single HTTP request stays a reasonable size
+    /// without undoing the accumulator (#617). The per-page paths use
+    /// [`Self::commit_page`].
     async fn commit_group(
+        &self,
+        calls: &CallSlot,
+        rows: &[Value],
+    ) -> Result<(), (usize, FaucetError)> {
+        self.send_chunks(
+            calls,
+            rows,
+            chunk_lens_by_bytes(rows, self.config.max_insert_bytes),
+        )
+        .await
+    }
+
+    /// Insert one page, split at `batch_size` rows (`0` = one request).
+    async fn commit_page(
         &self,
         calls: &CallSlot,
         rows: &[Value],
@@ -253,13 +375,24 @@ impl ClickHouseDriver {
         } else {
             self.config.batch_size
         };
+        let lens: Vec<usize> = rows.chunks(chunk_len).map(<[Value]>::len).collect();
+        self.send_chunks(calls, rows, lens).await
+    }
+
+    async fn send_chunks(
+        &self,
+        calls: &CallSlot,
+        rows: &[Value],
+        lens: Vec<usize>,
+    ) -> Result<(), (usize, FaucetError)> {
         let mut done = 0;
-        for chunk in rows.chunks(chunk_len) {
+        for len in lens {
+            let chunk = &rows[done..done + len];
             self.send_insert(calls, chunk)
                 .await
                 .map_err(|e| (done, e))?;
-            done += chunk.len();
-            tracing::debug!(records = chunk.len(), "ClickHouse insert chunk written");
+            done += len;
+            tracing::debug!(records = len, "ClickHouse insert chunk written");
         }
         Ok(())
     }
@@ -341,6 +474,8 @@ impl ClickHouseDriver {
         };
         let sql = build_create_table_sql(&self.config.table, &columns);
         self.execute_statement(calls, &sql).await?;
+        // The cached column list (possibly "none") predates this table.
+        *self.known_columns.lock().await = None;
         self.table_ready.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -358,6 +493,7 @@ impl ClickHouseDriver {
             .query_text(calls, &columns_query(&self.config.table))
             .await?;
         let cols = parse_columns(&body);
+        self.set_computed(parse_computed(&body));
         let mut known = self.known_columns.lock().await;
         *known = Some((!cols.is_empty()).then(|| cols.clone()));
         if cols.is_empty() {
@@ -374,11 +510,15 @@ impl ClickHouseDriver {
     /// without it the write fails naming the fields.
     async fn ensure_columns(&self, calls: &CallSlot, records: &[Value]) -> Result<(), FaucetError> {
         let mut known = self.known_columns.lock().await;
-        if known.is_none() {
+        // A table that described as having no columns is read again: it may
+        // have been created (or altered) since, and caching "no columns" would
+        // leave every later field unchecked.
+        if !matches!(*known, Some(Some(_))) {
             let body = self
                 .query_text(calls, &columns_query(&self.config.table))
                 .await?;
             let cols = parse_columns(&body);
+            self.set_computed(parse_computed(&body));
             *known = Some((!cols.is_empty()).then_some(cols));
         }
         let Some(Some(cols)) = known.as_mut() else {
@@ -408,15 +548,50 @@ impl ClickHouseDriver {
         Ok(())
     }
 
-    /// `records` with nested values for text columns rendered as JSON text
-    /// (after [`Self::ensure_columns`] loaded the column types).
-    async fn encode_nested<'a>(&self, records: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+    fn set_computed(&self, computed: std::collections::HashSet<String>) {
+        *self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = computed;
+    }
+
+    /// `records` ready to insert: values of computed columns dropped (a
+    /// `MATERIALIZED` / `ALIAS` column is refused by an `INSERT`, and the
+    /// column still counts as known, so no `ADD COLUMN` is attempted for it)
+    /// and nested values for text columns rendered as JSON text (after
+    /// [`Self::ensure_columns`] loaded the column types).
+    async fn encode_nested<'a>(
+        &self,
+        records: &'a [Value],
+    ) -> Result<std::borrow::Cow<'a, [Value]>, FaucetError> {
+        let computed = self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let stripped = without_computed(records, &computed, |column| {
+            let first = self
+                .computed_warned
+                .lock()
+                .map(|mut w| w.insert(column.to_string()))
+                .unwrap_or(false);
+            if first {
+                tracing::warn!(
+                    table = %self.config.table,
+                    column,
+                    "clickhouse: the column is computed by the table (MATERIALIZED / ALIAS); \
+                     its values are dropped (warned once per column)"
+                );
+            }
+        })?;
         let known = self.known_columns.lock().await;
-        match known.as_ref().and_then(Option::as_ref) {
-            Some(cols) => nested_as_text(records, cols)
-                .map_or(std::borrow::Cow::Borrowed(records), std::borrow::Cow::Owned),
-            None => std::borrow::Cow::Borrowed(records),
-        }
+        Ok(match known.as_ref().and_then(Option::as_ref) {
+            Some(cols) => match nested_as_text(&stripped, cols) {
+                Some(owned) => std::borrow::Cow::Owned(owned),
+                None => stripped,
+            },
+            None => stripped,
+        })
     }
 
     /// Run one statement and return the response body.
@@ -454,6 +629,8 @@ impl ClickHouseDriver {
             declared: faucet_core::DeclaredSlot::new(),
             poisoned: std::sync::OnceLock::new(),
             known_columns: tokio::sync::Mutex::new(None),
+            computed_columns: std::sync::Mutex::new(std::collections::HashSet::new()),
+            computed_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -611,13 +788,59 @@ impl ClickHouseDriver {
         self.flush_pending(calls).await?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
-        let encoded = self.encode_nested(records).await;
+        let computed = self
+            .computed_columns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let bad = generated_only_rows(records, &computed);
+        if bad.is_empty() {
+            return self.partial_encoded(calls, records).await;
+        }
+        // A record carrying only computed columns fails its own row; the rest
+        // of the page is written.
+        let kept: Vec<Value> = records
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !bad.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let mut inner = if kept.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.partial_encoded(calls, &kept).await?.into_iter()
+        };
+        Ok((0..records.len())
+            .map(|i| {
+                if bad.contains(&i) {
+                    Err(FaucetError::Sink(format!(
+                        "clickhouse: record {i} carries only columns the table computes \
+                         (MATERIALIZED / ALIAS), so nothing of it can be inserted"
+                    )))
+                } else {
+                    inner.next().unwrap_or_else(|| {
+                        Err(FaucetError::Sink(
+                            "clickhouse: a row had no outcome".to_string(),
+                        ))
+                    })
+                }
+            })
+            .collect())
+    }
+
+    /// The per-row write of `records` with no generated-only record in them.
+    async fn partial_encoded(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+    ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
+        let encoded = self.encode_nested(records).await?;
         let records: &[Value] = &encoded;
         if self.config.staging.is_some() {
             self.write_page(calls, records).await?;
             return Ok(records.iter().map(|_| Ok(())).collect());
         }
-        match self.commit_group(calls, records).await {
+        match self.commit_page(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
             Err((_, e)) if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown => {
                 // The INSERT may have been applied (a read timeout or a reset
@@ -660,7 +883,7 @@ impl ClickHouseDriver {
         self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
-        let encoded = self.encode_nested(records).await;
+        let encoded = self.encode_nested(records).await?;
         let records: &[Value] = &encoded;
 
         // Staged bulk load (#528): stage the whole page and let the server pull
@@ -1010,11 +1233,70 @@ mod tests {
         assert!(nested_as_text(&[json!({"a": [1]})], &cols).is_none());
     }
 
+    /// C5: a record with only computed columns is found by position, so the
+    /// per-row path can fail that row alone.
+    #[test]
+    fn generated_only_rows_are_found_by_position() {
+        let computed: std::collections::HashSet<String> = ["total".to_string()].into();
+        let records = vec![
+            json!({"id": 1, "total": 2}),
+            json!({"total": 5}),
+            json!({"id": 3}),
+            json!({}),
+        ];
+        assert_eq!(generated_only_rows(&records, &computed), vec![1]);
+        assert!(generated_only_rows(&records, &Default::default()).is_empty());
+    }
+
+    /// Decision 22: computed (`MATERIALIZED` / `ALIAS`) columns are found from
+    /// `default_kind`, their values are dropped with one warning each, a record
+    /// with only such columns is refused, and the column stays a known column.
+    #[test]
+    fn computed_columns_are_never_written() {
+        let body = "{\"name\":\"id\",\"type\":\"Int64\",\"default_kind\":\"\"}\n\
+                    {\"name\":\"total\",\"type\":\"Int64\",\"default_kind\":\"MATERIALIZED\"}\n\
+                    {\"name\":\"shown\",\"type\":\"String\",\"default_kind\":\"ALIAS\"}\n\
+                    {\"name\":\"d\",\"type\":\"String\",\"default_kind\":\"DEFAULT\"}\n\
+                    {\"name\":\"e\",\"type\":\"String\",\"default_kind\":\"EPHEMERAL\"}\n";
+        let computed = parse_computed(body);
+        assert_eq!(
+            computed,
+            ["total".to_string(), "shown".to_string()].into(),
+            "DEFAULT and EPHEMERAL columns can be inserted"
+        );
+        assert_eq!(
+            parse_columns(body).len(),
+            5,
+            "a computed column is still a known column"
+        );
+        let records = vec![
+            json!({"id": 1, "total": 9, "shown": "x"}),
+            json!({"id": 2, "d": "y"}),
+        ];
+        let mut warned = Vec::new();
+        let out = without_computed(&records, &computed, |c| warned.push(c.to_string())).unwrap();
+        assert_eq!(out[0], json!({"id": 1}));
+        assert_eq!(out[1], json!({"id": 2, "d": "y"}));
+        warned.sort();
+        assert_eq!(warned, ["shown", "total"]);
+        // Nothing computed in the page: borrowed, untouched.
+        let plain = vec![json!({"id": 1})];
+        assert!(matches!(
+            without_computed(&plain, &computed, |_| {}).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let only = vec![json!({"id": 1}), json!({"total": 5})];
+        let err = without_computed(&only, &computed, |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("record 1"), "{err}");
+    }
+
     #[test]
     fn column_helpers() {
         assert_eq!(
             columns_query("db.t"),
-            "SELECT name, type FROM system.columns WHERE database = 'db' AND table = 't' FORMAT JSONEachRow"
+            "SELECT name, type, default_kind FROM system.columns WHERE database = 'db' AND table = 't' FORMAT JSONEachRow"
         );
         assert!(columns_query("t").contains("database = currentDatabase() AND table = 't'"));
         let cols = parse_columns("{\"name\":\"id\",\"type\":\"Int64\"}\nnot json\n{\"x\":1}\n");
@@ -1162,5 +1444,16 @@ mod tests {
         let cfg = ClickHouseSinkConfig::new("http://localhost:8123", "t");
         assert!(cfg.create_table);
         assert!(!cfg.with_create_table(false).create_table);
+    }
+
+    #[test]
+    fn groups_split_by_estimated_bytes_and_a_large_row_ships_alone() {
+        let row = |n: usize| json!({"v": "x".repeat(n)});
+        let rows = vec![row(10), row(10), row(10), row(500), row(10)];
+        let one = faucet_core::usage::estimate_json_bytes(&rows[0]) as usize;
+        assert_eq!(chunk_lens_by_bytes(&rows, usize::MAX), vec![5]);
+        assert_eq!(chunk_lens_by_bytes(&rows, one * 2), vec![2, 1, 1, 1]);
+        assert_eq!(chunk_lens_by_bytes(&[], 10), Vec::<usize>::new());
+        assert_eq!(chunk_lens_by_bytes(&rows[3..4], 1), vec![1]);
     }
 }

@@ -1630,6 +1630,10 @@
           "description": "Field present and non-null.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_null"
+            },
             "field": {
               "description": "Path to the checked field.",
               "anyOf": [
@@ -1663,10 +1667,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "not_null"
             }
           },
           "additionalProperties": false,
@@ -1680,6 +1680,10 @@
           "description": "Field is a string, non-empty after `trim()`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_empty"
+            },
             "field": {
               "description": "Path to the checked field. A missing field, a `null`, or a\nnon-string value all fail.",
               "anyOf": [
@@ -1701,10 +1705,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "not_empty"
             }
           },
           "additionalProperties": false,
@@ -1718,6 +1718,10 @@
           "description": "Field is a string matching `pattern`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "regex_match"
+            },
             "field": {
               "description": "Path to the checked field. A missing field or a non-string value\nfails.",
               "anyOf": [
@@ -1750,10 +1754,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "regex_match"
             }
           },
           "additionalProperties": false,
@@ -1768,6 +1768,10 @@
           "description": "Field value is a member of `values` (exact JSON equality).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "value_in_set"
+            },
             "field": {
               "description": "Path to the checked field. A missing field fails.",
               "anyOf": [
@@ -1802,10 +1806,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "value_in_set"
             }
           },
           "additionalProperties": false,
@@ -1820,6 +1820,10 @@
           "description": "Field value is NOT a member of `values` (exact JSON equality).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "not_in_set"
+            },
             "field": {
               "description": "Path to the checked field. A **missing** field passes — there is no\nvalue to forbid.",
               "anyOf": [
@@ -1854,10 +1858,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "not_in_set"
             }
           },
           "additionalProperties": false,
@@ -1872,6 +1872,10 @@
           "description": "Field value compares against `value` under `op`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "compare"
+            },
             "field": {
               "description": "Path to the checked field. A missing field fails.",
               "anyOf": [
@@ -1908,10 +1912,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "compare"
             }
           },
           "additionalProperties": false,
@@ -1927,6 +1927,10 @@
           "description": "Field's JSON type equals `expected`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "type_is"
+            },
             "field": {
               "description": "Path to the checked field. A missing field fails, which is distinct\nfrom an `expected: null` match on a present `null`.",
               "anyOf": [
@@ -1959,10 +1963,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "type_is"
             }
           },
           "additionalProperties": false,
@@ -1977,6 +1977,10 @@
           "description": "Field is a string whose char count is within `[min, max]`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "string_length"
+            },
             "field": {
               "description": "Path to the checked field. A missing field or a non-string value\nfails.",
               "anyOf": [
@@ -2032,10 +2036,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "string_length"
             }
           },
           "additionalProperties": false,
@@ -2049,6 +2049,10 @@
           "description": "The whole record validates against a JSON Schema document.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "json_schema"
+            },
             "schema": {
               "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message.",
               "x-faucet-opaque": "JSON Schema document"
@@ -2063,10 +2067,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "json_schema"
             }
           },
           "additionalProperties": false,
@@ -2082,6 +2082,9 @@
               "description": "Field present and non-null.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field.",
                   "anyOf": [
@@ -2115,9 +2118,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2131,6 +2131,9 @@
               "description": "Field is a string, non-empty after `trim()`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field, a `null`, or a\nnon-string value all fail.",
                   "anyOf": [
@@ -2152,9 +2155,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2168,6 +2168,9 @@
               "description": "Field is a string matching `pattern`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field or a non-string value\nfails.",
                   "anyOf": [
@@ -2200,9 +2203,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2217,6 +2217,9 @@
               "description": "Field value is a member of `values` (exact JSON equality).",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field fails.",
                   "anyOf": [
@@ -2251,9 +2254,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2268,6 +2268,9 @@
               "description": "Field value is NOT a member of `values` (exact JSON equality).",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A **missing** field passes — there is no\nvalue to forbid.",
                   "anyOf": [
@@ -2302,9 +2305,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2319,6 +2319,9 @@
               "description": "Field value compares against `value` under `op`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field fails.",
                   "anyOf": [
@@ -2355,9 +2358,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2373,6 +2373,9 @@
               "description": "Field's JSON type equals `expected`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field fails, which is distinct\nfrom an `expected: null` match on a present `null`.",
                   "anyOf": [
@@ -2405,9 +2408,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2422,6 +2422,9 @@
               "description": "Field is a string whose char count is within `[min, max]`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the checked field. A missing field or a non-string value\nfails.",
                   "anyOf": [
@@ -2477,9 +2480,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2493,6 +2493,9 @@
               "description": "The whole record validates against a JSON Schema document.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "schema": {
                   "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message.",
                   "x-faucet-opaque": "JSON Schema document"
@@ -2507,9 +2510,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2620,6 +2620,10 @@
           "description": "Survivor count is within `[min, max]` (at least one bound required).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "row_count"
+            },
             "min": {
               "description": "Inclusive minimum surviving rows in the page. Omit for no lower\nbound.",
               "default": null,
@@ -2664,10 +2668,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "row_count"
             }
           },
           "additionalProperties": false,
@@ -2680,6 +2680,10 @@
           "description": "Null-or-missing rate of `field` across survivors is `<= max`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "null_rate"
+            },
             "field": {
               "description": "Path to the measured field. A missing field counts the same as an\nexplicit `null`.",
               "anyOf": [
@@ -2713,10 +2717,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "null_rate"
             }
           },
           "additionalProperties": false,
@@ -2731,6 +2731,10 @@
           "description": "The composite `fields` tuple is unique across survivors.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "unique"
+            },
             "fields": {
               "description": "Paths forming the uniqueness key, in order. One path for a simple\nkey, several for a composite one. Must be non-empty. A missing\nfield is a distinct key value from an explicit `null`.",
               "anyOf": [
@@ -2762,10 +2766,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "unique"
             }
           },
           "additionalProperties": false,
@@ -2779,6 +2779,10 @@
           "description": "Distinct values of `field` across survivors is within `[min, max]`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "distinct_count"
+            },
             "field": {
               "description": "Path to the counted field. A missing field counts as its own\ndistinct value, separate from an explicit `null`.",
               "anyOf": [
@@ -2834,10 +2838,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "distinct_count"
             }
           },
           "additionalProperties": false,
@@ -2853,6 +2853,9 @@
               "description": "Survivor count is within `[min, max]` (at least one bound required).",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "min": {
                   "description": "Inclusive minimum surviving rows in the page. Omit for no lower\nbound.",
                   "default": null,
@@ -2897,9 +2900,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2912,6 +2912,9 @@
               "description": "Null-or-missing rate of `field` across survivors is `<= max`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the measured field. A missing field counts the same as an\nexplicit `null`.",
                   "anyOf": [
@@ -2945,9 +2948,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -2962,6 +2962,9 @@
               "description": "The composite `fields` tuple is unique across survivors.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "fields": {
                   "description": "Paths forming the uniqueness key, in order. One path for a simple\nkey, several for a composite one. Must be non-empty. A missing\nfield is a distinct key value from an explicit `null`.",
                   "anyOf": [
@@ -2993,9 +2996,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -3009,6 +3009,9 @@
               "description": "Distinct values of `field` across survivors is within `[min, max]`.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "field": {
                   "description": "Path to the counted field. A missing field counts as its own\ndistinct value, separate from an explicit `null`.",
                   "anyOf": [
@@ -3064,9 +3067,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -3627,14 +3627,14 @@
           "description": "Replace the value wholesale with a fixed mask (default `\"***\"`).\nIrreversible and not joinable — use for values you never need again.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "redact"
+            },
             "mask": {
               "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
               "default": "***",
               "x-faucet-opaque": "replacement value of any JSON scalar type"
-            },
-            "type": {
-              "type": "string",
-              "const": "redact"
             }
           },
           "additionalProperties": false,
@@ -3660,6 +3660,10 @@
           "description": "Replace the value with a short opaque token derived from a keyed digest,\noptionally with a stable prefix (e.g. `tok_`). Deterministic → joinable.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "tokenize"
+            },
             "prefix": {
               "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`).",
               "anyOf": [
@@ -3673,10 +3677,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "tokenize"
             }
           },
           "additionalProperties": false,
@@ -3688,6 +3688,10 @@
           "description": "Reveal only the last `keep_last` characters, replacing the rest with\n`mask_char` (default `*`). Preserves format/length for readability\n(e.g. `****1234`). `keep_last: 0` masks everything.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "partial"
+            },
             "keep_last": {
               "description": "Number of trailing characters to keep in the clear. Default `4`.",
               "default": 4,
@@ -3717,10 +3721,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "partial"
             }
           },
           "additionalProperties": false,
@@ -3734,13 +3734,13 @@
               "description": "Replace the value wholesale with a fixed mask (default `\"***\"`).\nIrreversible and not joinable — use for values you never need again.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "mask": {
                   "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
                   "default": "***",
                   "x-faucet-opaque": "replacement value of any JSON scalar type"
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -3765,6 +3765,9 @@
               "description": "Replace the value with a short opaque token derived from a keyed digest,\noptionally with a stable prefix (e.g. `tok_`). Deterministic → joinable.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "prefix": {
                   "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`).",
                   "anyOf": [
@@ -3778,9 +3781,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -3792,6 +3792,9 @@
               "description": "Reveal only the last `keep_last` characters, replacing the rest with\n`mask_char` (default `*`). Preserves format/length for readability\n(e.g. `****1234`). `keep_last: 0` masks everything.",
               "type": "object",
               "properties": {
+                "type": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "keep_last": {
                   "description": "Number of trailing characters to keep in the clear. Default `4`.",
                   "default": 4,
@@ -3821,9 +3824,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "type": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -4798,6 +4798,10 @@
           "description": "A data source (0 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "source"
+            },
             "ref": {
               "description": "Template name in `pipeline.sources` (defaults to `default`).",
               "anyOf": [
@@ -4828,10 +4832,6 @@
             },
             "config": {
               "description": "Inline config override (deep-merged onto the resolved template)."
-            },
-            "kind": {
-              "type": "string",
-              "const": "source"
             }
           },
           "additionalProperties": false,
@@ -4843,6 +4843,10 @@
           "description": "A data sink (1 in, 0 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "sink"
+            },
             "ref": {
               "description": "Template name in `pipeline.sinks` (defaults to `default`).",
               "anyOf": [
@@ -4873,10 +4877,6 @@
             },
             "config": {
               "description": "Inline config override (deep-merged onto the resolved template)."
-            },
-            "kind": {
-              "type": "string",
-              "const": "sink"
             }
           },
           "additionalProperties": false,
@@ -4888,6 +4888,10 @@
           "description": "Transform stages applied per page (1 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "transform"
+            },
             "transforms": {
               "description": "Transform stages, in order.",
               "default": [],
@@ -4909,10 +4913,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "transform"
             }
           },
           "additionalProperties": false,
@@ -4924,6 +4924,10 @@
           "description": "Fan-out: clone each page to every downstream edge (1 in, N out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tee"
+            },
             "channel_capacity": {
               "description": "Bounded-channel capacity for each outgoing edge.",
               "default": 4,
@@ -4953,10 +4957,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "tee"
             }
           },
           "additionalProperties": false,
@@ -4982,6 +4982,10 @@
           "description": "Hash-join two upstreams by key (2 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "join"
+            },
             "mode": {
               "description": "`inner` (drop non-matches) or `left` (keep non-matches).",
               "default": "inner",
@@ -5091,10 +5095,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "join"
             }
           },
           "additionalProperties": false,
@@ -5110,6 +5110,9 @@
               "description": "A data source (0 in, 1 out).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "ref": {
                   "description": "Template name in `pipeline.sources` (defaults to `default`).",
                   "anyOf": [
@@ -5140,9 +5143,6 @@
                 },
                 "config": {
                   "description": "Inline config override (deep-merged onto the resolved template)."
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -5154,6 +5154,9 @@
               "description": "A data sink (1 in, 0 out).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "ref": {
                   "description": "Template name in `pipeline.sinks` (defaults to `default`).",
                   "anyOf": [
@@ -5184,9 +5187,6 @@
                 },
                 "config": {
                   "description": "Inline config override (deep-merged onto the resolved template)."
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -5198,6 +5198,9 @@
               "description": "Transform stages applied per page (1 in, 1 out).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "transforms": {
                   "description": "Transform stages, in order.",
                   "default": [],
@@ -5219,9 +5222,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -5233,6 +5233,9 @@
               "description": "Fan-out: clone each page to every downstream edge (1 in, N out).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "channel_capacity": {
                   "description": "Bounded-channel capacity for each outgoing edge.",
                   "default": 4,
@@ -5262,9 +5265,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -5289,6 +5289,9 @@
               "description": "Hash-join two upstreams by key (2 in, 1 out).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "mode": {
                   "description": "`inner` (drop non-matches) or `left` (keep non-matches).",
                   "default": "inner",
@@ -5398,9 +5401,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -6442,6 +6442,10 @@
           "description": "Split an integer range — the shape for an API or table filtered by an id\nrange (`?id_from=&id_to=`, `WHERE id BETWEEN`).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "integer"
+            },
             "from": {
               "description": "Inclusive lower bound.",
               "anyOf": [
@@ -6502,10 +6506,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "integer"
             }
           },
           "additionalProperties": false,
@@ -6521,6 +6521,10 @@
           "description": "Split a time range — the same windowing `faucet backfill` uses, including\nits DST-correct calendar steps.",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "timestamp"
+            },
             "from": {
               "description": "RFC3339, or a bare date interpreted as midnight in `timezone`.",
               "anyOf": [
@@ -6567,10 +6571,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "timestamp"
             }
           },
           "additionalProperties": false,
@@ -6585,6 +6585,10 @@
           "description": "Split a countable result set into offset/limit slices — the parallel form\nof what a source's serial offset pagination already does.",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "offset"
+            },
             "total": {
               "description": "Total rows in the result set. Either a literal, or a probe that\ndiscovers it.",
               "anyOf": [
@@ -6608,10 +6612,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "offset"
             }
           },
           "additionalProperties": false,
@@ -6627,6 +6627,9 @@
               "description": "Split an integer range — the shape for an API or table filtered by an id\nrange (`?id_from=&id_to=`, `WHERE id BETWEEN`).",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "from": {
                   "description": "Inclusive lower bound.",
                   "anyOf": [
@@ -6687,9 +6690,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -6705,6 +6705,9 @@
               "description": "Split a time range — the same windowing `faucet backfill` uses, including\nits DST-correct calendar steps.",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "from": {
                   "description": "RFC3339, or a bare date interpreted as midnight in `timezone`.",
                   "anyOf": [
@@ -6751,9 +6754,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -6768,6 +6768,9 @@
               "description": "Split a countable result set into offset/limit slices — the parallel form\nof what a source's serial offset pagination already does.",
               "type": "object",
               "properties": {
+                "kind": {
+                  "$ref": "#/$defs/WholeParameter"
+                },
                 "total": {
                   "description": "Total rows in the result set. Either a literal, or a probe that\ndiscovers it.",
                   "anyOf": [
@@ -6791,9 +6794,6 @@
                       "$ref": "#/$defs/WholeParameter"
                     }
                   ]
-                },
-                "kind": {
-                  "$ref": "#/$defs/WholeParameter"
                 }
               },
               "additionalProperties": false,
@@ -11657,6 +11657,10 @@
           "description": "Cursor pagination: a token read from each response is sent as a query\nparameter on the next request. Stops when the token is null or absent.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Cursor"
+            },
             "next_token_path": {
               "description": "JSONPath to the next-page token in the response body.",
               "type": "string",
@@ -11665,10 +11669,6 @@
             "param_name": {
               "description": "Query parameter the token is sent as on the next request.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "Cursor"
             }
           }
         },
@@ -11676,6 +11676,10 @@
           "description": "POST-search pagination: the next-page cursor is read from the response\nbody via `next_token_path` and written **into the request JSON body** at\n`body_cursor_field` for the next request (rather than a query param).\n\nThe first request uses `config.body` unchanged; each subsequent request\nsets `body[body_cursor_field] = <extracted cursor>`. Pagination stops when\n`next_token_path` is null/absent, and a repeated cursor trips the same\nloop guard as [`PaginationStyle::Cursor`]. Used by e.g. CRM object\nsearch (`POST /crm/v3/objects/{obj}/search`, `$.paging.next.after` → `after`).\n\n`body_cursor_field` may also be an RFC 6901 JSON Pointer\n(`/variables/after`) for a nested location — e.g. a GraphQL request\nsent through the REST source. The pointer must resolve to an existing\nvalue, or to a new key of an existing object (#751).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "CursorInBody"
+            },
             "next_token_path": {
               "description": "JSONPath to the next-page cursor in the response body.",
               "type": "string",
@@ -11684,10 +11688,6 @@
             "body_cursor_field": {
               "description": "Request-body key, or JSON Pointer, the cursor is written to.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "CursorInBody"
             }
           }
         },
@@ -11705,14 +11705,14 @@
           "description": "The full URL of the next page is embedded in the response body.\n`next_link_path` is a JSONPath expression pointing to that URL field\n(e.g. `\"$.next_link\"`).  Pagination stops when the field is absent,\nnull, or an empty string.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "NextLinkInBody"
+            },
             "next_link_path": {
               "description": "JSONPath to the next-page URL in the response body.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "NextLinkInBody"
             }
           }
         },
@@ -11720,6 +11720,10 @@
           "description": "Page-number pagination: a page counter is sent as a query parameter.\nStops on a page with no records.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            },
             "param_name": {
               "description": "Query parameter the page number is sent as.",
               "type": "string"
@@ -11749,10 +11753,6 @@
                 "string",
                 "null"
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "PageNumber"
             }
           }
         },
@@ -11760,6 +11760,10 @@
           "description": "Offset/limit pagination in the query string. The offset advances by the\nrows of each page; stops at the total, or on an empty page.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            },
             "offset_param": {
               "description": "Query parameter the offset is sent as.",
               "type": "string"
@@ -11800,10 +11804,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "Offset"
             }
           }
         },
@@ -11811,6 +11811,10 @@
           "description": "Offset/limit pagination that writes the offset and limit into the JSON\n**request body** (POST-query APIs), rather than the query string\n([`Offset`](Self::Offset)) or a cursor token\n([`CursorInBody`](Self::CursorInBody)). Each request sends\n`body[offset_field] = <offset>` and `body[limit_field] = <limit>`; the\noffset advances by the page's record count (or by `rows_path`, which\nis required when `records_path` fans out to nested children or\n`record_ancestors` is set, as for [`Offset`](Self::Offset)). A\nzero-record page ends pagination, a readable `total_path` ends it once\nthe offset reaches the total, and a repeated identical page trips a\nloop guard. With `stop_when_short` (default `false`) a page shorter than\n`limit` also ends it — only for servers that never cap a page below\n`limit`, since a capped page would end the run with rows unread.\nEither field may be a JSON Pointer (`/page/offset`) for a nested\nlocation, with the same rules as `CursorInBody.body_cursor_field`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "OffsetInBody"
+            },
             "offset_field": {
               "description": "Request-body key, or JSON Pointer, the offset is written to.",
               "type": "string"
@@ -11851,10 +11855,6 @@
                 "null"
               ],
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "OffsetInBody"
             }
           }
         },
@@ -11862,6 +11862,10 @@
           "description": "Keyset pagination by the running max/min of a record field (#554). After\neach page the aggregate of `field` over its records is injected into the\nnext request (as a query param or body field per `into`) at `param`. With\n`stop_when_short` (default `true`) a page shorter than `page_size` ends\npagination; a zero-record page always ends it, and a non-advancing cursor\ntrips a loop guard.\n\nWith the default exclusive bound the server must return rows strictly\npast the cursor, so `field` must be unique: rows sharing the boundary\nvalue at a page cut are never read (a warning names it when a page ends\non such a tie). Set `inclusive: true` for a server that returns rows\n`>=` the cursor: rows already emitted at the boundary value are dropped\nby whole-record fingerprint, so a non-unique field (`updated_at`) reads\nevery row exactly once.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "RecordFieldCursor"
+            },
             "field": {
               "description": "Record field whose value drives the cursor.",
               "type": "string"
@@ -11904,10 +11908,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "RecordFieldCursor"
             }
           }
         }
@@ -14265,6 +14265,10 @@
           "description": "Page-number pagination with a query parameter.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            },
             "param_name": {
               "description": "Query parameter the page number is sent as.",
               "type": "string"
@@ -14302,10 +14306,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "PageNumber"
             }
           }
         },
@@ -14313,6 +14313,10 @@
           "description": "Offset/limit pagination.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            },
             "offset_param": {
               "description": "Query parameter the offset is sent as.",
               "type": "string"
@@ -14337,10 +14341,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "Offset"
             }
           }
         },
@@ -14348,6 +14348,10 @@
           "description": "Body-cursor pagination (#544): read a continuation token from the\nresponse via a dot-path (namespace-insensitive, trailing-match), and on\neach subsequent request replace the request body with `next_body` (with\n`${next_token}` substituted). Stops when the token is absent/empty or\nrepeats (loop guard), honouring `max_pages`. For stateful XML/SOAP APIs\nthat page with a `readMore`/`resultId` handle (an XML gateway's continuation).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "BodyCursor"
+            },
             "next_token_path": {
               "description": "Dot-path to the continuation-token element in the response.",
               "type": "string",
@@ -14356,10 +14360,6 @@
             "next_body": {
               "description": "Request-body template for pages after the first; `${next_token}` is\nsubstituted with the captured token.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "BodyCursor"
             }
           }
         }
@@ -14712,6 +14712,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) WHERE column >= <bookmark> ORDER BY column`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value are never skipped. Every page carries a\nbookmark, so a crash replays at most one page. Write `${bookmark}` in\nthe query (with `>=`) to apply the cursor further inside it, e.g. in a\nCTE. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Output column holding the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -14719,10 +14723,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "additionalProperties": true
@@ -14771,16 +14771,16 @@
           "description": "Require TLS and verify the certificate chain against `ca_path` (or the\nsystem roots when `None`).",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_ca"
             }
           }
         },
@@ -14788,16 +14788,16 @@
           "description": "Require TLS and verify both the certificate chain and the hostname.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_full"
             }
           }
         },
@@ -14882,6 +14882,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) WHERE column >= <bookmark> ORDER BY column`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value are never skipped. Every page carries a\nbookmark, so a crash replays at most one page. Write `@bookmark` in the\nquery (with `>=`) to apply the cursor further inside it, e.g. in a CTE.\nRows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Output column holding the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -14889,10 +14893,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           },
           "additionalProperties": true
@@ -14963,6 +14963,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.[column] >= <bookmark> ORDER BY q.[column]`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATETIME`'s 1/300 s\nticks) are never skipped. Every page carries a bookmark, so a crash\nreplays at most one page. Write `@bookmark` in the query (with `>=`)\nto apply the cursor further inside it, e.g. in a subquery or join; a\nstrict `>` is refused. The query must not have a top-level `ORDER BY` (without\n`TOP` / `OFFSET`) or start with a CTE, and every column must be named:\nT-SQL forbids those in a derived table, and `validate` refuses the\nfirst two. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -14970,10 +14974,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -15503,6 +15503,10 @@
           "description": "Reject any host key that is not already recorded in `known_hosts`.\nThe most secure policy; requires the key to be pre-provisioned.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "strict"
+            },
             "known_hosts_path": {
               "description": "Path to the `known_hosts` file. `None` uses the standard\n`~/.ssh/known_hosts` location.",
               "type": [
@@ -15511,10 +15515,6 @@
               ],
               "default": null,
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "strict"
             }
           }
         },
@@ -16467,6 +16467,10 @@
           "description": "Watch one collection.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "collection"
+            },
             "database": {
               "description": "Database that holds the collection.",
               "type": "string",
@@ -16475,10 +16479,6 @@
             "collection": {
               "description": "Collection to watch.",
               "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "collection"
             }
           }
         },
@@ -16486,14 +16486,14 @@
           "description": "Watch every collection in one database.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "database"
+            },
             "database": {
               "description": "Database to watch.",
               "type": "string",
               "x-faucet-format": "name"
-            },
-            "type": {
-              "type": "string",
-              "const": "database"
             }
           }
         },
@@ -16581,13 +16581,13 @@
           "description": "Resume after a specific opaque token.",
           "type": "object",
           "properties": {
-            "token": {
-              "description": "A change-stream resume token, as the server issued it.",
-              "x-faucet-opaque": "resume token document issued by the server"
-            },
             "type": {
               "type": "string",
               "const": "resume_token"
+            },
+            "token": {
+              "description": "A change-stream resume token, as the server issued it.",
+              "x-faucet-opaque": "resume token document issued by the server"
             }
           }
         },
@@ -16595,6 +16595,10 @@
           "description": "Start at a wall-clock second.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "timestamp"
+            },
             "timestamp_secs": {
               "description": "Seconds since the Unix epoch.",
               "type": [
@@ -16604,10 +16608,6 @@
               "format": "uint32",
               "minimum": 0,
               "x-faucet-unit": "unix-seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "timestamp"
             }
           }
         }
@@ -16640,13 +16640,13 @@
           "description": "Start after a specific executed GTID set.",
           "type": "object",
           "properties": {
-            "value": {
-              "description": "The executed GTID set, e.g. `<server-uuid>:1-100`.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "gtid_set"
+            },
+            "value": {
+              "description": "The executed GTID set, e.g. `<server-uuid>:1-100`.",
+              "type": "string"
             }
           }
         },
@@ -16654,6 +16654,10 @@
           "description": "Start at an explicit binlog file + position.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "file_pos"
+            },
             "file": {
               "description": "Binlog file name on the server, e.g. `mysql-bin.000003`.",
               "type": "string",
@@ -16667,10 +16671,6 @@
               ],
               "format": "uint64",
               "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "file_pos"
             }
           }
         }
@@ -16703,16 +16703,16 @@
           "description": "Require TLS and verify the chain against `ca_path` (or system roots).",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_ca"
             }
           }
         },
@@ -16720,16 +16720,16 @@
           "description": "Require TLS and verify both the chain and the hostname.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            },
             "ca_path": {
               "type": [
                 "string",
                 "null"
               ],
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "verify_full"
             }
           }
         }
@@ -17142,6 +17142,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.\"column\" >= CAST($n AS <type>) ORDER BY q.\"column\"`\n(the column's type as the server describes it) and drops the rows it\nalready emitted at the bookmark value, so rows that share a cursor\nvalue (batch loads stamped with one `updated_at`, COPY jobs landing in\nseveral commits) are never skipped. Every page carries a bookmark, so\na crash replays at most one page. Write `${bookmark}` in the query\n(with `>=`) to apply the cursor further inside it; a strict `>` is\nrefused. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -17149,10 +17153,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -17279,6 +17279,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.\"column\" >= <bookmark> ORDER BY q.\"column\"`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late inserts in the same second,\nasync-insert flushes) are never skipped. Every page carries a bookmark,\nso a crash replays at most one page. Write `@bookmark` in the query\n(with `>=`) to apply the cursor further inside it; it is substituted as\nan injection-safe SQL literal, and a strict `>` is refused. Rows whose\n`column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -17286,10 +17290,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -17685,13 +17685,13 @@
           "description": "Read all elements from a Redis list via `LRANGE`.",
           "type": "object",
           "properties": {
-            "key": {
-              "description": "The list key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "List"
+            },
+            "key": {
+              "description": "The list key.",
+              "type": "string"
             }
           }
         },
@@ -17699,6 +17699,10 @@
           "description": "Read entries from a Redis stream via `XRANGE`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "Stream"
+            },
             "key": {
               "description": "The stream key.",
               "type": "string"
@@ -17726,10 +17730,6 @@
               ],
               "format": "uint",
               "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "Stream"
             }
           }
         },
@@ -17737,13 +17737,13 @@
           "description": "Scan for keys matching a pattern, then `MGET` each batch. Only string\nkeys carry a value `MGET` can read; a matched key of another type\n(hash, set, list, zset, stream) is skipped and counted in a warning.",
           "type": "object",
           "properties": {
-            "pattern": {
-              "description": "Glob pattern for `SCAN` (e.g. `\"user:*\"`).",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "Keys"
+            },
+            "pattern": {
+              "description": "Glob pattern for `SCAN` (e.g. `\"user:*\"`).",
+              "type": "string"
             }
           }
         }
@@ -18502,6 +18502,10 @@
           "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
@@ -18510,10 +18514,6 @@
               "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
               "$ref": "#/$defs/source_kafka__BytesText",
               "default": "base64"
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_avro"
             }
           }
         },
@@ -18521,13 +18521,13 @@
           "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
           "type": "object",
           "properties": {
-            "schema_registry": {
-              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
-              "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
-            },
             "type": {
               "type": "string",
               "const": "confluent_protobuf"
+            },
+            "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
+              "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
             }
           }
         },
@@ -18535,6 +18535,10 @@
           "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
@@ -18546,10 +18550,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_json_schema"
             }
           }
         }
@@ -18788,6 +18788,10 @@
           "description": "First record at or after the timestamp (Kinesis matches at **second**\ngranularity).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "at_timestamp"
+            },
             "timestamp_secs": {
               "description": "Unix epoch seconds.",
               "type": [
@@ -18796,10 +18800,6 @@
               ],
               "format": "int64",
               "x-faucet-unit": "unix-seconds"
-            },
-            "type": {
-              "type": "string",
-              "const": "at_timestamp"
             }
           }
         },
@@ -18807,13 +18807,13 @@
           "description": "The record with exactly this sequence number.",
           "type": "object",
           "properties": {
-            "sequence": {
-              "description": "Kinesis sequence number.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "at_sequence_number"
+            },
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
             }
           }
         },
@@ -18821,13 +18821,13 @@
           "description": "The record immediately after this sequence number.",
           "type": "object",
           "properties": {
-            "sequence": {
-              "description": "Kinesis sequence number.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "after_sequence_number"
+            },
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
             }
           }
         }
@@ -18944,6 +18944,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n``SELECT * FROM (<query>) AS q WHERE q.`column` >= CAST(@bookmark AS <type>) ORDER BY q.`column` ``\n(`<type>` is the column's type, read from the query's result metadata)\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits) are never skipped.\nEvery page carries a bookmark, so a crash replays at most one page.\nWrite `@bookmark` in the query (with `>=`) to apply the cursor further\ninside it; a strict `>` is refused. Rows whose `column` is NULL are\nnever read.\n\n`@bookmark` inside the query is bound by its JSON type (a timestamp\nbookmark is a STRING), and Spanner does not coerce parameter types: cast\nit where you use it, e.g. `WHERE updated_at >= TIMESTAMP(@bookmark)`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -18951,10 +18955,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "scalar cursor lower bound: string, number or boolean"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -18977,14 +18977,14 @@
           "description": "A single local file path.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            },
             "path": {
               "description": "Path of the Parquet file.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "local_path"
             }
           }
         },
@@ -18992,14 +18992,14 @@
           "description": "A local glob pattern that expands to zero or more files. All matched\nfiles must share the same Arrow schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "glob"
+            },
             "pattern": {
               "description": "Glob pattern, e.g. `data/*.parquet`.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "glob"
             }
           }
         },
@@ -19007,6 +19007,10 @@
           "description": "An S3 location — either a single object key, or a prefix that\nexpands to multiple objects.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
             "bucket": {
               "description": "S3 bucket name.",
               "type": "string"
@@ -19050,10 +19054,6 @@
               "default": {
                 "type": "default"
               }
-            },
-            "type": {
-              "type": "string",
-              "const": "s3"
             }
           },
           "additionalProperties": true,
@@ -19454,6 +19454,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the SQL as\n``SELECT * FROM (<sql>) AS q WHERE q.`column` >= :_faucet_bookmark ORDER BY q.`column` ``\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits) are never skipped.\nEvery page carries a bookmark, so a crash replays at most one page.\nWrite `${bookmark}` in the SQL (with `>=`) to apply the cursor further\ninside it; a strict `>` is refused. Rows whose `column` is NULL are\nnever read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
               "type": "string"
@@ -19461,10 +19465,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -19477,6 +19477,10 @@
           "description": "Apache Iceberg REST catalog. `uri` is the catalog endpoint; `credential`\nbecomes the REST bearer token.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "rest"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -19533,10 +19537,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "rest"
             }
           },
           "additionalProperties": true
@@ -19545,6 +19545,10 @@
           "description": "AWS Glue catalog. `warehouse` is the S3 root; AWS credentials are\nsupplied via `properties` or the default AWS credential chain.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "glue"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -19601,10 +19605,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "glue"
             }
           },
           "additionalProperties": true
@@ -19613,6 +19613,10 @@
           "description": "SQL-backed catalog (e.g. JDBC/postgres). `uri` is the connection string.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "sql"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -19669,10 +19673,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "sql"
             }
           },
           "additionalProperties": true
@@ -19681,6 +19681,10 @@
           "description": "Hive Metastore catalog. `uri` is the Thrift endpoint\n(`thrift://hms:9083`).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "hms"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -19737,10 +19741,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "hms"
             }
           },
           "additionalProperties": true
@@ -20070,6 +20070,10 @@
           "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) q WHERE q.\"COLUMN\" >= :bookmark ORDER BY q.\"COLUMN\"`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATE`'s one-second\nresolution) are never skipped. Every page carries a bookmark, so a\ncrash replays at most one page. Write `:bookmark` in the query (with\n`>=`) to apply the cursor further inside it; a strict `>` is refused.\n`column` names the key exactly as it appears in the output — Oracle\nupper-cases unquoted names. Rows whose `column` is NULL are never read.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            },
             "column": {
               "description": "Output column holding the replication cursor (e.g. `UPDATED_AT`).",
               "type": "string"
@@ -20077,10 +20081,6 @@
             "initial_value": {
               "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
               "x-faucet-opaque": "cursor lower bound of any JSON type"
-            },
-            "type": {
-              "type": "string",
-              "const": "incremental"
             }
           }
         }
@@ -20880,6 +20880,10 @@
           "description": "Apache Iceberg REST catalog. `uri` is the catalog endpoint; `credential`\nbecomes the REST bearer token.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "rest"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -20936,10 +20940,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "rest"
             }
           },
           "additionalProperties": true
@@ -20948,6 +20948,10 @@
           "description": "AWS Glue catalog. `warehouse` is the S3 root; AWS credentials are\nsupplied via `properties` or the default AWS credential chain.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "glue"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -21004,10 +21008,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "glue"
             }
           },
           "additionalProperties": true
@@ -21016,6 +21016,10 @@
           "description": "SQL-backed catalog (e.g. JDBC/postgres). `uri` is the connection string.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "sql"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -21072,10 +21076,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "sql"
             }
           },
           "additionalProperties": true
@@ -21084,6 +21084,10 @@
           "description": "Hive Metastore catalog. `uri` is the Thrift endpoint\n(`thrift://hms:9083`).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "hms"
+            },
             "uri": {
               "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
               "type": [
@@ -21140,10 +21144,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "hms"
             }
           },
           "additionalProperties": true
@@ -21504,8 +21504,9 @@
       "type": "object",
       "properties": {
         "stage": {
-          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE`. Must already exist and reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
-          "type": "string"
+          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE` (an identifier path; parts may be\ndouble-quoted; an optional leading `@` is accepted). Must already exist\nand reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
+          "type": "string",
+          "x-faucet-format": "name"
         },
         "url": {
           "description": "Object-store URL of the stage's backing location, e.g.\n`s3://bucket/prefix/`, `gs://bucket/prefix/`, or\n`azure://container/prefix/`. Uploaded Parquet files land here and are\nthen loaded via `@stage/<file>`.",
@@ -21848,14 +21849,14 @@
           "description": "Map top-level JSON keys to same-named table columns. IDENTITY columns are\nskipped (the server generates them).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_columns"
+            },
             "on_unknown_field": {
               "description": "What to do with a record key that matches no table column. Defaults to\n`warn`.",
               "$ref": "#/$defs/sink_mssql__OnUnknownField",
               "default": "warn"
-            },
-            "type": {
-              "type": "string",
-              "const": "auto_columns"
             }
           }
         },
@@ -21863,13 +21864,13 @@
           "description": "Serialize each record to a JSON string inserted into a single\n`NVARCHAR(MAX)` (or native `JSON`) column.",
           "type": "object",
           "properties": {
-            "column": {
-              "description": "Name of the column each record is written to as a JSON string.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "json_column"
+            },
+            "column": {
+              "description": "Name of the column each record is written to as a JSON string.",
+              "type": "string"
             }
           }
         }
@@ -22782,6 +22783,10 @@
           "description": "Reject any host key that is not already recorded in `known_hosts`.\nThe most secure policy; requires the key to be pre-provisioned.",
           "type": "object",
           "properties": {
+            "mode": {
+              "type": "string",
+              "const": "strict"
+            },
             "known_hosts_path": {
               "description": "Path to the `known_hosts` file. `None` uses the standard\n`~/.ssh/known_hosts` location.",
               "type": [
@@ -22790,10 +22795,6 @@
               ],
               "default": null,
               "x-faucet-resource": "path"
-            },
-            "mode": {
-              "type": "string",
-              "const": "strict"
             }
           }
         },
@@ -24099,13 +24100,13 @@
           "description": "Append records to a Redis list via `RPUSH`.",
           "type": "object",
           "properties": {
-            "key": {
-              "description": "The list key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "List"
+            },
+            "key": {
+              "description": "The list key.",
+              "type": "string"
             }
           }
         },
@@ -24113,13 +24114,13 @@
           "description": "Add entries to a Redis stream via `XADD`.",
           "type": "object",
           "properties": {
-            "key": {
-              "description": "The stream key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "Stream"
+            },
+            "key": {
+              "description": "The stream key.",
+              "type": "string"
             }
           }
         },
@@ -24127,13 +24128,13 @@
           "description": "Set individual keys via `SET`, using a field from each record as the key.",
           "type": "object",
           "properties": {
-            "key_field": {
-              "description": "The field name in each record whose value becomes the Redis key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "KeyValue"
+            },
+            "key_field": {
+              "description": "The field name in each record whose value becomes the Redis key.",
+              "type": "string"
             }
           }
         }
@@ -24463,13 +24464,13 @@
           "description": "One fixed topic for every record.",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Topic name. Must not be blank.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "fixed"
+            },
+            "name": {
+              "description": "Topic name. Must not be blank.",
+              "type": "string"
             }
           }
         },
@@ -24477,6 +24478,10 @@
           "description": "Per-record routing: the topic is read from the record itself.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "from_path"
+            },
             "path": {
               "description": "JSONPath to the topic name (first match wins). A record whose path\ndoes not resolve fails the batch. Must not be blank.",
               "type": "string",
@@ -24488,10 +24493,6 @@
                 "boolean",
                 "string"
               ]
-            },
-            "type": {
-              "type": "string",
-              "const": "from_path"
             }
           }
         }
@@ -24697,6 +24698,10 @@
           "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
@@ -24705,10 +24710,6 @@
               "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
               "$ref": "#/$defs/sink_kafka__BytesText",
               "default": "base64"
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_avro"
             }
           }
         },
@@ -24716,13 +24717,13 @@
           "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
           "type": "object",
           "properties": {
-            "schema_registry": {
-              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
-              "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
-            },
             "type": {
               "type": "string",
               "const": "confluent_protobuf"
+            },
+            "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
+              "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
             }
           }
         },
@@ -24730,6 +24731,10 @@
           "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            },
             "schema_registry": {
               "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
@@ -24741,10 +24746,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "confluent_json_schema"
             }
           }
         }
@@ -25074,13 +25075,13 @@
           "description": "A top-level field's value, stringified. A record missing the field\n(or with a null / container value) fails per-record (DLQ-routable).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           }
         },
@@ -25088,14 +25089,14 @@
           "description": "A dot-path into the record (`a.b.c` — object keys only), stringified.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `user.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           }
         },
@@ -25103,14 +25104,14 @@
           "description": "The dot-path value MD5-hashed for even distribution over hot keys.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "hash"
+            },
             "path": {
               "description": "Dot path, e.g. `event.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "hash"
             }
           }
         },
@@ -25118,13 +25119,13 @@
           "description": "A constant key — every record lands in one shard (rarely correct).",
           "type": "object",
           "properties": {
-            "value": {
-              "description": "The constant partition key.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "static"
+            },
+            "value": {
+              "description": "The constant partition key.",
+              "type": "string"
             }
           }
         }
@@ -25147,13 +25148,13 @@
           "description": "A top-level field's value (must stringify to a 0..2^128 integer).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           }
         },
@@ -25161,14 +25162,14 @@
           "description": "A dot-path into the record.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `routing.hash_key`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           }
         }
@@ -25536,14 +25537,14 @@
           "description": "Local filesystem. `path` is either a file path ending in `.parquet`\n(single-file mode — only valid without rollover) or a directory; in\ndirectory mode each rolled-over file is named `<uuid>.parquet`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            },
             "path": {
               "description": "Local file ending in `.parquet`, or a directory that receives one\n`<uuid>.parquet` file per rollover.",
               "type": "string",
               "x-faucet-resource": "path"
-            },
-            "type": {
-              "type": "string",
-              "const": "local_path"
             }
           }
         },
@@ -25551,6 +25552,10 @@
           "description": "S3 bucket. Each written object is `<prefix><run id>-<part>.parquet`.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
             "bucket": {
               "description": "S3 bucket name.",
               "type": "string"
@@ -25591,10 +25596,6 @@
                 "string"
               ],
               "default": false
-            },
-            "type": {
-              "type": "string",
-              "const": "s3"
             }
           },
           "additionalProperties": true,
@@ -25727,6 +25728,10 @@
           "description": "Infer from the first batch using up to `sample_size` records.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "inferred"
+            },
             "sample_size": {
               "type": [
                 "integer",
@@ -25734,10 +25739,6 @@
               ],
               "format": "uint",
               "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "inferred"
             }
           }
         },
@@ -27321,6 +27322,17 @@
         "credentials": {
           "description": "How the S3 client that stages the files authenticates (default: the\nAWS default chain, i.e. the identity of the host faucet runs on).\n`access_key` names keys in the config.",
           "$ref": "#/$defs/sink_redshift__S3Credentials"
+        },
+        "upload_concurrency": {
+          "description": "Staged objects serialized and uploaded at the same time (default `1`,\n`1` to `32`). Each upload is one idempotent `PutObject` under a unique\nkey and the `COPY` still runs once after every part exists, so the group\nlands or fails as a unit. Raising it holds that many serialized chunks\nin memory at once (about `batch_size` rows each) and is an opt-in for a\nhigh-latency link to the staging bucket. A failed or abandoned upload\nleaves its object under `staging_prefix` until the sink deletes it (best\neffort); give that prefix an S3 lifecycle rule to expire leftovers.",
+          "type": [
+            "integer",
+            "string"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": 1,
+          "x-faucet-caller-max": 4
         }
       },
       "additionalProperties": true
@@ -27558,13 +27570,13 @@
           "description": "A top-level field's value, stringified. A record missing the field (or\nwith a null / container value) fails per-record (DLQ-routable).",
           "type": "object",
           "properties": {
-            "name": {
-              "description": "Top-level field name.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "field"
+            },
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
             }
           }
         },
@@ -27572,14 +27584,14 @@
           "description": "A dot-path into the record (`a.b.c`, object keys only), stringified.",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            },
             "path": {
               "description": "Dot path, e.g. `order.id`.",
               "type": "string",
               "x-faucet-format": "jsonpath"
-            },
-            "type": {
-              "type": "string",
-              "const": "jsonpath"
             }
           }
         }
@@ -29077,14 +29089,14 @@
           "description": "Map top-level JSON keys to same-named columns (default).",
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_columns"
+            },
             "on_unknown_field": {
               "description": "Handling for keys with no matching column.",
               "$ref": "#/$defs/sink_oracle__OnUnknownField",
               "default": "warn"
-            },
-            "type": {
-              "type": "string",
-              "const": "auto_columns"
             }
           }
         },
@@ -29092,13 +29104,13 @@
           "description": "Serialize each record to JSON text in a single `CLOB` column.",
           "type": "object",
           "properties": {
-            "column": {
-              "description": "Column that receives the JSON text.",
-              "type": "string"
-            },
             "type": {
               "type": "string",
               "const": "json_column"
+            },
+            "column": {
+              "description": "Column that receives the JSON text.",
+              "type": "string"
             }
           }
         }
@@ -32122,12 +32134,13 @@
                           "default": 100000,
                           "anyOf": [
                             {
-                              "minimum": 0,
+                              "x-faucet-caller-max": 100000,
                               "type": [
                                 "integer",
                                 "string"
                               ],
-                              "format": "uint"
+                              "format": "uint",
+                              "minimum": 0
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -32139,12 +32152,13 @@
                           "default": 268435456,
                           "anyOf": [
                             {
-                              "minimum": 0,
+                              "x-faucet-caller-max": 268435456,
                               "type": [
                                 "integer",
                                 "string"
                               ],
-                              "format": "uint"
+                              "format": "uint",
+                              "minimum": 0
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -38348,6 +38362,21 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "http_compression": {
+                          "description": "Ask the server to compress result bodies (`enable_http_compression`,\ngzip; default `false`). The HTTP client decodes them transparently and\nthe response size limit still counts decoded bytes, so rows are\nunchanged; a truncated or corrupt compressed stream fails the read\nlike a truncated plain one. Worth enabling on a slow or metered link;\nleave it off on loopback (the server spends CPU compressing), and when a\nproxy between faucet and ClickHouse mangles `Content-Encoding`.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       },
                       "title": "ClickHouseSourceConfig",
@@ -42759,6 +42788,24 @@
                               "$ref": "#/$defs/WholeParameter"
                             }
                           ]
+                        },
+                        "file_concurrency": {
+                          "description": "Data files opened (footer read and reader built) ahead of the one being\nread (default `1`: each file is opened when the previous one is done;\n`1` to `16`). Only the open overlaps; rows are read strictly in file\norder, so output order and per-file error attribution do not change.\nEach opened-ahead file holds its footer metadata in memory. Worth\nraising for a table of many small files on a high-latency object store.",
+                          "default": 1,
+                          "anyOf": [
+                            {
+                              "x-faucet-caller-max": 4,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
                         }
                       },
                       "title": "DeltaSourceConfig",
@@ -43087,6 +43134,24 @@
                                 "boolean",
                                 "string"
                               ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "chunk_concurrency": {
+                          "description": "Presigned result links of one response downloaded at the same time\n(default `1`: one after the other; `1` to `16`). Links are consumed in\norder, so rows, chunk checks and error attribution do not change; only\nthe downloads overlap. Each in-flight link holds one decoded chunk\n(up to about 100 MB) in memory, so raise it only with headroom.",
+                          "default": 1,
+                          "anyOf": [
+                            {
+                              "x-faucet-caller-max": 4,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint",
+                              "minimum": 0
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -43905,12 +43970,13 @@
                           "default": 1000000,
                           "anyOf": [
                             {
-                              "minimum": 0,
+                              "x-faucet-caller-max": 1000000,
                               "type": [
                                 "integer",
                                 "string"
                               ],
-                              "format": "uint"
+                              "format": "uint",
+                              "minimum": 0
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -44373,7 +44439,7 @@
                           ]
                         },
                         "batch_size": {
-                          "description": "Records per emitted page, also used as the fetch array size. `0` emits\nthe whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].",
+                          "description": "Records per emitted page. `0` emits the whole result set as one page.\nDefaults to [`DEFAULT_BATCH_SIZE`]. The driver's fetch array is sized by\n[`fetch_array_size`](Self::fetch_array_size), not by this.",
                           "default": 1000,
                           "anyOf": [
                             {
@@ -44383,6 +44449,24 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "fetch_array_size": {
+                          "description": "Rows the driver fetches per round trip (`1` to `100000`). Unset, it is\n`min(batch_size, 1000)` (1000 when `batch_size` is `0`). The driver\nallocates this many rows times the sum of the maximum widths of every\nselected column, so a large value on a wide row can need gigabytes:\nsize it as array x row width, and raise it only for a narrow result\nread over a high-latency link.",
+                          "anyOf": [
+                            {
+                              "x-faucet-caller-max": 10000,
+                              "type": [
+                                "integer",
+                                "null",
+                                "string"
+                              ],
+                              "format": "uint32",
+                              "minimum": 0
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -49199,12 +49283,13 @@
                               "default": 100000,
                               "anyOf": [
                                 {
-                                  "minimum": 0,
+                                  "x-faucet-caller-max": 100000,
                                   "type": [
                                     "integer",
                                     "string"
                                   ],
-                                  "format": "uint"
+                                  "format": "uint",
+                                  "minimum": 0
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -49216,12 +49301,13 @@
                               "default": 268435456,
                               "anyOf": [
                                 {
-                                  "minimum": 0,
+                                  "x-faucet-caller-max": 268435456,
                                   "type": [
                                     "integer",
                                     "string"
                                   ],
-                                  "format": "uint"
+                                  "format": "uint",
+                                  "minimum": 0
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -55425,6 +55511,21 @@
                                   "$ref": "#/$defs/WholeParameter"
                                 }
                               ]
+                            },
+                            "http_compression": {
+                              "description": "Ask the server to compress result bodies (`enable_http_compression`,\ngzip; default `false`). The HTTP client decodes them transparently and\nthe response size limit still counts decoded bytes, so rows are\nunchanged; a truncated or corrupt compressed stream fails the read\nlike a truncated plain one. Worth enabling on a slow or metered link;\nleave it off on loopback (the server spends CPU compressing), and when a\nproxy between faucet and ClickHouse mangles `Content-Encoding`.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
                             }
                           },
                           "title": "ClickHouseSourceConfig",
@@ -59836,6 +59937,24 @@
                                   "$ref": "#/$defs/WholeParameter"
                                 }
                               ]
+                            },
+                            "file_concurrency": {
+                              "description": "Data files opened (footer read and reader built) ahead of the one being\nread (default `1`: each file is opened when the previous one is done;\n`1` to `16`). Only the open overlaps; rows are read strictly in file\norder, so output order and per-file error attribution do not change.\nEach opened-ahead file holds its footer metadata in memory. Worth\nraising for a table of many small files on a high-latency object store.",
+                              "default": 1,
+                              "anyOf": [
+                                {
+                                  "x-faucet-caller-max": 4,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
                             }
                           },
                           "title": "DeltaSourceConfig",
@@ -60164,6 +60283,24 @@
                                     "boolean",
                                     "string"
                                   ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "chunk_concurrency": {
+                              "description": "Presigned result links of one response downloaded at the same time\n(default `1`: one after the other; `1` to `16`). Links are consumed in\norder, so rows, chunk checks and error attribution do not change; only\nthe downloads overlap. Each in-flight link holds one decoded chunk\n(up to about 100 MB) in memory, so raise it only with headroom.",
+                              "default": 1,
+                              "anyOf": [
+                                {
+                                  "x-faucet-caller-max": 4,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint",
+                                  "minimum": 0
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -60982,12 +61119,13 @@
                               "default": 1000000,
                               "anyOf": [
                                 {
-                                  "minimum": 0,
+                                  "x-faucet-caller-max": 1000000,
                                   "type": [
                                     "integer",
                                     "string"
                                   ],
-                                  "format": "uint"
+                                  "format": "uint",
+                                  "minimum": 0
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -61450,7 +61588,7 @@
                               ]
                             },
                             "batch_size": {
-                              "description": "Records per emitted page, also used as the fetch array size. `0` emits\nthe whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].",
+                              "description": "Records per emitted page. `0` emits the whole result set as one page.\nDefaults to [`DEFAULT_BATCH_SIZE`]. The driver's fetch array is sized by\n[`fetch_array_size`](Self::fetch_array_size), not by this.",
                               "default": 1000,
                               "anyOf": [
                                 {
@@ -61460,6 +61598,24 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "fetch_array_size": {
+                              "description": "Rows the driver fetches per round trip (`1` to `100000`). Unset, it is\n`min(batch_size, 1000)` (1000 when `batch_size` is `0`). The driver\nallocates this many rows times the sum of the maximum widths of every\nselected column, so a large value on a wide row can need gigabytes:\nsize it as array x row width, and raise it only for a narrow result\nread over a high-latency link.",
+                              "anyOf": [
+                                {
+                                  "x-faucet-caller-max": 10000,
+                                  "type": [
+                                    "integer",
+                                    "null",
+                                    "string"
+                                  ],
+                                  "format": "uint32",
+                                  "minimum": 0
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -63864,6 +64020,24 @@
                             }
                           ]
                         },
+                        "max_buffered_write_mb": {
+                          "description": "Bound on the bytes a partitioned table's open writers may hold (MiB,\ndefault `512`, `1` to `65536`). The count is what the open data files\ncurrently hold (encoded row groups in progress plus bytes already handed\nto the object writer); it falls when a file rolls or a writer closes, so\na long multi-partition load whose resident total stays below the bound\nnever closes a file early. A wide partition fan-out keeps one\nParquet encoder per partition; past this bound the largest writer is\nclosed into a finished data file (committed with the rest at the next\nflush) and a later row of its partition opens a new file, so memory stays\nbounded at the cost of more, smaller files (a WARN and a counter say\nwhen that happens). An unpartitioned table has one writer and ignores it.",
+                          "default": 512,
+                          "anyOf": [
+                            {
+                              "x-faucet-caller-max": 1024,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "parquet": {
                           "description": "Parquet codec settings.",
                           "default": {
@@ -64716,7 +64890,7 @@
                           ]
                         },
                         "commit_rows": {
-                          "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
+                          "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nUnder `bulk_load` the columnar path accumulates Arrow batches into one\nParquet file and `COPY INTO` per group only when either threshold is set\n(with neither, each batch is its own file, as before).\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
                           "anyOf": [
                             {
                               "minimum": 0,
@@ -64733,7 +64907,7 @@
                           ]
                         },
                         "commit_bytes": {
-                          "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+                          "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.\nCommitting a columnar group concatenates its batches before encoding, so\nthe peak is about two to three times the group size.",
                           "anyOf": [
                             {
                               "minimum": 0,
@@ -73347,6 +73521,24 @@
                             }
                           ]
                         },
+                        "max_insert_bytes": {
+                          "description": "Estimated serialized bytes after which an accumulated commit group is\nsplit into a further `INSERT` request (default 32 MiB, `1024` to 1 GiB).\n\nThe accumulator exists to make few large inserts (each creating parts\nthe server must merge); splitting a group at `batch_size` rows would\nundo it, so groups split by size only. A failed request fails the rows\nof its chunk (at most this many bytes), never more than the group.\n`batch_size` still bounds each request on the per-page paths\n(exactly-once, dead-letter queue, staging).",
+                          "default": 33554432,
+                          "anyOf": [
+                            {
+                              "x-faucet-caller-max": 67108864,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "async_insert": {
                           "description": "Enable ClickHouse [asynchronous inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts)\n(`async_insert=1`): the server buffers rows and flushes them in the\nbackground, which greatly improves throughput for many small inserts.\nDefaults to `false`.",
                           "default": false,
@@ -73397,7 +73589,7 @@
                         }
                       },
                       "title": "ClickHouseSinkConfig",
-                      "description": "Configuration for [`ClickHouseSink`](crate::ClickHouseSink).",
+                      "description": "Shared connection configuration for the ClickHouse source and sink.\n\nThe endpoint is specified **either** as a full `url`\n(`http://host:8123`) **or** as a `host` (+ optional `http_port` / `tls`).\nExactly one of the two forms must be provided.",
                       "type": "object"
                     },
                     true
@@ -75747,6 +75939,24 @@
                                 }
                               ]
                             },
+                            "max_buffered_write_mb": {
+                              "description": "Bound on the bytes a partitioned table's open writers may hold (MiB,\ndefault `512`, `1` to `65536`). The count is what the open data files\ncurrently hold (encoded row groups in progress plus bytes already handed\nto the object writer); it falls when a file rolls or a writer closes, so\na long multi-partition load whose resident total stays below the bound\nnever closes a file early. A wide partition fan-out keeps one\nParquet encoder per partition; past this bound the largest writer is\nclosed into a finished data file (committed with the rest at the next\nflush) and a later row of its partition opens a new file, so memory stays\nbounded at the cost of more, smaller files (a WARN and a counter say\nwhen that happens). An unpartitioned table has one writer and ignores it.",
+                              "default": 512,
+                              "anyOf": [
+                                {
+                                  "x-faucet-caller-max": 1024,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "parquet": {
                               "description": "Parquet codec settings.",
                               "default": {
@@ -76599,7 +76809,7 @@
                               ]
                             },
                             "commit_rows": {
-                              "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
+                              "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nUnder `bulk_load` the columnar path accumulates Arrow batches into one\nParquet file and `COPY INTO` per group only when either threshold is set\n(with neither, each batch is its own file, as before).\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
                               "anyOf": [
                                 {
                                   "minimum": 0,
@@ -76616,7 +76826,7 @@
                               ]
                             },
                             "commit_bytes": {
-                              "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+                              "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.\nCommitting a columnar group concatenates its batches before encoding, so\nthe peak is about two to three times the group size.",
                               "anyOf": [
                                 {
                                   "minimum": 0,
@@ -85230,6 +85440,24 @@
                                 }
                               ]
                             },
+                            "max_insert_bytes": {
+                              "description": "Estimated serialized bytes after which an accumulated commit group is\nsplit into a further `INSERT` request (default 32 MiB, `1024` to 1 GiB).\n\nThe accumulator exists to make few large inserts (each creating parts\nthe server must merge); splitting a group at `batch_size` rows would\nundo it, so groups split by size only. A failed request fails the rows\nof its chunk (at most this many bytes), never more than the group.\n`batch_size` still bounds each request on the per-page paths\n(exactly-once, dead-letter queue, staging).",
+                              "default": 33554432,
+                              "anyOf": [
+                                {
+                                  "x-faucet-caller-max": 67108864,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "async_insert": {
                               "description": "Enable ClickHouse [asynchronous inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts)\n(`async_insert=1`): the server buffers rows and flushes them in the\nbackground, which greatly improves throughput for many small inserts.\nDefaults to `false`.",
                               "default": false,
@@ -85280,7 +85508,7 @@
                             }
                           },
                           "title": "ClickHouseSinkConfig",
-                          "description": "Configuration for [`ClickHouseSink`](crate::ClickHouseSink).",
+                          "description": "Shared connection configuration for the ClickHouse source and sink.\n\nThe endpoint is specified **either** as a full `url`\n(`http://host:8123`) **or** as a `host` (+ optional `http_port` / `tls`).\nExactly one of the two forms must be provided.",
                           "type": "object"
                         },
                         true
@@ -88852,6 +89080,10 @@
           "description": "A data source (0 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "source"
+            },
             "ref": {
               "description": "Template name in `pipeline.sources` (defaults to `default`).",
               "anyOf": [
@@ -88882,10 +89114,6 @@
             },
             "config": {
               "description": "Inline config override (deep-merged onto the resolved template)."
-            },
-            "kind": {
-              "type": "string",
-              "const": "source"
             }
           },
           "additionalProperties": false
@@ -88894,6 +89122,10 @@
           "description": "A data sink (1 in, 0 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "sink"
+            },
             "ref": {
               "description": "Template name in `pipeline.sinks` (defaults to `default`).",
               "anyOf": [
@@ -88924,10 +89156,6 @@
             },
             "config": {
               "description": "Inline config override (deep-merged onto the resolved template)."
-            },
-            "kind": {
-              "type": "string",
-              "const": "sink"
             }
           },
           "additionalProperties": false
@@ -88936,6 +89164,10 @@
           "description": "Transform stages applied per page (1 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "transform"
+            },
             "transforms": {
               "description": "Transform stages, in order.",
               "default": [],
@@ -88957,10 +89189,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "transform"
             }
           },
           "additionalProperties": false
@@ -88969,6 +89197,10 @@
           "description": "Fan-out: clone each page to every downstream edge (1 in, N out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tee"
+            },
             "channel_capacity": {
               "description": "Bounded-channel capacity for each outgoing edge.",
               "default": 4,
@@ -88998,10 +89230,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "tee"
             }
           },
           "additionalProperties": false
@@ -89021,6 +89249,10 @@
           "description": "Hash-join two upstreams by key (2 in, 1 out).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "join"
+            },
             "mode": {
               "description": "`inner` (drop non-matches) or `left` (keep non-matches).",
               "default": "inner",
@@ -89130,10 +89362,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "join"
             }
           },
           "additionalProperties": false
@@ -91954,6 +92182,10 @@
           "description": "Split an integer range — the shape for an API or table filtered by an id\nrange (`?id_from=&id_to=`, `WHERE id BETWEEN`).",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "integer"
+            },
             "from": {
               "description": "Inclusive lower bound.",
               "anyOf": [
@@ -92014,10 +92246,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "integer"
             }
           },
           "additionalProperties": false
@@ -92026,6 +92254,10 @@
           "description": "Split a time range — the same windowing `faucet backfill` uses, including\nits DST-correct calendar steps.",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "timestamp"
+            },
             "from": {
               "description": "RFC3339, or a bare date interpreted as midnight in `timezone`.",
               "anyOf": [
@@ -92072,10 +92304,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "timestamp"
             }
           },
           "additionalProperties": false
@@ -92084,6 +92312,10 @@
           "description": "Split a countable result set into offset/limit slices — the parallel form\nof what a source's serial offset pagination already does.",
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "offset"
+            },
             "total": {
               "description": "Total rows in the result set. Either a literal, or a probe that\ndiscovers it.",
               "anyOf": [
@@ -92107,10 +92339,6 @@
                   "$ref": "#/$defs/WholeParameter"
                 }
               ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "offset"
             }
           },
           "additionalProperties": false

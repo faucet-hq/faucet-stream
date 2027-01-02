@@ -56,6 +56,16 @@ default) so the request is only acknowledged once the batch is durably accepted,
 preserving faucet's at-least-once contract (the bookmark advances only after the
 write is confirmed).
 
+## Computed columns
+
+A `MATERIALIZED` or `ALIAS` column is computed by the server and refused by an
+`INSERT` (a field naming one is an unknown field). The sink reads each column's
+`default_kind`, never writes a computed column, keeps it as a known column (no
+`ADD COLUMN` is attempted for a field that names one), drops a record's value for
+it with one warning per column, and fails a record that carries only computed
+columns (it would insert a row of pure defaults). `DEFAULT` and `EPHEMERAL`
+columns are insertable and written as usual.
+
 ## Staged loads map columns by name
 
 The staged `INSERT … SELECT FROM s3()/gcs()` names the columns on both sides, in
@@ -222,3 +232,10 @@ A write is never trusted across a redirect that changes it: a `301` / `302` / `3
 
 Licensed under either of Apache License, Version 2.0 or MIT license at your
 option.
+
+## Insert sizing and credentials
+
+- `max_insert_bytes` (default 32 MiB, 1 KiB to 1 GiB) splits an accumulated commit group into further `INSERT` requests by estimated size. `batch_size` no longer re-splits a group (that undid the accumulator); it still bounds each request on the per-page paths (exactly-once, dead-letter queue, staging). A failed request fails the rows of its own chunk.
+- A password sent over plain `http://` to a host outside loopback and private networks logs a warning (the host, never the password) when the config is validated; use `tls: true` or an `https://` URL.
+- An IPv6 `host` is bracketed in the URL; a `host` with a path or whitespace is refused.
+- A table that described as having no columns is described again on the next page (and after the sink creates it), so later fields are checked and added.

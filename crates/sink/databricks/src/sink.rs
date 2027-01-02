@@ -23,8 +23,8 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{DatabricksLoadMethod, DatabricksSinkConfig};
 use crate::sql::{
-    self, Matrix, OP_COL, Relation, TableColumn, TableRef, build_matrix, chunk_ranges,
-    missing_eo_columns,
+    self, Matrix, OP_COL, Relation, TableColumn, TableRef, build_matrix_writable, chunk_ranges,
+    generated_only_rows, missing_eo_columns,
 };
 use crate::stage::{self, FilesApiStager, StageLocation, StagedName, Stager};
 
@@ -61,6 +61,8 @@ pub(crate) struct DatabricksDriver {
     run_id: String,
     stage_seq: AtomicU64,
     columns: tokio::sync::Mutex<Option<Vec<TableColumn>>>,
+    /// Generated columns already warned about (once each).
+    generated_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     token_table_ready: AtomicBool,
     /// The source's declared columns (#955).
     declared: faucet_core::DeclaredSlot,
@@ -182,6 +184,7 @@ impl DatabricksDriver {
             stager_override: None,
             stage_seq: AtomicU64::new(0),
             columns: tokio::sync::Mutex::new(None),
+            generated_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
             token_table_ready: AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
             overwrite_run: None,
@@ -392,6 +395,25 @@ impl DatabricksDriver {
         Ok(sql::columns_from_rows(resp.string_rows()))
     }
 
+    /// One warning per generated column whose values were dropped.
+    fn warn_dropped_generated(&self, dropped: &[String]) {
+        for column in dropped {
+            let first = self
+                .generated_warned
+                .lock()
+                .map(|mut w| w.insert(column.clone()))
+                .unwrap_or(false);
+            if first {
+                tracing::warn!(
+                    table = %self.target().display(),
+                    column = %column,
+                    "databricks: the column is GENERATED ALWAYS (identity or generated); its \
+                     values are dropped (warned once per column)"
+                );
+            }
+        }
+    }
+
     async fn invalidate_columns(&self) {
         *self.columns.lock().await = None;
     }
@@ -538,7 +560,16 @@ impl DatabricksDriver {
             .as_ref()
             .expect("staging presence is validated at construction");
         let names: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
-        let body = stage::encode_parquet(&names, &m.rows)?;
+        // The encode is CPU work on a whole page: keep it off the async worker
+        // (`block_in_place` on a multi-thread runtime, inline on a current-thread one).
+        let body = if matches!(
+            tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        ) {
+            tokio::task::block_in_place(|| stage::encode_parquet(&names, &m.rows))?
+        } else {
+            stage::encode_parquet(&names, &m.rows)?
+        };
         let name = match eo {
             Some((scope, seq)) => stage::eo_name(&self.config.table, scope, seq),
             None => stage::run_name(
@@ -595,7 +626,8 @@ impl DatabricksDriver {
         eo: Option<(&str, u64)>,
         landed: &mut usize,
     ) -> Result<(), FaucetError> {
-        let m = build_matrix(records, cols)?;
+        let (m, dropped) = build_matrix_writable(records, cols, &[])?;
+        self.warn_dropped_generated(&dropped);
         let target = self.target();
         if eo.is_some() {
             sql::check_replace_where_columns(&target, cols)?;
@@ -698,7 +730,8 @@ impl DatabricksDriver {
         }
         let mut rows: Vec<Value> = plan.upserts.clone();
         rows.extend(plan.deletes.iter().map(key_object));
-        let mut m = build_matrix(&rows, cols)?;
+        let (mut m, dropped) = build_matrix_writable(&rows, cols, &self.config.write.key)?;
+        self.warn_dropped_generated(&dropped);
         let mut ops = vec![Some("u".to_owned()); plan.upserts.len()];
         ops.extend(vec![Some("d".to_owned()); plan.deletes.len()]);
         let merge_cols = m.columns.clone();
@@ -822,6 +855,43 @@ impl DatabricksDriver {
         Ok(records.len())
     }
 
+    /// The append path's per-row outcomes for `records`: a later statement's
+    /// failure keeps the outcome of the statements that already landed.
+    async fn append_outcomes(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+    ) -> Result<Vec<RowOutcome>, FaucetError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut landed = 0usize;
+        match self
+            .write_rows_landed(calls, records, cols, None, &mut landed)
+            .await
+        {
+            Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
+            // Nothing settled: the page failed as a whole.
+            Err(e) if landed == 0 => Err(e),
+            // Earlier statements landed: they keep their outcome and only
+            // the rest fail (an INSERT is never retried, so the failed
+            // statement's rows may or may not have landed).
+            Err(e) => Ok((0..records.len())
+                .map(|i| {
+                    if i < landed {
+                        Ok(())
+                    } else {
+                        Err(FaucetError::Sink(format!(
+                            "databricks sink: a later statement failed ({e}); this row may \
+                                 or may not have landed"
+                        )))
+                    }
+                })
+                .collect()),
+        }
+    }
+
     async fn write_partial(
         &self,
         calls: &CallSlot,
@@ -834,30 +904,33 @@ impl DatabricksDriver {
             let Some(cols) = self.ensure_table(calls, records, false).await? else {
                 return Ok(records.iter().map(|_| Ok(())).collect());
             };
-            let mut landed = 0usize;
-            return match self
-                .write_rows_landed(calls, records, &cols, None, &mut landed)
-                .await
-            {
-                Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-                // Nothing settled: the page failed as a whole.
-                Err(e) if landed == 0 => Err(e),
-                // Earlier statements landed: they keep their outcome and only
-                // the rest fail (an INSERT is never retried, so the failed
-                // statement's rows may or may not have landed).
-                Err(e) => Ok((0..records.len())
+            // A record carrying only GENERATED ALWAYS columns fails its own row
+            // (DLQ-routable); the rest of the page is written.
+            let bad = generated_only_rows(records, &cols);
+            if !bad.is_empty() {
+                let kept: Vec<Value> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !bad.contains(i))
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let mut inner = self.append_outcomes(calls, &kept, &cols).await?.into_iter();
+                return Ok((0..records.len())
                     .map(|i| {
-                        if i < landed {
-                            Ok(())
+                        if bad.contains(&i) {
+                            Err(FaucetError::Sink(
+                                "databricks sink: a record carries only GENERATED ALWAYS \
+                                 columns, which the table computes, so nothing of it can be \
+                                 written"
+                                    .into(),
+                            ))
                         } else {
-                            Err(FaucetError::Sink(format!(
-                                "databricks sink: a later statement failed ({e}); this row may \
-                                 or may not have landed"
-                            )))
+                            inner.next().unwrap_or(Ok(()))
                         }
                     })
-                    .collect()),
-            };
+                    .collect());
+            }
+            return self.append_outcomes(calls, records, &cols).await;
         }
         if records.is_empty() {
             return Ok(Vec::new());

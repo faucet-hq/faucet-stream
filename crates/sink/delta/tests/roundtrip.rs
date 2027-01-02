@@ -254,3 +254,46 @@ async fn base64_binary_lands_in_a_binary_column() {
     values.sort();
     assert_eq!(values, vec![vec![0, 0, 0], vec![0, 0x11, 0x22]]);
 }
+
+/// The columnar path adopts an existing table's schema like the row path:
+/// a batch with an extra column and a missing nullable one lands in the
+/// table's own column order instead of failing on the batch's shape.
+#[cfg(feature = "arrow")]
+#[tokio::test]
+async fn a_columnar_batch_is_projected_onto_an_existing_table() {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = table_uri(&dir, "columnar");
+    // The table exists with columns (id, name, note).
+    let first = DeltaSink::new(DeltaSinkConfig::new(&uri)).await.unwrap();
+    first
+        .write_batch(&[json!({"id": 1, "name": "a", "note": "n"})])
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+
+    // The batch has a different shape: `extra` is new, `note` is missing.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, true),
+        Field::new("extra", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["b", "c"])),
+            Arc::new(Int64Array::from(vec![2, 3])),
+            Arc::new(StringArray::from(vec!["x", "y"])),
+        ],
+    )
+    .unwrap();
+    let second = DeltaSink::new(DeltaSinkConfig::new(&uri)).await.unwrap();
+    assert_eq!(second.write_batch_columnar(&batch).await.unwrap(), 2);
+    second.flush().await.unwrap();
+    assert_eq!(committed_rows(&dir.path().join("columnar")), 3);
+}

@@ -291,6 +291,21 @@ pub struct IcebergSinkConfig {
     #[serde(default = "default_target_file_size_mb")]
     pub target_file_size_mb: u64,
 
+    /// Bound on the bytes a partitioned table's open writers may hold (MiB,
+    /// default `512`, `1` to `65536`). The count is what the open data files
+    /// currently hold (encoded row groups in progress plus bytes already handed
+    /// to the object writer); it falls when a file rolls or a writer closes, so
+    /// a long multi-partition load whose resident total stays below the bound
+    /// never closes a file early. A wide partition fan-out keeps one
+    /// Parquet encoder per partition; past this bound the largest writer is
+    /// closed into a finished data file (committed with the rest at the next
+    /// flush) and a later row of its partition opens a new file, so memory stays
+    /// bounded at the cost of more, smaller files (a WARN and a counter say
+    /// when that happens). An unpartitioned table has one writer and ignores it.
+    #[serde(default = "default_max_buffered_write_mb")]
+    #[schemars(extend("x-faucet-caller-max" = 1024))]
+    pub max_buffered_write_mb: u64,
+
     /// Parquet codec settings.
     #[serde(default)]
     pub parquet: ParquetOpts,
@@ -317,6 +332,10 @@ fn default_target_file_size_mb() -> u64 {
     256
 }
 
+fn default_max_buffered_write_mb() -> u64 {
+    512
+}
+
 fn default_batch_size() -> usize {
     10_000
 }
@@ -340,7 +359,10 @@ fn is_valid_transform(t: &str) -> bool {
         if let Some(rest) = t.strip_prefix(prefix)
             && let Some(n_str) = rest.strip_suffix(']')
         {
-            return n_str.parse::<u64>().map(|n| n > 0).unwrap_or(false);
+            // `N` is a `u32` in the Iceberg spec; iceberg's own parser is the
+            // single source of truth for what it accepts.
+            return n_str.parse::<u32>().is_ok_and(|n| n > 0)
+                && t.parse::<iceberg::spec::Transform>().is_ok();
         }
     }
     false
@@ -409,12 +431,22 @@ impl IcebergSinkConfig {
         // Catalog connection: required URI + a warehouse scheme faucet can serve. (#181)
         faucet_common_iceberg::CatalogConfig::from(&self.catalog).validate_connection()?;
 
+        // Parquet compression codec: named at load time, not on the first write.
+        crate::writer::compression_from_str(&self.parquet.compression)?;
+
         // Target file size: 0 would make iceberg's rolling writer roll a new
         // (tiny) data file on every batch — almost certainly a misconfiguration.
         if self.target_file_size_mb == 0 {
             return Err(FaucetError::Config(
                 "iceberg: `target_file_size_mb` must be > 0".to_string(),
             ));
+        }
+
+        if !(1..=65_536).contains(&self.max_buffered_write_mb) {
+            return Err(FaucetError::Config(format!(
+                "iceberg: `max_buffered_write_mb` must be between 1 and 65536, got {}",
+                self.max_buffered_write_mb
+            )));
         }
 
         // Batch size
@@ -448,6 +480,29 @@ impl IcebergSinkConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bucket_and_truncate_widths_are_u32_and_checked_by_iceberg() {
+        assert!(is_valid_transform("bucket[16]"));
+        assert!(is_valid_transform("truncate[10]"));
+        assert!(!is_valid_transform("bucket[0]"));
+        assert!(!is_valid_transform("bucket[4294967296]"));
+        assert!(!is_valid_transform("truncate[-1]"));
+        assert!(!is_valid_transform("bucket[x]"));
+        assert!(is_valid_transform("bucket[4294967295]"));
+    }
+
+    #[test]
+    fn an_unknown_parquet_compression_is_a_config_error_at_validate() {
+        let mut cfg: IcebergSinkConfig = serde_json::from_value(serde_json::json!({
+            "catalog": {"type": "rest", "uri": "http://localhost:8181", "warehouse": "s3://w/"},
+            "namespace": ["n"],
+            "table": "t"
+        }))
+        .unwrap();
+        assert!(cfg.validate().is_ok());
+        cfg.parquet.compression = "snappyy".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("snappyy"));
+    }
 
     #[test]
     fn snapshot_properties_reserve_watermark_keys() {

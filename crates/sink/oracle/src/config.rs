@@ -161,6 +161,11 @@ impl OracleSinkConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate()?;
         validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size(
+            "oracle sink",
+            "max_connections",
+            self.max_connections,
+        )?;
         self.write.validate()?;
         if self.table.trim().is_empty() {
             return Err(FaucetError::Config("oracle sink requires a `table`".into()));

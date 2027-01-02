@@ -293,6 +293,7 @@ impl Inner {
     /// Tables named like a tokened staging of the target (any run's).
     fn tokened_staging(&self, conn: &Connection) -> Result<Vec<String>, FaucetError> {
         let (owner, name) = dictionary_binds(&self.target)?;
+        let name = crate::plan::staging_base(&name);
         let pattern = format!(
             "{}%",
             faucet_core::idempotency::like_literal(
@@ -328,6 +329,7 @@ impl Inner {
             "drop stale staging",
         )?;
         let (owner, name) = dictionary_binds(&self.target)?;
+        let name = crate::plan::staging_base(&name);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -646,11 +648,11 @@ impl Inner {
 
     /// The page with record keys (and the write `key`) mapped onto the table's
     /// columns through the unquoted-identifier fallback (SQL-17).
-    fn fold_page(
+    fn fold_page<'a>(
         &self,
         conn: &Connection,
-        records: &[Value],
-    ) -> Result<(Vec<Value>, faucet_core::WriteSpec), FaucetError> {
+        records: &'a [Value],
+    ) -> Result<(std::borrow::Cow<'a, [Value]>, faucet_core::WriteSpec), FaucetError> {
         let names: Vec<String> = match (&self.config.column_mapping, records.is_empty()) {
             (OracleColumnMapping::AutoColumns { .. }, false) => {
                 self.columns(conn)?.into_iter().map(|c| c.name).collect()
@@ -1309,7 +1311,10 @@ impl CommitTokenDriver for OracleDriver {
                 }
                 i.ensure_token_table(&conn)?;
                 let (records, spec) = if records.is_empty() {
-                    (records, i.config.write.clone())
+                    (
+                        std::borrow::Cow::Borrowed(records.as_slice()),
+                        i.config.write.clone(),
+                    )
                 } else {
                     i.fold_page(&conn, &records)?
                 };

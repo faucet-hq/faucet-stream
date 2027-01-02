@@ -144,11 +144,7 @@ impl MssqlDriver {
             ));
         }
         let table_quoted = quote_table(&config.table)?;
-        let staging_table_quoted = quote_table(&format!(
-            "{}{}",
-            config.table,
-            faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
-        ))?;
+        let staging_table_quoted = quote_table(&staging_object(&config.table, None))?;
         let pool = build_tracked_pool(&config.connection, config.max_connections).await?;
         let statement_timeout_secs = config.statement_timeout_secs;
 
@@ -187,8 +183,19 @@ impl MssqlDriver {
         bounded: bool,
         f: impl AsyncFnOnce(&mut MssqlPooledConnection<'_>) -> Result<T, FaucetError>,
     ) -> Result<T, FaucetError> {
-        // A stream a cut statement left desynced must not carry another one
-        // (R66): the connection is replaced first or the operation refused.
+        self.ensure_usable(conn).await?;
+        let ctx = self.calls.get();
+        let ctx = if bounded { ctx } else { ctx.without_timeout() };
+        let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
+        if cut_short {
+            self.recover_desynced(conn).await;
+        }
+        result
+    }
+
+    /// A stream a cut statement left desynced must not carry another one
+    /// (R66): the connection is replaced first or the operation refused.
+    async fn ensure_usable(&self, conn: &mut MssqlPooledConnection<'_>) -> Result<(), FaucetError> {
         if conn.is_desynced() {
             self.recover_desynced(conn).await;
             if conn.is_desynced() {
@@ -197,13 +204,23 @@ impl MssqlDriver {
                 ));
             }
         }
-        let ctx = self.calls.get();
-        let ctx = if bounded { ctx } else { ctx.without_timeout() };
-        let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
-        if cut_short {
-            self.recover_desynced(conn).await;
-        }
-        result
+        Ok(())
+    }
+
+    /// Open a transaction with its own `BEGIN TRAN` round trip.
+    ///
+    /// SQL-SINK-L3 tried to send `BEGIN TRAN` in the same batch as the first
+    /// statement, but that statement runs through `sp_executesql`, and SQL Server
+    /// fails such a call with error 266 ("Transaction count after EXECUTE
+    /// indicates a mismatching number of BEGIN and COMMIT statements") when the
+    /// batch leaves a transaction open. So the `BEGIN` is a round trip of its
+    /// own, as before; [`with_begin`] finds nothing owed.
+    async fn begin_deferred(
+        &self,
+        conn: &mut MssqlPooledConnection<'_>,
+    ) -> Result<(), FaucetError> {
+        self.ensure_usable(conn).await?;
+        self.control(conn, "BEGIN TRAN").await
     }
 
     /// Run a transaction-control or DDL statement and drain its (empty) result.
@@ -423,11 +440,7 @@ impl MssqlDriver {
 
     /// Bare (un-quoted) staging table literal, for `OBJECT_ID(N'…')` lookups.
     fn staging_literal(&self) -> String {
-        format!(
-            "{}{}",
-            self.config.table,
-            faucet_core::idempotency::overwrite_staging_suffix(self.overwrite_run.as_deref())
-        )
+        staging_object(&self.config.table, self.overwrite_run.as_deref())
     }
 
     /// Join overwrite run `token`: stage under its own name.
@@ -448,7 +461,8 @@ impl MssqlDriver {
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<Vec<String>, FaucetError> {
         let (schema, table) = split_table(&self.config.table);
-        let list = staging_sweep_query(schema, table);
+        let table = staging_base(table);
+        let list = staging_sweep_query(schema, &table);
         let rows = self
             .on_conn(conn, "query", true, async |c| {
                 c.simple_query(list.as_str())
@@ -462,7 +476,9 @@ impl MssqlDriver {
         Ok(rows
             .iter()
             .filter_map(|row| row.try_get::<&str, _>(0).ok().flatten().map(str::to_string))
-            .filter(|name| faucet_core::idempotency::overwrite_staging_token(table, name).is_some())
+            .filter(|name| {
+                faucet_core::idempotency::overwrite_staging_token(&table, name).is_some()
+            })
             .collect())
     }
 
@@ -472,11 +488,7 @@ impl MssqlDriver {
         &self,
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<(), FaucetError> {
-        let legacy = format!(
-            "{}{}",
-            self.config.table,
-            faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
-        );
+        let legacy = staging_object(&self.config.table, None);
         self.control(
             conn,
             &format!(
@@ -493,13 +505,14 @@ impl MssqlDriver {
         conn: &mut MssqlPooledConnection<'_>,
     ) -> Result<(), FaucetError> {
         let (schema, table) = split_table(&self.config.table);
+        let table = staging_base(table);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         for name in self.tokened_staging_names(conn).await? {
             if faucet_core::idempotency::abandoned_overwrite_staging(
-                table,
+                &table,
                 &name,
                 self.overwrite_run.as_deref(),
                 now,
@@ -689,7 +702,7 @@ impl MssqlDriver {
         if timed_out {
             self.recover_desynced(conn).await;
         } else {
-            let _ = self.control(conn, "ROLLBACK TRAN").await;
+            let _ = self.control(conn, ROLLBACK_IF_OPEN).await;
         }
     }
 
@@ -796,7 +809,8 @@ impl MssqlDriver {
         // H6). Forcing a transaction makes the chunk atomic so re-running is safe.
         let txn = self.config.transaction_per_batch || rows.len() > per_insert;
         if txn {
-            self.control(conn, "BEGIN TRAN").await?;
+            // `BEGIN TRAN` is its own round trip (see `begin_deferred`).
+            self.begin_deferred(conn).await?;
         }
 
         for (sql, range) in insert_statements(
@@ -807,9 +821,10 @@ impl MssqlDriver {
         ) {
             let owned: Vec<&BoundParam> = rows[range].iter().flatten().collect();
             let refs: Vec<&dyn ToSql> = owned.iter().map(|p| p.as_tosql()).collect();
+            let text = with_begin(conn, &sql);
 
             let exec = async {
-                conn.execute(sql.as_str(), &refs)
+                conn.execute(text.as_ref(), &refs)
                     .await
                     .map(|_| ())
                     .map_err(|e| {
@@ -836,7 +851,7 @@ impl MssqlDriver {
                 if timed_out {
                     self.recover_desynced(conn).await;
                 } else if txn {
-                    let _ = self.control(conn, "ROLLBACK TRAN").await;
+                    let _ = self.control(conn, ROLLBACK_IF_OPEN).await;
                 }
                 return Err(e);
             }
@@ -862,8 +877,9 @@ impl MssqlDriver {
         refs: &[&dyn ToSql],
         what: &'static str,
     ) -> Result<u64, (FaucetError, bool)> {
+        let text = with_begin(conn, sql);
         let exec = async {
-            conn.execute(sql, refs)
+            conn.execute(text.as_ref(), refs)
                 .await
                 .map(|r| r.total())
                 .map_err(|e| FaucetError::Sink(format!("MSSQL {what} failed: {e}")))
@@ -955,11 +971,18 @@ impl MssqlDriver {
         // `max_connections: 1` pool.
         self.column_infos().await?;
         let mut conn = self.checkout().await?;
-        self.control(&mut conn, "BEGIN TRAN").await?;
+        // `BEGIN TRAN` is its own round trip (see `begin_deferred`).
+        self.begin_deferred(&mut conn).await?;
 
         match self.apply_plans_no_txn(&mut conn, plans).await {
             Ok(affected) => {
-                self.control(&mut conn, "COMMIT TRAN").await?;
+                if conn.has_pending_begin() {
+                    // No statement ran (nothing to write): no transaction was
+                    // opened, so there is nothing to commit.
+                    conn.end_txn();
+                } else {
+                    self.control(&mut conn, "COMMIT TRAN").await?;
+                }
                 Ok(affected)
             }
             Err((e, timed_out)) => {
@@ -1141,9 +1164,27 @@ fn control_op(stmt: &str) -> &'static str {
         Some("BEGIN") => "begin",
         Some("COMMIT") => "commit",
         Some("ROLLBACK") => "rollback",
+        Some("IF") if stmt == ROLLBACK_IF_OPEN => "rollback",
         _ => "statement",
     }
 }
+
+/// `sql`, with the owed `BEGIN TRAN` in front when the connection has one (see
+/// [`MssqlDriver::begin_deferred`]): one batch, one round trip.
+fn with_begin<'a>(conn: &mut MssqlPooledConnection<'_>, sql: &'a str) -> std::borrow::Cow<'a, str> {
+    if conn.take_pending_begin() {
+        std::borrow::Cow::Owned(format!("BEGIN TRAN;\n{sql}"))
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    }
+}
+
+/// Roll back the transaction if one is open. Used where the transaction's
+/// `BEGIN TRAN` travelled in the same batch as its first statement: a batch
+/// that failed to compile never ran the `BEGIN`, and `XACT_ABORT` or a deadlock
+/// victim rolls the transaction back on its own, so a bare `ROLLBACK TRAN`
+/// could fail with "no corresponding BEGIN TRANSACTION".
+const ROLLBACK_IF_OPEN: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRAN";
 
 /// `IF OBJECT_ID(...) IS NULL CREATE TABLE` for an `auto_columns` target
 /// (#580). NVARCHAR(MAX) cannot be indexed, so key columns get a bounded type,
@@ -1306,6 +1347,30 @@ fn split_table(table: &str) -> (Option<&str>, &str) {
         Some((before, name)) => (Some(before.rsplit('.').next().unwrap_or(before)), name),
         None => (None, table),
     }
+}
+
+/// SQL Server's identifier limit in bytes.
+const MSSQL_MAX_IDENT: usize = 128;
+
+/// The staging object of the overwrite of `table` (`[[db.]schema.]name`) for
+/// run `run`: `<name>__faucet_ovw[_<token>]` where only the last identifier is
+/// bounded to [`MSSQL_MAX_IDENT`] (a longer name is cut and given a hash of the
+/// full name), so the qualifier stays whole and a name that already fits is
+/// byte-identical to the unbounded rendering (staging an earlier release left
+/// is still recognised, p3-L14).
+fn staging_object(table: &str, run: Option<&str>) -> String {
+    match table.rsplit_once('.') {
+        Some((qualifier, name)) => format!(
+            "{qualifier}.{}",
+            faucet_common_sql::bounded_staging_table(name, run, MSSQL_MAX_IDENT)
+        ),
+        None => faucet_common_sql::bounded_staging_table(table, run, MSSQL_MAX_IDENT),
+    }
+}
+
+/// The identifier part every tokened staging of `table` shares, for the sweep.
+fn staging_base(table: &str) -> String {
+    faucet_common_sql::bounded_staging_base(table, MSSQL_MAX_IDENT)
 }
 
 /// The catalog query listing tables named like a tokened staging of `table`
@@ -1491,8 +1556,10 @@ impl MssqlDriver {
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            // Only the unreadable keys are needed here; the page is planned
+            // once, in `page_plans` (SINK-L8).
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "mssql {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
@@ -1577,12 +1644,12 @@ impl MssqlDriver {
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
+            let failed = faucet_core::key_failures(records, &self.config.write);
             self.apply_plans(&page_plans(records, &self.config.write))
                 .await?;
 
             let mut outcomes: Vec<RowOutcome> = records.iter().map(|_| Ok(())).collect();
-            for (idx, msg) in &plan.failed {
+            for (idx, msg) in &failed {
                 outcomes[*idx] = Err(FaucetError::Sink(format!(
                     "mssql {}: {msg}",
                     self.config.write.write_mode.as_str()
@@ -1937,23 +2004,20 @@ impl MssqlDriver {
         self.ensure_table_ready(records).await?;
         // For upsert/delete modes, plan the page before opening the transaction
         // so a key-extraction failure aborts without leaving an open tx.
-        let plan = if matches!(
+        let keyed = matches!(
             self.config.write.write_mode,
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-        ) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
-                return Err(FaucetError::Sink(format!(
-                    "mssql {}: row {idx}: {msg}",
-                    self.config.write.write_mode.as_str()
-                )));
-            }
-            Some(plan)
-        } else {
-            None
-        };
+        );
+        if keyed
+            && let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+        {
+            return Err(FaucetError::Sink(format!(
+                "mssql {}: row {idx}: {msg}",
+                self.config.write.write_mode.as_str()
+            )));
+        }
 
-        if plan.is_some()
+        if keyed
             || matches!(
                 self.config.column_mapping,
                 MssqlColumnMapping::AutoColumns { .. }
@@ -1970,8 +2034,8 @@ impl MssqlDriver {
         // page is committed atomically with its watermark. For upsert/delete the
         // planned upserts/deletes run via the same no-txn MERGE helpers used by
         // the append path's INSERTs, inside this same BEGIN TRAN.
-        let written = match &plan {
-            Some(_) => {
+        let written = match keyed {
+            true => {
                 let plans = page_plans(records, &self.config.write);
                 match self.apply_plans_no_txn(&mut conn, &plans).await {
                     Ok(n) => n,
@@ -1981,7 +2045,7 @@ impl MssqlDriver {
                     }
                 }
             }
-            None => match self.prepare_chunk(records).await {
+            false => match self.prepare_chunk(records).await {
                 Ok(Some(p)) => {
                     match self
                         .insert_rows_no_txn(&mut conn, &p.cols, &p.casts, &p.rows)
@@ -2363,6 +2427,34 @@ impl SchemaDriver for MssqlDriver {
 mod tests {
     use super::*;
 
+    /// SINK-L8: the key check the write paths run (`key_failures`, no plan)
+    /// names the same rows and reasons as the planner they used to run.
+    #[test]
+    fn key_failures_equal_the_planners_failed_rows() {
+        use serde_json::json;
+        for mode in ["upsert", "delete"] {
+            let spec: faucet_core::WriteSpec = serde_json::from_value(json!({
+                "write_mode": mode,
+                "key": ["id", "k2"],
+                "delete_marker": { "field": "op", "values": ["d"] }
+            }))
+            .unwrap();
+            let page = [
+                json!({"id": 1, "k2": "a"}),
+                json!({"id": 2}),
+                json!({"id": null, "k2": "b"}),
+                json!(5),
+                json!({"id": 3, "k2": "c", "op": "d"}),
+                json!({"k2": "z"}),
+            ];
+            assert_eq!(
+                faucet_core::key_failures(&page, &spec),
+                faucet_core::plan_writes(&page, &spec).failed,
+                "{mode}"
+            );
+        }
+    }
+
     #[test]
     fn a_page_splits_into_op_runs_only_on_a_collation_collision() {
         use serde_json::json;
@@ -2501,6 +2593,39 @@ mod tests {
         let cols = faucet_core::plan_columns(&[serde_json::json!({ "a": 1 })]).unwrap();
         let sql = build_create_table_sql("t", "[t]", &cols, &[]).unwrap();
         assert!(!sql.contains("PRIMARY KEY"), "{sql}");
+    }
+
+    /// p3-L14: a staging name that fits is the unbounded rendering; a long
+    /// table bounds only its last identifier, stays recognisable to the sweep
+    /// and distinct from the target and from other long names.
+    #[test]
+    fn staging_names_are_bounded_on_the_last_identifier_only() {
+        let token = "67000000abcdef";
+        assert_eq!(
+            staging_object("dbo.orders", Some(token)),
+            "dbo.orders__faucet_ovw_67000000abcdef"
+        );
+        assert_eq!(staging_object("orders", None), "orders__faucet_ovw");
+        let long = "t".repeat(120);
+        let staged = staging_object(&format!("db.dbo.{long}"), Some(token));
+        let (qualifier, name) = staged.rsplit_once('.').unwrap();
+        assert_eq!(qualifier, "db.dbo", "the qualifier is never cut");
+        assert!(name.len() <= MSSQL_MAX_IDENT, "{name}");
+        let base = staging_base(&long);
+        assert_eq!(
+            faucet_core::idempotency::overwrite_staging_token(&base, name).as_deref(),
+            Some(token)
+        );
+        assert_ne!(
+            staged,
+            staging_object(&format!("db.dbo.{}u", "t".repeat(119)), Some(token))
+        );
+        // The sweep query matches the bounded base, not the table name.
+        // (the pattern is LIKE-escaped, so `_` in the base reads `\_`).
+        assert!(
+            staging_sweep_query(Some("dbo"), &base)
+                .contains(&faucet_core::idempotency::like_literal(&base, '\\'))
+        );
     }
 
     #[test]

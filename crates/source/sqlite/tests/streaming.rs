@@ -256,6 +256,45 @@ async fn stream_pages_first_page_completes_without_parsing_full_result() {
     );
 }
 
+/// `_` is not a wildcard when discovery hides SQLite's own `sqlite_*` tables:
+/// `sqlite3_x` and `sqlitedata` are user tables and are listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn discover_hides_only_internal_tables() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let url = sqlite_url(tmp.path());
+    let pool = sqlx::SqlitePool::connect(&url).await.expect("seed pool");
+    for ddl in [
+        "CREATE TABLE sqlite3_x (id INTEGER)",
+        "CREATE TABLE sqlitedata (id INTEGER)",
+        // AUTOINCREMENT creates the internal `sqlite_sequence` table.
+        "CREATE TABLE seq (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("ddl");
+    }
+    pool.close().await;
+    let source = SqliteSource::new(SqliteSourceConfig::new(&url, "SELECT 1"))
+        .await
+        .expect("source");
+    let names: Vec<String> = source
+        .discover()
+        .await
+        .expect("discover")
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(names, vec!["seq", "sqlite3_x", "sqlitedata"]);
+}
+
+/// A pool of zero permits would stall every checkout: it is refused up front.
+#[tokio::test]
+async fn a_zero_sized_pool_is_refused_at_construction() {
+    let config = SqliteSourceConfig::new("sqlite::memory:", "SELECT 1").with_max_connections(0);
+    match SqliteSource::new(config).await {
+        Err(e) => assert!(e.to_string().contains("max_connections"), "{e}"),
+        Ok(_) => panic!("a zero-sized pool must be refused"),
+    }
+}
+
 /// `discover()` enumerates real tables from a database file with column
 /// schemas, nullability, and a ready-to-run `query` config patch (#211).
 /// SQLite exposes no cheap row-count statistic, so `estimated_rows` is

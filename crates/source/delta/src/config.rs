@@ -41,6 +41,20 @@ pub struct DeltaSourceConfig {
     /// row groups it holds.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+
+    /// Data files opened (footer read and reader built) ahead of the one being
+    /// read (default `1`: each file is opened when the previous one is done;
+    /// `1` to `16`). Only the open overlaps; rows are read strictly in file
+    /// order, so output order and per-file error attribution do not change.
+    /// Each opened-ahead file holds its footer metadata in memory. Worth
+    /// raising for a table of many small files on a high-latency object store.
+    #[serde(default = "default_file_concurrency")]
+    #[schemars(extend("x-faucet-caller-max" = 4))]
+    pub file_concurrency: usize,
+}
+
+fn default_file_concurrency() -> usize {
+    1
 }
 
 impl DeltaSourceConfig {
@@ -56,6 +70,7 @@ impl DeltaSourceConfig {
             timestamp: None,
             columns: Vec::new(),
             batch_size: DEFAULT_BATCH_SIZE,
+            file_concurrency: default_file_concurrency(),
         }
     }
 
@@ -69,6 +84,20 @@ impl DeltaSourceConfig {
                 "delta source: `version` and `timestamp` are mutually exclusive".to_string(),
             );
         }
+        if !(1..=16).contains(&self.file_concurrency) {
+            return Err(format!(
+                "delta source: `file_concurrency` must be between 1 and 16, got {}",
+                self.file_concurrency
+            ));
+        }
+        if let Some(ts) = &self.timestamp
+            && chrono::DateTime::parse_from_rfc3339(ts).is_err()
+        {
+            return Err(format!(
+                "delta source: `timestamp` {ts:?} is not an RFC 3339 instant \
+                 (for example 2024-06-01T00:00:00Z)"
+            ));
+        }
         validate_batch_size(self.batch_size)
             .map_err(|e| format!("delta source: invalid batch_size: {e}"))?;
         Ok(())
@@ -77,6 +106,17 @@ impl DeltaSourceConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timestamp_must_be_rfc3339() {
+        let mut c = DeltaSourceConfig::new("/tmp/t");
+        c.timestamp = Some("2024-06-01T00:00:00Z".into());
+        assert!(c.validate().is_ok());
+        c.timestamp = Some("yesterday".into());
+        assert!(c.validate().unwrap_err().contains("RFC 3339"));
+        c.timestamp = Some("2024-06-01".into());
+        assert!(c.validate().is_err());
+    }
+
     use super::*;
     use serde_json::json;
 

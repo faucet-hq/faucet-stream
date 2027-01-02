@@ -1693,3 +1693,101 @@ async fn discovery_paging_cycle_fails() {
         "{err}"
     );
 }
+
+fn cancel_path(job: &str) -> String {
+    format!("/projects/{PROJECT_ID}/jobs/{job}/cancel")
+}
+
+async fn mount_never_complete(server: &MockServer, job: &str) {
+    mount_token(server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{PROJECT_ID}/queries")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobComplete": false,
+            "jobReference": {"projectId": PROJECT_ID, "jobId": job},
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(results_path(job)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jobComplete": false})))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(cancel_path(job)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kind": "bigquery#jobCancelResponse",
+            "job": {"jobReference": {"projectId": PROJECT_ID, "jobId": job}}
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn cancels(server: &MockServer, job: &str) -> usize {
+    let want = cancel_path(job);
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == want)
+        .count()
+}
+
+#[tokio::test]
+async fn a_poll_timeout_cancels_the_job_exactly_once() {
+    let server = MockServer::start().await;
+    mount_never_complete(&server, "job-slow").await;
+    let mut cfg = default_config();
+    cfg.poll_timeout = std::time::Duration::from_secs(1);
+    let (src, _f) = build_source(&server, cfg).await;
+    let err = src.fetch_all().await.unwrap_err().to_string();
+    assert!(
+        err.contains("poll_timeout") && err.contains("job cancelled"),
+        "{err}"
+    );
+    assert_eq!(cancels(&server, "job-slow").await, 1);
+}
+
+#[tokio::test]
+async fn a_finished_job_is_never_cancelled() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{PROJECT_ID}/queries")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobComplete": true,
+            "schema": schema_two_cols(),
+            "rows": rows(0, 2),
+            "jobReference": {"projectId": PROJECT_ID, "jobId": "job-done"},
+        })))
+        .mount(&server)
+        .await;
+    let (src, _f) = build_source(&server, default_config()).await;
+    assert_eq!(src.fetch_all().await.unwrap().len(), 2);
+    assert_eq!(cancels(&server, "job-done").await, 0);
+}
+
+#[tokio::test]
+async fn dropping_a_stream_mid_poll_cancels_the_job() {
+    let server = MockServer::start().await;
+    mount_never_complete(&server, "job-drop").await;
+    let mut cfg = default_config();
+    cfg.poll_timeout = std::time::Duration::from_secs(0);
+    let (src, _f) = build_source(&server, cfg).await;
+    let ctx = HashMap::new();
+    {
+        let mut stream = src.stream_pages(&ctx, 10);
+        // Let the first polls happen, then abandon the read.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(600), stream.next()).await;
+    }
+    for _ in 0..40 {
+        if cancels(&server, "job-drop").await == 1 {
+            return;
+        }
+        #[allow(clippy::disallowed_methods)]
+        // a test polling a mock server for the drop-time cancel
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("dropping the stream did not cancel the job");
+}

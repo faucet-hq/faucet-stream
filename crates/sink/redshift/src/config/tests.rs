@@ -40,6 +40,7 @@ fn validate_checks_the_effective_copy_block() {
         region: None,
         endpoint_url: None,
         credentials: Default::default(),
+        upload_concurrency: 1,
     });
     c.validate().expect("copy block alone is valid");
 
@@ -52,6 +53,7 @@ fn validate_checks_the_effective_copy_block() {
         region: None,
         endpoint_url: None,
         credentials: Default::default(),
+        upload_concurrency: 1,
     });
     assert!(
         c.validate().is_err(),
@@ -157,4 +159,35 @@ fn batch_atomicity_matches_the_write_path() {
     assert_eq!(c.batch_atomicity(), faucet_core::BatchAtomicity::BestEffort);
     let c: RedshiftSinkConfig = serde_json::from_value(serde_json::json!({"host": "h", "database": "db", "user": "u", "credentials": {"type": "password", "config": {"password": "pw"}}, "table_name": "t", "staging_bucket": "b", "iam_role": "arn:x", "batch_size": 0})).unwrap();
     assert_eq!(c.batch_atomicity(), faucet_core::BatchAtomicity::Atomic);
+}
+
+#[test]
+fn upload_concurrency_defaults_to_one_and_is_bounded() {
+    assert_eq!(RedshiftCopySpec::default().upload_concurrency, 1);
+    let spec: RedshiftCopySpec = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(spec.upload_concurrency, 1);
+    for bad in [0usize, 33] {
+        let mut c = base();
+        c.copy = Some(RedshiftCopySpec {
+            staging_bucket: Some("b".into()),
+            iam_role: Some("arn:role".into()),
+            upload_concurrency: bad,
+            ..RedshiftCopySpec::default()
+        });
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("upload_concurrency"),
+            "{bad}"
+        );
+    }
+    let mut c = base();
+    c.copy = Some(RedshiftCopySpec {
+        staging_bucket: Some("b".into()),
+        iam_role: Some("arn:role".into()),
+        upload_concurrency: 32,
+        ..RedshiftCopySpec::default()
+    });
+    assert!(c.validate().is_ok());
 }

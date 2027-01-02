@@ -2991,6 +2991,114 @@ pub fn screen_references(doc: &Value, policy: &ReferencePolicy) -> Result<(), Se
     screen_references_except(doc, policy, &std::collections::BTreeSet::new())
 }
 
+/// Why a ClickHouse connection config, as it will run, may send a password over
+/// plain HTTP to a host the screen cannot show to be private: the host (or the
+/// reason it cannot be judged). Reads only the connection fields (`url` /
+/// `host` + `tls`, `password`); never the password. A tokenised or unparseable
+/// `url` / `host` counts as unjudgeable, and a password in the URL's userinfo
+/// as a password.
+fn clickhouse_plaintext_exposure(cfg: &serde_json::Map<String, Value>) -> Option<String> {
+    let has_password = cfg.get("password").is_some_and(|p| !p.is_null());
+    let (url, host) = (
+        cfg.get("url").and_then(Value::as_str),
+        cfg.get("host").and_then(Value::as_str),
+    );
+    let parsed = match (url, host) {
+        (Some(url), _) => match url::Url::parse(url) {
+            Ok(u) => u,
+            // Unparseable: only a config that carries a password is a concern.
+            Err(_) => return has_password.then(|| format!("an unreadable url ({url})")),
+        },
+        (None, Some(host)) => {
+            if cfg.get("tls").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            let wrapped = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            match url::Url::parse(&format!("http://{wrapped}:1/")) {
+                Ok(u) => u,
+                Err(_) => return has_password.then(|| format!("an unreadable host ({host})")),
+            }
+        }
+        _ => return None,
+    };
+    if parsed.scheme() != "http" || !(has_password || parsed.password().is_some()) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_owned();
+    (!faucet_core::resolve::is_local_host(host.trim_matches(['[', ']']))).then_some(host)
+}
+
+/// The ClickHouse connectors among `nodes` (and a topology's configs) that
+/// would send a password over plain HTTP to a host outside loopback and private
+/// addresses, or whose host cannot be judged.
+fn plaintext_clickhouse_nodes(cfg: &PipelineConfig, nodes: &[ExpandedNode]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |kind: &str, config: &Value| {
+        if kind == "clickhouse"
+            && let Some(c) = config.as_object()
+            && let Some(why) = clickhouse_plaintext_exposure(c)
+        {
+            out.push(why);
+        }
+    };
+    for n in nodes {
+        check(&n.source.kind, &n.source.config);
+        check(&n.sink.kind, &n.sink.config);
+        if let Some(d) = &n.dlq {
+            check(&d.sink.kind, &d.sink.config);
+        }
+    }
+    if nodes.is_empty() {
+        // A topology carries no rows: read the resolved document.
+        fn visit(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(o) => {
+                    if o.get("type").and_then(Value::as_str) == Some("clickhouse")
+                        && let Some(c) = o.get("config").and_then(Value::as_object)
+                        && let Some(why) = clickhouse_plaintext_exposure(c)
+                    {
+                        out.push(why);
+                    }
+                    o.values().for_each(|c| visit(c, out));
+                }
+                Value::Array(a) => a.iter().for_each(|c| visit(c, out)),
+                _ => {}
+            }
+        }
+        visit(&serde_json::to_value(cfg).unwrap_or_default(), &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A config a caller submitted may not send a ClickHouse password over plain
+/// HTTP to a host that is not a loopback or private *address*: the password
+/// would cross the network readable. Runs on the expanded nodes, so variables,
+/// parameters and matrix-row overrides are already merged. A private DNS name
+/// (`http://clickhouse:8123`) is not recognised as private and is refused too:
+/// use `https://` / `tls: true`, or an operator-authored template. Operator
+/// configs only get the connector's WARN.
+fn screen_plaintext_credentials(
+    cfg: &PipelineConfig,
+    nodes: &[ExpandedNode],
+) -> Result<(), ServeError> {
+    let hosts = plaintext_clickhouse_nodes(cfg, nodes);
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    Err(ServeError::Forbidden(format!(
+        "a submitted config may not send a ClickHouse password over plain HTTP to {} (only \
+         loopback and private IP addresses are recognised as private, not private DNS \
+         names); use an `https://` url or `tls: true`",
+        hosts.join(", ")
+    )))
+}
+
 /// The `${…}` load-time references in `doc`, as written.
 fn load_time_tokens(doc: &Value) -> std::collections::BTreeSet<String> {
     use crate::interpolate::{Directive, iter_directives};
@@ -3730,6 +3838,7 @@ pub async fn load_submission_inputs(
         refuse_server_paths_with(&cfg, &[], origin, &refs)?;
         if matches!(origin, BodyOrigin::Caller { .. }) {
             crate::serve::caller_limits::screen(&cfg, &[])?;
+            screen_plaintext_credentials(&cfg, &[])?;
         }
         return Ok(LoadedSubmission {
             default_base: None,
@@ -3757,6 +3866,7 @@ pub async fn load_submission_inputs(
     crate::serve::listen::screen(&nodes, &refs)?;
     if matches!(origin, BodyOrigin::Caller { .. }) {
         crate::serve::caller_limits::screen(&cfg, &nodes)?;
+        screen_plaintext_credentials(&cfg, &nodes)?;
     }
 
     if let Some(t) = &tenant {

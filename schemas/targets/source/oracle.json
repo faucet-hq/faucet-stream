@@ -89,11 +89,21 @@
       "default": 10
     },
     "batch_size": {
-      "description": "Records per emitted page, also used as the fetch array size. `0` emits\nthe whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].",
+      "description": "Records per emitted page. `0` emits the whole result set as one page.\nDefaults to [`DEFAULT_BATCH_SIZE`]. The driver's fetch array is sized by\n[`fetch_array_size`](Self::fetch_array_size), not by this.",
       "type": "integer",
       "format": "uint",
       "minimum": 0,
       "default": 1000
+    },
+    "fetch_array_size": {
+      "description": "Rows the driver fetches per round trip (`1` to `100000`). Unset, it is\n`min(batch_size, 1000)` (1000 when `batch_size` is `0`). The driver\nallocates this many rows times the sum of the maximum widths of every\nselected column, so a large value on a wide row can need gigabytes:\nsize it as array x row width, and raise it only for a narrow result\nread over a high-latency link.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "x-faucet-caller-max": 10000
     },
     "statement_timeout_secs": {
       "description": "Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.",

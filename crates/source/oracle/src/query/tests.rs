@@ -118,6 +118,23 @@ fn plan_incremental_uses_bookmark_or_initial() {
 }
 
 #[test]
+fn cursor_wrap_survives_a_trailing_comment_and_sqlplus_slash() {
+    let ctx = IncrementalCtx {
+        column: "C".into(),
+        start: CursorBookmark::initial(json!(0)),
+    };
+    for q in [
+        "SELECT 1 FROM DUAL -- keep",
+        "SELECT 1 FROM DUAL;\n/",
+        "SELECT q'[;--]' FROM DUAL",
+    ] {
+        let w = cursor_wrap(q, Some(&ctx), false);
+        assert!(w.contains("\n) q WHERE"), "{w}");
+        assert!(!w.contains("keep"), "{w}");
+    }
+}
+
+#[test]
 fn cursor_wrap_filters_with_ge_and_orders() {
     let ctx = IncrementalCtx {
         column: "UPDATED_AT".into(),
@@ -125,7 +142,7 @@ fn cursor_wrap_filters_with_ge_and_orders() {
     };
     assert_eq!(
         cursor_wrap("SELECT * FROM T", Some(&ctx), true),
-        "SELECT * FROM (SELECT * FROM T) q WHERE q.\"UPDATED_AT\" >= :bookmark \
+        "SELECT * FROM (SELECT * FROM T\n) q WHERE q.\"UPDATED_AT\" >= :bookmark \
              ORDER BY q.\"UPDATED_AT\""
     );
     assert!(!cursor_wrap("SELECT 1 FROM DUAL", Some(&ctx), false).contains("ORDER BY"));

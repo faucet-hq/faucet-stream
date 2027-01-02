@@ -272,6 +272,122 @@ async fn a_legacy_datetime_cursor_resumes_on_the_next_run() {
     assert_eq!(ids, vec![4, 3], "a row sharing the DATETIME tick is kept");
 }
 
+/// Every scale of datetime2 / time / datetimeoffset reads with exactly its
+/// own number of fraction digits, and the text it read binds back as an
+/// incremental cursor (`>=`) without a conversion error, so a run resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn temporal_values_have_the_column_scale_and_bind_back_as_cursors() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    for scale in 0u8..=7 {
+        let frac = &"1234567"[..scale as usize];
+        let dot = if scale == 0 { "" } else { "." };
+        exec(
+            &pool,
+            &format!(
+                "CREATE TABLE dbo.ts{scale} (id INT, d2 DATETIME2({scale}), t TIME({scale}), \
+                 dto DATETIMEOFFSET({scale}))"
+            ),
+        )
+        .await;
+        exec(
+            &pool,
+            &format!(
+                "INSERT INTO dbo.ts{scale} VALUES \
+                 (1, '2024-03-01T12:30:45{dot}{frac}', '12:30:45{dot}{frac}', \
+                  '2024-03-01T12:30:45{dot}{frac}+00:00'), \
+                 (2, '2024-03-01T12:30:46{dot}{frac}', '12:30:46{dot}{frac}', \
+                  '2024-03-01T12:30:46{dot}{frac}-08:30')"
+            ),
+        )
+        .await;
+        let mut scfg = MssqlSourceConfig::new(
+            cfg.connection_url.clone().unwrap(),
+            format!("SELECT id, d2, t, dto FROM dbo.ts{scale} ORDER BY id"),
+        );
+        scfg.connection.tls = cfg.tls.clone();
+        let source = MssqlSource::new(scfg.clone()).await.expect("source");
+        let rows = source.fetch_all().await.expect("fetch");
+        assert_eq!(
+            rows[0]["d2"],
+            Value::from(format!("2024-03-01T12:30:45{dot}{frac}"))
+        );
+        assert_eq!(rows[0]["t"], Value::from(format!("12:30:45{dot}{frac}")));
+        assert_eq!(
+            rows[0]["dto"],
+            Value::from(format!("2024-03-01T12:30:45{dot}{frac}Z"))
+        );
+        assert_eq!(
+            rows[1]["dto"],
+            Value::from(format!("2024-03-01T12:30:46{dot}{frac}-08:30"))
+        );
+
+        // The text it rendered is a valid `>=` bound for each of the three.
+        for column in ["d2", "t", "dto"] {
+            let mut inc = scfg.clone();
+            // The incremental wrap orders by the cursor itself: a top-level
+            // ORDER BY cannot sit inside the derived table.
+            inc.query = format!("SELECT id, d2, t, dto FROM dbo.ts{scale}");
+            inc.replication = MssqlReplication::Incremental {
+                column: column.into(),
+                initial_value: rows[0][column].clone(),
+            };
+            let source = MssqlSource::new(inc).await.expect("source");
+            let (got, _) = source
+                .fetch_all_incremental()
+                .await
+                .unwrap_or_else(|e| panic!("scale {scale} {column} did not bind back: {e}"));
+            assert_eq!(
+                got.len(),
+                2,
+                "scale {scale} {column}: both rows are at or past the bound"
+            );
+        }
+    }
+}
+
+/// A bookmark an earlier release stored with a nine-digit fraction resumes
+/// (it is accepted once; boundary rows may be read again, never skipped).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_nine_digit_bookmark_resumes_without_loss() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    exec(&pool, "CREATE TABLE dbo.old (id INT, at DATETIME2(7))").await;
+    exec(
+        &pool,
+        "INSERT INTO dbo.old VALUES (1, '2024-03-01T12:30:45.1234567'), \
+         (2, '2024-03-01T12:30:46.0000000')",
+    )
+    .await;
+    let mut scfg = MssqlSourceConfig::new(
+        cfg.connection_url.clone().unwrap(),
+        "SELECT id, at FROM dbo.old",
+    );
+    scfg.connection.tls = cfg.tls.clone();
+    scfg.replication = MssqlReplication::Incremental {
+        column: "at".into(),
+        initial_value: Value::from("2000-01-01T00:00:00"),
+    };
+    let source = MssqlSource::new(scfg).await.expect("source");
+    source
+        .apply_start_bookmark(serde_json::json!({
+            "value": "2024-03-01T12:30:45.123456700",
+            "boundary": null
+        }))
+        .await
+        .unwrap();
+    let (rows, _) = source.fetch_all_incremental().await.expect("resume");
+    let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert!(
+        ids.contains(&1) && ids.contains(&2),
+        "nothing at or past the bookmark is lost: {ids:?}"
+    );
+}
+
 // ── PK-range sharding (Mode B, #262) ────────────────────────────────────────
 
 /// The core Mode B correctness guarantee: enumerating a source into N shards and

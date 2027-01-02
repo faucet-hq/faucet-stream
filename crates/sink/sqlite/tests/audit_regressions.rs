@@ -540,3 +540,36 @@ async fn allow_suppressed_inserts_accepts_a_suppressed_row_and_reports_it_skippe
     let rows = query(&url, "SELECT count(*) FROM ev").await;
     assert_eq!(rows[0].get::<i64, _>(0), 1);
 }
+
+/// P12: the journal's indexes are built once, by a page whose transaction
+/// committed; later pages do not re-issue the `CREATE INDEX` statements.
+#[tokio::test]
+async fn journal_indexes_are_built_once_after_a_commit() {
+    let (_dir, url) =
+        fresh_db(&["CREATE TABLE m (id INTEGER PRIMARY KEY, v TEXT, _faucet_run_id TEXT)"]).await;
+    let sink = SqliteSink::new(with_rollback(
+        config(&url, "m", WriteMode::Upsert, &["id"]),
+        "r1",
+        false,
+    ))
+    .await
+    .unwrap();
+    sink.write_batch(&[json!({"id": 1, "v": "a", "_faucet_run_id": "r1"})])
+        .await
+        .unwrap();
+    let indexes = |sql: &'static str| query(&url, sql);
+    let built = indexes(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'faucet_run_journal_last_touch'",
+    )
+    .await;
+    assert_eq!(built.len(), 1, "the first committed page built the index");
+    query(&url, "DROP INDEX faucet_run_journal_last_touch").await;
+    sink.write_batch(&[json!({"id": 2, "v": "b", "_faucet_run_id": "r1"})])
+        .await
+        .unwrap();
+    let again = indexes(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'faucet_run_journal_last_touch'",
+    )
+    .await;
+    assert!(again.is_empty(), "a later page did not re-issue the DDL");
+}

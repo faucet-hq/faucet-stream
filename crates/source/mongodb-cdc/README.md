@@ -303,13 +303,17 @@ A library caller that reads the same source instance again without a stored book
 
 - `earliest` opens at the oldest entry still in the oplog (read from `local.oplog.rs`), so it works on a replica set whose oplog has rolled; without read access to `local` — and always on a sharded cluster, where each shard keeps its own oplog behind mongos — it falls back to the beginning of time with a warning. A fresh `now` start persists the position it opened at before any change arrives, so a quiet first cycle followed by writes between runs loses nothing: the next run resumes from that position.
 
-State keys (one per scope) so that two pipelines on different scopes never collide:
+State keys name the cluster and the scope, so two pipelines on different clusters or scopes never collide:
 
 | Scope | State key |
 |-------|-----------|
-| Cluster | `mongodb-cdc:cluster` |
-| Database `mydb` | `mongodb-cdc:db:mydb` |
-| Collection `mydb.mycoll` | `mongodb-cdc:coll:mydb.mycoll` |
+| Cluster | `mongodb-cdc:<cluster>:cluster` |
+| Database `mydb` | `mongodb-cdc:<cluster>:db:mydb` |
+| Collection `mydb.mycoll` | `mongodb-cdc:<cluster>:coll:mydb.mycoll` |
+
+`<cluster>` is `rs..<name>` when the connection URI carries `replicaSet=<name>`, so replacing a member, editing the host list or switching to `mongodb+srv://` keeps the key and the bookmark. Without `replicaSet` it is the sorted, lower-cased host list (joined with `..`; credentials and other options are never part of it), and **editing that list changes the key**: the run would start from `start_from` (default `now`) and skip the changes in between. Add `replicaSet` to the URI, or set an explicit state key (the CLI always does: its executor overrides the key with `<name>::<row>`), so a host edit cannot move the position.
+
+Earlier releases used `mongodb-cdc:cluster` / `:db:<db>` / `:coll:<db>.<coll>`, which named no cluster and so could be shared by two clusters. Such a bookmark is **not adopted automatically**: when the new key is empty and the old one holds a bookmark the run fails naming both keys. If the old bookmark is this cluster's, read it with `faucet state show <old key>` and copy it with `faucet state set <new key> <bookmark>`; to start fresh, delete the old key.
 
 Durability is **per-page, not per-event**: the bookmark is saved once per emitted page (every `batch_size` events). A crash mid-page replays at most `batch_size` events on the next run — at-least-once unless you also enable effectively-once delivery.
 

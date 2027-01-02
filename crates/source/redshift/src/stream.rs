@@ -11,9 +11,10 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use faucet_common_redshift::data_api::{self, DataColumn, Effect};
+use faucet_common_redshift::data_api::{self, Effect};
 use faucet_common_redshift::{DataApiClient, RedshiftPool};
 use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+use faucet_core::util::sql_scan::{Lex, replace_code_token, trim_statement};
 use faucet_core::util::{quote_ident, substitute_context_bind_params};
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use serde_json::Value;
@@ -39,28 +40,78 @@ enum Backend {
     /// The PostgreSQL wire protocol (`password`, `iam`).
     Wire(RedshiftPool),
     /// The Redshift Data API over HTTPS (`redshift_data_api`).
-    DataApi(Box<DataApiClient>),
+    DataApi(std::sync::Arc<DataApiClient>),
 }
 
 /// A backend ready to run a query: the wire pool with fresh credentials, or
 /// the Data API client.
 enum Conn<'a> {
     Wire(sqlx::PgPool),
-    DataApi(&'a DataApiClient),
+    DataApi(&'a std::sync::Arc<DataApiClient>),
 }
 
 /// Where the rows of a running query come from.
 enum Cursor<'a> {
     Wire(futures::stream::BoxStream<'a, Result<sqlx::postgres::PgRow, sqlx::Error>>),
     DataApi {
-        api: &'a DataApiClient,
-        id: String,
-        token: Option<String>,
-        columns: Vec<DataColumn>,
+        /// The result's pages, fetched and decoded one ahead of the reader on
+        /// a task of their own (dropped, and so stopped, once the result is
+        /// read or the cursor is). `None` when there is nothing to read.
+        pages: Option<PageStream>,
+        /// Whether the columns were checked for duplicates (first page).
+        checked: bool,
         done: bool,
         /// Evidence that the pages add up to the whole result.
         walk: PageWalk,
     },
+}
+
+/// Decoded Data API pages in result order; `None` marks the end of the result.
+type PageStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<Option<data_api::JsonPage>, FaucetError>> + Send>,
+>;
+
+/// Where the next page of a Data API result starts.
+enum Link {
+    Start,
+    Token(String),
+    End,
+}
+
+/// The pages of statement `id`, one ahead of the reader. Reading the next page
+/// acknowledges nothing (a finished statement's result is read-only and stays
+/// on the service), so it is safe to do before the previous page is written;
+/// peak memory is the page being read plus the one fetched ahead, each at most
+/// the service's 1 MiB page (the `GetStatementResult` page cap). The chain is a
+/// token chain, so only one page is ever in flight.
+fn read_pages(
+    api: std::sync::Arc<DataApiClient>,
+    calls: faucet_core::io::CallContext,
+    id: String,
+) -> PageStream {
+    let link = std::sync::Arc::new(Mutex::new(Link::Start));
+    Box::pin(faucet_core::batching::prefetch_ordered(
+        std::iter::repeat(()),
+        1,
+        move |()| {
+            let (api, calls, id, link) = (api.clone(), calls.clone(), id.clone(), link.clone());
+            async move {
+                let token = match std::mem::replace(
+                    &mut *link.lock().expect("page link poisoned"),
+                    Link::End,
+                ) {
+                    Link::End => return Ok(None),
+                    Link::Start => None,
+                    Link::Token(t) => Some(t),
+                };
+                let page = api.result_json_page(&calls, &id, token.as_deref()).await?;
+                if let Some(next) = &page.next_token {
+                    *link.lock().expect("page link poisoned") = Link::Token(next.clone());
+                }
+                Ok(Some(page))
+            }
+        },
+    ))
 }
 
 /// The most consecutive empty pages a Data API result may serve: a service
@@ -136,7 +187,7 @@ impl RedshiftSource {
         config.validate()?;
         let backend = match DataApiClient::from_connection(&config.connection, FaucetError::Source)?
         {
-            Some(api) => Backend::DataApi(Box::new(api)),
+            Some(api) => Backend::DataApi(std::sync::Arc::new(api)),
             None => Backend::Wire(faucet_common_redshift::connect_lazy(
                 &config.connection,
                 config.max_connections,
@@ -201,14 +252,16 @@ impl RedshiftSource {
             return (sql, binds);
         };
         let cast = bookmark_cast(cast, &ctx.start.value);
-        if sql.contains(BOOKMARK_TOKEN) {
-            let marker = format!("CAST(${} AS {cast})", binds.len() + 1);
-            sql = sql.replace(BOOKMARK_TOKEN, &marker);
+        let marker = format!("CAST(${} AS {cast})", binds.len() + 1);
+        let (rewritten, found) =
+            replace_code_token(&sql, BOOKMARK_TOKEN, Lex::Redshift, |_| marker.clone());
+        if found > 0 {
+            sql = rewritten;
             binds.push(ctx.start.value.clone());
         }
         binds.push(ctx.start.value.clone());
         let c = quote_ident(&ctx.column);
-        let inner = sql.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        let inner = trim_statement(&sql, Lex::Redshift);
         (
             format!(
                 "SELECT * FROM ({inner}\n) AS q WHERE q.{c} >= CAST(${n} AS {cast}) ORDER BY q.{c}",
@@ -252,7 +305,8 @@ impl RedshiftSource {
     ) -> Result<Vec<(String, String, Option<bool>)>, FaucetError> {
         use sqlx::Executor;
         let (probe, binds) = self.resolve_query(context, None, "");
-        let probe = probe.replace(BOOKMARK_TOKEN, "NULL");
+        let (probe, _) =
+            replace_code_token(&probe, BOOKMARK_TOKEN, Lex::Redshift, |_| "NULL".into());
         let calls = self.calls.get();
         match &self.backend {
             Backend::Wire(pool) => {
@@ -278,7 +332,7 @@ impl RedshiftSource {
                     .collect())
             }
             Backend::DataApi(api) => {
-                let inner = probe.trim_end_matches(|ch: char| ch.is_whitespace() || ch == ';');
+                let inner = trim_statement(&probe, Lex::Redshift);
                 let sql = format!("SELECT * FROM ({inner}\n) AS q LIMIT 0");
                 let (columns, _) = api
                     .query(&calls, &data_api::named_parameters(&sql, &binds))
@@ -304,12 +358,12 @@ impl RedshiftSource {
                 let done = api
                     .execute(calls, Effect::Read, &data_api::named_parameters(sql, binds))
                     .await?;
+                let has_rows = done.has_result_set;
                 Ok(Cursor::DataApi {
-                    api,
-                    id: done.id,
-                    token: None,
-                    columns: Vec::new(),
-                    done: !done.has_result_set,
+                    pages: has_rows
+                        .then(|| read_pages(std::sync::Arc::clone(api), calls.clone(), done.id)),
+                    checked: false,
+                    done: !has_rows,
                     walk: PageWalk::default(),
                 })
             }
@@ -351,32 +405,38 @@ impl RedshiftSource {
                 Ok((rows, exhausted))
             }
             Cursor::DataApi {
-                api,
-                id,
-                token,
-                columns,
+                pages,
+                checked,
                 done,
                 walk,
             } => {
+                use futures::StreamExt;
                 if *done {
                     return Ok((Vec::new(), true));
                 }
-                let page = api.result_page(calls, id, token.as_deref()).await?;
-                if columns.is_empty() {
+                let next = match pages.as_mut() {
+                    Some(stream) => stream.next().await.transpose()?.flatten(),
+                    None => None,
+                };
+                let Some(page) = next else {
+                    // The chain ended without a page: the result is read.
+                    *pages = None;
+                    *done = true;
+                    return Ok((Vec::new(), true));
+                };
+                if !*checked {
                     faucet_core::util::check_unique_columns(
                         "Redshift",
                         page.columns.iter().map(|c| c.name.as_str()),
                     )?;
-                    *columns = page.columns;
+                    *checked = true;
                 }
-                let rows = page
-                    .rows
-                    .iter()
-                    .map(|f| data_api::row_to_json(columns, f).map(Value::Object))
-                    .collect::<Result<_, _>>()?;
-                let rows: Vec<Value> = rows;
+                let rows = page.rows;
                 *done = walk.page(rows.len(), page.total_rows, page.next_token.as_deref())?;
-                *token = page.next_token;
+                if *done {
+                    // Stops the read-ahead, if one is running.
+                    *pages = None;
+                }
                 Ok((rows, *done))
             }
         }

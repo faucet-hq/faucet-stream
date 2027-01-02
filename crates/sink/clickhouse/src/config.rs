@@ -14,6 +14,15 @@ fn default_wait_for_async_insert() -> bool {
 }
 
 /// Configuration for [`ClickHouseSink`](crate::ClickHouseSink).
+/// Default of [`ClickHouseSinkConfig::max_insert_bytes`].
+pub const DEFAULT_MAX_INSERT_BYTES: usize = 32 * 1024 * 1024;
+const MIN_INSERT_BYTES: usize = 1024;
+const MAX_INSERT_BYTES: usize = 1024 * 1024 * 1024;
+
+fn default_max_insert_bytes() -> usize {
+    DEFAULT_MAX_INSERT_BYTES
+}
+
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClickHouseSinkConfig {
     /// Connection settings (`url` or `host`, `database`, credentials).
@@ -66,6 +75,18 @@ pub struct ClickHouseSinkConfig {
     /// [`commit_rows`](Self::commit_rows) for the default when both are unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_bytes: Option<usize>,
+    /// Estimated serialized bytes after which an accumulated commit group is
+    /// split into a further `INSERT` request (default 32 MiB, `1024` to 1 GiB).
+    ///
+    /// The accumulator exists to make few large inserts (each creating parts
+    /// the server must merge); splitting a group at `batch_size` rows would
+    /// undo it, so groups split by size only. A failed request fails the rows
+    /// of its chunk (at most this many bytes), never more than the group.
+    /// `batch_size` still bounds each request on the per-page paths
+    /// (exactly-once, dead-letter queue, staging).
+    #[serde(default = "default_max_insert_bytes")]
+    #[schemars(extend("x-faucet-caller-max" = 67_108_864))]
+    pub max_insert_bytes: usize,
     /// Enable ClickHouse [asynchronous inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts)
     /// (`async_insert=1`): the server buffers rows and flushes them in the
     /// background, which greatly improves throughput for many small inserts.
@@ -156,6 +177,7 @@ impl ClickHouseSinkConfig {
             create_table: default_create_table(),
             commit_rows: None,
             commit_bytes: None,
+            max_insert_bytes: default_max_insert_bytes(),
             async_insert: false,
             wait_for_async_insert: default_wait_for_async_insert(),
             staging: None,
@@ -184,6 +206,13 @@ impl ClickHouseSinkConfig {
     pub fn validate(&self) -> Result<(), FaucetError> {
         self.connection.validate_for_sink()?;
         validate_batch_size(self.batch_size)?;
+        if !(MIN_INSERT_BYTES..=MAX_INSERT_BYTES).contains(&self.max_insert_bytes) {
+            return Err(FaucetError::Config(format!(
+                "ClickHouse sink: `max_insert_bytes` must be between {MIN_INSERT_BYTES} and \
+                 {MAX_INSERT_BYTES}, got {}",
+                self.max_insert_bytes
+            )));
+        }
         if self.table.trim().is_empty() {
             return Err(FaucetError::Config(
                 "ClickHouse sink requires a non-empty `table`".into(),
@@ -252,6 +281,24 @@ mod tests {
         .unwrap();
         assert!(cfg.async_insert);
         assert!(!cfg.wait_for_async_insert);
+    }
+
+    #[test]
+    fn max_insert_bytes_is_bounded() {
+        let mut cfg = ClickHouseSinkConfig::new("http://h:8123", "t");
+        assert_eq!(cfg.max_insert_bytes, DEFAULT_MAX_INSERT_BYTES);
+        assert!(cfg.validate().is_ok());
+        cfg.max_insert_bytes = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_insert_bytes")
+        );
+        cfg.max_insert_bytes = MAX_INSERT_BYTES + 1;
+        assert!(cfg.validate().is_err());
+        cfg.max_insert_bytes = MAX_INSERT_BYTES;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

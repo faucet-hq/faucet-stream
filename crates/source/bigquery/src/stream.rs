@@ -248,6 +248,22 @@ impl BigQuerySource {
             .map_err(settle)
     }
 
+    /// A guard that cancels the query job unless it is finished: on an error
+    /// or timeout the read awaits a bounded cancel, and a reader that goes
+    /// away (run cancel, a consumer that stops early) spawns one on drop.
+    fn job_guard(
+        &self,
+        job_id: &str,
+        location: Option<String>,
+    ) -> faucet_common_bigquery::cancel::JobGuard {
+        faucet_common_bigquery::cancel::JobGuard::new(
+            self.client.clone(),
+            self.config.project_id.clone(),
+            job_id.to_string(),
+            location,
+        )
+    }
+
     /// Retry transient BigQuery failures with `policy` instead of the
     /// default (five attempts) — how the CLI applies a pipeline's
     /// `resilience.retry`. Call before the pipeline installs its context.
@@ -357,9 +373,10 @@ impl BigQuerySource {
             FaucetError::Source("BigQuery jobs.query returned a jobReference with no jobId".into())
         })?;
         let poll_started = std::time::Instant::now();
+        let mut job_guard = self.job_guard(job_id, job_ref.location.clone());
         let job = loop {
             self.roundtrips.record("job");
-            let job = self
+            let polled = self
                 .calls
                 .call("job", || async {
                     faucet_common_bigquery::raw::tolerant_get_job(
@@ -373,18 +390,38 @@ impl BigQuerySource {
                     .map_err(|e| bq_error(format!("BigQuery jobs.get failed: {e}"), &e))
                 })
                 .await
-                .map_err(settle)?;
-            if job_finished(job.status.as_ref(), job_id)? {
-                break job;
+                .map_err(settle);
+            let job = match polled {
+                Ok(job) => job,
+                Err(e) => {
+                    job_guard.cancel().await;
+                    return Err(e);
+                }
+            };
+            match job_finished(job.status.as_ref(), job_id) {
+                Ok(true) => {
+                    job_guard.finish();
+                    break job;
+                }
+                Ok(false) => {}
+                // The job ended in error: nothing left to cancel.
+                Err(e) => {
+                    job_guard.finish();
+                    return Err(e);
+                }
             }
             let poll_timeout = self.config.poll_timeout;
             if !poll_timeout.is_zero() && poll_started.elapsed() >= poll_timeout {
+                let how = job_guard.cancel().await;
                 return Err(FaucetError::Source(format!(
-                    "BigQuery job '{job_id}' did not complete within poll_timeout ({}s)",
+                    "BigQuery job '{job_id}' did not complete within poll_timeout ({}s); {how}",
                     poll_timeout.as_secs()
                 )));
             }
-            self.calls.wait(Duration::from_millis(200)).await?;
+            if let Err(e) = self.calls.wait(Duration::from_millis(200)).await {
+                job_guard.cancel().await;
+                return Err(e);
+            }
         };
         let dest = job
             .configuration
@@ -976,6 +1013,10 @@ impl faucet_core::Source for BigQuerySource {
         let mut fields = fields;
         let poll_timeout = self.config.poll_timeout;
         let poll_started = std::time::Instant::now();
+        let mut job_guard = self.job_guard(&job_id, job_location.clone());
+        if job_complete {
+            job_guard.finish();
+        }
 
         // Either keep polling until jobComplete, or keep paging until
         // pageToken vanishes. The two reasons we'd loop again share one
@@ -990,20 +1031,31 @@ impl faucet_core::Source for BigQuerySource {
 
             self.roundtrips.record("poll");
 
-            let resp = self.get_query_results(&job_id, params).await?;
+            let resp = match self.get_query_results(&job_id, params).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    job_guard.cancel().await;
+                    return Err(e);
+                }
+            };
 
             job_complete = resp.job_complete.unwrap_or(false);
             if !job_complete {
                 // `poll_timeout == 0` disables the cap (poll forever).
                 if !poll_timeout.is_zero() && poll_started.elapsed() >= poll_timeout {
+                    let how = job_guard.cancel().await;
                     return Err(FaucetError::Source(format!(
-                        "BigQuery job '{job_id}' did not complete within poll_timeout ({}s)",
+                        "BigQuery job '{job_id}' did not complete within poll_timeout ({}s); {how}",
                         poll_timeout.as_secs()
                     )));
                 }
-                self.calls.wait(Duration::from_millis(200)).await?;
+                if let Err(e) = self.calls.wait(Duration::from_millis(200)).await {
+                    job_guard.cancel().await;
+                    return Err(e);
+                }
                 continue;
             }
+            job_guard.finish();
 
             // Fill in the schema from the first complete page if `jobs.query`
             // returned 200 without one (happens when the statement timeout
@@ -1122,6 +1174,10 @@ impl faucet_core::Source for BigQuerySource {
             let (job_id, job_location) = job_reference(&initial)?;
             let poll_timeout = self.config.poll_timeout;
             let poll_started = std::time::Instant::now();
+            let mut job_guard = self.job_guard(&job_id, job_location.clone());
+            if job_complete {
+                job_guard.finish();
+            }
 
             while !job_complete || page_token.is_some() {
                 let params = GetQueryResultsParameters {
@@ -1133,20 +1189,31 @@ impl faucet_core::Source for BigQuerySource {
 
                 self.roundtrips.record("poll");
 
-                let resp = self.get_query_results(&job_id, params).await?;
+                let resp = match self.get_query_results(&job_id, params).await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        job_guard.cancel().await;
+                        Err(e)?
+                    }
+                };
 
                 job_complete = resp.job_complete.unwrap_or(false);
                 if !job_complete {
                     // `poll_timeout == 0` disables the cap (poll forever).
                     if !poll_timeout.is_zero() && poll_started.elapsed() >= poll_timeout {
+                        let how = job_guard.cancel().await;
                         Err(FaucetError::Source(format!(
-                            "BigQuery job '{job_id}' did not complete within poll_timeout ({}s)",
+                            "BigQuery job '{job_id}' did not complete within poll_timeout ({}s); {how}",
                             poll_timeout.as_secs()
                         )))?;
                     }
-                    self.calls.wait(Duration::from_millis(200)).await?;
+                    if let Err(e) = self.calls.wait(Duration::from_millis(200)).await {
+                        job_guard.cancel().await;
+                        Err(e)?
+                    }
                     continue;
                 }
+                job_guard.finish();
 
                 if fields.is_empty()
                     && let Some(s) = resp.schema.as_ref()

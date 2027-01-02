@@ -249,6 +249,11 @@ impl faucet_core::Sink for IcebergSink {
     faucet_core::forward_sink!(inner);
 }
 
+/// Whether `e` reports that the thing being created already exists.
+fn is_already_exists(e: &iceberg::Error, kind: iceberg::ErrorKind) -> bool {
+    e.kind() == kind
+}
+
 impl IcebergDriver {
     async fn new(config: IcebergSinkConfig) -> Result<Self, FaucetError> {
         // `validate()` enforces append-only (rejects upsert/delete/overwrite)
@@ -534,65 +539,109 @@ impl IcebergDriver {
 
         let table_ident = TableIdent::new(ns.clone(), table_name.clone());
 
-        let table =
-            if self.catalog.table_exists(&table_ident).await.map_err(|e| {
-                FaucetError::Sink(format!("iceberg: table_exists check failed: {e}"))
-            })? {
-                // Table was created between `new()` and first write — just load it.
-                self.catalog
-                    .load_table(&table_ident)
+        let table = if self
+            .catalog
+            .table_exists(&table_ident)
+            .await
+            .map_err(|e| FaucetError::Sink(format!("iceberg: table_exists check failed: {e}")))?
+        {
+            // Table was created between `new()` and first write — just load it.
+            self.catalog
+                .load_table(&table_ident)
+                .await
+                .map_err(|e| FaucetError::Sink(format!("iceberg: load_table failed: {e}")))?
+        } else {
+            // Ensure the namespace exists before creating the table.
+            // Some catalogs (e.g. REST when pre-configured, Glue) auto-create
+            // namespaces; others (SQL, HMS) require an explicit
+            // `create_namespace` call.  We call it unconditionally when
+            // `create_if_missing: true` and swallow `AlreadyExists` errors so
+            // the sink is idempotent whether or not the namespace pre-exists.
+            let ns_exists = self.catalog.namespace_exists(&ns).await.map_err(|e| {
+                FaucetError::Sink(format!("iceberg: namespace_exists check failed: {e}"))
+            })?;
+            if !ns_exists {
+                match self
+                    .catalog
+                    .create_namespace(&ns, std::collections::HashMap::new())
                     .await
-                    .map_err(|e| FaucetError::Sink(format!("iceberg: load_table failed: {e}")))?
-            } else {
-                // Ensure the namespace exists before creating the table.
-                // Some catalogs (e.g. REST when pre-configured, Glue) auto-create
-                // namespaces; others (SQL, HMS) require an explicit
-                // `create_namespace` call.  We call it unconditionally when
-                // `create_if_missing: true` and swallow `AlreadyExists` errors so
-                // the sink is idempotent whether or not the namespace pre-exists.
-                let ns_exists = self.catalog.namespace_exists(&ns).await.map_err(|e| {
-                    FaucetError::Sink(format!("iceberg: namespace_exists check failed: {e}"))
-                })?;
-                if !ns_exists {
-                    self.catalog
-                        .create_namespace(&ns, std::collections::HashMap::new())
-                        .await
-                        .map_err(|e| {
-                            FaucetError::Sink(format!(
+                {
+                    Ok(_) => {}
+                    // Another writer created it between the check and the
+                    // create: that is the outcome we wanted.
+                    Err(e) if is_already_exists(&e, iceberg::ErrorKind::NamespaceAlreadyExists) => {
+                    }
+                    Err(e) => {
+                        // A catalog that does not map a unique-key violation
+                        // to `NamespaceAlreadyExists` (the SQL catalog reports
+                        // `Unexpected`) still lost the race to a writer that
+                        // created it: look again before failing.
+                        if !self.catalog.namespace_exists(&ns).await.unwrap_or(false) {
+                            return Err(FaucetError::Sink(format!(
                                 "iceberg: create_namespace {:?} failed: {e}",
                                 self.config.namespace
-                            ))
-                        })?;
+                            )));
+                        }
+                    }
                 }
+            }
 
-                // Build partition spec from config, resolving source column IDs.
-                let partition_spec =
-                    Self::build_partition_spec(&self.config.partition_spec, &iceberg_schema)?;
+            // Build partition spec from config, resolving source column IDs.
+            let partition_spec =
+                Self::build_partition_spec(&self.config.partition_spec, &iceberg_schema)?;
 
-                // The `TableCreation` TypedBuilder uses type-state, so the two
-                // branches (with/without partition_spec) produce different builder
-                // types. We fully build in each arm rather than trying to hold a
-                // partially-built builder in a variable.
-                let creation = if let Some(ps) = partition_spec {
-                    TableCreation::builder()
-                        .name(table_name)
-                        .schema(iceberg_schema)
-                        .partition_spec(ps)
-                        .properties(self.config.snapshot_properties.clone())
-                        .build()
-                } else {
-                    TableCreation::builder()
-                        .name(table_name)
-                        .schema(iceberg_schema)
-                        .properties(self.config.snapshot_properties.clone())
-                        .build()
-                };
-
-                self.catalog
-                    .create_table(&ns, creation)
-                    .await
-                    .map_err(|e| FaucetError::Sink(format!("iceberg: create_table failed: {e}")))?
+            // The `TableCreation` TypedBuilder uses type-state, so the two
+            // branches (with/without partition_spec) produce different builder
+            // types. We fully build in each arm rather than trying to hold a
+            // partially-built builder in a variable.
+            let creation = if let Some(ps) = partition_spec {
+                TableCreation::builder()
+                    .name(table_name)
+                    .schema(iceberg_schema)
+                    .partition_spec(ps)
+                    .properties(self.config.snapshot_properties.clone())
+                    .build()
+            } else {
+                TableCreation::builder()
+                    .name(table_name)
+                    .schema(iceberg_schema)
+                    .properties(self.config.snapshot_properties.clone())
+                    .build()
             };
+
+            match self.catalog.create_table(&ns, creation).await {
+                Ok(table) => table,
+                // A concurrent first writer created it: load theirs (this
+                // is a create, so it is never retried, only reconciled).
+                Err(e) if is_already_exists(&e, iceberg::ErrorKind::TableAlreadyExists) => {
+                    self.catalog.load_table(&table_ident).await.map_err(|e| {
+                        FaucetError::Sink(format!(
+                            "iceberg: load_table after a concurrent create failed: {e}"
+                        ))
+                    })?
+                }
+                Err(e) => {
+                    // As for the namespace: a create that failed because
+                    // another writer's create won is not a failure.
+                    if self
+                        .catalog
+                        .table_exists(&table_ident)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.catalog.load_table(&table_ident).await.map_err(|e| {
+                            FaucetError::Sink(format!(
+                                "iceberg: load_table after a concurrent create failed: {e}"
+                            ))
+                        })?
+                    } else {
+                        return Err(FaucetError::Sink(format!(
+                            "iceberg: create_table failed: {e}"
+                        )));
+                    }
+                }
+            }
+        };
         Ok(table)
     }
 
@@ -609,7 +658,14 @@ impl IcebergDriver {
             let writer = calls
                 .call_once(
                     "write",
-                    TableWriter::new(table, compression, self.config.target_file_size_mb),
+                    TableWriter::new(
+                        table,
+                        compression,
+                        self.config.target_file_size_mb,
+                        self.config
+                            .max_buffered_write_mb
+                            .saturating_mul(1024 * 1024),
+                    ),
                 )
                 .await?;
             state.writer = Some(writer);
@@ -1953,5 +2009,15 @@ mod tests {
                     .contains("cannot verify the commit watermark")
             );
         }
+    }
+
+    #[test]
+    fn already_exists_is_recognised_by_kind() {
+        use iceberg::ErrorKind;
+        let e = iceberg::Error::new(ErrorKind::TableAlreadyExists, "t");
+        assert!(is_already_exists(&e, ErrorKind::TableAlreadyExists));
+        assert!(!is_already_exists(&e, ErrorKind::NamespaceAlreadyExists));
+        let other = iceberg::Error::new(ErrorKind::Unexpected, "x");
+        assert!(!is_already_exists(&other, ErrorKind::TableAlreadyExists));
     }
 }

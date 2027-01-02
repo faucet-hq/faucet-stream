@@ -86,44 +86,119 @@ fn opt_param(v: Option<&str>) -> DuckValue {
     v.map_or(DuckValue::Null, |s| DuckValue::Text(s.to_string()))
 }
 
+/// What the sink knows about its target table within one transaction.
+#[derive(Debug, Clone, Default)]
+struct TableInfo {
+    /// Every column in declared order, generated ones included (a field that
+    /// names one is not a new column).
+    columns: Vec<String>,
+    /// Lower-cased names of generated columns: DuckDB rejects an `INSERT` that
+    /// lists one, so they are never written (their values are dropped).
+    generated: HashSet<String>,
+    /// Tz-less timestamp columns, whose offset-bearing ISO strings are
+    /// converted to UTC before binding.
+    naive_ts: HashSet<String>,
+    /// Upper-cased `data_type` per column.
+    types: std::collections::HashMap<String, String>,
+    /// The catalog and schema the target resolved to (where an appender
+    /// writes, the same table the columns were read from).
+    catalog: String,
+    schema: String,
+    name: String,
+}
+
+impl TableInfo {
+    /// The columns a write may name, in declared order.
+    fn writable(&self) -> impl Iterator<Item = &String> {
+        self.columns
+            .iter()
+            .filter(|c| !self.generated.contains(&c.to_ascii_lowercase()))
+    }
+}
+
 /// The target's columns in declared order, read from the one table an INSERT
 /// into `table` resolves to — never a same-named table or view in another
 /// schema or attached database.
 ///
 /// Also returns the tz-less timestamp columns, whose offset-bearing ISO
-/// strings are converted to UTC before binding.
-fn table_columns(
-    conn: &Connection,
-    table: &str,
-) -> Result<(Vec<String>, HashSet<String>), FaucetError> {
+/// strings are converted to UTC before binding, each column's type, and the
+/// generated columns (found by asking DuckDB's own binder, see
+/// [`generated_columns`]).
+fn table_info(conn: &Connection, table: &str) -> Result<TableInfo, FaucetError> {
     let (catalog, schema, name) = split_qualified(table);
     let mut stmt = conn
         .prepare(
-            "SELECT column_name, data_type FROM information_schema.columns \
+            "SELECT column_name, data_type, column_default, table_catalog, table_schema \
+             FROM information_schema.columns \
              WHERE table_catalog = coalesce(?, current_database()) \
                AND table_schema = coalesce(?, current_schema()) \
                AND table_name = ? \
              ORDER BY ordinal_position",
         )
         .map_err(|e| FaucetError::Sink(format!("failed to query table columns: {e}")))?;
-    let rows = stmt
+    #[allow(clippy::type_complexity)] // one catalog row, read once
+    let rows: Vec<(String, String, Option<String>, String, String)> = stmt
         .query_map(
             duckdb::params_from_iter([
                 opt_param(catalog),
                 opt_param(schema),
                 DuckValue::Text(name.to_string()),
             ]),
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )
         .map_err(|e| FaucetError::Sink(format!("failed to query table columns: {e}")))?
-        .collect::<Result<Vec<(String, String)>, _>>()
+        .collect::<Result<_, _>>()
         .map_err(|e| FaucetError::Sink(format!("failed to decode table columns: {e}")))?;
-    let naive_ts = rows
+    let mut info = TableInfo::default();
+    if let Some((_, _, _, cat, sch)) = rows.first() {
+        info.catalog = cat.clone();
+        info.schema = sch.clone();
+    }
+    info.name = name.to_string();
+    let mut defaulted = Vec::new();
+    for (column, ty, default, _, _) in rows {
+        if is_naive_timestamp(&ty) {
+            info.naive_ts.insert(column.clone());
+        }
+        if default.is_some() {
+            defaulted.push(column.clone());
+        }
+        info.types.insert(column.clone(), ty.to_ascii_uppercase());
+        info.columns.push(column);
+    }
+    info.generated = generated_columns(conn, table, &defaulted);
+    Ok(info)
+}
+
+/// The generated columns among `candidates` (the columns with a default
+/// expression: DuckDB's catalog shows a generated column's expression there and
+/// flags nothing else, `information_schema.columns.is_generated` is always
+/// NULL). Each candidate is asked of DuckDB's own binder, which refuses to
+/// prepare an `INSERT` that lists a generated column ("Cannot insert into a
+/// generated column"); nothing is executed. Lower-cased.
+fn generated_columns(conn: &Connection, table: &str, candidates: &[String]) -> HashSet<String> {
+    candidates
         .iter()
-        .filter(|(_, ty)| is_naive_timestamp(ty))
-        .map(|(c, _)| c.clone())
-        .collect();
-    Ok((rows.into_iter().map(|(c, _)| c).collect(), naive_ts))
+        .filter(|column| {
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES (NULL)",
+                quote_table(table),
+                faucet_core::util::quote_ident(column)
+            );
+            conn.prepare(&sql)
+                .err()
+                .is_some_and(|e| e.to_string().contains("generated column"))
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Whether the (possibly qualified) target table exists.
@@ -338,17 +413,23 @@ fn insert_auto_map(
     table: &str,
     records: &[Value],
     create_table: bool,
+    resolved: &mut Option<Arc<TableInfo>>,
 ) -> Result<usize, FaucetError> {
     if records.is_empty() {
         return Ok(0);
     }
-    let (cols, naive_ts) = table_columns(conn, table)?;
-    if cols.is_empty() {
+    // The table's columns are read once per transaction and again only after
+    // this transaction added one.
+    if resolved.is_none() {
+        *resolved = Some(Arc::new(table_info(conn, table)?));
+    }
+    let info = Arc::clone(resolved.as_ref().expect("resolved just above"));
+    if info.columns.is_empty() {
         return Err(FaucetError::Sink(format!(
             "table '{table}' has no columns or does not exist"
         )));
     }
-    let missing = missing_fields(records, &cols);
+    let missing = missing_fields(records, &info.columns);
     if !missing.is_empty() {
         if !create_table {
             return Err(FaucetError::Sink(missing_columns_message(table, &missing)));
@@ -359,12 +440,53 @@ fn insert_auto_map(
             conn.execute_batch(&add_column_sql(table, column))
                 .map_err(|e| FaucetError::Sink(format!("duckdb ADD COLUMN failed: {e}")))?;
         }
-        return insert_auto_map(conn, table, records, false);
+        *resolved = None;
+        return insert_auto_map(conn, table, records, false, resolved);
     }
-    insert_rows(conn, table, records, &cols, &naive_ts)
+    warn_dropped_generated(table, records, &info.generated);
+    insert_rows(conn, table, records, &info, true)
 }
 
-/// A `TIMESTAMP` type without a time zone (`TIMESTAMP`, `TIMESTAMP_NS`, …).
+/// Warn once per (table, generated column) that records carry a value for it.
+fn warn_dropped_generated(table: &str, records: &[Value], generated: &HashSet<String>) {
+    if generated.is_empty() {
+        return;
+    }
+    static WARNED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+    // Once every generated column of this table has been warned about, the pass
+    // over the records' keys has nothing left to do.
+    if WARNED.lock().is_ok_and(|w| {
+        generated
+            .iter()
+            .all(|g| w.contains(&format!("{table}\u{1}{g}")))
+    }) {
+        return;
+    }
+    let mut seen_here = HashSet::new();
+    for key in records
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|o| o.keys())
+    {
+        let folded = key.to_ascii_lowercase();
+        if generated.contains(&folded)
+            && seen_here.insert(folded.clone())
+            && WARNED
+                .lock()
+                .map(|mut w| w.insert(format!("{table}\u{1}{folded}")))
+                .unwrap_or(false)
+        {
+            tracing::warn!(
+                table,
+                column = %key,
+                "duckdb: the column is generated by the table; its values are dropped \
+                 (warned once per column)"
+            );
+        }
+    }
+}
+
 fn is_naive_timestamp(ty: &str) -> bool {
     let t = ty.to_ascii_uppercase();
     (t.starts_with("TIMESTAMP") || t == "DATETIME")
@@ -375,13 +497,16 @@ fn is_naive_timestamp(ty: &str) -> bool {
 /// Record fields (first-seen order) that match no column of the table, exactly
 /// or ignoring ASCII case.
 fn missing_fields(records: &[Value], cols: &[String]) -> Vec<String> {
+    // Each distinct key is judged once; the column names are folded once.
+    let known: HashSet<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for key in records
         .iter()
         .filter_map(Value::as_object)
         .flat_map(|o| o.keys())
     {
-        if !cols.iter().any(|c| c.eq_ignore_ascii_case(key)) && !out.contains(key) {
+        if seen.insert(key.as_str()) && !known.contains(&key.to_ascii_lowercase()) {
             out.push(key.clone());
         }
     }
@@ -405,19 +530,27 @@ fn utc_wall_time(s: &str) -> Option<String> {
 /// onto them (exactly, else ignoring ASCII case), refuses a record with no
 /// matching column (skipping it would count it written while nothing landed),
 /// and writes the union of carried columns — a row missing one binds NULL.
+/// Generated columns are not offered to the engine, so their values are
+/// dropped (and a record carrying only those is refused as matching nothing).
+///
+/// A page whose every value is already the exact type of its column (see
+/// [`append_gate`]) goes through DuckDB's Appender inside the same
+/// transaction; any other page takes the parameterised `INSERT`. The choice is
+/// made before anything is written and never revisited: a failure part-way
+/// rolls the transaction back, it is never retried on the other path.
 fn insert_rows(
     conn: &Connection,
     table: &str,
     records: &[Value],
-    cols: &[String],
-    naive_ts: &HashSet<String>,
+    info: &TableInfo,
+    allow_appender: bool,
 ) -> Result<usize, FaucetError> {
     // A tz-less timestamp column is marked so its offset-bearing strings are
     // converted to UTC wall time at bind.
-    let columns: Vec<TableColumn> = cols
-        .iter()
+    let columns: Vec<TableColumn> = info
+        .writable()
         .map(|c| {
-            if naive_ts.contains(c) {
+            if info.naive_ts.contains(c) {
                 TableColumn::new(c.clone(), "TIMESTAMP")
             } else {
                 TableColumn::untyped(c.clone())
@@ -426,8 +559,129 @@ fn insert_rows(
         .collect();
     let (written, statements) =
         engine().insert_statements(&target(table), &columns, records, false)?;
-    execute_all(conn, &statements)?;
+    if allow_appender && let Some(plan) = append_gate(info, &statements) {
+        append_all(conn, info, &plan, &statements)?;
+    } else {
+        execute_all(conn, &statements)?;
+    }
     Ok(written)
+}
+
+/// The columns an appended page writes, in statement order.
+struct AppendPlan<'a> {
+    columns: Vec<&'a str>,
+}
+
+/// Decide, before any write, whether the page can be appended: every
+/// statement a plain multi-row `INSERT` of the same columns, each of which is
+/// `BIGINT`, `DOUBLE`, `BOOLEAN` or `VARCHAR`, each value NULL or exactly that
+/// type (a JSON integer for `BIGINT`, a number for `DOUBLE`, a bool, a
+/// string). Anything the INSERT path would cast or parse (timestamps,
+/// decimals, a string for a number column, a fraction for an integer column,
+/// an integer past `i64`) keeps the INSERT path, whose cast rules and errors
+/// are DuckDB's own.
+fn append_gate<'a>(info: &'a TableInfo, statements: &'a [Statement<'_>]) -> Option<AppendPlan<'a>> {
+    use faucet_common_sql::StatementKind;
+    let first = statements.first()?;
+    let rows = first.expected_rows? as usize;
+    if rows == 0 || first.params.len() % rows != 0 {
+        return None;
+    }
+    let width = first.params.len() / rows;
+    if width == 0 {
+        return None;
+    }
+    let columns: Vec<&str> = first.params[..width].iter().map(|p| p.column).collect();
+    for stmt in statements {
+        let n = stmt.expected_rows? as usize;
+        if stmt.kind != StatementKind::Insert || n == 0 || stmt.params.len() != n * width {
+            return None;
+        }
+        for (j, p) in stmt.params.iter().enumerate() {
+            let column = columns[j % width];
+            if p.column != column || p.sql_type.is_some() {
+                return None;
+            }
+            let ty = info.types.get(column)?;
+            let value = p.value.as_ref();
+            let exact = match ty.as_str() {
+                "BIGINT" => value.is_null() || value.as_i64().is_some(),
+                "DOUBLE" => value.is_null() || value.is_number(),
+                "BOOLEAN" => value.is_null() || value.is_boolean(),
+                "VARCHAR" => value.is_null() || value.is_string(),
+                _ => false,
+            };
+            if !exact {
+                return None;
+            }
+        }
+    }
+    Some(AppendPlan { columns })
+}
+
+/// One value handed to the Appender.
+enum Cell<'a> {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(&'a str),
+}
+
+impl duckdb::ToSql for Cell<'_> {
+    fn to_sql(&self) -> duckdb::Result<duckdb::types::ToSqlOutput<'_>> {
+        use duckdb::types::{ToSqlOutput, ValueRef};
+        Ok(match self {
+            Cell::Null => ToSqlOutput::Owned(DuckValue::Null),
+            Cell::Int(i) => ToSqlOutput::Owned(DuckValue::BigInt(*i)),
+            Cell::Float(f) => ToSqlOutput::Owned(DuckValue::Double(*f)),
+            Cell::Bool(b) => ToSqlOutput::Owned(DuckValue::Boolean(*b)),
+            Cell::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+        })
+    }
+}
+
+/// Append the rows of a page [`append_gate`] accepted, flushing once inside
+/// the caller's transaction (constraint violations surface at the flush).
+fn append_all(
+    conn: &Connection,
+    info: &TableInfo,
+    plan: &AppendPlan<'_>,
+    statements: &[Statement<'_>],
+) -> Result<(), FaucetError> {
+    let mut appender = conn
+        .appender_with_columns_to_catalog_and_db(
+            &info.name,
+            &info.catalog,
+            &info.schema,
+            &plan.columns,
+        )
+        .map_err(|e| FaucetError::Sink(format!("DuckDB appender failed: {e}")))?;
+    let width = plan.columns.len();
+    for stmt in statements {
+        for row in stmt.params.chunks(width) {
+            let cells: Vec<Cell<'_>> = row
+                .iter()
+                .map(|p| match p.value.as_ref() {
+                    Value::Null => Cell::Null,
+                    Value::Bool(b) => Cell::Bool(*b),
+                    Value::String(s) => Cell::Text(s),
+                    Value::Number(n) => match (info.types.get(p.column), n.as_i64()) {
+                        (Some(t), Some(i)) if t == "BIGINT" => Cell::Int(i),
+                        _ => Cell::Float(n.as_f64().unwrap_or(0.0)),
+                    },
+                    // The gate refused these for every supported type.
+                    _ => Cell::Null,
+                })
+                .collect();
+            appender
+                .append_row(duckdb::appender_params_from_iter(cells.iter()))
+                .map_err(|e| FaucetError::Sink(format!("DuckDB insert failed: {e}")))?;
+        }
+    }
+    appender
+        .flush()
+        .map_err(|e| FaucetError::Sink(format!("DuckDB insert failed: {e}")))
 }
 
 /// Bind and run planned statements in order, preparing each distinct SQL
@@ -548,6 +802,7 @@ fn write_transaction(
 
     let applied = (|| -> Result<usize, FaucetError> {
         let mut total = 0usize;
+        let mut resolved: Option<Arc<TableInfo>> = None;
         for c in records.chunks(chunk) {
             if state.load(SeqCst) == WRITE_ABANDONED {
                 return Err(abandoned());
@@ -556,9 +811,13 @@ fn write_transaction(
                 DuckdbColumnMapping::Json { column } => {
                     insert_json(guard, &config.table_name, column, c)?
                 }
-                DuckdbColumnMapping::AutoMap => {
-                    insert_auto_map(guard, &config.table_name, c, config.create_table)?
-                }
+                DuckdbColumnMapping::AutoMap => insert_auto_map(
+                    guard,
+                    &config.table_name,
+                    c,
+                    config.create_table,
+                    &mut resolved,
+                )?,
             };
         }
         Ok(total)
@@ -882,15 +1141,13 @@ impl DuckdbDriver {
         }
         self.ensure_table_ready(calls, records).await?;
         let table = self.config.table_name.clone();
-        let cols = self
-            .blocking(calls, "columns", move |conn| {
-                Ok(table_columns(conn, &table)?.0)
-            })
+        let info = self
+            .blocking(calls, "columns", move |conn| table_info(conn, &table))
             .await?;
         let (outcomes, writable) = split_unmatched(
             records,
             &self.config.table_name,
-            &cols,
+            &info,
             self.config.create_table,
         );
         if !writable.is_empty() {
@@ -1073,9 +1330,10 @@ impl SinkDriver for DuckdbDriver {
 fn split_unmatched(
     records: &[Value],
     table: &str,
-    columns: &[String],
+    info: &TableInfo,
     create_table: bool,
 ) -> (Vec<faucet_core::RowOutcome>, Vec<Value>) {
+    let columns = &info.columns;
     let mut outcomes = Vec::with_capacity(records.len());
     let mut writable = Vec::with_capacity(records.len());
     for (idx, record) in records.iter().enumerate() {
@@ -1083,7 +1341,13 @@ fn split_unmatched(
             let missing = missing_fields(std::slice::from_ref(record), columns);
             if !create_table && !missing.is_empty() {
                 Some(missing_columns_message(table, &missing))
-            } else if obj.is_empty() {
+            } else if obj.is_empty()
+                || obj
+                    .keys()
+                    .all(|k| info.generated.contains(&k.to_ascii_lowercase()))
+            {
+                // Nothing in it is a column a write can name (a generated
+                // column's value is dropped).
                 Some(no_matching_column_message(idx, obj, columns))
             } else {
                 None
@@ -1669,6 +1933,307 @@ mod tests {
             .await
             .expect("a later null must not violate an inferred NOT NULL");
         assert_eq!(count(&sink, "fresh"), 3);
+    }
+
+    mod appender_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn typed_table(conn: &Connection, name: &str) -> TableInfo {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {name} (id BIGINT, f DOUBLE, b BOOLEAN, s VARCHAR, i INTEGER, \
+                 ts TIMESTAMP, dec DECIMAL(10,2))"
+            ))
+            .unwrap();
+            table_info(conn, name).unwrap()
+        }
+
+        fn gated(info: &TableInfo, records: &[Value]) -> bool {
+            let columns: Vec<TableColumn> = info.writable().map(TableColumn::untyped).collect();
+            let (_, statements) = engine()
+                .insert_statements(&target("t"), &columns, records, false)
+                .unwrap();
+            append_gate(info, &statements).is_some()
+        }
+
+        /// SINK-L5: only a page whose values are already each column's exact type
+        /// is appended; anything the INSERT would cast or parse keeps the INSERT.
+        #[test]
+        fn the_append_gate_accepts_only_type_exact_pages() {
+            let conn = Connection::open_in_memory().unwrap();
+            let info = typed_table(&conn, "t");
+            let gate = |records: Vec<Value>| gated(&info, &records);
+            assert!(gate(vec![
+                json!({"id": 1, "f": 1.5, "b": true, "s": "x"}),
+                json!({"id": 2, "f": 3, "b": null, "s": null}),
+            ]));
+            assert!(!gate(vec![json!({"id": 1.5})]), "a fraction for BIGINT");
+            assert!(!gate(vec![json!({"id": "7"})]), "a string for BIGINT");
+            assert!(!gate(vec![json!({"id": u64::MAX})]), "past i64");
+            assert!(!gate(vec![json!({"f": "1.5"})]), "a string for DOUBLE");
+            assert!(!gate(vec![json!({"s": 5})]), "a number for VARCHAR");
+            assert!(!gate(vec![json!({"s": {"a": 1}})]), "nested for VARCHAR");
+            assert!(!gate(vec![json!({"b": 1})]), "a number for BOOLEAN");
+            assert!(
+                !gate(vec![json!({"i": 1})]),
+                "INTEGER keeps the INSERT cast"
+            );
+            assert!(
+                !gate(vec![json!({"ts": "2024-01-01T00:00:00Z"})]),
+                "timestamps parse"
+            );
+            assert!(!gate(vec![json!({"dec": "1.25"})]), "decimals parse");
+            assert!(
+                !gate(vec![json!({"id": 1}), json!({"id": 2, "s": 3})]),
+                "one bad cell keeps the page off"
+            );
+        }
+
+        fn table_rows(conn: &Connection, name: &str) -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT CAST(id AS VARCHAR) || '|' || coalesce(CAST(f AS VARCHAR), 'NULL') || '|' \
+                     || coalesce(CAST(b AS VARCHAR), 'NULL') || '|' || coalesce(s, 'NULL') \
+                     FROM {name} ORDER BY id"
+                ))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        /// SINK-L5: the appender and the INSERT land identical rows for every
+        /// exact page, including NULLs, odd doubles, unicode and quotes.
+        #[test]
+        fn the_appender_and_the_insert_land_the_same_rows() {
+            let conn = Connection::open_in_memory().unwrap();
+            let a = typed_table(&conn, "appended");
+            let b = typed_table(&conn, "inserted");
+            let mut records = Vec::new();
+            let mut seed = 0x1234_5678_9ABC_DEF0u64;
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            for id in 0..300i64 {
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    "id".into(),
+                    json!(if next(9) == 0 {
+                        i64::MIN + id
+                    } else {
+                        id * 1_000_003
+                    }),
+                );
+                match next(5) {
+                    0 => {}
+                    1 => {
+                        m.insert("f".into(), Value::Null);
+                    }
+                    2 => {
+                        m.insert("f".into(), json!(0.1 + id as f64 / 7.0));
+                    }
+                    3 => {
+                        m.insert("f".into(), json!(id));
+                    }
+                    _ => {
+                        m.insert("f".into(), json!(-1.0e300));
+                    }
+                }
+                if next(2) == 0 {
+                    m.insert("b".into(), json!(next(2) == 0));
+                }
+                match next(4) {
+                    0 => {}
+                    1 => {
+                        m.insert("s".into(), json!("it's \"quoted\" \\ ünïcode \u{1F600}"));
+                    }
+                    2 => {
+                        m.insert("s".into(), json!(""));
+                    }
+                    _ => {
+                        m.insert("s".into(), Value::Null);
+                    }
+                }
+                records.push(Value::Object(m));
+            }
+            assert!(
+                gated(&a, &records),
+                "the page is type-exact, so it is appended"
+            );
+            conn.execute_batch("BEGIN TRANSACTION").unwrap();
+            assert_eq!(
+                insert_rows(&conn, "appended", &records, &a, true).unwrap(),
+                300
+            );
+            assert_eq!(
+                insert_rows(&conn, "inserted", &records, &b, false).unwrap(),
+                300
+            );
+            conn.execute_batch("COMMIT").unwrap();
+            assert_eq!(table_rows(&conn, "appended"), table_rows(&conn, "inserted"));
+            assert_eq!(table_rows(&conn, "appended").len(), 300);
+        }
+
+        /// SINK-L5: the fidelity corpus lands the same through both paths.
+        #[test]
+        fn the_fidelity_corpus_lands_the_same_through_both_paths() {
+            use faucet_conformance::fidelity;
+            let corpus = fidelity::corpus();
+            let planned = faucet_core::plan_columns(&corpus).unwrap();
+            let conn = Connection::open_in_memory().unwrap();
+            for name in ["c_appended", "c_inserted"] {
+                conn.execute_batch(&build_create_table_sql(name, &planned, None).unwrap())
+                    .unwrap();
+            }
+            let a = table_info(&conn, "c_appended").unwrap();
+            let b = table_info(&conn, "c_inserted").unwrap();
+            conn.execute_batch("BEGIN TRANSACTION").unwrap();
+            insert_rows(&conn, "c_appended", &corpus, &a, true).unwrap();
+            insert_rows(&conn, "c_inserted", &corpus, &b, false).unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            let dump = |t: &str| -> Vec<String> {
+                let cols: Vec<String> = a
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "coalesce(CAST({} AS VARCHAR), 'NULL')",
+                            faucet_core::util::quote_ident(c)
+                        )
+                    })
+                    .collect();
+                let mut stmt = conn
+                    .prepare(&format!("SELECT {} FROM {t}", cols.join(" || '|' || ")))
+                    .unwrap();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                rows
+            };
+            assert_eq!(dump("c_appended"), dump("c_inserted"));
+            assert_eq!(dump("c_appended").len(), corpus.len());
+        }
+
+        /// SINK-L5: a failure part-way through an appended page rolls the whole
+        /// transaction back; the page is never retried on the INSERT path.
+        #[tokio::test]
+        async fn an_append_that_violates_a_constraint_rolls_the_page_back() {
+            let sink = sink_with_table(
+                "CREATE TABLE pk (id BIGINT PRIMARY KEY, v VARCHAR)",
+                "pk",
+                DuckdbColumnMapping::AutoMap,
+            )
+            .await;
+            let err = sink
+                .write_batch(&[
+                    json!({"id": 1, "v": "a"}),
+                    json!({"id": 2, "v": "b"}),
+                    json!({"id": 1, "v": "dup"}),
+                ])
+                .await
+                .expect_err("duplicate key");
+            assert!(
+                err.to_string().to_lowercase().contains("duplicate")
+                    || err.to_string().contains("onstraint"),
+                "{err}"
+            );
+            assert_eq!(count(&sink, "pk"), 0, "nothing of the page landed");
+            assert_eq!(
+                sink.write_batch(&[json!({"id": 1, "v": "a"}), json!({"id": 2, "v": "b"})])
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(count(&sink, "pk"), 2);
+        }
+
+        /// A column the appender does not name keeps its DEFAULT, as on the INSERT.
+        #[tokio::test]
+        async fn an_appended_page_leaves_defaults_to_the_table() {
+            let sink = sink_with_table(
+                "CREATE TABLE d (id BIGINT, tag VARCHAR DEFAULT 'dflt', n BIGINT DEFAULT 7)",
+                "d",
+                DuckdbColumnMapping::AutoMap,
+            )
+            .await;
+            sink.write_batch(&[json!({"id": 1}), json!({"id": 2})])
+                .await
+                .unwrap();
+            let (tag, n): (String, i64) = sink
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT tag, n FROM d WHERE id = 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((tag.as_str(), n), ("dflt", 7));
+        }
+
+        /// Decision 22: a generated column is never written (DuckDB rejects an
+        /// INSERT that lists one); its value is dropped, a DEFAULT column is not
+        /// mistaken for one, and a record carrying only generated columns fails
+        /// its own row.
+        #[tokio::test]
+        async fn generated_columns_are_not_written_and_defaults_are_not_generated() {
+            let sink = sink_with_table(
+                "CREATE TABLE g (id BIGINT, a BIGINT, total BIGINT GENERATED ALWAYS AS (a * 2) VIRTUAL, \
+                 d VARCHAR DEFAULT 'x')",
+                "g",
+                DuckdbColumnMapping::AutoMap,
+            )
+            .await;
+            let info = table_info(&sink.conn.lock().unwrap(), "g").unwrap();
+            assert_eq!(info.generated, HashSet::from(["total".to_string()]));
+            assert_eq!(
+                info.columns.len(),
+                4,
+                "a generated column stays a known column"
+            );
+            // `d` carries a value, `total` a stale one; both pages land.
+            assert_eq!(
+                sink.write_batch(&[
+                    json!({"id": 1, "a": 5, "total": 999, "d": "given"}),
+                    json!({"id": 2, "a": 6}),
+                ])
+                .await
+                .unwrap(),
+                2
+            );
+            let rows: Vec<(i64, i64, Option<String>)> = {
+                let guard = sink.conn.lock().unwrap();
+                let mut stmt = guard
+                    .prepare("SELECT id, total, d FROM g ORDER BY id")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            };
+            // A union-column append writes NULL for a field a record omits (the
+            // shared engine's rule), so the second row's `d` is NULL, not its DEFAULT.
+            assert_eq!(rows, vec![(1, 10, Some("given".into())), (2, 12, None)]);
+            let page = [json!({"id": 3, "a": 1}), json!({"total": 5})];
+            let outcomes = sink.write_batch_partial(&page).await.unwrap();
+            assert!(outcomes[0].is_ok());
+            assert!(
+                outcomes[1]
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("record 1"),
+                "{:?}",
+                outcomes[1]
+            );
+            assert_eq!(count(&sink, "g"), 3);
+        }
     }
 }
 

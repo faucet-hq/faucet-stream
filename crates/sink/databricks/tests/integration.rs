@@ -1099,3 +1099,87 @@ async fn a_later_insert_failure_keeps_the_landed_chunks_outcomes() {
         "no retry of the failed INSERT, nothing sent after it"
     );
 }
+
+/// Decision 22: an append carrying a value for a `GENERATED ALWAYS` column
+/// (which the table refuses) drops it: the column is not offered to the INSERT
+/// and the write does not fail or try to add it; a record with only generated
+/// columns is refused, and a keyed write keeps a generated key column.
+#[tokio::test]
+async fn generated_always_columns_are_not_offered_to_an_insert() {
+    let wh = Warehouse::start().await;
+    wh.on(
+        DESCRIBE,
+        rows(&[
+            &[Some("id"), Some("bigint"), Some("NO"), None, Some("YES")],
+            &[
+                Some("amount"),
+                Some("double"),
+                Some("YES"),
+                None,
+                Some("NO"),
+            ],
+        ]),
+    );
+    let s = sink(&wh, |_| {});
+    assert_eq!(
+        s.write_batch(&[json!({"id": 99, "amount": 1.5}), json!({"amount": 2.5})])
+            .await
+            .unwrap(),
+        2
+    );
+    let writes = wh.writes();
+    let insert = writes
+        .iter()
+        .find(|w| w.starts_with("INSERT INTO"))
+        .unwrap_or_else(|| panic!("{writes:?}"));
+    assert!(
+        insert.contains("(`amount`)") && !insert.contains("`id`"),
+        "{insert}"
+    );
+    assert!(
+        !writes.iter().any(|w| w.contains("ADD COLUMN")),
+        "a generated column is known, not missing: {writes:?}"
+    );
+    let err = s
+        .write_batch(&[json!({"id": 5})])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("only GENERATED ALWAYS"), "{err}");
+}
+
+/// C5: through the per-row path a record with only generated columns fails its
+/// own row (DLQ-routable) and the rest of the page is written.
+#[tokio::test]
+async fn a_generated_only_record_fails_its_own_row() {
+    let wh = Warehouse::start().await;
+    wh.on(
+        DESCRIBE,
+        rows(&[
+            &[Some("id"), Some("bigint"), Some("NO"), None, Some("YES")],
+            &[
+                Some("amount"),
+                Some("double"),
+                Some("YES"),
+                None,
+                Some("NO"),
+            ],
+        ]),
+    );
+    let s = sink(&wh, |_| {});
+    let out = s
+        .write_batch_partial(&[
+            json!({"amount": 1.5}),
+            json!({"id": 5}),
+            json!({"amount": 2.5}),
+        ])
+        .await
+        .unwrap();
+    assert!(out[0].is_ok() && out[2].is_ok());
+    assert!(
+        out[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("only GENERATED ALWAYS"))
+    );
+    assert!(wh.writes().iter().any(|w| w.starts_with("INSERT INTO")));
+}

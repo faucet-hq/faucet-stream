@@ -250,8 +250,12 @@ async fn source_trait_metadata_and_check_against_live_server() {
         "mysql-cdc bookmarks file/pos + per-page → exactly-once capable"
     );
 
-    // state_key derives from server_id.
-    assert_eq!(source.state_key().as_deref(), Some("mysql-cdc:2002"));
+    // state_key names the server (host and port) and the replica server_id.
+    let key = source.state_key().expect("a state key");
+    assert!(
+        key.starts_with("mysql-cdc:127.0.0.1:") && key.ends_with(":2002"),
+        "{key}"
+    );
 
     // dataset_uri redacts credentials and appends the configured tables.
     let uri = source.dataset_uri();

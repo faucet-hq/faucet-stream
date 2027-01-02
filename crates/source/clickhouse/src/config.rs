@@ -83,6 +83,15 @@ pub struct ClickHouseSourceConfig {
     /// batch is read, so usage estimates differ between the two paths.
     #[serde(default)]
     pub columnar: bool,
+    /// Ask the server to compress result bodies (`enable_http_compression`,
+    /// gzip; default `false`). The HTTP client decodes them transparently and
+    /// the response size limit still counts decoded bytes, so rows are
+    /// unchanged; a truncated or corrupt compressed stream fails the read
+    /// like a truncated plain one. Worth enabling on a slow or metered link;
+    /// leave it off on loopback (the server spends CPU compressing), and when a
+    /// proxy between faucet and ClickHouse mangles `Content-Encoding`.
+    #[serde(default)]
+    pub http_compression: bool,
 }
 
 impl std::fmt::Debug for ClickHouseSourceConfig {
@@ -94,6 +103,7 @@ impl std::fmt::Debug for ClickHouseSourceConfig {
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
             .field("columnar", &self.columnar)
+            .field("http_compression", &self.http_compression)
             .finish()
     }
 }
@@ -108,6 +118,7 @@ impl ClickHouseSourceConfig {
             replication: ClickHouseReplication::Full,
             state_key: None,
             columnar: false,
+            http_compression: false,
         }
     }
 
@@ -147,7 +158,11 @@ impl ClickHouseSourceConfig {
                 "ClickHouse incremental replication requires a non-null `initial_value`".into(),
             ));
         }
-        if faucet_core::replication::cursor::strict_comparison(&self.query, BOOKMARK_TOKEN) {
+        if faucet_core::replication::cursor::strict_comparison_in(
+            &self.query,
+            BOOKMARK_TOKEN,
+            faucet_core::util::sql_scan::Lex::ClickHouse,
+        ) {
             return Err(FaucetError::Config(format!(
                 "ClickHouse: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source re-reads \
                  the bookmark value and drops the rows it already emitted, and a strict \

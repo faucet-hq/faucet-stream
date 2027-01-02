@@ -404,6 +404,16 @@ success with nothing written.
 `batch_size` still bounds an individual request inside a commit group, so a
 very large group is split into reasonably-sized requests.
 
+**Columnar `bulk_load` accumulates only when you ask.** Each Arrow batch is its
+own Parquet file and `COPY INTO` (one batch in memory) unless `commit_rows` or
+`commit_bytes` is set; then batches are concatenated into one file per group,
+committed at the threshold and at `flush`, and the loaded-row check covers the
+whole group. Snowflake prefers files of 100-250 MB, so set `commit_bytes`
+(about 256 MiB of Arrow memory per group) for volume loads. A batch whose
+schema differs closes the open group first. A `COPY` the service refused keeps
+the earlier batches for the retried `flush`; one that loaded fewer rows than the
+group (some may have landed) poisons the sink, as on the row path.
+
 **Only the append path accumulates.** `delivery: exactly_once` and the DLQ
 path commit per page, because a commit token must land atomically with its own
 page, and a DLQ must report which rows of *this* page failed — neither is
@@ -514,3 +524,11 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 - **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
 - **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
 - `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.
+
+## Bulk-load stage name
+
+`bulk_load.stage` is written into `COPY INTO ... FROM @<stage>/<file>`, so it must be an identifier path: one to three parts separated by dots, each either an unquoted identifier (`[A-Za-z_][A-Za-z0-9_$]*`) or a double-quoted one. An optional leading `@` is accepted. Anything else (`;`, `/`, whitespace, `(`) is refused when the sink is built.
+
+## Authentication
+
+A key-pair JWT is signed once and reused for 50 minutes (it lives an hour); a `401` drops it so the next request signs a fresh one.

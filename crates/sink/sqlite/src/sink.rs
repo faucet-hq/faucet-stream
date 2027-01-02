@@ -85,7 +85,7 @@ fn validate_cleanup_columns(
 /// nothing and turn a delete into a no-op.
 pub(crate) fn bind_value<'q>(
     q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    v: &Value,
+    v: &'q Value,
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     match v {
         Value::Null => q.bind(None::<String>),
@@ -102,7 +102,8 @@ pub(crate) fn bind_value<'q>(
                 q.bind(n.to_string())
             }
         }
-        Value::String(s) => q.bind(s.clone()),
+        // Borrowed for the query's lifetime: no copy per cell (SQL-SINK-L9).
+        Value::String(s) => q.bind(s.as_str()),
         // Arrays/objects have no scalar SQL representation — bind their JSON
         // text (suitable for TEXT columns).
         other => q.bind(other.to_string()),
@@ -124,7 +125,7 @@ pub(crate) fn has_text_affinity(declared: &str) -> bool {
 /// journal and earlier releases address.
 pub(crate) fn bind_param<'q>(
     q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    p: &faucet_common_sql::Param<'_>,
+    p: &'q faucet_common_sql::Param<'_>,
     key: &[String],
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     if let (Value::Number(n), Some(declared)) = (p.value.as_ref(), p.sql_type)
@@ -314,6 +315,13 @@ pub(crate) struct SqliteDriver {
     /// The shared SQL planning engine (#884).
     pub(crate) engine: SqlSinkEngine<Sqlite>,
     layout: SqlLayout,
+    /// The journal's two indexes were built by a transaction that committed:
+    /// later pages skip the `CREATE INDEX IF NOT EXISTS` statements. (DDL is
+    /// transactional in SQLite, so the flag may only follow a commit.)
+    pub(crate) journal_indexed: std::sync::atomic::AtomicBool,
+    /// A transaction built them and has not committed yet; the next commit of
+    /// a write transaction promotes it to `journal_indexed`.
+    pub(crate) journal_indexes_pending: std::sync::atomic::AtomicBool,
 }
 
 /// The engine's view of one SQLite connection (or open transaction): every
@@ -535,6 +543,11 @@ impl SqliteSink {
     /// preserves the previous behaviour of creating the database file on first
     /// open. WAL on a `sqlite::memory:` database is a harmless no-op.
     pub async fn new(config: SqliteSinkConfig) -> Result<Self, FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "sqlite sink",
+            "max_connections",
+            config.max_connections,
+        )?;
         config.write.validate()?;
         if matches!(
             config.write.write_mode,
@@ -583,6 +596,8 @@ impl SqliteSink {
             pool: pool.clone(),
             engine,
             layout,
+            journal_indexed: std::sync::atomic::AtomicBool::new(false),
+            journal_indexes_pending: std::sync::atomic::AtomicBool::new(false),
         };
         Ok(Self {
             pool,
@@ -612,12 +627,13 @@ impl faucet_core::Sink for SqliteSink {
 
 impl SqliteDriver {
     pub(crate) async fn table_exists(&self, table: &str) -> Result<bool, FaucetError> {
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-                .bind(table)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| FaucetError::Sink(format!("SQLite table probe failed: {e}")))?;
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        )
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| FaucetError::Sink(format!("SQLite table probe failed: {e}")))?;
         Ok(exists.is_some())
     }
 
@@ -640,7 +656,7 @@ impl SqliteDriver {
     ) -> Result<Vec<String>, FaucetError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
-             WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? \
+             WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? COLLATE NOCASE \
              ORDER BY m.name",
         )
         .bind(&self.config.table_name)
@@ -797,10 +813,13 @@ impl SqlDriver for SqliteDriver {
 
     async fn commit(&self, conn: SqliteConn<'_>) -> Result<(), FaucetError> {
         match conn {
-            SqliteConn::Tx(tx, _) => tx
-                .commit()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("SQLite transaction commit failed: {e}"))),
+            SqliteConn::Tx(tx, sink) => {
+                tx.commit().await.map_err(|e| {
+                    FaucetError::Sink(format!("SQLite transaction commit failed: {e}"))
+                })?;
+                sink.journal_indexes_committed();
+                Ok(())
+            }
             SqliteConn::Pooled(..) => Ok(()),
         }
     }
@@ -849,12 +868,13 @@ impl SqlDriver for SqliteDriver {
                 false,
             ));
         }
-        let create_sql: Option<String> =
-            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
-                .bind(&self.config.table_name)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(sink_err("sqlite overwrite: read target definition"))?;
+        let create_sql: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        )
+        .bind(&self.config.table_name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sink_err("sqlite overwrite: read target definition"))?;
         let create_sql = create_sql.ok_or_else(|| {
             FaucetError::Sink(format!(
                 "sqlite overwrite: create staging from '{}': the table does not exist",

@@ -43,10 +43,10 @@ pub fn string_literal(s: &str) -> String {
     faucet_common_sql::SqlDialect::quote_literal(&faucet_common_sql::dialects::Oracle, s)
 }
 
-/// Strip trailing whitespace and statement terminators so a query can be
-/// embedded as a sub-select.
+/// Strip trailing whitespace, statement terminators (`;`, a SQL*Plus `/`
+/// line) and comments so a query can be embedded as a sub-select.
 pub fn trim_statement(sql: &str) -> &str {
-    sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';')
+    faucet_core::util::sql_scan::trim_statement(sql, faucet_core::util::sql_scan::Lex::Oracle)
 }
 
 /// Infallible quoting for a shard key already validated with
@@ -74,7 +74,7 @@ pub fn shard_wrap(bounds: &PkShardBounds, inner: &str) -> String {
         (false, false) => range,
     };
     format!(
-        "SELECT * FROM ({}) \"_FAUCET_SHARD\" WHERE {predicate}",
+        "SELECT * FROM ({}\n) \"_FAUCET_SHARD\" WHERE {predicate}",
         trim_statement(inner)
     )
 }
@@ -83,7 +83,7 @@ pub fn shard_wrap(bounds: &PkShardBounds, inner: &str) -> String {
 pub fn shard_bounds_query(inner: &str, quoted_key: &str) -> String {
     format!(
         "SELECT CAST(MIN({quoted_key}) AS NUMBER(19)) AS \"LO\", \
-         CAST(MAX({quoted_key}) AS NUMBER(19)) AS \"HI\" FROM ({}) \"_FAUCET_BOUNDS\"",
+         CAST(MAX({quoted_key}) AS NUMBER(19)) AS \"HI\" FROM ({}\n) \"_FAUCET_BOUNDS\"",
         trim_statement(inner)
     )
 }
@@ -148,7 +148,7 @@ mod tests {
         let sql = shard_wrap(&bounds(10, 20, false, false, false), "SELECT * FROM T;");
         assert_eq!(
             sql,
-            "SELECT * FROM (SELECT * FROM T) \"_FAUCET_SHARD\" WHERE \"ID\" >= 10 AND \"ID\" < 20"
+            "SELECT * FROM (SELECT * FROM T\n) \"_FAUCET_SHARD\" WHERE \"ID\" >= 10 AND \"ID\" < 20"
         );
         let last = shard_wrap(&bounds(10, 0, false, true, true), "q");
         assert!(
@@ -177,7 +177,27 @@ mod tests {
         assert_eq!(
             q,
             "SELECT CAST(MIN(\"ID\") AS NUMBER(19)) AS \"LO\", CAST(MAX(\"ID\") AS NUMBER(19)) \
-             AS \"HI\" FROM (SELECT * FROM T) \"_FAUCET_BOUNDS\""
+             AS \"HI\" FROM (SELECT * FROM T\n) \"_FAUCET_BOUNDS\""
+        );
+    }
+
+    #[test]
+    fn wrappers_survive_trailing_comments_and_sqlplus_slashes() {
+        for q in [
+            "SELECT * FROM T -- keep",
+            "SELECT * FROM T;\n/",
+            "SELECT q'[a;--]' FROM T /* c */",
+        ] {
+            let w = shard_wrap(&bounds(1, 2, false, false, false), q);
+            assert!(w.contains("\n) \"_FAUCET_SHARD\""), "{w}");
+            assert!(!w.contains("-- keep"), "{w}");
+            assert!(!w.contains("/*"), "{w}");
+            let b = shard_bounds_query(q, "\"ID\"");
+            assert!(b.contains("\n) \"_FAUCET_BOUNDS\""), "{b}");
+        }
+        assert_eq!(
+            trim_statement("SELECT q'[a;--]' FROM T;\n/\n"),
+            "SELECT q'[a;--]' FROM T"
         );
     }
 }

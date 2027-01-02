@@ -399,3 +399,28 @@ async fn queries_are_metered_on_the_installed_recorder() {
     let trips = meter.snapshot().source_roundtrips;
     assert!(trips.values().sum::<u64>() >= 1, "{trips:?}");
 }
+
+/// A server exception in the middle of a compressed result fails the read
+/// rather than returning the rows before it as if they were the whole result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mid_stream_exception_under_compression_fails_the_read() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    let mut cfg = ClickHouseSourceConfig::new(
+        &base,
+        "SELECT number, throwIf(number = 200000, 'boom') AS t FROM numbers(400000)",
+    );
+    cfg.http_compression = true;
+    cfg.batch_size = 1000;
+    let source = ClickHouseSource::new(cfg).expect("source");
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1000);
+    let mut failed = false;
+    while let Some(page) = pages.next().await {
+        if page.is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "the exception must surface as an error");
+}

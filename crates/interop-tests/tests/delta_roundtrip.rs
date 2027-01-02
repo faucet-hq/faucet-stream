@@ -208,11 +208,12 @@ async fn invalid_timestamp_errors() {
 
     let mut sc = DeltaSourceConfig::new(&uri);
     sc.timestamp = Some("not-a-timestamp".into());
-    let source = DeltaSource::new(sc).await.unwrap();
-    let err = source
-        .fetch_with_context(&HashMap::new())
+    // The timestamp is validated when the source is built (a config error at
+    // load, not a failure on the first read).
+    let err = DeltaSource::new(sc)
         .await
-        .unwrap_err();
+        .err()
+        .expect("an unparseable timestamp is refused at construction");
     assert!(
         err.to_string().to_lowercase().contains("timestamp"),
         "{err}"

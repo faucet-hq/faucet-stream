@@ -2,7 +2,7 @@
 
 use crate::config::{MongoCdcSourceConfig, StartFrom};
 use crate::envelope::to_envelope;
-use crate::state::{Bookmark, state_key};
+use crate::state::{Bookmark, scoped_state_key, state_key};
 use crate::txn::{Cut, cut_decision};
 use async_trait::async_trait;
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
@@ -152,7 +152,7 @@ impl MongoCdcSource {
                  at stream open if unavailable"
             );
         }
-        let state_key_value = state_key(&config.scope);
+        let state_key_value = scoped_state_key(&config.connection_uri, &config.scope);
         Ok(Self {
             config,
             client,
@@ -293,6 +293,16 @@ impl Source for MongoCdcSource {
 
     fn state_key(&self) -> Option<String> {
         Some(self.state_key_value.clone())
+    }
+
+    /// The earlier key named only the scope, so two clusters shared it: it is
+    /// never adopted on sight.
+    fn legacy_state_keys(&self) -> Vec<String> {
+        vec![state_key(&self.config.scope)]
+    }
+
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        true
     }
 
     async fn apply_start_bookmark(&self, bookmark: Value) -> Result<(), FaucetError> {
@@ -689,7 +699,7 @@ impl MongoCdcSource {
             let mut buffer: Vec<Value> = Vec::new();
             // Bookmark of the last record currently in `buffer`. `None` only when
             // the buffer is empty (no events seen this cycle).
-            let mut last_bookmark: Option<Value> = None;
+            let mut last_bookmark: Option<Bookmark> = None;
             // Transaction of the last buffered event: a full page is held back
             // until that transaction's events are all buffered, so a reader
             // never sees half of a source transaction (#789 MSG-92).
@@ -697,7 +707,7 @@ impl MongoCdcSource {
             // Where the buffered transaction began in `buffer`, and the
             // bookmark before it: a cycle that ends abruptly flushes only what
             // precedes it (#862 L-062).
-            let mut open_txn: Option<(usize, Option<Value>)> = None;
+            let mut open_txn: Option<(usize, Option<Bookmark>)> = None;
             let mut last_event_at = std::time::Instant::now();
             // A getMore waits at most `max_await` server-side; the client-side
             // bound only guards a dead connection.
@@ -715,7 +725,8 @@ impl MongoCdcSource {
                         connector = "mongodb-cdc",
                         "the server closed the change stream; ending the fetch cycle"
                     );
-                    if let Some(page) = complete_prefix(&mut buffer, last_bookmark.take(), open_txn.take()) {
+                    let (tail, open) = held_values(last_bookmark.take(), open_txn.take())?;
+                    if let Some(page) = complete_prefix(&mut buffer, tail, open) {
                         yield page;
                     }
                     break;
@@ -742,7 +753,7 @@ impl MongoCdcSource {
                                     open_txn = None;
                                     yield StreamPage {
                                         records: std::mem::take(&mut buffer),
-                                        bookmark: last_bookmark.take(),
+                                        bookmark: bookmark_value(last_bookmark.take())?,
                                     };
                                 }
                             }
@@ -771,7 +782,8 @@ impl MongoCdcSource {
                             invalidate: is_invalidate,
                             ..bookmark
                         };
-                        last_bookmark = Some(persisted.to_value()?);
+                        // Serialized once per emitted page, not per event.
+                        last_bookmark = Some(persisted);
                         buffered_txn = txn;
 
                         // An invalidate closes the stream server-side: flush the
@@ -779,7 +791,7 @@ impl MongoCdcSource {
                         if is_invalidate {
                             yield StreamPage {
                                 records: std::mem::take(&mut buffer),
-                                bookmark: last_bookmark.take(),
+                                bookmark: bookmark_value(last_bookmark.take())?,
                             };
                             break;
                         }
@@ -791,7 +803,7 @@ impl MongoCdcSource {
                                     open_txn = None;
                                     yield StreamPage {
                                         records: std::mem::take(&mut buffer),
-                                        bookmark: last_bookmark.take(),
+                                        bookmark: bookmark_value(last_bookmark.take())?,
                                     };
                                 }
                             }
@@ -809,7 +821,7 @@ impl MongoCdcSource {
                                 open_txn = None;
                                 yield StreamPage {
                                     records: std::mem::take(&mut buffer),
-                                    bookmark: last_bookmark.take(),
+                                    bookmark: bookmark_value(last_bookmark.take())?,
                                 };
                             }
                             continue;
@@ -821,7 +833,7 @@ impl MongoCdcSource {
                         // inside the oplog window (#789 MSG-33).
                         let bookmark = match change_stream.resume_token() {
                             Some(tok) => Some(Bookmark::from_token(&tok)?.to_value()?),
-                            None => last_bookmark.take(),
+                            None => bookmark_value(last_bookmark.take())?,
                         };
                         if !buffer.is_empty() || bookmark.is_some() {
                             yield StreamPage {
@@ -838,12 +850,8 @@ impl MongoCdcSource {
                         // Flush what precedes the open transaction, then fail:
                         // a dead connection is not a healthy, idle cycle, and
                         // ending it successfully would repeat forever (R101).
-                        let (page, error) = on_stall(
-                            &mut buffer,
-                            last_bookmark.take(),
-                            open_txn.take(),
-                            poll_bound,
-                        );
+                        let (tail, open) = held_values(last_bookmark.take(), open_txn.take())?;
+                        let (page, error) = on_stall(&mut buffer, tail, open, poll_bound);
                         if let Some(page) = page {
                             yield page;
                         }
@@ -1046,6 +1054,24 @@ fn on_stall(
     )
 }
 
+/// The bookmark value of the latest event, serialized when a page is cut.
+fn bookmark_value(bookmark: Option<Bookmark>) -> Result<Option<Value>, FaucetError> {
+    bookmark.map(|b| b.to_value()).transpose()
+}
+
+/// The held bookmarks (latest event, before the open transaction) as values.
+#[allow(clippy::type_complexity)] // a pair of optional bookmarks, named at its one use
+fn held_values(
+    last: Option<Bookmark>,
+    open: Option<(usize, Option<Bookmark>)>,
+) -> Result<(Option<Value>, Option<(usize, Option<Value>)>), FaucetError> {
+    let open = match open {
+        Some((start, before)) => Some((start, bookmark_value(before)?)),
+        None => None,
+    };
+    Ok((bookmark_value(last)?, open))
+}
+
 /// The page to flush when a cycle ends before the buffered transaction is
 /// known to be complete: everything before that transaction with the bookmark
 /// preceding it. The transaction's own events are left for the next run.
@@ -1069,6 +1095,24 @@ fn complete_prefix(
 
 #[cfg(test)]
 mod tests {
+
+    /// CDC-L4: the bookmark of a held event is serialized when a page is cut
+    /// and reads exactly as the per-event serialization did.
+    #[test]
+    fn held_bookmarks_serialize_on_demand_to_the_persisted_shape() {
+        let held = crate::state::Bookmark {
+            resume_token: json!({"_data": "8264AB"}),
+            invalidate: true,
+        };
+        assert_eq!(
+            bookmark_value(Some(held.clone())).unwrap(),
+            Some(json!({"resume_token": {"_data": "8264AB"}, "invalidate": true}))
+        );
+        assert_eq!(bookmark_value(None).unwrap(), None);
+        let (tail, open) = held_values(Some(held.clone()), Some((2, Some(held)))).unwrap();
+        assert!(tail.is_some());
+        assert_eq!(open.unwrap().0, 2);
+    }
 
     #[test]
     fn routes_by_collection_and_orders_resume_tokens() {

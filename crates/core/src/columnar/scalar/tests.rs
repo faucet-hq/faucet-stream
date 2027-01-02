@@ -72,6 +72,11 @@ fn reasons_are_a_closed_distinct_label_set() {
         Reason::Backend,
         Reason::CellSurprise,
         Reason::TextTooLarge,
+        Reason::PipelineTransforms,
+        Reason::PipelineDlq,
+        Reason::PipelineGovernance,
+        Reason::WriteMode,
+        Reason::SinkNotColumnar,
     ];
     let labels: HashSet<_> = all.iter().map(|r| r.as_str()).collect();
     assert_eq!(labels.len(), all.len());
@@ -753,4 +758,33 @@ fn fallback_keys_are_per_pipeline_and_row_and_bounded() {
     assert_eq!(sight(&mut seen, key("p3", "r"), 2), Sighting::Full);
     assert_eq!(sight(&mut seen, key("p1", "r"), 2), Sighting::Repeat);
     assert_eq!(seen.len(), 2);
+}
+
+/// COLUMNAR-L2: each pipeline-level cause of a row-path read has its own reason.
+#[test]
+fn the_pipeline_names_why_it_serves_a_columnar_read_on_rows() {
+    use crate::compat::Feature as F;
+    let why = |f: &[F], sink: bool| pipeline_fallback_reason(f, sink);
+    assert_eq!(why(&[], true), None);
+    assert_eq!(why(&[], false), Some(Reason::SinkNotColumnar));
+    assert_eq!(
+        why(&[F::Transforms], true),
+        Some(Reason::PipelineTransforms)
+    );
+    assert_eq!(why(&[F::DlqPropagate], true), Some(Reason::PipelineDlq));
+    assert_eq!(why(&[F::DlqAll], true), Some(Reason::PipelineDlq));
+    assert_eq!(why(&[F::DlqPerRowSink], true), Some(Reason::PipelineDlq));
+    assert_eq!(why(&[F::KeyedWrites], true), Some(Reason::WriteMode));
+    assert_eq!(why(&[F::Overwrite], true), Some(Reason::WriteMode));
+    assert_eq!(why(&[F::ExactlyOnce], true), Some(Reason::WriteMode));
+    for f in [
+        F::Masking,
+        F::Quality,
+        F::Contract,
+        F::SchemaDrift,
+        F::Budget,
+        F::Adaptive,
+    ] {
+        assert_eq!(why(&[f], true), Some(Reason::PipelineGovernance), "{f:?}");
+    }
 }

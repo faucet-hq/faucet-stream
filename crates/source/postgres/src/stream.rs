@@ -111,6 +111,16 @@ impl PostgresSource {
             // went away.
             .map_err(|e| FaucetError::Config(format!("PostgreSQL connection failed: {e}")))?;
 
+        // A build without `arrow` cannot read columns: say so once instead of
+        // silently reading rows (the other SQL sources do the same).
+        #[cfg(not(feature = "arrow"))]
+        if config.columnar {
+            tracing::warn!(
+                connector = "postgres",
+                "columnar: true is ignored: this build has no `arrow` feature, so the read is on rows"
+            );
+        }
+
         Ok(Self {
             config,
             pool,
@@ -287,9 +297,14 @@ impl PostgresSource {
             #[cfg(not(feature = "arrow"))]
             let _ = scalar_batches;
 
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
+            // One buffered row per step: a ready row skips the call wrapper; a
+            // pending read still gets the full timeout, deadline and cancel.
+            while let Some(row) = faucet_core::io::ready_first(
+                &steps,
+                "query",
+                bounded_read(self.config.read_timeout_secs, rows.try_next()),
+            )
+            .await?
             {
                 #[cfg(feature = "arrow")]
                 {
@@ -576,13 +591,26 @@ struct DescribedColumn {
 }
 
 /// `(precision, scale)` of a `numeric(p,s)` type modifier; `None` for an
-/// unconstrained `numeric` (`-1`).
+/// unconstrained `numeric` (`-1`). The scale is a signed 11-bit field (PG 15+
+/// allows `numeric(5,-2)` and `numeric(3,5)`); a negative scale or one past the
+/// precision has no exact declared shape here, so it gets none and the column
+/// is typed from its values instead of from a wrong `Decimal`.
 fn numeric_typmod(typmod: i32) -> Option<(u32, u32)> {
     if typmod < 4 {
         return None;
     }
     let t = (typmod - 4) as u32;
-    Some(((t >> 16) & 0xffff, t & 0xffff))
+    let precision = (t >> 16) & 0xffff;
+    let raw = t & 0x7ff;
+    let scale = if raw & 0x400 != 0 {
+        raw as i32 - 0x800
+    } else {
+        raw as i32
+    };
+    u32::try_from(scale)
+        .ok()
+        .filter(|s| *s <= precision)
+        .map(|s| (precision, s))
 }
 
 /// The logical type of a described column as this source renders it (#955):
@@ -1455,6 +1483,12 @@ impl faucet_core::Source for PostgresSource {
             #[cfg(feature = "arrow")]
             ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
         }))
+    }
+
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
     }
 
     #[cfg(feature = "arrow")]
@@ -2682,6 +2716,11 @@ mod bind_overflow_tests {
         assert_eq!(numeric_typmod(-1), None);
         assert_eq!(numeric_typmod(((12 << 16) | 2) + 4), Some((12, 2)));
         assert_eq!(numeric_typmod((38 << 16) + 4), Some((38, 0)));
+        // PG 15+: a negative scale is stored as 11-bit two's complement, and a
+        // scale past the precision is allowed; neither is an exact declaration.
+        assert_eq!(numeric_typmod(((5 << 16) | (0x800 - 2)) + 4), None);
+        assert_eq!(numeric_typmod(((3 << 16) | 5) + 4), None);
+        assert_eq!(numeric_typmod(((10 << 16) | 10) + 4), Some((10, 10)));
     }
 
     #[test]

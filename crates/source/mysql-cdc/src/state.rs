@@ -15,6 +15,25 @@ pub fn state_key(server_id: u32) -> String {
     format!("mysql-cdc:{server_id}")
 }
 
+/// State key naming the server the bookmark belongs to:
+/// `mysql-cdc:{host}:{port}:{server_id}`. The host is the connection's own
+/// (lower-cased, anything outside letters, digits, `.`, `-` and `_` becomes
+/// `_`); no credential or option is part of it.
+pub fn scoped_state_key(host: &str, port: u16, server_id: u32) -> String {
+    let host: String = host
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("mysql-cdc:{host}:{port}:{server_id}")
+}
+
 /// Durable bookmark: either a binlog file+position or an executed GTID set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -43,6 +62,16 @@ impl Bookmark {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scoped_keys_differ_by_server_and_are_stable() {
+        let a = scoped_state_key("DB1.example.com", 3306, 1001);
+        assert_eq!(a, "mysql-cdc:db1.example.com:3306:1001");
+        assert_ne!(a, scoped_state_key("db2.example.com", 3306, 1001));
+        assert_ne!(a, scoped_state_key("db1.example.com", 3307, 1001));
+        assert_eq!(scoped_state_key("::1", 3306, 7), "mysql-cdc:__1:3306:7");
+        faucet_core::state::validate_state_key(&a).unwrap();
+    }
 
     #[test]
     fn state_key_format() {

@@ -153,3 +153,7 @@ at your option.
 `TrackedPool` / `TrackedManager` / `build_tracked_pool` (additive; the stock
 `ConnectionManager` is unchanged) discard a connection released inside a
 transaction or after a cut statement and validate `@@TRANCOUNT` before reuse.
+
+## Temporal spelling
+
+`temporal::decode_temporal` renders `TIME` / `DATETIME2` / `DATETIMEOFFSET` with exactly the column's scale digits (`format_time`, `format_datetime2`, `format_offset_datetime`); `accept_old_bookmark_spelling` trims a nine-digit fraction an earlier release stored to the seven digits SQL Server accepts.

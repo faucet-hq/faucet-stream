@@ -31,7 +31,8 @@ pub(crate) fn cursor_wrap(inner: &str, incr: Option<&IncrementalCtx>, ordered: b
         return inner.to_string();
     };
     let c = quote_validated(&ctx.column);
-    let filtered = format!("SELECT * FROM ({inner}) q WHERE q.{c} >= :bookmark");
+    let inner = faucet_common_oracle::trim_statement(inner);
+    let filtered = format!("SELECT * FROM ({inner}\n) q WHERE q.{c} >= :bookmark");
     if ordered {
         format!("{filtered} ORDER BY q.{c}")
     } else {

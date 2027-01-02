@@ -18,6 +18,7 @@ use faucet_core::FaucetError;
 use iceberg::arrow::RecordBatchPartitionSplitter;
 use iceberg::spec::{DataFile, DataFileFormat, PartitionKey, Struct};
 use iceberg::table::Table;
+use iceberg::writer::CurrentFileStatus;
 use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -26,10 +27,9 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultFileNameGenerator, DefaultLocationGenerator,
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
-use iceberg::writer::partitioning::PartitioningWriter;
-use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 // ── Compression mapping ───────────────────────────────────────────────────────
@@ -73,9 +73,84 @@ enum Inner {
     Partitioned(Box<Partitioned>),
 }
 
+type DataWriter = <DataBuilder as IcebergWriterBuilder>::R;
+
+/// One open partition writer and the bytes it currently holds for its open file.
+struct OpenWriter {
+    writer: DataWriter,
+    bytes: u64,
+}
+
+/// A partitioned table's writers: one per partition, bounded by the bytes their
+/// open files hold (the encoded row groups in progress plus what was handed to
+/// the object writer; it falls when a file rolls and when a writer is closed). Past `max_bytes` the largest writer is closed into `finished`
+/// (its files wait for the commit like any rolled file) and a later row of its
+/// partition opens a new file.
 struct Partitioned {
-    writer: FanoutWriter<DataBuilder>,
+    builder: DataBuilder,
+    open: HashMap<Struct, OpenWriter>,
+    finished: Vec<DataFile>,
     splitter: RecordBatchPartitionSplitter,
+    open_bytes: u64,
+    max_bytes: u64,
+    evictions: u64,
+}
+
+impl Partitioned {
+    async fn write(&mut self, key: PartitionKey, part: RecordBatch) -> Result<(), iceberg::Error> {
+        if !self.open.contains_key(key.data()) {
+            let writer = self.builder.build(Some(key.clone())).await?;
+            self.open
+                .insert(key.data().clone(), OpenWriter { writer, bytes: 0 });
+        }
+        let slot = self
+            .open
+            .get_mut(key.data())
+            .expect("the writer was opened above");
+        slot.writer.write(part).await?;
+        // What the writer holds now, not what was ever handed in: the rolling
+        // writer resets it to the new file's size when it rolls.
+        let now = slot.writer.current_written_size() as u64;
+        self.open_bytes = self.open_bytes.saturating_sub(slot.bytes) + now;
+        slot.bytes = now;
+        self.enforce_bound().await
+    }
+
+    /// Close the largest writers until the open bytes fit the bound. A single
+    /// writer is never closed for size alone: the rolling writer bounds a file.
+    async fn enforce_bound(&mut self) -> Result<(), iceberg::Error> {
+        while self.open_bytes > self.max_bytes && self.open.len() > 1 {
+            let Some(largest) = self
+                .open
+                .iter()
+                .max_by_key(|(_, w)| w.bytes)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            let Some(mut w) = self.open.remove(&largest) else {
+                break;
+            };
+            self.open_bytes = self.open_bytes.saturating_sub(w.bytes);
+            self.finished.extend(w.writer.close().await?);
+            self.evictions += 1;
+            if self.evictions == 1 {
+                tracing::warn!(
+                    open_partitions = self.open.len() + 1,
+                    max_buffered_write_mb = self.max_bytes / (1024 * 1024),
+                    "iceberg: the open partition writers passed `max_buffered_write_mb`; the \
+                     largest is closed early, so this write produces more, smaller data files. \
+                     Raise the bound, or write fewer partitions per flush"
+                );
+            }
+            metrics_evictions();
+        }
+        Ok(())
+    }
+}
+
+fn metrics_evictions() {
+    metrics::counter!("faucet_sink_iceberg_writer_evictions_total").increment(1);
 }
 
 impl TableWriter {
@@ -84,6 +159,7 @@ impl TableWriter {
         table: &Table,
         compression: Compression,
         target_file_size_mb: u64,
+        max_buffered_bytes: u64,
     ) -> Result<Self, FaucetError> {
         let loc_gen = DefaultLocationGenerator::new(table.metadata())
             .map_err(|e| FaucetError::Sink(format!("iceberg: location generator failed: {e}")))?;
@@ -144,8 +220,13 @@ impl TableWriter {
                 ))
             })?;
             Inner::Partitioned(Box::new(Partitioned {
-                writer: FanoutWriter::new(builder),
+                builder,
+                open: HashMap::new(),
+                finished: Vec::new(),
                 splitter,
+                open_bytes: 0,
+                max_bytes: max_buffered_bytes.max(1),
+                evictions: 0,
             }))
         };
 
@@ -162,7 +243,7 @@ impl TableWriter {
             Inner::Unpartitioned(writer) => writer.write(batch).await.map_err(failed),
             Inner::Partitioned(p) => {
                 for (key, part) in p.splitter.split(&batch).map_err(failed)? {
-                    p.writer.write(key, part).await.map_err(failed)?;
+                    p.write(key, part).await.map_err(failed)?;
                 }
                 Ok(())
             }
@@ -175,7 +256,13 @@ impl TableWriter {
         let failed = |e: iceberg::Error| FaucetError::Sink(format!("iceberg: close failed: {e}"));
         match self.inner {
             Inner::Unpartitioned(mut writer) => writer.close().await.map_err(failed),
-            Inner::Partitioned(p) => p.writer.close().await.map_err(failed),
+            Inner::Partitioned(mut p) => {
+                let mut files = std::mem::take(&mut p.finished);
+                for (_, mut w) in std::mem::take(&mut p.open) {
+                    files.extend(w.writer.close().await.map_err(failed)?);
+                }
+                Ok(files)
+            }
         }
     }
 }

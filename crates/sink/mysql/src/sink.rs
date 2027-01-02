@@ -50,6 +50,8 @@ pub(crate) struct MysqlDriver {
     pub(crate) pool: MySqlPool,
     /// Whether the rollback journal table is known to exist.
     pub(crate) journal_ready: std::sync::atomic::AtomicBool,
+    /// The target's columns as the journal last described them.
+    pub(crate) journal_columns_cache: std::sync::Mutex<Option<Vec<crate::rollback::JournalColumn>>>,
     /// The shared SQL planning engine (#884).
     pub(crate) engine: SqlSinkEngine<Mysql>,
     layout: SqlLayout,
@@ -324,7 +326,7 @@ fn validate_cleanup_columns(
 /// nothing and turn a delete into a no-op.
 pub(crate) fn bind_value<'q>(
     q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-    v: &Value,
+    v: &'q Value,
 ) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
     match v {
         Value::Null => q.bind(None::<String>),
@@ -341,7 +343,8 @@ pub(crate) fn bind_value<'q>(
                 q.bind(n.to_string())
             }
         }
-        Value::String(s) => q.bind(s.clone()),
+        // Encoded straight from the record: no copy per cell (SQL-SINK-L9).
+        Value::String(s) => q.bind(s.as_str()),
         // Arrays/objects have no scalar SQL representation — bind their JSON
         // text (suitable for TEXT / JSON columns).
         other => q.bind(other.to_string()),
@@ -565,6 +568,25 @@ pub(crate) async fn replace_rows_in_place(
     target: &str,
     source: &str,
 ) -> Result<(), FaucetError> {
+    replace_rows_in_place_with(conn, target, source, &[]).await
+}
+
+/// A statement run inside the replace's transaction, so it commits with the
+/// rows or not at all.
+pub(crate) struct TxStatement {
+    pub sql: String,
+    pub binds: Vec<Option<String>>,
+}
+
+/// [`replace_rows_in_place`] that also runs `extra` in the same transaction,
+/// after the rows are in place and before the commit (G-SQL-L2: the rollback's
+/// "rows restored" marker lands atomically with the restore).
+pub(crate) async fn replace_rows_in_place_with(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+    target: &str,
+    source: &str,
+    extra: &[TxStatement],
+) -> Result<(), FaucetError> {
     let into = insertable_columns(conn, target).await?;
     let from = insertable_columns(conn, source).await?;
     let cols = into
@@ -608,6 +630,13 @@ pub(crate) async fn replace_rows_in_place(
                     )));
                 }
             }
+        }
+        for stmt in extra {
+            let mut q = sqlx::query(&stmt.sql);
+            for bind in &stmt.binds {
+                q = q.bind(bind.clone());
+            }
+            q.execute(&mut *tx).await.map_err(err)?;
         }
         tx.commit().await.map_err(err)
     }
@@ -771,7 +800,7 @@ pub(crate) fn bind_binary<'q>(
 /// Bind a key value: decoded when its column is binary, else natively.
 pub(crate) fn bind_key<'q>(
     q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-    v: &Value,
+    v: &'q Value,
     binary_column: bool,
     binary: BinaryEncoding,
 ) -> Result<sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>, String> {
@@ -1133,6 +1162,11 @@ async fn strict_session(conn: &mut sqlx::MySqlConnection) -> Result<(), sqlx::Er
 impl MysqlSink {
     /// Create a new MySQL sink. Establishes a connection pool.
     pub async fn new(config: MysqlSinkConfig) -> Result<Self, FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "mysql sink",
+            "max_connections",
+            config.max_connections,
+        )?;
         config.write.validate()?;
         if matches!(
             config.write.write_mode,
@@ -1168,6 +1202,7 @@ impl MysqlSink {
             config,
             pool,
             journal_ready: std::sync::atomic::AtomicBool::new(false),
+            journal_columns_cache: std::sync::Mutex::new(None),
             engine,
             layout,
         };
@@ -1926,6 +1961,7 @@ impl SqlDriver for MysqlDriver {
 
     /// First run: staging holds everything; rename it into place.
     async fn publish_staging(&self) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         sqlx::query(&format!(
             "RENAME TABLE {} TO {}",
             quote_ident_mysql(&self.staging_table_name()),
@@ -1943,6 +1979,7 @@ impl SqlDriver for MysqlDriver {
     /// staging → target` publishes the freshly-loaded staging table as the new
     /// target in one step; the old table is then dropped.
     async fn swap_staging(&self) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         let staging = quote_ident_mysql(&self.staging_table_name());
         let old = quote_ident_mysql(&self.old_table_name());
         let target = quote_ident_mysql(&self.config.table_name);
@@ -2150,6 +2187,7 @@ impl SqlEvolution for MysqlDriver {
     /// nullability relaxations re-emit the column as its current definition
     /// with an explicit `NULL`.
     async fn apply_evolution(&self, steps: Vec<EvolutionStep>) -> Result<(), FaucetError> {
+        let _fresh = self.invalidating_journal_columns();
         let table_ref = quote_ident_mysql(&self.config.table_name);
         let mut conn = self
             .pool

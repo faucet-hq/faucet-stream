@@ -120,3 +120,7 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 The table's object store is then built from those options alone: nothing is filled in from the server's environment (`AWS_SESSION_TOKEN`, `AZURE_STORAGE_ACCOUNT_KEY`, `GOOGLE_SERVICE_ACCOUNT`, …), as delta-rs does for an unchecked config.
 
 Local tables use none. The same check runs when a table is opened or created.
+
+## Columnar path and existing tables
+
+The Arrow columnar path adopts an existing table's schema exactly as the row path does: extra batch columns are dropped with a warning, missing nullable columns are filled with nulls, a missing required column is refused before anything is written. The batch's own schema is used only when the table is created.

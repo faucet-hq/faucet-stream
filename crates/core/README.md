@@ -1129,3 +1129,7 @@ Licensed under either of [Apache License, Version 2.0](https://www.apache.org/li
 
 `util::query_records` borrows JSONPath matches from the input so callers can
 apply limits before copying selected records.
+
+## SQL scanner and call helpers
+
+`util::sql_scan::Lex` has variants for ClickHouse, Oracle, GoogleSQL, Redshift and Databricks next to Postgres, MySQL, MSSQL, SQLite and a generic profile; `faucet_core::config::validate_pool_size` refuses a zero connection pool; `faucet_core::io::ready_first` runs a per-row read step that is usually already buffered without the call wrapper while keeping the wrapper for any step that would wait.

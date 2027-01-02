@@ -14,7 +14,8 @@ never re-reads an already-committed change.
 - **Native CDC, LSN-driven.** Advances by Log Sequence Number using the built-in
   `cdc.fn_cdc_get_all_changes_*` table-valued functions — no triggers, no
   polling of the base table.
-- **Per-transaction durability.** Every capture instance's changes are read
+- **Per-transaction durability, coalesced pages.** Small transactions are grouped into one page (up to `batch_size` records or one second of waiting; a transaction is never split and the page is cut before each poll wait), so the flush and state write are per page.
+- **Per-transaction atomicity.** Every capture instance's changes are read
   together and merged by (`__$start_lsn`, `__$seqval`), then buffered by
   commit LSN; each committed transaction — including one that touches several
   captured tables — is emitted whole, in its own order, as one `StreamPage`
@@ -171,3 +172,11 @@ Every statement runs through the pipeline's `CallContext` (#880): the run's dead
 ## License
 
 Licensed under either of Apache-2.0 or MIT at your option.
+
+## Corrupt bookmarks
+
+An LSN that is not 20 ASCII hex digits (including non-ASCII text in a stored bookmark) is a typed `Source` error, never a panic.
+
+## Row decoding
+
+A changed row's values are moved, not copied, into the change envelope.

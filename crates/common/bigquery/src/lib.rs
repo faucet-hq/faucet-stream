@@ -20,6 +20,7 @@ use faucet_core::FaucetError;
 use gcp_bigquery_client::Client;
 use gcp_bigquery_client::error::BQError;
 
+pub mod cancel;
 pub mod raw;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -231,8 +232,12 @@ const PROVIDER_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 /// authenticator's own HTTP client has no request timeout.
 pub const TOKEN_MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// One slot per credential set: the provider is built **outside** the map
+/// lock (a build can take up to [`TOKEN_MINT_TIMEOUT`]), and concurrent first
+/// uses of one key share one build. A failed build is not stored.
+type ProviderSlot = std::sync::Arc<tokio::sync::OnceCell<TokenProvider>>;
 type ProviderCache =
-    tokio::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, TokenProvider)>>;
+    tokio::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, ProviderSlot)>>;
 
 fn providers() -> &'static ProviderCache {
     static CACHE: std::sync::OnceLock<ProviderCache> = std::sync::OnceLock::new();
@@ -253,16 +258,30 @@ async fn cached_token_provider(creds: &BigQueryCredentials) -> Result<TokenProvi
         .map(|rt| rt.id())
         .hash(&mut h);
     let key = h.finish();
-    let mut cache = providers().lock().await;
-    cache.retain(|_, (built, _)| built.elapsed() < PROVIDER_TTL);
-    if let Some((built, p)) = cache.get(&key)
-        && built.elapsed() < PROVIDER_TTL
-    {
-        return Ok(p.clone());
-    }
-    let p = bounded(token_provider_bq(creds)).await?;
-    cache.insert(key, (std::time::Instant::now(), p.clone()));
-    Ok(p)
+    cached_provider(providers(), key, || bounded(token_provider_bq(creds))).await
+}
+
+/// The provider for `key` in `cache`, built by `build` at most once at a time
+/// per key and never while the map lock is held.
+async fn cached_provider<F, Fut>(
+    cache: &ProviderCache,
+    key: u64,
+    build: F,
+) -> Result<TokenProvider, BQError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<TokenProvider, BQError>>,
+{
+    let slot = {
+        let mut map = cache.lock().await;
+        map.retain(|_, (built, _)| built.elapsed() < PROVIDER_TTL);
+        std::sync::Arc::clone(
+            &map.entry(key)
+                .or_insert_with(|| (std::time::Instant::now(), ProviderSlot::default()))
+                .1,
+        )
+    };
+    slot.get_or_try_init(build).await.cloned()
 }
 
 async fn bounded<T>(
@@ -402,6 +421,57 @@ fn http_client() -> Result<reqwest_bq::Client, FaucetError> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_slow_build_of_one_key_does_not_block_another_key() {
+        use std::sync::Arc;
+        let cache: Arc<ProviderCache> = Arc::default();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let slow = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                cached_provider(&cache, 1, || async {
+                    let _ = gate.await;
+                    Err(BQError::ConnectionPoolError("slow build failed".into()))
+                })
+                .await
+                .err()
+                .map(|e| e.to_string())
+            })
+        };
+        // Let the first build start and hold its slot.
+        tokio::task::yield_now().await;
+        // Another key answers while the first build is still pending.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cached_provider(&cache, 2, || async {
+                Err(BQError::ConnectionPoolError("other".into()))
+            }),
+        )
+        .await
+        .expect("a second key must not wait for the first build")
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(other.contains("other"), "{other}");
+        release.send(()).unwrap();
+        assert!(slow.await.unwrap().unwrap().contains("slow build failed"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_is_not_cached() {
+        let cache = ProviderCache::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..2 {
+            let r = cached_provider(&cache, 7, || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(BQError::ConnectionPoolError("nope".into()))
+            })
+            .await;
+            assert!(r.is_err());
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     use super::*;
 
     #[tokio::test]

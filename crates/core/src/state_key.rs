@@ -609,6 +609,54 @@ pub async fn migrate_state_key(
     Ok(KeyMigration::Fresh)
 }
 
+/// The refusal for a source whose legacy keys cannot be adopted on sight
+/// ([`Source::legacy_state_keys_need_validation`](crate::Source)): when `key`
+/// holds nothing and a legacy key holds a bookmark, fail naming both keys.
+/// Nothing is moved or deleted.
+pub async fn refuse_unvalidated_legacy(
+    store: &dyn StateStore,
+    key: &str,
+    candidates: &[String],
+) -> Result<(), FaucetError> {
+    if store.get(key).await?.is_some() {
+        return Ok(());
+    }
+    for old in candidates.iter().filter(|c| c.as_str() != key) {
+        if store.get(old).await?.is_some() {
+            return Err(FaucetError::State(format!(
+                "state key '{key}' is empty but the earlier key '{old}' holds a bookmark. The \
+                 earlier key named no server identity, so it may belong to another source and is \
+                 not adopted automatically. If it is this source's, read it with \
+                 `faucet state show {old}` and copy it with `faucet state set {key} <bookmark>`; \
+                 to start fresh, delete '{old}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Bring a bookmark held under a key the source used to derive differently
+/// onto its current key, by the source's own rule: adopted on sight when its
+/// earlier keys are unambiguous, refused with both keys named when they
+/// ([`Source::legacy_state_keys_need_validation`](crate::Source)) could belong
+/// to another source. The one path every caller (the pipeline and the CLI's
+/// overwrite checkpoint) goes through.
+pub async fn adopt_legacy_keys<S: crate::Source + ?Sized>(
+    store: &dyn StateStore,
+    key: &str,
+    source: &S,
+) -> Result<(), FaucetError> {
+    let legacy = source.legacy_state_keys();
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    if source.legacy_state_keys_need_validation() {
+        refuse_unvalidated_legacy(store, key, &legacy).await
+    } else {
+        migrate_state_key(store, key, &legacy).await.map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -944,5 +992,75 @@ mod tests {
             KeyMigration::Current
         );
         assert_eq!(store.get("p::old").await.unwrap(), Some(json!(1)));
+    }
+}
+
+#[cfg(test)]
+mod refuse_tests {
+    use super::*;
+    use crate::state::MemoryStateStore;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unvalidated_legacy_bookmark_is_refused_not_adopted() {
+        let store = MemoryStateStore::new();
+        let old = vec!["old".to_string()];
+        refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap();
+        store
+            .put("old", &json!({"file": "binlog.000001", "pos": 4}))
+            .await
+            .unwrap();
+        let err = refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("'new'") && text.contains("'old'"), "{text}");
+        assert!(text.contains("faucet state show old"), "{text}");
+        assert!(store.get("new").await.unwrap().is_none());
+        assert!(store.get("old").await.unwrap().is_some());
+        store.put("new", &json!(1)).await.unwrap();
+        refuse_unvalidated_legacy(&store, "new", &old)
+            .await
+            .unwrap();
+    }
+
+    struct Legacy {
+        validate: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Source for Legacy {
+        async fn fetch_with_context(
+            &self,
+            _context: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<Vec<serde_json::Value>, FaucetError> {
+            Ok(Vec::new())
+        }
+
+        fn legacy_state_keys(&self) -> Vec<String> {
+            vec!["old".to_string()]
+        }
+
+        fn legacy_state_keys_need_validation(&self) -> bool {
+            self.validate
+        }
+    }
+
+    /// F11: one helper decides adopt-or-refuse for every caller.
+    #[tokio::test]
+    async fn adopt_legacy_keys_follows_the_sources_own_rule() {
+        let store = MemoryStateStore::new();
+        store.put("old", &json!(1)).await.unwrap();
+        adopt_legacy_keys(&store, "new", &Legacy { validate: true })
+            .await
+            .unwrap_err();
+        assert!(store.get("new").await.unwrap().is_none());
+        adopt_legacy_keys(&store, "new", &Legacy { validate: false })
+            .await
+            .unwrap();
+        assert_eq!(store.get("new").await.unwrap(), Some(json!(1)));
+        assert!(store.get("old").await.unwrap().is_none());
     }
 }

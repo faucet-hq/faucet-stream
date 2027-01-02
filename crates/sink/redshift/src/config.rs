@@ -60,7 +60,7 @@ fn default_max_connections() -> u32 {
 /// flat beside `table_name` and `batch_size`, with nothing saying they were
 /// inert for `insert`. Grouping them is what makes that legible — the same
 /// shape the BigQuery sink already uses for `bulk_load:`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RedshiftCopySpec {
     /// Staged-file format. Defaults to [`RedshiftCopyFormat::Jsonl`].
@@ -91,6 +91,36 @@ pub struct RedshiftCopySpec {
     /// `access_key` names keys in the config.
     #[serde(default, skip_serializing_if = "S3Credentials::is_default")]
     pub credentials: S3Credentials,
+    /// Staged objects serialized and uploaded at the same time (default `1`,
+    /// `1` to `32`). Each upload is one idempotent `PutObject` under a unique
+    /// key and the `COPY` still runs once after every part exists, so the group
+    /// lands or fails as a unit. Raising it holds that many serialized chunks
+    /// in memory at once (about `batch_size` rows each) and is an opt-in for a
+    /// high-latency link to the staging bucket. A failed or abandoned upload
+    /// leaves its object under `staging_prefix` until the sink deletes it (best
+    /// effort); give that prefix an S3 lifecycle rule to expire leftovers.
+    #[serde(default = "default_upload_concurrency")]
+    #[schemars(extend("x-faucet-caller-max" = 4))]
+    pub upload_concurrency: usize,
+}
+
+fn default_upload_concurrency() -> usize {
+    1
+}
+
+impl Default for RedshiftCopySpec {
+    fn default() -> Self {
+        Self {
+            format: RedshiftCopyFormat::default(),
+            staging_bucket: None,
+            staging_prefix: String::new(),
+            iam_role: None,
+            region: None,
+            endpoint_url: None,
+            credentials: S3Credentials::default(),
+            upload_concurrency: default_upload_concurrency(),
+        }
+    }
 }
 
 /// Configuration for the Amazon Redshift sink.
@@ -218,12 +248,18 @@ impl RedshiftSinkConfig {
             region: self.region.clone(),
             endpoint_url: self.endpoint_url.clone(),
             credentials: S3Credentials::default(),
+            upload_concurrency: default_upload_concurrency(),
         })
     }
 
     /// Validate the config. Enforces that the `copy` strategy has a staging
     /// bucket and IAM role.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "redshift sink",
+            "max_connections",
+            self.max_connections,
+        )?;
         if self.table_name.trim().is_empty() {
             return Err(FaucetError::Config(
                 "redshift sink: `table_name` must not be empty".into(),
@@ -241,6 +277,12 @@ impl RedshiftSinkConfig {
                     "redshift sink: write_strategy: copy requires a non-empty `staging_bucket`"
                         .into(),
                 ));
+            }
+            if !(1..=32).contains(&spec.upload_concurrency) {
+                return Err(FaucetError::Config(format!(
+                    "redshift sink: `upload_concurrency` must be between 1 and 32, got {}",
+                    spec.upload_concurrency
+                )));
             }
             let role_ok = spec.iam_role.as_ref().is_some_and(|r| !r.trim().is_empty());
             if !role_ok {

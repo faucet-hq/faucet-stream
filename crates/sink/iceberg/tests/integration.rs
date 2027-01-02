@@ -265,6 +265,43 @@ async fn concurrent_writers_resolve_commit_conflict_via_refresh() {
     );
 }
 
+/// Two first writers of a table that does not exist yet: both pass the
+/// existence check, one creates it, and the other must load theirs rather than
+/// fail with `TableAlreadyExists` (or `NamespaceAlreadyExists`). Both writers'
+/// rows land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_first_writers_both_succeed_when_they_race_to_create_the_table() {
+    let dir = TempDir::new().expect("tempdir");
+    let a = IcebergSink::new(sink_config(&dir, "fresh"))
+        .await
+        .expect("sink a");
+    let b = IcebergSink::new(sink_config(&dir, "fresh"))
+        .await
+        .expect("sink b");
+    let rows = |base: u64| -> Vec<serde_json::Value> {
+        (base..base + 5)
+            .map(|i| json!({ "id": i, "name": format!("r{i}") }))
+            .collect()
+    };
+    let (ra, rb) = (rows(100), rows(200));
+    let (wa, wb) = tokio::join!(a.write_batch(&ra), b.write_batch(&rb));
+    wa.expect("writer a must not fail on a lost create race");
+    wb.expect("writer b must not fail on a lost create race");
+    a.flush().await.expect("flush a");
+    b.flush().await.expect("flush b");
+
+    let reader = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).expect("ns"),
+        "fresh".to_string(),
+    );
+    let table = reader.load_table(&tid).await.expect("load table");
+    assert!(
+        table.metadata().snapshots().count() >= 2,
+        "both writers' data landed"
+    );
+}
+
 /// A snapshot commit that fails (here: the table is dropped out from under the
 /// sink before flush) propagates as an error so the run aborts without
 /// advancing the bookmark — and because a "table vanished" outcome is ambiguous
@@ -1113,4 +1150,90 @@ async fn base64_binary_lands_in_a_pre_created_table() {
     assert_eq!(rows[0]["u"], "AAECAwQFBgcICQoLDA0ODw==");
     assert_eq!(rows[1]["b"], "AAAA", "all-hex base64 is not read as hex");
     assert_eq!(rows[1]["u"], "AAECAwQFBgcICQoLDA0ODw==");
+}
+
+/// A wide partition fan-out stays bounded: with a 1 MiB bound the largest
+/// writers are closed early, every row still lands once, and the table commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wide_partition_fanout_is_bounded_and_lossless() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = serde_json::to_value(sink_config(&dir, "wide")).unwrap();
+    cfg["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    cfg["max_buffered_write_mb"] = json!(1);
+    let sink = IcebergSink::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .expect("IcebergSink::new");
+    let filler = "x".repeat(2048);
+    let records: Vec<_> = (0i64..1_000)
+        .map(|i| json!({"id": i, "region": format!("r{}", i % 200), "pad": filler}))
+        .collect();
+    sink.write_batch(&records).await.expect("write_batch");
+    sink.flush().await.expect("flush commits");
+    let rows = read_rows(&dir, "wide").await;
+    assert_eq!(
+        rows.len(),
+        1_000,
+        "no row is lost or repeated by early closes"
+    );
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r["id"], i as i64);
+    }
+}
+
+fn count_parquet_files(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_parquet_files(&p);
+        } else if p.extension().is_some_and(|e| e == "parquet") {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The bound counts what the open files hold, not everything ever written: a
+/// long multi-partition load whose resident total stays below the bound never
+/// closes a writer early, so each partition ends in exactly one file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_multi_partition_load_below_the_bound_never_evicts() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = serde_json::to_value(sink_config(&dir, "steady")).unwrap();
+    cfg["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    // 64 MiB: far below the default, but well above the few MiB held open here,
+    // while the Arrow bytes handed in over the run exceed it several times.
+    cfg["max_buffered_write_mb"] = json!(64);
+    let sink = IcebergSink::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .expect("IcebergSink::new");
+    let filler = "x".repeat(4096);
+    let mut id = 0i64;
+    for _ in 0..40 {
+        let records: Vec<_> = (0..500)
+            .map(|_| {
+                id += 1;
+                json!({"id": id, "region": format!("r{}", id % 4), "pad": filler})
+            })
+            .collect();
+        sink.write_batch(&records).await.expect("write_batch");
+    }
+    sink.flush().await.expect("flush commits");
+    assert_eq!(read_rows(&dir, "steady").await.len(), 20_000);
+    assert_eq!(
+        count_parquet_files(dir.path()),
+        4,
+        "one file per partition: nothing was closed early"
+    );
+}
+
+#[test]
+fn max_buffered_write_mb_is_validated() {
+    let dir = TempDir::new().expect("tempdir");
+    for bad in [0u64, 65_537] {
+        let mut cfg = serde_json::to_value(sink_config(&dir, "t")).unwrap();
+        cfg["max_buffered_write_mb"] = json!(bad);
+        let parsed: IcebergSinkConfig = serde_json::from_value(cfg).unwrap();
+        assert!(parsed.validate().is_err(), "{bad}");
+    }
 }

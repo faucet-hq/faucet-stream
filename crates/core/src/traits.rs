@@ -115,6 +115,15 @@ pub trait Source: Send + Sync {
         })
     }
 
+    /// Whether the source's config asks for scalar Arrow batches
+    /// (`columnar: true`). Default: `false`. The pipeline uses it to say, once
+    /// per run, why a requested columnar read is served on rows when the
+    /// pipeline (transforms, a DLQ, governance, the write mode or the sink)
+    /// rules batches out. Additive and defaulted.
+    fn scalar_batches_requested(&self) -> bool {
+        false
+    }
+
     /// Optionally select scalar Arrow batches or rows during a single read.
     #[cfg(feature = "arrow")]
     fn stream_scalar_pages<'a>(
@@ -223,6 +232,17 @@ pub trait Source: Send + Sync {
     /// Return nothing when the key was configured explicitly. Default: none.
     fn legacy_state_keys(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Whether a bookmark under one of the [`legacy_state_keys`](Self::legacy_state_keys)
+    /// may belong to another source (the earlier rendering named no server or
+    /// cluster identity). When `true`, a run whose current key is empty and whose
+    /// legacy key holds a bookmark **fails**, naming both keys, instead of adopting
+    /// it silently: a change-data-capture source must never start from a position
+    /// that is not provably its own, nor silently from "now". Default: `false`
+    /// (adopt, as [`migrate_state_key`](crate::migrate_state_key) does).
+    fn legacy_state_keys_need_validation(&self) -> bool {
+        false
     }
 
     /// Apply a bookmark loaded from a [`StateStore`](crate::state::StateStore)

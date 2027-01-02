@@ -234,7 +234,7 @@ impl DynamoDbSource {
             let exprs = expressions(&self.config);
             let fingerprint = crate::state::request_fingerprint(&self.config);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<ScanEvent>(16);
-            let mut cursors: BTreeMap<u32, SegmentCursor> = resume
+            let cursors: BTreeMap<u32, SegmentCursor> = resume
                 .into_iter()
                 .filter(|(s, _)| targets.contains(s))
                 .collect();
@@ -273,14 +273,15 @@ impl DynamoDbSource {
             }
             drop(tx);
 
-            let bookmark = |cursors: &BTreeMap<u32, SegmentCursor>| {
+            // The cursor bookmark is kept serialized per segment and only the
+            // segments that delivered are re-rendered (CDC-L8).
+            let mut cursor_json: BTreeMap<u32, Value> = cursors
+                .iter()
+                .map(|(s, c)| (*s, serde_json::to_value(c).unwrap_or(Value::Null)))
+                .collect();
+            let bookmark = |json: &BTreeMap<u32, Value>| {
                 emit_cursors.then(|| {
-                    ScanBookmark {
-                        total_segments: total,
-                        segments: cursors.clone(),
-                        request: Some(fingerprint.clone()),
-                    }
-                    .to_value()
+                    ScanBookmark::value_of_parts(total, json, Some(fingerprint.as_str()))
                 })
             };
             let mut buffer: Vec<Value> = Vec::new();
@@ -302,11 +303,14 @@ impl DynamoDbSource {
                             if buffer.len() >= chunk {
                                 yield StreamPage {
                                     records: std::mem::take(&mut buffer),
-                                    bookmark: bookmark(&cursors),
+                                    bookmark: bookmark(&cursor_json),
                                 };
                             }
                         }
-                        cursors.insert(segment, next);
+                        cursor_json.insert(
+                            segment,
+                            serde_json::to_value(&next).unwrap_or(Value::Null),
+                        );
                     }
                     ScanEvent::Failed { segment, error } => {
                         tracing::error!(segment, error = %error, "dynamodb: segment failed");

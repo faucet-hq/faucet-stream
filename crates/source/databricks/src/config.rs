@@ -50,6 +50,10 @@ pub enum DatabricksReplication {
     },
 }
 
+fn default_chunk_concurrency() -> usize {
+    1
+}
+
 fn default_wait_timeout() -> u64 {
     50
 }
@@ -206,6 +210,14 @@ pub struct DatabricksSourceConfig {
     /// `INLINE` + `JSON_ARRAY` row path, unchanged). RFC 0002 / #375.
     #[serde(default)]
     pub arrow_native: bool,
+    /// Presigned result links of one response downloaded at the same time
+    /// (default `1`: one after the other; `1` to `16`). Links are consumed in
+    /// order, so rows, chunk checks and error attribution do not change; only
+    /// the downloads overlap. Each in-flight link holds one decoded chunk
+    /// (up to about 100 MB) in memory, so raise it only with headroom.
+    #[serde(default = "default_chunk_concurrency")]
+    #[schemars(extend("x-faucet-caller-max" = 4))]
+    pub chunk_concurrency: usize,
     /// How the row path fetches results: `external_links` (default) downloads
     /// each chunk from a presigned URL, so results of any size stream;
     /// `inline` keeps them in the API response, which Databricks caps at
@@ -264,13 +276,23 @@ impl DatabricksSourceConfig {
                         .into(),
                 ));
             }
-            if faucet_core::replication::cursor::strict_comparison(&self.sql, BOOKMARK_TOKEN) {
+            if faucet_core::replication::cursor::strict_comparison_in(
+                &self.sql,
+                BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Databricks,
+            ) {
                 return Err(FaucetError::Config(format!(
                     "databricks: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source \
                      re-reads the bookmark value and drops the rows it already emitted, and a \
                      strict comparison skips rows that share it"
                 )));
             }
+        }
+        if !(1..=16).contains(&self.chunk_concurrency) {
+            return Err(FaucetError::Config(format!(
+                "databricks: `chunk_concurrency` must be between 1 and 16, got {}",
+                self.chunk_concurrency
+            )));
         }
         if self.arrow_native {
             if !cfg!(feature = "arrow") {
@@ -315,6 +337,7 @@ mod tests {
             statement_timeout_secs: default_statement_timeout(),
             batch_size: DEFAULT_BATCH_SIZE,
             arrow_native: false,
+            chunk_concurrency: default_chunk_concurrency(),
             result_disposition: ResultDisposition::default(),
             replication: DatabricksReplication::Full,
             state_key: None,

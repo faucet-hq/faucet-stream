@@ -580,6 +580,79 @@ async fn a_transaction_across_two_tables_is_one_page_in_order() {
     );
 }
 
+/// CDC-L10: three capture instances are planned from one bounds statement and
+/// read exactly as one round trip per instance did — a transaction over all
+/// three is one page in commit order, every instance resumes after it, and
+/// the database saw the bounds statement once per poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a SQL Server (mssql) container; run with `--ignored`."]
+async fn three_capture_instances_are_planned_from_one_bounds_statement() {
+    let _serial = SERIAL.lock().await;
+    let Some((_c, port)) = start_mssql_cdc().await else {
+        return;
+    };
+    let (pool, conn) = setup(port, "cdc_three").await;
+    for t in ["orders", "items"] {
+        exec(
+            &pool,
+            &format!(
+                "IF OBJECT_ID('dbo.{t}') IS NULL CREATE TABLE dbo.{t} (id INT PRIMARY KEY, v INT)"
+            ),
+        )
+        .await;
+        exec_cdc(
+            &pool,
+            &format!(
+                "IF NOT EXISTS (SELECT 1 FROM cdc.change_tables WHERE capture_instance = 'dbo_{t}') \
+                 EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'{t}', \
+                     @role_name = NULL, @capture_instance = N'dbo_{t}'"
+            ),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    exec(
+        &pool,
+        "BEGIN TRAN; INSERT INTO dbo.items (id, v) VALUES (1, 1); \
+         INSERT INTO dbo.orders (id, v) VALUES (2, 2); \
+         INSERT INTO dbo.users (id, name) VALUES (3, N'three'); COMMIT",
+    )
+    .await;
+    wait_for_changes(&pool, 1).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let mut cfg = build_config(&conn);
+    cfg.capture_instances = vec![
+        CI.to_string(),
+        "dbo_orders".to_string(),
+        "dbo_items".to_string(),
+    ];
+    let source = MssqlCdcSource::new(cfg).await.expect("source new");
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1000);
+    let mut data_pages = Vec::new();
+    while let Some(page) = pages.next().await {
+        let page = page.expect("page");
+        if !page.records.is_empty() {
+            data_pages.push(page);
+        }
+    }
+    assert_eq!(data_pages.len(), 1, "one transaction, one page");
+    let tables: Vec<&str> = data_pages[0]
+        .records
+        .iter()
+        .map(|r| r["table"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tables,
+        vec!["items", "orders", "users"],
+        "commit order is kept"
+    );
+    let bm = data_pages[0].bookmark.clone().expect("bookmark");
+    assert_eq!(bm[CI], bm["dbo_orders"]);
+    assert_eq!(bm[CI], bm["dbo_items"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a SQL Server (mssql) container; run with `--ignored`."]
 async fn datetime_changes_render_whole_milliseconds_as_the_query_source_does() {

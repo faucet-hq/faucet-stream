@@ -544,3 +544,76 @@ async fn a_staged_page_loads_whole_on_the_per_row_path() {
     assert!(sink.write_batch_partial(&page()).await.is_err());
     assert!(!server.saw("INSERT INTO"));
 }
+
+/// Whether `request` (as the fake server records it: the batch's headers, the
+/// decoded text, a newline, then the same bytes decoded one byte off) is a
+/// batch holding exactly `sql`.
+fn is_batch(request: &str, sql: &str) -> bool {
+    request.split('\n').next().is_some_and(|text| {
+        text.trim_end().ends_with(sql) && !text.contains("INSERT") && !text.contains("MERGE")
+    })
+}
+
+/// `BEGIN TRAN` is a request of its own before the first statement (on a real
+/// server a `BEGIN TRAN` batched into an `sp_executesql` call fails with error
+/// 266), on the append path and on the keyed path; the commit is one too.
+#[tokio::test]
+async fn begin_tran_is_its_own_request_before_the_first_statement() {
+    let server = TdsServer::start().await.unwrap();
+    script_table(&server);
+    let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
+        .await
+        .unwrap();
+    assert_eq!(sink.write_batch(&page()).await.unwrap(), 2);
+    let requests = server.requests();
+    let insert = requests
+        .iter()
+        .find(|r| r.contains("INSERT INTO"))
+        .expect("the insert");
+    assert!(!insert.contains("BEGIN TRAN"), "{insert}");
+    let begin = requests.iter().position(|r| is_batch(r, "BEGIN TRAN"));
+    let at = requests.iter().position(|r| r.contains("INSERT INTO"));
+    assert!(begin.is_some() && begin < at, "{requests:?}");
+    assert!(requests.iter().any(|r| is_batch(r, "COMMIT TRAN")));
+
+    let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
+        .await
+        .unwrap();
+    assert_eq!(keyed.write_batch(&page()).await.unwrap(), 2);
+    let requests = server.requests();
+    let merge = requests
+        .iter()
+        .find(|r| r.contains("MERGE"))
+        .expect("the merge");
+    assert!(!merge.contains("BEGIN TRAN"), "{merge}");
+    assert!(requests.iter().any(|r| is_batch(r, "BEGIN TRAN")));
+}
+
+/// A page with nothing to write (every key unreadable) commits its empty
+/// transaction, leaving none open; and a failing first statement is rolled
+/// back with a guard.
+#[tokio::test]
+async fn an_empty_keyed_page_leaves_no_transaction_and_a_failed_first_statement_is_rolled_back() {
+    let server = TdsServer::start().await.unwrap();
+    script_table(&server);
+    let keyed = MssqlSink::new(auto(&server, WriteMode::Upsert, &["id"]))
+        .await
+        .unwrap();
+    let outcomes = keyed
+        .write_batch_partial(&[json!({"name": "no key"})])
+        .await
+        .unwrap();
+    assert!(outcomes[0].is_err());
+    assert!(server.saw("COMMIT TRAN"), "{:?}", server.requests());
+
+    let sink = MssqlSink::new(auto(&server, WriteMode::Append, &[]))
+        .await
+        .unwrap();
+    server.on_times(
+        "INSERT INTO",
+        Reply::error_code(2627, "Violation of PRIMARY KEY"),
+        1,
+    );
+    assert!(sink.write_batch(&page()).await.is_err());
+    assert!(server.saw("IF @@TRANCOUNT > 0 ROLLBACK TRAN"));
+}

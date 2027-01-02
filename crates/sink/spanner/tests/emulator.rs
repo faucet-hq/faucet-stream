@@ -821,3 +821,68 @@ async fn legacy_watermark_is_adopted_refused_or_ignored() {
     })
     .await;
 }
+
+/// A `GENERATED ALWAYS AS ... STORED` column carried by the records is dropped
+/// with a warning instead of failing every commit (append, upsert and the
+/// exactly-once page all go through the same row builder).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_in_the_records_is_not_written() {
+    let conn = support::create_database(
+        "em-generated",
+        vec![
+            "CREATE TABLE t (id INT64 NOT NULL, qty INT64, doubled INT64 AS (qty * 2) STORED) \
+             PRIMARY KEY (id)"
+                .to_string(),
+        ],
+    )
+    .await;
+    let mut cfg = SpannerSinkConfig::new(
+        conn.project_id.clone(),
+        conn.instance.clone(),
+        conn.database.clone(),
+        "t",
+    );
+    cfg.connection.emulator_host = conn.emulator_host.clone();
+    let sink = SpannerSink::new(cfg.clone()).await.expect("sink");
+    let written = sink
+        .write_batch(&[json!({"id": 1, "qty": 4, "doubled": 99})])
+        .await
+        .expect("append with a generated value must not fail the commit");
+    assert_eq!(written, 1);
+    let row = fetch_row(&conn, 1).await.expect("row");
+    assert_eq!(row["qty"], json!(4));
+    assert_eq!(row["doubled"], json!(8), "Spanner computes the column");
+
+    cfg.write = upsert_spec();
+    let upsert = SpannerSink::new(cfg).await.expect("sink");
+    upsert
+        .write_batch(&[json!({"id": 1, "qty": 5, "doubled": 99})])
+        .await
+        .expect("upsert");
+    assert_eq!(fetch_row(&conn, 1).await.unwrap()["doubled"], json!(10));
+}
+
+/// A page of large rows is split into several commits by bytes and lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_rows_are_split_into_commits_by_bytes() {
+    let conn = support::create_database(
+        "em-bytes",
+        vec!["CREATE TABLE t (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)".to_string()],
+    )
+    .await;
+    let mut cfg = SpannerSinkConfig::new(
+        conn.project_id.clone(),
+        conn.instance.clone(),
+        conn.database.clone(),
+        "t",
+    )
+    .with_batch_size(0);
+    cfg.connection.emulator_host = conn.emulator_host.clone();
+    let sink = SpannerSink::new(cfg).await.expect("sink");
+    // 30 x 2,000,000 characters (a STRING(MAX) cell holds at most 2,621,440):
+    // about 60 MB, so one commit could not carry them (over the 50 MiB budget).
+    let big = "x".repeat(2_000_000);
+    let rows: Vec<_> = (1..=30).map(|id| json!({"id": id, "v": big})).collect();
+    assert_eq!(sink.write_batch(&rows).await.expect("write"), 30);
+    assert_eq!(support::count_rows(&conn, "t").await, 30);
+}

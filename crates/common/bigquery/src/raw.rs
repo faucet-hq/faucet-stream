@@ -126,12 +126,44 @@ fn url_at(host: Option<&str>, segments: &[&str]) -> Result<reqwest_bq::Url, BQEr
     Ok(url)
 }
 
+/// The largest response body read into memory (one result page or metadata
+/// document). A result page is sized by the server; this bounds a runaway one.
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+async fn read_bounded(resp: reqwest_bq::Response) -> Result<Vec<u8>, BQError> {
+    read_bounded_to(resp, MAX_RESPONSE_BYTES).await
+}
+
+/// [`read_bounded`] with an explicit `limit` (the tests use a small one).
+async fn read_bounded_to(mut resp: reqwest_bq::Response, limit: usize) -> Result<Vec<u8>, BQError> {
+    let mut body = Vec::with_capacity(
+        resp.content_length()
+            .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
+            .min(limit),
+    );
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(BQError::ConnectionPoolError(format!(
+                "BigQuery response body is larger than {limit} bytes; lower the \
+                 page size of the read"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn execute<T: DeserializeOwned>(req: reqwest_bq::RequestBuilder) -> Result<T, BQError> {
     let resp = req.send().await?;
     let status = resp.status();
-    let bytes = resp.bytes().await?;
+    let bytes = read_bounded(resp).await?;
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &bytes));
+    }
+    // The common page decodes straight from the bytes; only a page the typed
+    // decode refuses (an unknown column type) takes the rewrite.
+    if let Ok(done) = serde_json::from_slice::<T>(&bytes) {
+        return Ok(done);
     }
     let mut value: Value = serde_json::from_slice(&bytes)?;
     let rewritten = normalize_field_types(&mut value);
@@ -340,6 +372,24 @@ pub async fn tolerant_query(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// F8: a body past the cap is refused with the documented message, and one
+    /// at the cap is read whole.
+    #[tokio::test]
+    async fn a_response_body_past_the_cap_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 64]))
+            .mount(&server)
+            .await;
+        let get = || reqwest_bq::get(server.uri());
+        let err = read_bounded_to(get().await.unwrap(), 63).await.unwrap_err();
+        assert!(err.to_string().contains("larger than 63 bytes"), "{err}");
+        let whole = read_bounded_to(get().await.unwrap(), 64).await.unwrap();
+        assert_eq!(whole.len(), 64);
+    }
 
     #[test]
     fn unknown_field_types_become_string_at_any_depth() {

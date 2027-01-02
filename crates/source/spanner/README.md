@@ -221,3 +221,7 @@ A config submitted to `faucet serve` by a caller may not authenticate with the s
 ## License
 
 MIT OR Apache-2.0
+
+## Query text
+
+A query may end in `;` or a `--` / `#` comment under `replication: incremental` and `shard:`; `@bookmark` inside a literal, or as part of a longer name (`@bookmark_old`), is not the cursor parameter.

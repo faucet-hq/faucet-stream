@@ -188,6 +188,26 @@ async fn resolve_query_pushes_down_bookmark_after_params_and_context() {
     );
 }
 
+#[tokio::test]
+async fn bookmark_replacement_is_lexical_and_the_bind_follows_the_token() {
+    let mut c = base_config();
+    c.query = "SELECT '${bookmark}' AS lit, id FROM t -- ${bookmark}".into();
+    c.replication = RedshiftReplication::Incremental {
+        column: "id".into(),
+        initial_value: json!(1),
+    };
+    let s = source(c);
+    let incr = s.incremental_ctx();
+    let (sql, binds) = s.resolve_query(&HashMap::new(), incr.as_ref(), "BIGINT");
+    // the token sits only in a literal and a comment: nothing to replace, so
+    // only the outer filter binds, and the trailing comment is trimmed.
+    assert_eq!(binds, vec![json!(1)]);
+    assert!(
+        sql.starts_with("SELECT * FROM (SELECT '${bookmark}' AS lit, id FROM t\n) AS q"),
+        "{sql}"
+    );
+}
+
 #[test]
 fn a_decimal_bookmark_is_cast_at_its_own_scale() {
     assert_eq!(bookmark_cast("NUMERIC", &json!("123.5")), "NUMERIC(38,1)");

@@ -13,6 +13,7 @@ use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
 use faucet_core::shard::{
     PkShardBounds, ShardSpec, parse_pk_shard, pk_bounds_query, pk_shards_from_bounds,
 };
+use faucet_core::util::sql_scan::{Lex, terminate_for_subquery};
 use faucet_core::{FaucetError, Source, StreamPage};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
@@ -199,7 +200,20 @@ impl MssqlSource {
             return Ok(None);
         };
         let mut wrap = ctx.clone();
-        let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&ctx.start.value)? else {
+        // A bookmark an earlier release stored with a nine-digit fraction is
+        // made acceptable to SQL Server (at most seven digits) before it is
+        // compared or bound; the new spelling passes through unchanged.
+        let accepted =
+            faucet_common_mssql::temporal::accept_old_bookmark_spelling(&ctx.start.value);
+        if accepted != ctx.start.value {
+            if self.config.query.contains(BOOKMARK_TOKEN)
+                && let Some(token) = values.last_mut()
+            {
+                *token = accepted.clone();
+            }
+            wrap.start.value = accepted;
+        }
+        let Some(bound) = faucet_core::fidelity::f32_cursor_bound(&wrap.start.value)? else {
             return Ok(Some(wrap));
         };
         if self
@@ -254,7 +268,10 @@ impl MssqlSource {
                 tracing::debug!(error = %e, "MSSQL cannot describe the incremental query; probing with TOP 0");
             }
         }
-        let probe = format!("SELECT TOP 0 * FROM ({inner}) AS q");
+        let probe = format!(
+            "SELECT TOP 0 * FROM ({}) AS q",
+            terminate_for_subquery(inner, Lex::Mssql)
+        );
         let (typed, cut) = {
             let owned: Vec<OwnedParam> = values.iter().map(OwnedParam::from_value).collect();
             let refs: Vec<&dyn ToSql> = owned.iter().map(OwnedParam::as_tosql).collect();
@@ -345,6 +362,10 @@ struct IncrementalCtx {
 /// coarse as the default collations' equality (R156).
 fn accent_fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    // ASCII text is its own NFKD form and holds no combining marks.
+    if s.is_ascii() {
+        return s.trim_end_matches(' ').to_ascii_lowercase();
+    }
     s.trim_end_matches(' ')
         .nfkd()
         .filter(|c| !is_combining_mark(*c))
@@ -372,6 +393,7 @@ fn cursor_wrap(
     };
     let c = bracket_quote(&ctx.column);
     values.push(ctx.start.value.clone());
+    let inner = terminate_for_subquery(&inner, Lex::Mssql);
     let filtered = format!(
         "SELECT * FROM ({inner}) AS q WHERE q.{c} >= @P{n}",
         n = values.len()
@@ -661,6 +683,12 @@ impl Source for MssqlSource {
             #[cfg(feature = "arrow")]
             ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
         }))
+    }
+
+    /// `columnar: true` asks for scalar batches; the pipeline says why it does
+    /// not take them when it cannot.
+    fn scalar_batches_requested(&self) -> bool {
+        self.config.columnar
     }
 
     #[cfg(feature = "arrow")]
@@ -1335,6 +1363,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_bookmark_written_with_the_old_fraction_spelling_resumes_without_loss() {
+        use faucet_core::replication::cursor::{CursorBookmark, CursorTracker};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/tests/fixtures/state/mssql-temporal-cursor-v1.json");
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let start = CursorBookmark::from_state(stored).unwrap();
+        assert_eq!(start.value, json!("2024-02-22T02:00:00.123456700"));
+        // what `bound_cursor` binds: the seven-digit spelling SQL Server takes
+        let accepted = faucet_common_mssql::temporal::accept_old_bookmark_spelling(&start.value);
+        assert_eq!(accepted, json!("2024-02-22T02:00:00.1234567"));
+        let resumed = CursorBookmark {
+            value: accepted,
+            boundary: start.boundary.clone(),
+        };
+        let mut tracker = CursorTracker::new("ts", resumed);
+        // the rows at the boundary come back in the new spelling: their fingerprints
+        // differ from the stored one, so they are emitted again (a duplicate, never a skip)
+        let at = json!({"id": 1, "ts": "2024-02-22T02:00:00.1234567"});
+        let after = json!({"id": 2, "ts": "2024-02-22T02:00:00.1234568"});
+        assert!(
+            tracker.admit(&at),
+            "a boundary row must be re-emitted, not lost"
+        );
+        assert!(tracker.admit(&after));
+        assert_eq!(
+            tracker.bookmark().value,
+            json!("2024-02-22T02:00:00.1234568")
+        );
+    }
+
+    #[test]
     fn a_lone_empty_result_set_reads_as_no_rows() {
         assert!(single_result_set(vec![Vec::new()]).unwrap().is_empty());
         assert!(single_result_set(Vec::new()).unwrap().is_empty());
@@ -1538,13 +1598,30 @@ mod tests {
         let (q, v) = cursor_wrap("SELECT * FROM t".into(), vec![json!("p")], Some(&ctx), true);
         assert_eq!(
             q,
-            "SELECT * FROM (SELECT * FROM t) AS q WHERE q.[up]]d] >= @P2 ORDER BY q.[up]]d]"
+            "SELECT * FROM (SELECT * FROM t\n) AS q WHERE q.[up]]d] >= @P2 ORDER BY q.[up]]d]"
         );
         assert_eq!(v, vec![json!("p"), json!(10)]);
         let (q, _) = cursor_wrap("SELECT 1".into(), vec![], Some(&ctx), false);
         assert!(!q.contains("ORDER BY"), "{q}");
         let (q, v) = cursor_wrap("SELECT 1".into(), vec![json!(1)], None, true);
         assert_eq!((q.as_str(), v), ("SELECT 1", vec![json!(1)]));
+    }
+
+    #[test]
+    fn cursor_wrap_survives_a_trailing_comment_or_semicolon() {
+        let ctx = IncrementalCtx {
+            column: "c".into(),
+            start: CursorBookmark::initial(json!(1)),
+        };
+        for q in [
+            "SELECT * FROM t -- keep",
+            "SELECT * FROM t;",
+            "SELECT '--' FROM t /* x */",
+        ] {
+            let (w, _) = cursor_wrap(q.into(), vec![], Some(&ctx), true);
+            assert!(w.contains("\n) AS q WHERE"), "{w}");
+            assert!(!w.contains("keep") && !w.contains("/* x"), "{w}");
+        }
     }
 
     #[test]

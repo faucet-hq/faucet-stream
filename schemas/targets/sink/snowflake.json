@@ -51,7 +51,7 @@
       "default": true
     },
     "commit_rows": {
-      "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
+      "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nUnder `bulk_load` the columnar path accumulates Arrow batches into one\nParquet file and `COPY INTO` per group only when either threshold is set\n(with neither, each batch is its own file, as before).\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
       "type": [
         "integer",
         "null"
@@ -60,7 +60,7 @@
       "minimum": 0
     },
     "commit_bytes": {
-      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.\nCommitting a columnar group concatenates its batches before encoding, so\nthe peak is about two to three times the group size.",
       "type": [
         "integer",
         "null"
@@ -204,8 +204,9 @@
       "type": "object",
       "properties": {
         "stage": {
-          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE`. Must already exist and reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
-          "type": "string"
+          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE` (an identifier path; parts may be\ndouble-quoted; an optional leading `@` is accepted). Must already exist\nand reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
+          "type": "string",
+          "x-faucet-format": "name"
         },
         "url": {
           "description": "Object-store URL of the stage's backing location, e.g.\n`s3://bucket/prefix/`, `gs://bucket/prefix/`, or\n`azure://container/prefix/`. Uploaded Parquet files land here and are\nthen loaded via `@stage/<file>`.",

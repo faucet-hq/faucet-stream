@@ -68,6 +68,24 @@ pub fn load_env<T: DeserializeOwned>(prefix: &str) -> Result<T, FaucetError> {
         .map_err(|e| FaucetError::Config(format!("failed to load config from env vars: {e}")))
 }
 
+/// Refuse a connection-pool size of zero: a pool with no permits waits out
+/// its acquire timeout on every checkout, so the run would stall for 30 s
+/// before failing with an unhelpful error. Call it from the `validate()` of
+/// every pool-backed connector config, naming the connector and the field.
+///
+/// ```
+/// assert!(faucet_core::config::validate_pool_size("postgres", "max_connections", 0).is_err());
+/// assert!(faucet_core::config::validate_pool_size("postgres", "max_connections", 1).is_ok());
+/// ```
+pub fn validate_pool_size(connector: &str, field: &str, size: u32) -> Result<(), FaucetError> {
+    if size == 0 {
+        return Err(FaucetError::Config(format!(
+            "{connector}: `{field}` must be at least 1"
+        )));
+    }
+    Ok(())
+}
+
 /// Load a `.env` file into the process environment, then deserialize
 /// a config struct from environment variables with a prefix.
 ///
@@ -310,4 +328,16 @@ mod tests {
         let parsed: D = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, none);
     }
+
+    #[test]
+    fn a_pool_of_zero_is_refused_naming_the_field() {
+        let e = validate_pool_size("x", "max_connections", 0).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`max_connections` must be at least 1")
+        );
+        assert!(validate_pool_size("x", "max_connections", 1).is_ok());
+    }
+    // The per-connector check is behavioural and lives in
+    // `cli/tests/pool_size_validation.rs` (core cannot depend on the connectors).
 }

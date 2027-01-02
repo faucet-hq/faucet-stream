@@ -31,6 +31,48 @@ pub fn state_key(scope: &Scope) -> String {
     }
 }
 
+/// The cluster identity of a connection string: the `replicaSet` name when
+/// there is one (`rs..<name>`, stable when a member is replaced, the host list
+/// edited, or the URI switched to `mongodb+srv://`), otherwise its sorted,
+/// lower-cased `host[:port]` list. Never credentials or other options.
+/// Characters outside letters, digits, `.`, `-` and `_` become `_`, and hosts
+/// join with `+`.
+pub fn cluster_identity(uri: &str) -> String {
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let mut hosts: Vec<String> = hosts
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    hosts.sort();
+    let out = match uri
+        .split_once('?')
+        .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("replicaSet=")))
+        .filter(|rs| !rs.is_empty())
+    {
+        Some(rs) => format!("rs..{rs}"),
+        None => hosts.join(".."),
+    };
+    out.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// [`state_key`] with the cluster identity in it: `mongodb-cdc:<cluster>:<scope part>`.
+pub fn scoped_state_key(uri: &str, scope: &Scope) -> String {
+    let base = state_key(scope);
+    let part = base.strip_prefix("mongodb-cdc:").unwrap_or(&base);
+    format!("mongodb-cdc:{}:{part}", cluster_identity(uri))
+}
+
 /// Durable bookmark wrapping a resume token.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Bookmark {
@@ -91,6 +133,50 @@ impl Bookmark {
             .map_err(|e| FaucetError::State(format!("mongodb-cdc resume token to bson: {e}")))?;
         bson::from_bson(bson)
             .map_err(|e| FaucetError::State(format!("mongodb-cdc resume token decode: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+
+    #[test]
+    fn the_identity_names_hosts_and_replica_set_but_never_credentials() {
+        let a = cluster_identity(
+            "mongodb://user:secret@B.example:27017,a.example:27018/db?replicaSet=rs0&tls=true",
+        );
+        assert_eq!(a, "rs..rs0");
+        assert!(!a.contains("secret") && !a.contains("user"));
+        assert_eq!(
+            cluster_identity("mongodb://a.example:27018,b.example:27017"),
+            "a.example_27018..b.example_27017"
+        );
+        // C1: with a replica-set name the hosts are not part of the identity, so
+        // replacing a member or switching to srv keeps the key (and the bookmark).
+        assert_eq!(
+            scoped_state_key("mongodb://a,b,c/?replicaSet=rs0", &Scope::Cluster),
+            scoped_state_key(
+                "mongodb+srv://cluster.example/?replicaSet=rs0",
+                &Scope::Cluster
+            )
+        );
+        assert_ne!(
+            scoped_state_key("mongodb://a/?replicaSet=rs0", &Scope::Cluster),
+            scoped_state_key("mongodb://a/?replicaSet=rs1", &Scope::Cluster)
+        );
+        assert_ne!(
+            scoped_state_key("mongodb://h1/", &Scope::Cluster),
+            scoped_state_key("mongodb://h2/", &Scope::Cluster)
+        );
+        // Every rendering is a legal state key (no `+` or `=`).
+        for uri in [
+            "mongodb://h1:1/?replicaSet=r",
+            "mongodb://a:1,b:2,c:3/",
+            "mongodb+srv://cluster.example/",
+        ] {
+            faucet_core::state::validate_state_key(&scoped_state_key(uri, &Scope::Cluster))
+                .unwrap_or_else(|e| panic!("{uri}: {e}"));
+        }
     }
 }
 

@@ -346,7 +346,7 @@ The shared connection/TLS types (`MssqlConnectionConfig`, `MssqlTls`, `MssqlTlsM
 
 1. `new()` validates the config, builds a `bb8`+`tiberius` connection pool **once**, and reuses it for every write.
 2. Each page is re-chunked to `batch_size` rows, then each chunk is split so `rows × columns ≤ 2098` and `rows ≤ 1000` — one or more multi-row `INSERT` (or `MERGE`) statements per chunk.
-3. With `transaction_per_batch`, all statements for a page run inside one `BEGIN TRAN` / `COMMIT TRAN`; upsert/delete are always transaction-wrapped.
+3. With `transaction_per_batch`, all statements for a page run inside one `BEGIN TRAN` / `COMMIT TRAN`; upsert/delete are always transaction-wrapped. The `BEGIN TRAN` goes out in the same batch as the transaction's first statement (one round trip fewer; the `COMMIT` stays its own request, so its outcome is never mixed with a statement's). A failed transaction is rolled back with `IF @@TRANCOUNT > 0 ROLLBACK TRAN`, since the `BEGIN` may not have run (a batch that failed to compile) or the server may have rolled back already (deadlock victim, `XACT_ABORT`); a statement cut short replaces the connection exactly as before. A keyed page with nothing to write opens no transaction.
 4. Identifiers are bracket-quoted (`[name]`, doubling interior `]`) via `quote_ident_mssql`; values are bound as parameters (never string-interpolated), so SQL injection isn't possible.
 5. On a batch failure with `isolate_row_failures`, the transaction rolls back and the batch is replayed one row at a time to surface the single offending row.
 
@@ -487,7 +487,7 @@ holds no such row is allowed). Use `write_mode: upsert`, or drop or disable
 the foreign key. A self-reference is allowed (every row is replaced at once).
 
 
-**Leftover staging.** `overwrite_staging_exists()` probes for the `<table>__faucet_ovw` table read-only; `faucet status --probe` uses it to report staging a crashed or aborted overwrite left behind (`present` / `absent`). Under the CLI each overwrite run stages in its own `<table>__faucet_ovw_<token>` (the run token is shared by the run's begin, writer and commit instances, so a concurrent overwrite of the same table neither drops nor shares it); the probe then also reports any run's tokened staging. A run's begin drops the untokened `<table>__faucet_ovw` and another run's tokened staging only once that run's token is more than 7 days old (an abandoned crash); a younger one may still be in use and is left alone.
+**Leftover staging.** `overwrite_staging_exists()` probes for the `<table>__faucet_ovw` table read-only; `faucet status --probe` uses it to report staging a crashed or aborted overwrite left behind (`present` / `absent`). Under the CLI each overwrite run stages in its own `<table>__faucet_ovw_<token>` (the run token is shared by the run's begin, writer and commit instances, so a concurrent overwrite of the same table neither drops nor shares it); the probe then also reports any run's tokened staging. A run's begin drops the untokened `<table>__faucet_ovw` and another run's tokened staging only once that run's token is more than 7 days old (an abandoned crash); a younger one may still be in use and is left alone. A table name so long that the staging name would exceed SQL Server's 128-byte identifier limit has only its last identifier cut and given a hash of the full name (the schema and database qualifier are kept whole); a name that fits is unchanged, so staging an earlier release left is still recognised.
 
 ## Value fidelity
 
@@ -515,3 +515,7 @@ Under `delivery: exactly_once` the sink stores its commit token under the pipeli
 - **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
 - **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
 - `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.
+
+## Column matching
+
+Record fields are matched to writable columns through hashed lookups; a page is copied only when a field really is renamed to a column that differs from it by case.

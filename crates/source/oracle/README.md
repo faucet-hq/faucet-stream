@@ -102,3 +102,7 @@ Every query (and the discovery and shard-bounds reads) runs through the pipeline
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+## Fetch array size
+
+The driver's fetch array is `fetch_array_size` (1 to 100,000), not `batch_size`. Unset, it is `min(batch_size, 1000)` (1000 when `batch_size` is `0`), so a large `batch_size` no longer multiplies driver memory; it costs more round trips, each bounded. The driver allocates `fetch_array_size` x the summed maximum widths of the selected columns: size it as that product and raise it only for a narrow result over a high-latency link. A query may end in `;`, a `/` line or a comment (`--`, `/* */`, `q'[...]'` literals are recognised) and is wrapped lexically.

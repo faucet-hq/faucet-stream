@@ -182,3 +182,11 @@ cancel token stops an in-flight request or poll (an abandoned statement is
 cancelled on the warehouse), any caller deadline ends it, and each is metered as
 a round trip (`submit`, `poll`, `chunk`). The HTTP client's connect / idle-read
 timeouts, `statement_timeout_secs` and the `429` / `503` retry are unchanged.
+
+## Query text
+
+The `${bookmark}` token is replaced only where it is code, and a trailing `;` or comment is trimmed before the query is wrapped for incremental reads.
+
+## Chunk downloads
+
+`chunk_concurrency` (default `1`, `1` to `16`) downloads the presigned result links of one response several at a time. Links are still consumed and checked in order; each in-flight link holds one decoded chunk in memory.

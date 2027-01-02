@@ -487,3 +487,136 @@ async fn inserts_are_metered_on_the_installed_recorder() {
     let trips = meter.snapshot().sink_roundtrips;
     assert!(trips.values().sum::<u64>() >= 1, "{trips:?}");
 }
+
+/// A group of 100k rows is one INSERT (one part) now that `batch_size` no
+/// longer re-splits an accumulated group; only `max_insert_bytes` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_group_is_one_insert_not_one_per_batch_size() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    http_exec(
+        &base,
+        "CREATE TABLE grouped (id Int64, name String) ENGINE = MergeTree ORDER BY id \
+         SETTINGS old_parts_lifetime = 3600",
+    )
+    .await;
+    let sink = ClickHouseSink::new(
+        ClickHouseSinkConfig::new(&base, "grouped")
+            .with_batch_size(1000)
+            .with_create_table(false),
+    )
+    .expect("sink");
+    let rows: Vec<Value> = (0..100_000)
+        .map(|i| json!({"id": i, "name": "x"}))
+        .collect();
+    sink.write_batch(&rows).await.expect("write");
+    sink.flush().await.expect("flush");
+    assert_eq!(
+        count_of(&base, "SELECT count() AS n FROM grouped").await,
+        100_000
+    );
+    let parts = count_of(
+        &base,
+        "SELECT count() AS n FROM system.parts WHERE table = 'grouped' AND active",
+    )
+    .await;
+    assert_eq!(parts, 1, "one group, one insert, one part");
+}
+
+/// A table with no columns at first write is not cached as such: once it has
+/// columns a later field is checked and added (the empty answer used to stick).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_columns_answer_is_not_cached() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    let sink = ClickHouseSink::new(ClickHouseSinkConfig::new(&base, "late")).expect("sink");
+    // Nothing inferable from empty objects: no table is created yet.
+    sink.write_batch(&[json!({})]).await.ok();
+    http_exec(
+        &base,
+        "CREATE TABLE late (id Int64) ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    sink.write_batch(&[json!({"id": 1, "added": "x"})])
+        .await
+        .expect("a later field is added to the table");
+    sink.flush().await.expect("flush");
+    // (the empty object of the first call is buffered and lands as a row of
+    // defaults, so pick the row by id rather than by position)
+    let rows = read_rows(&base, "SELECT id, added FROM late WHERE id = 1").await;
+    assert_eq!(rows[0]["added"], json!("x"));
+}
+
+/// Decision 22: a `MATERIALIZED` / `ALIAS` column is never inserted (the server
+/// refuses a field naming one as unknown): its value is dropped, the row lands
+/// with the server-computed value, a field naming it is not added as a column,
+/// and a record carrying only computed columns is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn computed_columns_are_not_written_and_not_added() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    http_exec(
+        &base,
+        "CREATE TABLE computed (id Int64, a Int64, doubled Int64 MATERIALIZED a * 2, \
+         label String ALIAS toString(a)) ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    let sink = ClickHouseSink::new(ClickHouseSinkConfig::new(&base, "computed")).expect("sink");
+    sink.write_batch(&[
+        json!({"id": 1, "a": 5, "doubled": 999, "label": "stale"}),
+        json!({"id": 2, "a": 6}),
+    ])
+    .await
+    .expect("computed values are dropped, not refused");
+    sink.flush().await.expect("flush");
+    let rows = read_rows(&base, "SELECT id, doubled, label FROM computed ORDER BY id").await;
+    // (`Int64` comes back as a JSON string from JSONEachRow)
+    assert_eq!(rows[0]["doubled"], json!("10"), "{rows:?}");
+    assert_eq!(rows[1]["doubled"], json!("12"));
+    assert_eq!(rows[0]["label"], json!("5"));
+    let columns = read_rows(
+        &base,
+        "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'computed'",
+    )
+    .await;
+    assert_eq!(columns.len(), 4, "no column was added for a computed field");
+    let err = sink
+        .write_batch(&[json!({"doubled": 1})])
+        .await
+        .expect_err("only computed columns")
+        .to_string();
+    assert!(err.contains("computes"), "{err}");
+}
+
+/// A record carrying only computed columns fails its own row through the
+/// per-row path (DLQ-routable); the rest of the page lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_only_record_fails_its_own_row() {
+    let _serial = SERIAL.lock().await;
+    let (_c, base) = start_clickhouse().await;
+    http_exec(
+        &base,
+        "CREATE TABLE computed_rows (id Int64, a Int64, doubled Int64 MATERIALIZED a * 2) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    let sink =
+        ClickHouseSink::new(ClickHouseSinkConfig::new(&base, "computed_rows")).expect("sink");
+    let outcomes = sink
+        .write_batch_partial(&[
+            json!({"id": 1, "a": 5}),
+            json!({"doubled": 7}),
+            json!({"id": 3, "a": 6}),
+        ])
+        .await
+        .expect("the page itself succeeds");
+    assert!(outcomes[0].is_ok() && outcomes[2].is_ok());
+    assert!(
+        outcomes[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("computes"))
+    );
+    sink.flush().await.expect("flush");
+    let rows = read_rows(&base, "SELECT id FROM computed_rows ORDER BY id").await;
+    assert_eq!(rows.len(), 2);
+}

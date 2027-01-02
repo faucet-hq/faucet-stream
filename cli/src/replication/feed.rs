@@ -738,6 +738,7 @@ mod tests {
                 "stream_native",
                 "apply_start_bookmark",
                 "legacy_state_keys",
+                "legacy_state_keys_need_validation",
                 "capture_resume_position",
                 "lag",
                 "is_shardable",
