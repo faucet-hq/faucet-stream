@@ -524,6 +524,10 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -601,6 +605,10 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
