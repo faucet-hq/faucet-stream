@@ -910,7 +910,10 @@ mod tests {
         let (v, n) = from_slice_counting(big.as_bytes()).unwrap();
         assert_eq!(n, 1);
         assert_eq!(v, from_slice(big.as_bytes()).unwrap());
-        assert_eq!(v["a"], Value::String("123456789012345678901234567890".into()));
+        assert_eq!(
+            v["a"],
+            Value::String("123456789012345678901234567890".into())
+        );
         assert!(from_slice_counting(&[0xff, 0xfe]).is_err());
     }
 

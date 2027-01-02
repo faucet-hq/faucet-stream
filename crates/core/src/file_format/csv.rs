@@ -289,11 +289,11 @@ fn encode_rows(
     let mut row = Vec::with_capacity(headers.len());
     for r in records {
         row.clear();
-        row.extend(
-            headers
-                .iter()
-                .map(|h| r.get(h).map(|v| cell_text(v, neutralize)).unwrap_or_default()),
-        );
+        row.extend(headers.iter().map(|h| {
+            r.get(h)
+                .map(|v| cell_text(v, neutralize))
+                .unwrap_or_default()
+        }));
         wtr.write_record(row.iter().map(|c| c.as_bytes()))
             .map_err(|e| FaucetError::Sink(format!("csv: writing row: {e}")))?;
     }
@@ -320,7 +320,14 @@ mod tests {
         let on = String::from_utf8(encode_with(&recs, &opts).unwrap()).unwrap();
         let mut rdr = ::csv::ReaderBuilder::new().from_reader(on.as_bytes());
         let header: Vec<String> = rdr.headers().unwrap().iter().map(String::from).collect();
-        let row: Vec<String> = rdr.records().next().unwrap().unwrap().iter().map(String::from).collect();
+        let row: Vec<String> = rdr
+            .records()
+            .next()
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(String::from)
+            .collect();
         let cell = |name: &str| row[header.iter().position(|h| h == name).unwrap()].clone();
         assert!(header.contains(&"'=h".to_string()), "{header:?}");
         assert_eq!(cell("'=h"), "'=1+1");

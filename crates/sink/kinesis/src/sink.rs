@@ -159,7 +159,7 @@ impl KinesisSink {
 
     /// Encode every record; per-record failures (bad payload for the format,
     /// unresolvable partition key, oversized) land in the error map.
-#[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn encode_records(
         &self,
         records: &[Value],

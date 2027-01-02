@@ -318,7 +318,13 @@ impl RetryMatcher {
         base: Duration,
         attempt: u32,
     ) -> Result<Duration, FaucetError> {
-        self.wait_in(headers, &ResponseBody::new(body), retry_after, base, attempt)
+        self.wait_in(
+            headers,
+            &ResponseBody::new(body),
+            retry_after,
+            base,
+            attempt,
+        )
     }
 
     /// [`wait`](Self::wait) over a body whose JSON is parsed at most once.
@@ -447,9 +453,7 @@ impl BackoffFrom {
                 let doc: Value = serde_json::from_str(raw).ok()?;
                 unit.wait(&first_scalar(&doc, path)?, reference)
             }
-            Self::Body { path, unit } => {
-                unit.wait(&first_scalar(body.json()?, path)?, reference)
-            }
+            Self::Body { path, unit } => unit.wait(&first_scalar(body.json()?, path)?, reference),
             Self::CostBucket {
                 requested,
                 available,
@@ -564,9 +568,11 @@ mod tests {
     fn a_shared_body_parses_once_and_agrees_with_the_plain_matchers() {
         let rules = vec![
             meta(),
-            m(json!({"status": [200], "match_success": true, "body_path": "$.errors[0].code",
+            m(
+                json!({"status": [200], "match_success": true, "body_path": "$.errors[0].code",
                      "values": ["THROTTLED"],
-                     "backoff_from": {"type": "body", "config": {"path": "$.wait", "unit": "seconds"}}})),
+                     "backoff_from": {"type": "body", "config": {"path": "$.wait", "unit": "seconds"}}}),
+            ),
         ];
         let body = r#"{"errors": [{"code": "THROTTLED"}], "wait": 4}"#;
         let headers = HeaderMap::new();
@@ -591,14 +597,18 @@ mod tests {
         let rules = vec![meta()];
         let pad = "x".repeat(crate::http::BLOCKING_DECODE_BYTES);
         let big = format!(r#"{{"error": {{"code": 17}}, "pad": "{pad}"}}"#);
-        let prepared = ResponseBody::prepared(big.clone(), &rules, 400).await.unwrap();
+        let prepared = ResponseBody::prepared(big.clone(), &rules, 400)
+            .await
+            .unwrap();
         assert!(prepared.json.get().is_some(), "parsed ahead of matching");
         assert!(find_match_in(&rules, 400, &HeaderMap::new(), &prepared).is_some());
         assert_eq!(prepared.into_text(), big);
         // A rule that never reads the body, or a small body, stays lazy.
         let lazy = ResponseBody::prepared(big, &rules, 200).await.unwrap();
         assert!(lazy.json.get().is_none());
-        let small = ResponseBody::prepared("{}".into(), &rules, 400).await.unwrap();
+        let small = ResponseBody::prepared("{}".into(), &rules, 400)
+            .await
+            .unwrap();
         assert!(small.json.get().is_none());
     }
 

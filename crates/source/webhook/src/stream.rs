@@ -214,11 +214,9 @@ impl WebhookDriver {
         );
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut server = tokio::spawn(
-            crate::serve::serve(listener, app, async {
-                let _ = stop_rx.await;
-            }),
-        );
+        let mut server = tokio::spawn(crate::serve::serve(listener, app, async {
+            let _ = stop_rx.await;
+        }));
         #[allow(clippy::disallowed_methods)] // the collection window, not a backend wait
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(self.config.timeout_secs));
         let done_notified = state.done.notified();
@@ -580,11 +578,9 @@ impl Session {
             "webhook server listening; each POST is answered once its page is written"
         );
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(
-            crate::serve::serve(listener, app, async {
-                let _ = stop_rx.await;
-            }),
-        );
+        let server = tokio::spawn(crate::serve::serve(listener, app, async {
+            let _ = stop_rx.await;
+        }));
         Ok(Self {
             state,
             stop: Some(stop_tx),

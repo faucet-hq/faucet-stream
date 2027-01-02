@@ -1290,9 +1290,8 @@ pub fn infer_schema(records: &[Value]) -> Result<Schema, FaucetError> {
     // Generated record names must be unique across the whole schema, or
     // `Schema::parse` refuses it (`a_item` beside an array item of `a`).
     let mut used: HashSet<String> = HashSet::from([INFERRED_RECORD_NAME.to_string()]);
-    let avro =
-        record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order), &mut used)
-            .map_err(FaucetError::Sink)?;
+    let avro = record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order), &mut used)
+        .map_err(FaucetError::Sink)?;
     Schema::parse(&avro)
         .map_err(|e| FaucetError::Sink(format!("avro: inferred schema is invalid: {e}")))
 }
@@ -1346,11 +1345,7 @@ fn record_json(
     Ok(json!({"type": "record", "name": name, "fields": fields}))
 }
 
-fn type_json(
-    js: &Value,
-    name: &str,
-    used: &mut HashSet<String>,
-) -> Result<(Value, bool), String> {
+fn type_json(js: &Value, name: &str, used: &mut HashSet<String>) -> Result<(Value, bool), String> {
     let types: HashSet<&str> = match js.get("type") {
         Some(Value::String(t)) => std::iter::once(t.as_str()).collect(),
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),

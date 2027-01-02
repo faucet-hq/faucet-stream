@@ -133,9 +133,11 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
         assert!(body.ends_with("ok"), "{body}");
         let _ = stop_tx.send(());
-        assert!(tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -156,7 +158,9 @@ mod tests {
     #[test]
     fn only_per_connection_accept_errors_are_skipped() {
         use std::io::{Error, ErrorKind};
-        assert!(is_connection_error(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(is_connection_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
         assert!(!is_connection_error(&Error::from(ErrorKind::Other)));
     }
 }
