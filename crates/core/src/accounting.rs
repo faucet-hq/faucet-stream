@@ -27,6 +27,7 @@
 //! separately ([`RowAccountsSnapshot::transform_in`] / [`RowAccountsSnapshot::transform_out`]).
 
 use crate::error::FaucetError;
+use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a sink did with a page it was offered, beyond the rows it wrote.
@@ -113,6 +114,80 @@ impl WriteReport {
                 offered: offered as u64,
                 accepted: self.accepted as u64,
             })
+        }
+    }
+}
+
+/// The rows of a written page that actually landed, as far as the sink said.
+///
+/// Anything that observes "what was written" (column profiles, lineage samples)
+/// must use this rather than the offered page: a sink that skipped or capped
+/// rows (an output cap, a closed pipe, `on_key_error: skip`) did not store all
+/// of them, and a profile of the offered page would describe rows the
+/// destination never held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AcceptedRows<'a> {
+    /// Every offered row landed (a row merged into a page-mate by keyed
+    /// last-write-wins counts: its data is in the destination).
+    All(&'a [Value]),
+    /// The sink stopped part-way: exactly these leading rows landed.
+    Leading(&'a [Value]),
+    /// Fewer rows landed than were offered and the sink does not say which.
+    Partial {
+        /// Rows offered.
+        offered: usize,
+        /// Rows the sink reported written.
+        accepted: usize,
+    },
+}
+
+impl<'a> AcceptedRows<'a> {
+    /// From a sink's [`WriteReport`] for the page `records`.
+    pub fn from_report(records: &'a [Value], report: &WriteReport) -> Self {
+        let offered = records.len();
+        if report.skipped == 0 && report.accepted.saturating_add(report.coalesced) >= offered {
+            return Self::All(records);
+        }
+        let landed = offered.saturating_sub(report.skipped);
+        if report.skips_are_trailing()
+            && report.accepted.saturating_add(report.coalesced) >= landed
+        {
+            return Self::Leading(&records[..landed]);
+        }
+        Self::Partial {
+            offered,
+            accepted: report.accepted,
+        }
+    }
+
+    /// From a count-only write (`write_batch`, idempotent and columnar returns):
+    /// the full page when the count covers it, else which rows is unknown.
+    pub fn from_count(records: &'a [Value], written: usize) -> Self {
+        if written >= records.len() {
+            Self::All(records)
+        } else {
+            Self::Partial {
+                offered: records.len(),
+                accepted: written,
+            }
+        }
+    }
+
+    /// The rows known to have landed (empty for [`Partial`](Self::Partial)).
+    pub fn rows(&self) -> &'a [Value] {
+        match self {
+            Self::All(r) | Self::Leading(r) => r,
+            Self::Partial { .. } => &[],
+        }
+    }
+
+    /// Rows offered that cannot be attributed (0 unless
+    /// [`Partial`](Self::Partial)).
+    pub fn unattributed(&self) -> usize {
+        match self {
+            Self::Partial { offered, .. } => *offered,
+            _ => 0,
         }
     }
 }

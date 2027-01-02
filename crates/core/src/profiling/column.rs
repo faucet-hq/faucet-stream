@@ -141,6 +141,10 @@ pub struct RunProfile {
     /// Columns seen beyond `max_columns` and therefore not profiled.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_columns: u64,
+    /// Rows the sink wrote only in part and could not name, so the profile
+    /// leaves them out (see [`AcceptedRows`](crate::accounting::AcceptedRows)).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unprofiled_rows: u64,
 }
 
 impl RunProfile {
@@ -388,6 +392,7 @@ fn truncate_text(s: &str) -> std::borrow::Cow<'_, str> {
 pub struct Profiler {
     spec: ProfilingSpec,
     rows: u64,
+    unprofiled: u64,
     columns: HashMap<String, ColumnAcc>,
     /// Column names seen and rejected by the cap, kept exactly up to
     /// [`SKIPPED_EXACT`] names so the count is exact for ordinary records.
@@ -408,6 +413,7 @@ impl Profiler {
         Self {
             spec,
             rows: 0,
+            unprofiled: 0,
             columns: HashMap::new(),
             skipped: std::collections::HashSet::new(),
             skipped_sketch: HyperLogLog::new(),
@@ -472,9 +478,23 @@ impl Profiler {
         }
     }
 
+    /// Count `offered` rows a sink wrote only in part without saying which: they
+    /// are left out of the profile and reported as `unprofiled_rows`.
+    pub fn note_unprofiled(&mut self, offered: usize) {
+        if self.unprofiled == 0 {
+            tracing::warn!(
+                rows = offered,
+                "profile skipped rows: the sink accepted fewer rows than offered and does not \
+                 report which"
+            );
+        }
+        self.unprofiled = self.unprofiled.saturating_add(offered as u64);
+    }
+
     /// The run's profile from everything observed so far.
     pub fn finish(&self) -> RunProfile {
         RunProfile {
+            unprofiled_rows: self.unprofiled,
             rows: self.rows,
             columns: self
                 .columns
