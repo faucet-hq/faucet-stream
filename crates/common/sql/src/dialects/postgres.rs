@@ -311,7 +311,9 @@ impl SqlDialect for Postgres {
             before_type: "JSONB",
             insert_prefix: "INSERT",
             insert_suffix: " ON CONFLICT DO NOTHING",
-            now: "now()",
+            // UTC, so the zone-less column orders runs the same whatever the
+            // session's TimeZone (CORE-DATA-L14).
+            now: "(now() AT TIME ZONE 'UTC')",
             key_column: faucet_core::rollback::KEY_COLUMN_TEXT,
             primary_key: faucet_core::rollback::PRIMARY_KEY_TEXT,
         })

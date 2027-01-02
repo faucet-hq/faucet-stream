@@ -72,6 +72,7 @@ impl PostgresDriver {
             .await
             .map_err(|e| sink_err("probe journal", e))?;
         if exists.is_some() {
+            self.ensure_utc_default(conn).await;
             return Ok(());
         }
         let sql = journal_sql().create().replace(
@@ -86,6 +87,51 @@ impl PostgresDriver {
         .await
         .map_err(|e| sink_err("create journal", e))?;
         Ok(())
+    }
+
+    /// A journal created by an earlier release stamps `recorded_at` in the
+    /// session's zone; switch its default to UTC once. The default is read
+    /// first and the `ALTER` runs only when it is needed, under a short
+    /// `lock_timeout`; a failure (no privilege, a busy table) is logged and the
+    /// run goes on with the old default (CORE-DATA-L14).
+    async fn ensure_utc_default(&self, conn: &mut sqlx::PgConnection) {
+        let current: Result<Option<String>, _> = sqlx::query_scalar(
+            "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
+             JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+             WHERE d.adrelid = $1::regclass AND a.attname = 'recorded_at'",
+        )
+        .bind(self.journal_ref())
+        .fetch_optional(&mut *conn)
+        .await;
+        let needs = match current {
+            Ok(Some(default)) => !default.to_ascii_uppercase().contains("UTC"),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the rollback journal's clock default");
+                false
+            }
+        };
+        if !needs {
+            return;
+        }
+        let alter = format!(
+            "ALTER TABLE {} ALTER COLUMN recorded_at SET DEFAULT (now() AT TIME ZONE 'UTC')",
+            self.journal_ref()
+        );
+        let done = async {
+            sqlx::query("SET lock_timeout = '3s'").execute(&mut *conn).await?;
+            let r = sqlx::query(&alter).execute(&mut *conn).await;
+            sqlx::query("RESET lock_timeout").execute(&mut *conn).await?;
+            r.map(|_| ())
+        }
+        .await;
+        if let Err(e) = done {
+            tracing::warn!(
+                error = %e,
+                "could not switch the rollback journal's clock default to UTC; \
+                 new entries keep the session's time zone"
+            );
+        }
     }
 
     /// Record the pre-run image of every key `plan` touches, on `conn`
