@@ -136,13 +136,16 @@ redacted from any tool output.
   refuses a config whose sink, dead-letter sink or topology sink node is
   `stdout`, with a tool error saying why.
 - **stdio requests run concurrently** (up to 8 at once; the next waits for a
-  slot), so a long `run_pipeline` does not block `ping` or `tools/list`.
+  slot, up to 256 waiting, and one past that is answered with a `-32001`
+  server-busy error; a `notifications/cancelled` is read even when every slot
+  is busy, and cancels a waiting request before it starts), so a long `run_pipeline` does not block `ping` or `tools/list`.
   Responses can therefore arrive out of order: correlate them by `id`. A
   `notifications/cancelled` with the `requestId` (or SIGINT / SIGTERM for the
   whole session) stops a running pipeline at its next page boundary and flushes
   its sink; a request that has not stopped within 10 seconds is answered with a
   `-32800` error. Closing stdin lets the running requests finish (up to 30
-  seconds) before the server exits.
+  seconds); runs still going then are cancelled, get the same 10 seconds to
+  stop at a page boundary and flush, and are answered before the server exits.
 - **Config-executing tools queue.** At most 4 of `validate_config`, `preview`,
   a `run_pipeline` dry run and `test_template` run at once in one server; the
   rest wait. `preview` returns at most 256 KiB of records (`truncated` and

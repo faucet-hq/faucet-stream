@@ -17,7 +17,7 @@ pipeline:                  # required
   source: { type: …, config: { … } }
   transforms: []           # optional list
   sink:   { type: …, config: { … } }
-  state:  { type: …, config: { … } }   # optional
+  state:  { type: …, config: { … } }   # optional; an unknown config key is refused by validate, register and submit (warned, not refused, when an earlier-stored config is reset, rolled back or re-run)
   dlq:    { … }            # optional dead-letter queue (see below)
 matrix: []                 # optional per-row overrides / DAG
 execution:                 # optional

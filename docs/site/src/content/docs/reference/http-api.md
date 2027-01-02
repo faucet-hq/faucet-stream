@@ -74,8 +74,8 @@ faucet serve --auth-config auth.yaml
 
 The `Bearer` scheme name is matched case-insensitively (RFC 9110). Denials of
 an authenticated principal are audited once per (principal, action) and minute:
-the row of the next window carries `detail: {"suppressed": n}` for the denials
-that were counted but not written (`faucet_serve_audit_suppressed_total`), and
+the row of the next window carries `detail: {"suppressed": n, "targets": [...]}`
+(up to 16 distinct run ids probed) for the denials that were counted but not written (`faucet_serve_audit_suppressed_total`), and
 at most 120 denial rows are written per minute across principals.
 
 Tokens resolve `${env:VAR}`, `${file:PATH}`, `${secret:VAR}` and secret-manager
@@ -753,7 +753,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `GET` | `/v1/overview` | `200` | Fleet trends over the run history for the console's Overview page (`since`, `until`, `bucket`, `pipeline`, `pool`, `label`, `tenant`, `stale_after`, `top`) — viewer / `RunRead` |
 | `GET` | `/v1/runs/{id}/config` | `200` | The run's stored config (`{format, body, redacted}`); masked below an unscoped admin; `404` when none was stored (only clustered runs store one) — `RunRead`, audit `run.config` |
 | `GET` | `/v1/runs/{id}/logs` | `200` | Stream the run's logs (`text/event-stream`), or read persisted logs with `?format=jsonl\|text` |
-| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator). When a unit is refused after others were submitted (draining, history unavailable, a per-unit limit or validation), the answer is still `202` with every unit's report, the rest `not_submitted`, and `resume: true`; re-POST the same request with `resume: true` to continue |
+| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator). When a unit is refused after others were submitted (draining, history unavailable, a per-unit limit or validation), the answer is still `202` with every unit's report, the rest `not_submitted`, and `resume: true` for a refusal that can clear; re-POST the same request with `resume: true` to continue. A permanent refusal (a policy, budget or config 422) carries `resume: false`: a re-POST stops at the same unit until it is fixed |
 | `GET` | `/v1/audit` | `200` | Read the audit log — **admin only** (RBAC). Filters: `principal`, `action`, `result`, `tenant`, `since`, `until`, `limit`; page with `before=<next_before>`. Each entry's `target` names what was touched (`template:<id>@<version>`, `connection:<tenant>/<name>`, `origin:<name>`, `mcp:<tool>`); an MCP tool call is one entry per call, under the calling principal, `result: error` when the tool failed |
 | `GET` | `/v1/audit/{id}` | `200` | One audit entry; `404` once purged — **admin only** |
 | `POST` | `/v1/reload` | `200` / `422` | Hot-reload the `--default-config` merge base — **admin only** (RBAC). No-op (`reloaded:false`) if no default-config; `422` (old config kept) if the new one is invalid. A reload answers `{reloaded, path, loaded_at}`. Like startup it protects the environment variables, files and state directory the new file names from caller-submitted configs |
