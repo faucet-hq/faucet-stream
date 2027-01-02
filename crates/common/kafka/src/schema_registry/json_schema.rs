@@ -13,7 +13,7 @@ pub async fn decode(
     validate: bool,
 ) -> Result<Value, FaucetError> {
     let (schema_id, body) = envelope::decode(bytes)?;
-    let json: Value = faucet_core::fidelity::from_slice(body)
+    let (json, rewritten) = faucet_core::fidelity::from_slice_counting(body)
         .map_err(|e| FaucetError::Source(format!("json-schema decode: {e}")))?;
     if validate {
         let validator = match client.compiled_for::<jsonschema::Validator>("json-schema", schema_id)
@@ -48,7 +48,12 @@ pub async fn decode(
         // turns numbers JSON cannot hold exactly into strings, which a schema
         // declaring `integer` / `number` would refuse. A number beyond the
         // parser's range falls back to the decoded value.
-        let as_written: Option<Value> = serde_json::from_slice(body).ok();
+        // With nothing rewritten the decoded value is the as-written one.
+        let as_written: Option<Value> = if rewritten == 0 {
+            None
+        } else {
+            serde_json::from_slice(body).ok()
+        };
         let messages: Vec<String> = validator
             .iter_errors(as_written.as_ref().unwrap_or(&json))
             .map(|e| e.to_string())

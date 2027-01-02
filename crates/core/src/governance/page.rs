@@ -342,6 +342,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn governed_page_passthrough_refuses_without_clearance() {
         let refused = GovernedPage::passthrough(vec![json!({"id": 1})], None).unwrap_err();
@@ -353,6 +354,7 @@ mod tests {
         assert_eq!(ok.records(), &[json!({"id": 1})]);
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn governed_page_passthrough_allows_empty_without_clearance() {
         assert!(GovernedPage::passthrough(vec![], None).unwrap().is_empty());
