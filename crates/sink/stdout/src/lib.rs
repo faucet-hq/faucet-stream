@@ -14,7 +14,7 @@ pub mod sink;
 
 pub use faucet_core::{FaucetError, Sink};
 
-pub use config::{StdStream, StdoutFormat, StdoutSinkConfig};
+pub use config::{EscapeControl, StdStream, StdoutFormat, StdoutSinkConfig};
 pub use sink::StdoutSink;
 
 /// The connector's static descriptor (RFC 0013): its capabilities, answered from config alone.

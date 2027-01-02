@@ -229,6 +229,17 @@ pub struct GrpcStreamConfig {
     #[schemars(with = "Option<u64>")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Option<Duration>,
+    /// Declares the unary RPC safe to run twice. Defaults to `false`: every
+    /// unary call dials its own connection, so a failure never leaves it
+    /// unknown whether the server saw the request. When `true`, one connection
+    /// per endpoint is kept and reused across calls (saves the TCP/TLS
+    /// handshake of each call in a fan-out), and a reused connection that
+    /// fails `UNAVAILABLE` (for example one the server closed while idle) is
+    /// redialled and the call sent once more. Set it only when the method has
+    /// no side effects or tolerates a repeat. Server-streaming calls always
+    /// dial their own connection.
+    #[serde(default)]
+    pub idempotent: bool,
 }
 
 fn default_batch_size() -> usize {
@@ -291,7 +302,15 @@ impl GrpcStreamConfig {
             connect_timeout: default_connect_timeout(),
             timeout: default_request_timeout(),
             idle_timeout: default_idle_timeout(),
+            idempotent: false,
         }
+    }
+
+    /// Declare the unary RPC replay-safe so connections are reused
+    /// ([`GrpcStreamConfig::idempotent`]).
+    pub fn idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
     }
 
     /// Set the request message as JSON.
@@ -426,6 +445,24 @@ impl GrpcStreamConfig {
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
         self
+    }
+}
+
+impl GrpcStreamConfig {
+    /// Checks that need no file or connection. (The descriptor-dependent
+    /// method and `rpc_kind` checks stay in the constructor: they read the
+    /// descriptor file.)
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        // A zero initial backoff keeps every `reconnect_delay` at zero (the
+        // exponential and the jitter are both multiplicative), so a
+        // server-streaming reconnect loop would busy-spin with no delay.
+        if self.reconnect_initial_backoff.is_zero() {
+            return Err(faucet_core::FaucetError::Config(
+                "grpc reconnect_initial_backoff must be > 0 (a zero backoff busy-spins reconnects)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 

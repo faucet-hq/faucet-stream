@@ -543,23 +543,7 @@ impl SqliteSink {
     /// preserves the previous behaviour of creating the database file on first
     /// open. WAL on a `sqlite::memory:` database is a harmless no-op.
     pub async fn new(config: SqliteSinkConfig) -> Result<Self, FaucetError> {
-        faucet_core::config::validate_pool_size(
-            "sqlite sink",
-            "max_connections",
-            config.max_connections,
-        )?;
-        config.write.validate()?;
-        if matches!(
-            config.write.write_mode,
-            faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
-        ) && !matches!(config.column_mapping, SqliteColumnMapping::AutoMap)
-        {
-            return Err(FaucetError::Config(
-                "sqlite sink: write_mode upsert/delete requires column_mapping: auto_map \
-                 (key columns must be real columns, not inside a JSON blob)"
-                    .into(),
-            ));
-        }
+        config.validate()?;
 
         let options = SqliteConnectOptions::from_str(&config.database_url)
             .map_err(|e| FaucetError::Sink(format!("invalid SQLite database_url: {e}")))?

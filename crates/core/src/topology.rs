@@ -987,8 +987,24 @@ impl Topology {
             .iter()
             .map(|(id, s)| (id.clone(), s.set_cancel(coop.clone())))
             .collect();
-        let all_drain = !drains.is_empty() && drains.values().all(|d| *d);
-        let flow = if all_drain {
+        let any_drain = drains.values().any(|d| *d);
+        if any_drain && !drains.values().all(|d| *d) {
+            let mut names: Vec<&str> = drains
+                .iter()
+                .filter(|(_, d)| **d)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            names.sort_unstable();
+            tracing::info!(
+                draining = ?names,
+                "topology mixes draining and non-draining sources; the rest of the graph stops \
+                 when its inputs close, so a live source's buffered tail reaches the sinks"
+            );
+        }
+        // Any draining source keeps the rest of the graph running until its
+        // inputs close, so its tail is not lost; a non-draining source still
+        // stops at the next page boundary on the cancel token itself.
+        let flow = if any_drain {
             CancellationToken::new()
         } else {
             coop.clone()
@@ -997,6 +1013,7 @@ impl Topology {
         for (id, source) in sources {
             let node_outs = outs.remove(&id).unwrap_or_default();
             let keep = node_outs.clone();
+            let source_drains = drains.get(&id).copied().unwrap_or(false);
             let fut: NodeFut = Box::pin(run_source_node(
                 Labels::new(opts.pipeline_name.clone(), id.clone(), opts.run_id.clone()),
                 source,
@@ -1004,8 +1021,12 @@ impl Topology {
                 opts.batch_size,
                 node_outs,
                 SourceStop {
-                    cancel: flow.clone(),
-                    drains: all_drain,
+                    cancel: if source_drains {
+                        flow.clone()
+                    } else {
+                        coop.clone()
+                    },
+                    drains: source_drains,
                 },
             ));
             by_id.insert(
@@ -1725,7 +1746,13 @@ async fn finish_sinks(outcomes: &[NodeOutcome], complete: bool) -> Result<(), Fa
                 (Some(d), Some(bm)) => d.store.put(&d.key, bm).await,
                 _ => Ok(()),
             },
-            Err(e) => Err(e),
+            Err(e) => {
+                // The swap failed, so this sink's staging copy is still there:
+                // discard it as well as the later sinks' (CORE-PIPE-L6). A
+                // bookmark failure after a successful swap leaves it alone.
+                abort_quietly(f.sink).await;
+                Err(e)
+            }
         };
         if let Err(e) = committed {
             for rest in &sinks[i + 1..] {
@@ -4179,6 +4206,49 @@ mod tests {
             3,
             "the buffered tail is written"
         );
+    }
+
+    /// CORE-PIPE-L9: a draining live source next to an ordinary source still
+    /// delivers its buffered tail when the run is cancelled.
+    #[tokio::test]
+    async fn a_draining_source_keeps_its_tail_in_a_mixed_graph() {
+        let cancel = CancellationToken::new();
+        let trip = cancel.clone();
+        tokio::spawn(async move {
+            #[allow(clippy::disallowed_methods)] // test: trip the cancel after the first page
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trip.cancel();
+        });
+        let (sink, store) = CollectSink::new();
+        let topo = Topology::builder()
+            .source(
+                "live",
+                Box::new(DrainingSource {
+                    token: Mutex::new(None),
+                }),
+            )
+            .source("plain", VecSource::boxed(vec![json!({"n": 100})]))
+            .merge("m")
+            .sink("k", Box::new(sink))
+            .edge("live", "m")
+            .edge("plain", "m")
+            .edge("m", "k")
+            .build()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            topo.run(TopologyOptions::new("p").with_cancel(cancel)),
+        )
+        .await
+        .expect("the drained stream ends the run")
+        .unwrap();
+        let written = store.lock().unwrap();
+        for n in [1, 2, 3, 100] {
+            assert!(
+                written.iter().any(|r| r["n"] == json!(n)),
+                "record {n} is written: {written:?}"
+            );
+        }
     }
 
     #[test]

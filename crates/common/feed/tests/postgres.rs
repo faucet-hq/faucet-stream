@@ -76,6 +76,39 @@ impl Backend for PostgresBackend {
             .map_err(|e| FeedError::Backend(e.to_string()))?;
         Ok(())
     }
+
+    async fn older_release_append(&self, feed: &FeedUid, seq: Seq, size: u64) -> Result<bool> {
+        let mut conn = self.raw().await?;
+        let be = |e: sqlx::Error| FeedError::Backend(e.to_string());
+        let mut tx = conn.begin().await.map_err(be)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("feed:{feed}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(be)?;
+        sqlx::query(
+            "INSERT INTO faucet_feed_events (feed, lane, seq, id, received_at, stored_at, \
+             content_type, headers, payload, size, sealed, dedupe_key) \
+             VALUES ($1, 0, $2, $3, 0, 0, 'application/octet-stream', '{}', $4, $5, false, NULL)",
+        )
+        .bind(feed.as_str())
+        .bind(seq.get() as i64)
+        .bind(format!("old-{}-{feed}", seq.get()))
+        .bind(vec![b'x'; size as usize])
+        .bind(size as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(be)?;
+        sqlx::query("UPDATE faucet_feed_heads SET head = $1, bytes = bytes + $2 WHERE feed = $3")
+            .bind(seq.get() as i64)
+            .bind(size as i64)
+            .bind(feed.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(be)?;
+        tx.commit().await.map_err(be)?;
+        Ok(true)
+    }
 }
 
 async fn new_feed(store: &PostgresFeedStore) -> FeedUid {
@@ -253,7 +286,7 @@ async fn the_stored_format_is_frozen() {
     });
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/postgres-store-v1.json"
+        "/tests/fixtures/postgres-store-v2.json"
     );
     if std::env::var_os("FAUCET_FEED_WRITE_FIXTURES").is_some() {
         let text = serde_json::to_string_pretty(&found).expect("json") + "\n";
@@ -270,4 +303,94 @@ async fn the_stored_format_is_frozen() {
         found["schema_version"],
         serde_json::json!(faucet_common_feed::SCHEMA_VERSION)
     );
+}
+
+/// A format 1 store (no counter columns) is migrated by the new release: the
+/// columns are added without disturbing its rows, the version moves to 2 and
+/// the limit stays exact while the backlog holds rows without the counter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_format_1_store_is_migrated_and_its_old_rows_fall_back_to_the_exact_sum() {
+    use faucet_common_feed::{DeliveryUid, FullLimit, Start};
+    let backend = PostgresBackend::start().await;
+    let feed = FeedUid::generate();
+    let mut conn = backend.raw().await.expect("a connection");
+    for ddl in [
+        "CREATE TABLE faucet_feed_meta (k TEXT PRIMARY KEY, v BIGINT NOT NULL)",
+        "CREATE TABLE faucet_feed_heads (feed TEXT PRIMARY KEY, tenant TEXT, head BIGINT NOT NULL, \
+         bytes BIGINT NOT NULL, max_age_ms BIGINT NOT NULL, dedupe_window_ms BIGINT NOT NULL, \
+         tenant_max_bytes BIGINT, undelivered_max_events BIGINT, undelivered_max_bytes BIGINT, \
+         undelivered_max_age_ms BIGINT, maintenance_owner TEXT, maintenance_expires_at BIGINT)",
+        "CREATE TABLE faucet_feed_events (feed TEXT NOT NULL, lane INTEGER NOT NULL DEFAULT 0, \
+         seq BIGINT NOT NULL, id TEXT NOT NULL, received_at BIGINT NOT NULL, \
+         stored_at BIGINT NOT NULL, content_type TEXT NOT NULL, headers TEXT NOT NULL, \
+         payload BYTEA NOT NULL, size BIGINT NOT NULL, sealed BOOLEAN NOT NULL, \
+         dedupe_key TEXT, PRIMARY KEY (feed, lane, seq))",
+        "INSERT INTO faucet_feed_meta (k, v) VALUES ('schema_version', 1), ('store_id', 7)",
+    ] {
+        sqlx::query(ddl)
+            .execute(&mut conn)
+            .await
+            .expect("v1 schema");
+    }
+    sqlx::query(
+        "INSERT INTO faucet_feed_heads (feed, head, bytes, max_age_ms, dedupe_window_ms, \
+         undelivered_max_bytes) VALUES ($1, 2, 90, 86400000, 0, 100)",
+    )
+    .bind(feed.as_str())
+    .execute(&mut conn)
+    .await
+    .expect("a v1 feed");
+    for (seq, size) in [(1i64, 60i64), (2, 30)] {
+        sqlx::query(
+            "INSERT INTO faucet_feed_events (feed, lane, seq, id, received_at, stored_at, \
+             content_type, headers, payload, size, sealed) \
+             VALUES ($1, 0, $2, $3, 0, 0, 'application/octet-stream', '{}', $4, $5, false)",
+        )
+        .bind(feed.as_str())
+        .bind(seq)
+        .bind(format!("v1-{seq}"))
+        .bind(vec![b'x'; size as usize])
+        .bind(size)
+        .execute(&mut conn)
+        .await
+        .expect("a v1 event");
+    }
+    drop(conn);
+
+    let store = backend.open().await.expect("a format 1 store opens");
+    store.set_undelivered_hint(true);
+    assert!(backend.schema_version().await.unwrap() <= 1);
+    assert_eq!(store.store_id(), Some(7));
+    let calls = CallContext::new();
+    store
+        .ensure_delivery(
+            &calls,
+            &DeliveryUid::generate(feed.clone()),
+            Start::Earliest,
+        )
+        .await
+        .expect("ensure_delivery");
+    let event = |n: usize| NewEvent::new("application/octet-stream", vec![b'y'; n]);
+    store
+        .append(&calls, &feed, vec![event(5)])
+        .await
+        .expect("95 of 100");
+    let refused = store.append(&calls, &feed, vec![event(10)]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(FeedError::Full {
+                limit: FullLimit::UndeliveredBytes,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let read = store
+        .read(&calls, &feed, Seq(1), Seq(10))
+        .await
+        .expect("read");
+    assert_eq!(read.events.len(), 3);
+    drop(backend.open().await.expect("reopen"));
+    assert!(backend.schema_version().await.unwrap() <= 1);
 }

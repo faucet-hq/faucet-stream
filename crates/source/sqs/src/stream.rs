@@ -87,15 +87,21 @@ pub(crate) fn page_bookmark(queue_url: &str, consumed: usize) -> Value {
     serde_json::json!({ "queue": queue_url, "consumed": consumed })
 }
 
-/// Every receipt handle the source currently holds un-deleted: the page being
-/// assembled plus the yielded pages awaiting deletion. Pure.
-pub(crate) fn held_handles(assembling: &[Option<String>], yielded: &[String]) -> Vec<String> {
-    assembling
-        .iter()
-        .flatten()
-        .cloned()
-        .chain(yielded.iter().cloned())
-        .collect()
+/// Drop `deleted` receipt handles from the lease's held set in one pass.
+pub(crate) fn release_handles(held: &mut Vec<String>, deleted: &[String]) {
+    if deleted.is_empty() {
+        return;
+    }
+    let gone: std::collections::HashSet<&str> = deleted.iter().map(String::as_str).collect();
+    held.retain(|h| !gone.contains(h.as_str()));
+}
+
+/// Swap a redelivered message's stale handle for its new one in the lease's
+/// held set. Redelivery is rare, so a scan is fine.
+pub(crate) fn swap_held_handle(held: &mut [String], old: &str, new: &str) {
+    if let Some(slot) = held.iter_mut().find(|h| h.as_str() == old) {
+        *slot = new.to_string();
+    }
 }
 
 /// One message whose visibility could not be renewed.
@@ -408,9 +414,10 @@ impl SqsSource {
 
             loop {
                 if !pending.is_empty() {
-                    self.delete_handles(&std::mem::take(&mut pending)).await?;
+                    let deleted = std::mem::take(&mut pending);
+                    self.delete_handles(&deleted).await?;
                     if let Some(l) = &lease {
-                        l.hold(held_handles(&handles, &pending));
+                        l.update(|v| release_handles(v, &deleted));
                     }
                 }
 
@@ -476,12 +483,18 @@ impl SqsSource {
                 }
                 last_activity = Instant::now();
 
+                // Handles of this receive, added to the lease set once.
+                let mut fresh: Vec<String> = Vec::new();
                 for msg in messages {
                     if defer.is_some()
                         && let (Some(id), Some(handle)) = (msg.message_id(), msg.receipt_handle())
                         && let Some(old) = seen.insert(id.to_string(), handle.to_string())
                     {
                         replace_handle(&mut handles, &mut kept, &old, handle);
+                        swap_held_handle(&mut fresh, &old, handle);
+                        if let Some(l) = &lease {
+                            l.update(|v| swap_held_handle(v, &old, handle));
+                        }
                         if redelivered == 0 {
                             tracing::warn!(
                                 queue = %self.config.queue_url,
@@ -502,10 +515,11 @@ impl SqsSource {
                         body
                     });
                     handles.push(msg.receipt_handle().map(str::to_string));
+                    fresh.extend(msg.receipt_handle().map(str::to_string));
                     total += 1;
                 }
                 if let Some(l) = &lease {
-                    l.hold(held_handles(&handles, if defer.is_some() { &kept } else { &pending }));
+                    l.extend(fresh);
                 }
 
                 // Emit every full page. Its handles are parked, not deleted: the
@@ -907,11 +921,14 @@ mod tests {
     }
 
     #[test]
-    fn held_handles_cover_the_assembling_page_and_yielded_pages() {
-        let assembling = vec![Some("a".to_string()), None, Some("b".to_string())];
-        let yielded = vec!["c".to_string()];
-        assert_eq!(held_handles(&assembling, &yielded), vec!["a", "b", "c"]);
-        assert!(held_handles(&[], &[]).is_empty());
+    fn lease_set_changes_in_place() {
+        let mut held = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        release_handles(&mut held, &["a".to_string(), "c".to_string()]);
+        assert_eq!(held, vec!["b"]);
+        swap_held_handle(&mut held, "b", "b2");
+        assert_eq!(held, vec!["b2"]);
+        swap_held_handle(&mut held, "zz", "y");
+        assert_eq!(held, vec!["b2"]);
     }
 
     #[test]

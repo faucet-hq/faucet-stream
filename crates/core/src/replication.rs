@@ -248,44 +248,153 @@ pub fn filter_incremental(records: Vec<Value>, key: &str, start: &Value) -> Vec<
 }
 
 /// Return the maximum non-null value of `key` across all records, if any.
+///
+/// Values of different kinds (decimal-looking, timestamps, other text, ...) are
+/// not comparable as cursors, so the maximum is taken within the most common
+/// kind of the page (ties go to the lowest kind, so the result never depends on
+/// row order) and the others are ignored with a warning.
 pub fn max_replication_value_path<'a>(
     records: &'a [Value],
     key: &ReplicationKey,
 ) -> Option<&'a Value> {
-    records
-        .iter()
-        .filter_map(|r| key.resolve_present(r))
-        .max_by(|a, b| json_compare(a, b))
+    max_in_dominant_class(records.iter().filter_map(|r| key.resolve_present(r)))
 }
 
 /// Return the maximum non-null value of `record[key]` across all records, if
-/// any.
+/// any. Values of a kind other than the page's most common one are ignored
+/// with a warning (see [`max_replication_value_path`]).
 pub fn max_replication_value<'a>(records: &'a [Value], key: &str) -> Option<&'a Value> {
-    records
+    max_in_dominant_class(
+        records
+            .iter()
+            .filter_map(|r| r.get(key).filter(|v| !v.is_null())),
+    )
+}
+
+fn max_in_dominant_class<'a>(values: impl Iterator<Item = &'a Value>) -> Option<&'a Value> {
+    let values: Vec<(Class, &Value)> = values.map(|v| (classify(v), v)).collect();
+    let mut counts = [0usize; 8];
+    for (c, _) in &values {
+        counts[*c as usize] += 1;
+    }
+    let present = counts.iter().filter(|n| **n > 0).count();
+    // A cursor kind (number, timestamp) outranks other text: a few malformed
+    // or empty values must not take the bookmark from the real cursor values
+    // by being more numerous. Within the chosen group the most common class
+    // wins; a tie goes to the lowest class.
+    let structured = counts
         .iter()
-        .filter_map(|r| r.get(key).filter(|v| !v.is_null()))
+        .enumerate()
+        .any(|(i, n)| *n > 0 && is_cursor_class(class_of(i)));
+    let dominant = counts
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| **n > 0 && (!structured || is_cursor_class(class_of(*i))))
+        .rev()
+        .max_by_key(|(_, n)| **n)
+        .map(|(i, _)| i)?;
+    if present > 1 {
+        tracing::warn!(
+            "incremental replication: the replication_key holds values of more than one kind \
+             (numbers, timestamps, other text); the bookmark follows the cursor kind and \
+             the rest are re-read every run"
+        );
+    }
+    values
+        .into_iter()
+        .filter(|(c, _)| *c as usize == dominant)
+        .map(|(_, v)| v)
         .max_by(|a, b| json_compare(a, b))
 }
 
-/// Return the larger of two replication values using the same ordering as
-/// [`max_replication_value`] (see [`json_gt`]; falling back to `a` on a tie).
+/// Whether a kind is one a cursor is normally made of (a number, or a
+/// timestamp) rather than free text, a flag, or a container.
+fn is_cursor_class(c: Class) -> bool {
+    matches!(c, Class::Numeric | Class::Zoned | Class::Naive)
+}
+
+fn class_of(i: usize) -> Class {
+    match i {
+        0 => Class::Null,
+        1 => Class::Bool,
+        2 => Class::Numeric,
+        3 => Class::Zoned,
+        4 => Class::Naive,
+        5 => Class::Text,
+        6 => Class::Array,
+        _ => Class::Object,
+    }
+}
+
+/// Return the larger of two replication values of one kind (see [`json_gt`]),
+/// falling back to `a` on a tie. Two values of different kinds are not
+/// comparable as cursors: the one of the cursor kind (number, timestamp) is
+/// kept over free text, and between two such kinds the lower one, so a single
+/// malformed value on a later page never takes the running bookmark and the
+/// result does not depend on page order.
 pub fn max_value(a: Value, b: Value) -> Value {
+    let (ca, cb) = (classify(&a), classify(&b));
+    if ca != cb {
+        let key = |c: Class| (!is_cursor_class(c), c);
+        return if key(cb) < key(ca) { b } else { a };
+    }
     match json_compare(&a, &b) {
         Ordering::Less => b,
         _ => a,
     }
 }
 
-/// Type-rank for a total ordering across JSON value kinds, so comparisons of
-/// differing types are deterministic instead of collapsing to `Equal`.
-fn type_rank(v: &Value) -> u8 {
+/// The bookmark after a pass that started from `seed` (a configured or stored
+/// start) and observed `observed`: the larger of the two when they are the
+/// same kind, otherwise the observed value. A seed is a floor the source
+/// started from, not an observation: a `2024-06-01` start beside `...Z`
+/// timestamps from the API must not pin the bookmark at the seed because the
+/// kind order ranks it higher.
+pub fn max_over_seed(seed: Value, observed: Value) -> Value {
+    if comparable(&seed, &observed) {
+        max_value(seed, observed)
+    } else {
+        observed
+    }
+}
+
+/// The kind of a replication value. Only values of the same kind are compared
+/// as cursors; the variant order ranks the kinds for the total order
+/// [`json_compare`] gives, so the result is always deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Null = 0,
+    Bool = 1,
+    /// A JSON number or a string holding a decimal.
+    Numeric = 2,
+    /// A timestamp with an offset.
+    Zoned = 3,
+    /// A timestamp without an offset.
+    Naive = 4,
+    /// Any other string.
+    Text = 5,
+    Array = 6,
+    Object = 7,
+}
+
+fn classify(v: &Value) -> Class {
     match v {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Number(_) => 2,
-        Value::String(_) => 3,
-        Value::Array(_) => 4,
-        Value::Object(_) => 5,
+        Value::Null => Class::Null,
+        Value::Bool(_) => Class::Bool,
+        Value::Number(_) => Class::Numeric,
+        Value::String(s) => {
+            if Decimal::parse(s).is_some() {
+                Class::Numeric
+            } else {
+                match Instant::parse(s) {
+                    Some(Instant::Zoned(_)) => Class::Zoned,
+                    Some(Instant::Naive(_)) => Class::Naive,
+                    None => Class::Text,
+                }
+            }
+        }
+        Value::Array(_) => Class::Array,
+        Value::Object(_) => Class::Object,
     }
 }
 
@@ -299,20 +408,13 @@ fn number_as_i128(n: &serde_json::Number) -> Option<i128> {
 }
 
 /// Whether two replication values can be ordered against each other: the same
-/// JSON type, or a number and a decimal string (sources such as Oracle emit a
-/// `NUMBER` as a number when it fits `f64` exactly and as a string otherwise).
-/// A timestamp with an offset and one without are not comparable: which
-/// instant the offset-less one names is unknown.
+/// kind ([`Class`]) — a number and a decimal string count as one kind (sources
+/// such as Oracle emit a `NUMBER` as a number when it fits `f64` exactly and as
+/// a string otherwise). A timestamp with an offset and one without are not the
+/// same kind: which instant the offset-less one names is unknown. A value of
+/// another kind is kept by the filter and never becomes the bookmark.
 fn comparable(a: &Value, b: &Value) -> bool {
-    if let (Value::String(x), Value::String(y)) = (a, b)
-        && let (Some(i), Some(j)) = (Instant::parse(x), Instant::parse(y))
-    {
-        return matches!(
-            (i, j),
-            (Instant::Zoned(_), Instant::Zoned(_)) | (Instant::Naive(_), Instant::Naive(_))
-        );
-    }
-    type_rank(a) == type_rank(b) || numeric_text(a).is_some() && numeric_text(b).is_some()
+    classify(a) == classify(b)
 }
 
 /// The decimal text of a number or a decimal string.
@@ -373,6 +475,12 @@ impl Decimal {
             digits,
             exp,
         })
+    }
+
+    /// Whether the value has no fractional part.
+    #[cfg_attr(not(feature = "contract"), allow(dead_code))]
+    pub(crate) fn is_integral(&self) -> bool {
+        self.digits.is_empty() || self.exp >= i64::try_from(self.digits.len()).unwrap_or(i64::MAX)
     }
 
     fn signum(&self) -> i8 {
@@ -440,60 +548,57 @@ impl Instant {
     }
 }
 
-/// Order two strings by what they hold: both decimals → numerically, both
-/// instants of the same kind → chronologically, otherwise lexicographically.
-fn compare_strings(x: &str, y: &str) -> Ordering {
-    if let (Some(a), Some(b)) = (Decimal::parse(x), Decimal::parse(y)) {
-        return a.cmp(&b);
-    }
-    match (Instant::parse(x), Instant::parse(y)) {
-        (Some(a @ Instant::Zoned(_)), Some(b @ Instant::Zoned(_)))
-        | (Some(a @ Instant::Naive(_)), Some(b @ Instant::Naive(_))) => a.cmp(&b),
-        _ => x.cmp(y),
-    }
-}
-
-/// Total ordering over JSON values used for replication bookmarks.
+/// Total ordering over JSON values used for replication bookmarks: values are
+/// ranked by [`Class`] first, then compared within their class.
 ///
 /// - Numbers: compared exactly as `i128` when both are integral (so cursors
 ///   above 2^53 don't lose precision); otherwise as `f64`, with NaN ordered
-///   last.
-/// - Strings: decimal strings numerically and exactly (`"99" < "100"`),
-///   timestamps chronologically after normalizing offsets and fraction widths,
-///   anything else lexicographically.
-/// - A number against a decimal string: numerically.
-/// - Other same-type values: natural ordering (bools `false < true`, arrays
-///   element-wise, objects by serialized form).
-/// - Different types: ordered by [`type_rank`] so the result is always total.
+///   last. A number against a decimal string, or two decimal strings:
+///   numerically and exactly (`"99" < "100"`).
+/// - Timestamps of one kind: chronologically after normalizing offsets and
+///   fraction widths.
+/// - Other strings: lexicographically.
+/// - Bools `false < true`, arrays element-wise, objects by serialized form.
+/// - Different kinds: by the kind order (decimal-like, then timestamps with an
+///   offset, without, then other text), so the result is always a total order.
+///   The incremental filter does not use this to drop a row of another kind
+///   ([`comparable`]).
 pub(crate) fn json_compare(a: &Value, b: &Value) -> Ordering {
+    let (ca, cb) = (classify(a), classify(b));
+    if ca != cb {
+        return ca.cmp(&cb);
+    }
     match (a, b) {
-        (Value::Number(_), Value::String(_)) | (Value::String(_), Value::Number(_)) => {
+        (Value::Number(an), Value::Number(bn)) => match (number_as_i128(an), number_as_i128(bn)) {
+            (Some(ai), Some(bi)) => ai.cmp(&bi),
+            _ => {
+                let af = an.as_f64().unwrap_or(f64::NAN);
+                let bf = bn.as_f64().unwrap_or(f64::NAN);
+                af.partial_cmp(&bf).unwrap_or_else(|| {
+                    // At least one NaN — order NaN last, deterministically.
+                    match (af.is_nan(), bf.is_nan()) {
+                        (false, true) => Ordering::Less,
+                        (true, false) => Ordering::Greater,
+                        _ => Ordering::Equal,
+                    }
+                })
+            }
+        },
+        (Value::Number(_) | Value::String(_), Value::Number(_) | Value::String(_))
+            if ca == Class::Numeric =>
+        {
             match (numeric_text(a), numeric_text(b)) {
                 (Some(x), Some(y)) => match (Decimal::parse(&x), Decimal::parse(&y)) {
                     (Some(x), Some(y)) => x.cmp(&y),
-                    _ => type_rank(a).cmp(&type_rank(b)),
+                    _ => Ordering::Equal,
                 },
-                _ => type_rank(a).cmp(&type_rank(b)),
+                _ => Ordering::Equal,
             }
         }
-        (Value::Number(an), Value::Number(bn)) => {
-            match (number_as_i128(an), number_as_i128(bn)) {
-                (Some(ai), Some(bi)) => ai.cmp(&bi),
-                _ => {
-                    let af = an.as_f64().unwrap_or(f64::NAN);
-                    let bf = bn.as_f64().unwrap_or(f64::NAN);
-                    af.partial_cmp(&bf).unwrap_or_else(|| {
-                        // At least one NaN — order NaN last, deterministically.
-                        match (af.is_nan(), bf.is_nan()) {
-                            (false, true) => Ordering::Less,
-                            (true, false) => Ordering::Greater,
-                            _ => Ordering::Equal,
-                        }
-                    })
-                }
-            }
-        }
-        (Value::String(x), Value::String(y)) => compare_strings(x, y),
+        (Value::String(x), Value::String(y)) => match (Instant::parse(x), Instant::parse(y)) {
+            (Some(i), Some(j)) if ca == Class::Zoned || ca == Class::Naive => i.cmp(&j),
+            _ => x.cmp(y),
+        },
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Array(x), Value::Array(y)) => {
@@ -508,8 +613,7 @@ pub(crate) fn json_compare(a: &Value, b: &Value) -> Ordering {
         // Objects have no natural order; use the serialized form for a stable
         // total order (objects as replication keys are pathological).
         (Value::Object(_), Value::Object(_)) => a.to_string().cmp(&b.to_string()),
-        // Different JSON types — order by type rank so comparison is total.
-        _ => type_rank(a).cmp(&type_rank(b)),
+        _ => Ordering::Equal,
     }
 }
 
@@ -747,6 +851,59 @@ pub struct ReplicationBind {
     /// instead of `max(record[replication_key])`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advance_from: Option<String>,
+    /// `into: path` only: percent-encode the bookmark text before it is placed
+    /// in the URL path (default `true`), so a value holding `/`, `?` or `#`
+    /// cannot address another resource. `false` substitutes it as written.
+    #[serde(default = "default_encode_path")]
+    pub encode_path: bool,
+}
+
+fn default_encode_path() -> bool {
+    true
+}
+
+/// Percent-encode a bookmark for one URL path segment: unreserved characters,
+/// `:` and `+` stay, and an existing `%XX` escape is kept rather than encoded
+/// again, except an escape of `.`, `/` or `\` (`%2e`, `%2f`, `%5c`, any case):
+/// many servers decode those back to a dot segment or a separator, so the `%`
+/// is encoded and the text reaches the server literally.
+fn encode_path_value(text: &str) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+    const KEEP: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b':')
+        .remove(b'+');
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.extend(utf8_percent_encode(&text[start..i], KEEP));
+            if matches!(
+                text[i + 1..i + 3].to_ascii_lowercase().as_str(),
+                "2e" | "2f" | "5c"
+            ) {
+                out.push_str("%25");
+                out.push_str(&text[i + 1..i + 3]);
+            } else {
+                out.push_str(&text[i..i + 3]);
+            }
+            i += 3;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend(utf8_percent_encode(&text[start..], KEEP));
+    out
 }
 
 impl ReplicationBind {
@@ -771,6 +928,30 @@ impl ReplicationBind {
     pub fn render(&self, bookmark: &Value) -> Result<String, FaucetError> {
         let formatted = format_bookmark(bookmark, self.format)?;
         Ok(self.template.replace(BIND_PLACEHOLDER, &formatted))
+    }
+
+    /// [`render`](Self::render) for a value that becomes part of a URL path
+    /// (`into: path`): the bookmark text is percent-encoded so a `/`, `?`, `#`
+    /// or space in it cannot change which resource is addressed, and `.` / `..`
+    /// are refused. `:` and `+` stay as they are (date bookmarks keep their
+    /// URLs), and an already percent-encoded value is not encoded twice. The
+    /// operator's own template text is never encoded. `encode_path: false`
+    /// substitutes the text as written (the same as `render`).
+    pub fn render_path(&self, bookmark: &Value) -> Result<String, FaucetError> {
+        let formatted = format_bookmark(bookmark, self.format)?;
+        if !self.encode_path {
+            return Ok(self.template.replace(BIND_PLACEHOLDER, &formatted));
+        }
+        if formatted == "." || formatted == ".." {
+            return Err(FaucetError::Source(format!(
+                "replication bind '{}': the bookmark value '{formatted}' is a path traversal \
+                 segment and cannot be placed in the URL path",
+                self.name
+            )));
+        }
+        Ok(self
+            .template
+            .replace(BIND_PLACEHOLDER, &encode_path_value(&formatted)))
     }
 }
 
@@ -906,6 +1087,18 @@ mod inclusive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seed_of_another_kind_never_pins_the_bookmark() {
+        // A date seed and zoned observations are different kinds; the kind
+        // order would keep the seed forever.
+        let seed = json!("2024-06-01");
+        let seen = json!("2024-07-15T00:00:00Z");
+        assert_eq!(max_over_seed(seed.clone(), seen.clone()), seen);
+        // Same kind: the larger wins, seed included.
+        assert_eq!(max_over_seed(json!(5), json!(3)), json!(5));
+        assert_eq!(max_over_seed(json!(5), json!(9)), json!(9));
+    }
     use serde_json::json;
 
     #[test]
@@ -1114,10 +1307,39 @@ mod tests {
     }
 
     #[test]
-    fn test_max_value_returns_a_on_type_mismatch() {
-        // String outranks Number in the total type-rank ordering, so the
-        // larger (a) is returned.
-        assert_eq!(max_value(json!("string"), json!(5)), json!("string"));
+    fn test_max_value_keeps_the_cursor_kind_on_type_mismatch() {
+        // Free text is not a cursor kind: it never takes the bookmark from a
+        // number, whichever side it is on.
+        assert_eq!(max_value(json!("string"), json!(5)), json!(5));
+        assert_eq!(max_value(json!(5), json!("string")), json!(5));
+    }
+
+    #[test]
+    fn junk_rows_never_take_the_bookmark_by_number_or_by_page_order() {
+        let ts = |d: &str| json!({"t": format!("2024-01-0{d}T00:00:00Z")});
+        let junk = json!({"t": ""});
+        // More junk than timestamps on one page.
+        let page = vec![
+            ts("1"),
+            junk.clone(),
+            junk.clone(),
+            ts("2"),
+            junk.clone(),
+            junk.clone(),
+        ];
+        assert_eq!(
+            max_replication_value(&page, "t"),
+            Some(&json!("2024-01-02T00:00:00Z"))
+        );
+        // A junk page after a timestamp page, and before it.
+        let a = json!("2024-01-02T00:00:00Z");
+        assert_eq!(max_value(a.clone(), json!("")), a);
+        assert_eq!(max_value(json!(""), a.clone()), a);
+        // Two cursor kinds pick the same one in either order.
+        assert_eq!(
+            max_value(json!("2024-01-02T00:00:00Z"), json!("2024-01-03T00:00:00")),
+            max_value(json!("2024-01-03T00:00:00"), json!("2024-01-02T00:00:00Z")),
+        );
     }
 
     #[test]
@@ -1266,18 +1488,95 @@ mod tests {
     }
 
     #[test]
-    fn mixed_or_unparseable_strings_stay_lexicographic() {
+    fn mixed_or_unparseable_strings_follow_the_kind_order() {
+        // Same kind: lexicographic for plain text.
+        assert_eq!(cmp(json!("b"), json!("a")), Ordering::Greater);
+        // Different kinds rank decimal-like < zoned < naive < other text,
+        // whatever the spelling (lexicographic order made this cyclic).
         assert_eq!(
             cmp(json!("2024-01-01T10:00:00Z"), json!("2024-01-01T10:00:00")),
-            "2024-01-01T10:00:00Z".cmp("2024-01-01T10:00:00")
+            Ordering::Less
         );
-        assert_eq!(cmp(json!("b"), json!("a")), Ordering::Greater);
         assert_eq!(
             cmp(json!("2024-13-99T99:99:99"), json!("2024")),
             Ordering::Greater
         );
         assert_eq!(cmp(json!("abc"), json!(5)), Ordering::Greater);
         assert_eq!(cmp(json!(true), json!("1")), Ordering::Less);
+    }
+
+    /// CORE-PIPE-L7: the order is transitive and antisymmetric on a corpus that
+    /// mixes every kind, so a page's maximum never depends on row order.
+    #[test]
+    fn json_compare_is_a_total_order_on_mixed_values() {
+        let corpus: Vec<Value> = [
+            json!("9"),
+            json!("10"),
+            json!("2a"),
+            json!("12e4"),
+            json!("abc"),
+            json!("2024-01-01T00:00:00Z"),
+            json!("2024-01-01T00:00:00"),
+            json!(""),
+            json!("1e9"),
+            json!("1d9"),
+            json!(3),
+            json!(5),
+            json!(2.5),
+            json!(true),
+            json!(null),
+        ]
+        .to_vec();
+        for a in &corpus {
+            for b in &corpus {
+                assert_eq!(json_compare(a, b), json_compare(b, a).reverse(), "{a} {b}");
+                for c in &corpus {
+                    if json_compare(a, b) != Ordering::Greater
+                        && json_compare(b, c) != Ordering::Greater
+                    {
+                        assert_ne!(json_compare(a, c), Ordering::Greater, "{a} {b} {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A page of timestamps with one foreign value keeps a timestamp as its
+    /// bookmark, and later real timestamps are still read.
+    #[test]
+    fn a_foreign_kind_never_becomes_the_bookmark_or_starves_the_cursor() {
+        let ts1 = json!({"t": "2024-01-01T00:00:00Z"});
+        let ts2 = json!({"t": "2024-01-02T00:00:00Z"});
+        let junk = json!({"t": ""});
+        for page in [
+            vec![ts1.clone(), junk.clone(), ts2.clone()],
+            vec![junk.clone(), ts2.clone(), ts1.clone()],
+        ] {
+            assert_eq!(
+                max_replication_value(&page, "t"),
+                Some(&json!("2024-01-02T00:00:00Z"))
+            );
+        }
+        let kept = filter_incremental(
+            vec![json!({"t": "2024-01-03T00:00:00Z"}), junk],
+            "t",
+            &json!("2024-01-02T00:00:00Z"),
+        );
+        assert_eq!(
+            kept.len(),
+            2,
+            "the foreign value is kept, the new row is read"
+        );
+        // A text cursor that is sometimes decimal-looking keeps both rows in
+        // either order.
+        for page in [
+            vec![json!({"k": "123"}), json!({"k": "abc"})],
+            vec![json!({"k": "abc"}), json!({"k": "123"})],
+        ] {
+            let bookmark = max_replication_value(&page, "k").cloned().unwrap();
+            assert_eq!(bookmark, json!("123"));
+            assert_eq!(filter_incremental(page, "k", &bookmark).len(), 1);
+        }
     }
 
     // ── ReplicationBind (#513) ──────────────────────────────────────────────
@@ -1289,9 +1588,37 @@ mod tests {
             template: template.to_owned(),
             format,
             advance_from: None,
+            encode_path: true,
             path: None,
             value_type: BindValueType::String,
         }
+    }
+
+    /// CORE-PIPE-L2: a bookmark placed in a URL path cannot change the path.
+    #[test]
+    fn render_path_encodes_the_value_and_never_twice() {
+        let b = bind(BindTarget::Path, "v${bookmark}", BindFormat::Raw);
+        assert_eq!(
+            b.render_path(&json!("a/b?c#d e")).unwrap(),
+            "va%2Fb%3Fc%23d%20e"
+        );
+        // Date bookmarks keep their spelling; an encoded value is not re-encoded.
+        assert_eq!(
+            b.render_path(&json!("2024-01-01T00:00:00+05:30")).unwrap(),
+            "v2024-01-01T00:00:00+05:30"
+        );
+        assert_eq!(b.render_path(&json!("a%41b")).unwrap(), "va%41b");
+        // An escape of `.`, `/` or `\` would be decoded by many servers back
+        // to a dot segment or separator: it reaches the server literally.
+        assert_eq!(b.render_path(&json!("a%2Fb")).unwrap(), "va%252Fb");
+        assert_eq!(b.render_path(&json!("%2e%2E")).unwrap(), "v%252e%252E");
+        assert_eq!(b.render_path(&json!("x%5Cy")).unwrap(), "vx%255Cy");
+        assert_eq!(b.render_path(&json!("100%")).unwrap(), "v100%25");
+        assert!(b.render_path(&json!("..")).is_err());
+        assert!(b.render_path(&json!(".")).is_err());
+        let mut raw = b.clone();
+        raw.encode_path = false;
+        assert_eq!(raw.render_path(&json!("a/b")).unwrap(), "va/b");
     }
 
     #[test]

@@ -496,6 +496,8 @@ sink:
 
 CSV headers are written when a file is finalised, so a field that appears
 later becomes a new column and earlier rows get an empty cell;
+`csv: { neutralize_formulas: true }` prefixes a header or text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return with `'`, so a spreadsheet shows it as text instead of running it (numbers and plain-number strings are left alone; off by default).
+
 `csv: { on_unknown_field: warn | error }` fixes the header from the first page
 instead (drop the field with a warning, or fail). Appending to one CSV file
 requires a header. Duplicate names or existing rows wider than that header cause

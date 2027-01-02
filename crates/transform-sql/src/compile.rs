@@ -75,6 +75,60 @@ impl LookupFormat {
     }
 }
 
+/// Largest `memory_limit` accepted, in bytes (16 GiB). A percentage is always
+/// accepted; it is relative to the host.
+pub const MAX_MEMORY_LIMIT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Most `threads` accepted.
+pub const MAX_THREADS: usize = 256;
+
+/// Validate a DuckDB `memory_limit` string (`<number>[ ]<unit>` with a unit of
+/// B / KB / MB / GB / TB / KiB / MiB / GiB / TiB / bytes, or `<1..=100>%`)
+/// and return its size in bytes (`0` for a percentage). The original string is
+/// what DuckDB receives.
+pub fn parse_memory_limit(text: &str) -> Result<u64, FaucetError> {
+    let t = text.trim();
+    let bad = || {
+        cfg_err(format!(
+            "memory_limit '{text}' is not a size like '512MB', '1 GiB' or '80%'"
+        ))
+    };
+    if let Some(p) = t.strip_suffix('%') {
+        let pct: u32 = p.trim().parse().map_err(|_| bad())?;
+        if !(1..=100).contains(&pct) {
+            return Err(bad());
+        }
+        return Ok(0);
+    }
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .ok_or_else(bad)?;
+    let (num, unit) = t.split_at(split);
+    let value: f64 = num.parse().map_err(|_| bad())?;
+    let factor: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "b" | "bytes" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0_f64.powi(4),
+        _ => return Err(bad()),
+    };
+    let bytes = value * factor;
+    if !bytes.is_finite() || bytes < 1.0 {
+        return Err(bad());
+    }
+    if bytes > MAX_MEMORY_LIMIT_BYTES as f64 {
+        return Err(cfg_err(format!(
+            "memory_limit '{text}' exceeds the ceiling of 16 GiB"
+        )));
+    }
+    Ok(bytes as u64)
+}
+
 /// Open an in-memory connection, apply pragmas, register the Arrow VTab, and
 /// load every reference relation. Returns the connection + reload tracking.
 pub(crate) fn build_connection(
@@ -83,6 +137,14 @@ pub(crate) fn build_connection(
     validate_relation_names(&cfg.relations)?;
     let conn = Connection::open_in_memory().map_err(|e| cfg_err(format!("open duckdb: {e}")))?;
     let memory_limit = cfg.memory_limit.as_deref().unwrap_or("1GB");
+    parse_memory_limit(memory_limit)?;
+    if let Some(t) = cfg.threads
+        && !(1..=MAX_THREADS).contains(&t)
+    {
+        return Err(cfg_err(format!(
+            "threads must be between 1 and {MAX_THREADS}, got {t}"
+        )));
+    }
     conn.execute_batch(&format!("SET memory_limit='{}';", sql_escape(memory_limit)))
         .map_err(|e| cfg_err(format!("memory_limit: {e}")))?;
     if let Some(t) = cfg.threads {
@@ -200,6 +262,8 @@ fn load_relation(conn: &Connection, rel: &RelationSpec) -> Result<Option<Reloada
                 )));
             }
             let batch = records_to_record_batch(&rows)
+                .map_err(|e| cfg_err(format!("http relation '{}': {e}", rel.name)))?;
+            crate::shovel::refuse_case_collisions(batch.schema_ref())
                 .map_err(|e| cfg_err(format!("http relation '{}': {e}", rel.name)))?;
             let params = arrow_recordbatch_to_query_params(batch);
             conn.execute(
@@ -365,5 +429,43 @@ pub(crate) fn validate_query(conn: &Connection, query: &str) -> Result<(), Fauce
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn memory_limits_are_parsed_and_capped() {
+        for ok in ["512MB", "1 GiB", "1GB", "80%", "100%", "16GiB", "1.5GB"] {
+            assert!(parse_memory_limit(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "0",
+            "0MB",
+            "-1",
+            "abc",
+            "17GiB",
+            "101%",
+            "0%",
+            "",
+            "12 parsecs",
+        ] {
+            assert!(parse_memory_limit(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn threads_are_bounded() {
+        let cfg = |threads| crate::SqlTransformConfig {
+            query: "SELECT 1".into(),
+            relations: vec![],
+            memory_limit: None,
+            threads,
+        };
+        assert!(build_connection(&cfg(Some(0))).is_err());
+        assert!(build_connection(&cfg(Some(257))).is_err());
+        assert!(build_connection(&cfg(Some(2))).is_ok());
     }
 }

@@ -66,6 +66,8 @@ mod lines;
 #[cfg(feature = "file-format-orc")]
 pub mod orc;
 pub mod parquet_io;
+#[cfg(feature = "file-format-parquet")]
+pub mod ranges;
 #[cfg(feature = "file-format-xml")]
 pub mod xml;
 
@@ -232,6 +234,13 @@ pub struct CsvOptions {
     /// union of every record's fields, so it only affects the `file` sink.
     #[serde(default)]
     pub on_unknown_field: CsvUnknownField,
+    /// Write only. Prefix a header or text cell that starts with `=`, `+`,
+    /// `-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening
+    /// the file does not run it as a formula. Numbers, booleans and strings
+    /// that are plain numbers (`-12.5`) are left alone. Off by default: a
+    /// writer copies values faithfully, and this changes the written text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neutralize_formulas: bool,
 }
 
 /// What a CSV writer does with a field that is not in the header.
@@ -261,6 +270,7 @@ impl Default for CsvOptions {
             flexible: None,
             null_values: Vec::new(),
             on_unknown_field: CsvUnknownField::Widen,
+            neutralize_formulas: false,
         }
     }
 }
@@ -394,6 +404,13 @@ pub struct AvroOptions {
     /// `zstd`. Reading detects the codec from the file header.
     #[serde(default)]
     pub codec: AvroCodec,
+    /// Sink only. Allow a timestamp or time value with digits finer than the
+    /// schema's unit (`12:00:00.123456` into `time-millis`) to be rounded down
+    /// to that unit. Off by default: such a value is refused, because the
+    /// written file would silently differ from the record. Pre-epoch values
+    /// round down either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_truncation: bool,
 }
 
 /// ORC read options.
@@ -671,6 +688,9 @@ impl std::error::Error for LineTooLong {}
 /// allocation the process cannot make.
 pub const MAX_SHEET_CELLS: u64 = 20_000_000;
 
+/// Bytes a spreadsheet reader holds per cell of a dense range.
+pub const CELL_BYTES: u64 = 32;
+
 /// The used range of a worksheet, gathered cell by cell before the sheet is
 /// read whole.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -696,8 +716,20 @@ impl SheetExtent {
 
     /// Refuse a range larger than [`MAX_SHEET_CELLS`].
     pub fn check(&self, what: &str) -> Result<(), FaucetError> {
+        self.check_within(what, u64::MAX)
+    }
+
+    /// [`check`](Self::check) with a lower cap when `max_decoded_bytes` is
+    /// small: the dense range costs about [`CELL_BYTES`] per cell, so a range
+    /// past `max_decoded_bytes / CELL_BYTES` cells is refused before it is
+    /// allocated.
+    pub fn check_within(&self, what: &str, max_decoded_bytes: u64) -> Result<(), FaucetError> {
         let cells = self.cells();
-        if cells > MAX_SHEET_CELLS {
+        let cap = MAX_SHEET_CELLS.min(max_decoded_bytes / CELL_BYTES);
+        if cells > cap {
+            if cells <= MAX_SHEET_CELLS {
+                return Err(budget::exceeded(what, max_decoded_bytes));
+            }
             return Err(FaucetError::Source(format!(
                 "{what}: the sheet's used range spans {cells} cells, more than the \
                  {MAX_SHEET_CELLS} a sheet may hold"
@@ -1029,6 +1061,17 @@ mod sheet_extent_tests {
         e.add((1_048_575, 16_383));
         let err = e.check("xlsx").unwrap_err().to_string();
         assert!(err.contains("used range spans"), "{err}");
+    }
+
+    #[test]
+    fn a_small_decoded_limit_lowers_the_cell_cap() {
+        let mut e = SheetExtent::default();
+        e.add((0, 0));
+        e.add((999, 999));
+        assert_eq!(e.cells(), 1_000_000);
+        e.check_within("xlsx", 1 << 30).unwrap();
+        let err = e.check_within("xlsx", 1 << 20).unwrap_err().to_string();
+        assert!(err.contains("max_decoded_bytes"), "{err}");
     }
 }
 

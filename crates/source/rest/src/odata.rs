@@ -28,10 +28,26 @@ pub struct EdmProperty {
 pub struct EdmEntityType {
     /// Type name (local, namespace-stripped).
     pub name: String,
+    /// The `Namespace` of the `Schema` that declares the type.
+    pub namespace: String,
+    /// The type's `BaseType` as written (qualified by its namespace when the
+    /// document gave an alias), if it derives from another type.
+    pub base_type: Option<String>,
     /// Key property names.
     pub keys: Vec<String>,
     /// Properties in declaration order.
     pub properties: Vec<EdmProperty>,
+}
+
+impl EdmEntityType {
+    /// `Namespace.Name`, or the bare name when the schema had no namespace.
+    fn qualified(&self) -> String {
+        if self.namespace.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.namespace, self.name)
+        }
+    }
 }
 
 /// An EDM entity set: the queryable collection name + the type it holds.
@@ -41,6 +57,9 @@ pub struct EdmEntitySet {
     pub name: String,
     /// Local name of the entity type backing this set.
     pub type_name: String,
+    /// The entity type as written in `$metadata` (`Namespace.Name`, with an
+    /// alias replaced by its namespace).
+    pub entity_type: String,
 }
 
 /// Map an EDM primitive type to a JSON-Schema type fragment.
@@ -88,6 +107,8 @@ pub fn parse_edmx(xml: &str) -> Result<(Vec<EdmEntityType>, Vec<EdmEntitySet>), 
     let mut sets: Vec<EdmEntitySet> = Vec::new();
     let mut current: Option<EdmEntityType> = None;
     let mut in_key = false;
+    let mut namespace = String::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
 
     // Handle a start/empty element's attributes; `is_empty` self-closing tags
     // (`<Property .../>`, `<EntitySet .../>`) never get a matching `End`.
@@ -96,11 +117,21 @@ pub fn parse_edmx(xml: &str) -> Result<(Vec<EdmEntityType>, Vec<EdmEntitySet>), 
                 current: &mut Option<EdmEntityType>,
                 in_key: &mut bool,
                 types: &mut Vec<EdmEntityType>,
-                sets: &mut Vec<EdmEntitySet>| {
+                sets: &mut Vec<EdmEntitySet>,
+                namespace: &mut String,
+                aliases: &mut HashMap<String, String>| {
         match local_name(e.name().as_ref()).as_str() {
+            "Schema" => {
+                *namespace = attr(e, "Namespace").unwrap_or_default();
+                if let Some(alias) = attr(e, "Alias") {
+                    aliases.insert(alias, namespace.clone());
+                }
+            }
             "EntityType" => {
                 let t = EdmEntityType {
                     name: attr(e, "Name").unwrap_or_default(),
+                    namespace: namespace.clone(),
+                    base_type: attr(e, "BaseType"),
                     ..Default::default()
                 };
                 if is_empty {
@@ -135,7 +166,11 @@ pub fn parse_edmx(xml: &str) -> Result<(Vec<EdmEntityType>, Vec<EdmEntitySet>), 
             "EntitySet" => {
                 if let (Some(name), Some(ty)) = (attr(e, "Name"), attr(e, "EntityType")) {
                     let type_name = ty.rsplit('.').next().unwrap_or(&ty).to_owned();
-                    sets.push(EdmEntitySet { name, type_name });
+                    sets.push(EdmEntitySet {
+                        name,
+                        type_name,
+                        entity_type: ty,
+                    });
                 }
             }
             _ => {}
@@ -148,8 +183,26 @@ pub fn parse_edmx(xml: &str) -> Result<(Vec<EdmEntityType>, Vec<EdmEntitySet>), 
             .map_err(|e| FaucetError::Source(format!("odata: invalid $metadata XML: {e}")))?
         {
             Event::Eof => break,
-            Event::Start(e) => open(&e, false, &mut current, &mut in_key, &mut types, &mut sets),
-            Event::Empty(e) => open(&e, true, &mut current, &mut in_key, &mut types, &mut sets),
+            Event::Start(e) => open(
+                &e,
+                false,
+                &mut current,
+                &mut in_key,
+                &mut types,
+                &mut sets,
+                &mut namespace,
+                &mut aliases,
+            ),
+            Event::Empty(e) => open(
+                &e,
+                true,
+                &mut current,
+                &mut in_key,
+                &mut types,
+                &mut sets,
+                &mut namespace,
+                &mut aliases,
+            ),
             Event::End(e) => match local_name(e.name().as_ref()).as_str() {
                 "EntityType" => {
                     if let Some(t) = current.take() {
@@ -162,18 +215,131 @@ pub fn parse_edmx(xml: &str) -> Result<(Vec<EdmEntityType>, Vec<EdmEntitySet>), 
             _ => {}
         }
     }
+    // An alias names its schema's namespace: `self.Order` is `Sales.Order`.
+    let qualify = |name: &str| -> String {
+        match name.rsplit_once('.') {
+            Some((prefix, local)) => match aliases.get(prefix) {
+                Some(ns) => format!("{ns}.{local}"),
+                None => name.to_owned(),
+            },
+            None => name.to_owned(),
+        }
+    };
+    for t in &mut types {
+        t.base_type = t.base_type.as_deref().map(qualify);
+    }
+    for s in &mut sets {
+        s.entity_type = qualify(&s.entity_type);
+    }
     Ok((types, sets))
+}
+
+/// How far a `BaseType` chain is followed.
+const MAX_BASE_DEPTH: usize = 32;
+
+/// `types` with each type's inherited properties and key merged in: a derived
+/// type lists its ancestors' properties first (its own declaration wins on a
+/// repeated name) and takes the nearest ancestor's key when it declares none.
+/// A base type that cannot be found, or a cycle, leaves the type with its own
+/// members and a warning.
+pub fn resolve_types(types: &[EdmEntityType]) -> Vec<EdmEntityType> {
+    let by_id: HashMap<String, usize> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.qualified(), i))
+        .collect();
+    types
+        .iter()
+        .map(|t| {
+            let mut chain = vec![t];
+            let mut seen = vec![t.qualified()];
+            let mut cursor = t;
+            while let Some(base) = cursor.base_type.as_deref() {
+                let next = find_base(types, &by_id, base);
+                let Some(i) = next else {
+                    tracing::warn!(entity_type = %t.qualified(), base, "odata: base type not found in $metadata; using the type's own members");
+                    chain.truncate(1);
+                    break;
+                };
+                let id = types[i].qualified();
+                if seen.contains(&id) || chain.len() >= MAX_BASE_DEPTH {
+                    tracing::warn!(entity_type = %t.qualified(), "odata: base type chain loops or is too deep; using the type's own members");
+                    chain.truncate(1);
+                    break;
+                }
+                seen.push(id);
+                chain.push(&types[i]);
+                cursor = &types[i];
+            }
+            let mut merged = t.clone();
+            if chain.len() > 1 {
+                let mut props: Vec<EdmProperty> = Vec::new();
+                for ancestor in chain.iter().rev() {
+                    for p in &ancestor.properties {
+                        match props.iter_mut().find(|q| q.name == p.name) {
+                            Some(existing) => *existing = p.clone(),
+                            None => props.push(p.clone()),
+                        }
+                    }
+                }
+                merged.properties = props;
+                if merged.keys.is_empty() {
+                    merged.keys = chain
+                        .iter()
+                        .find(|a| !a.keys.is_empty())
+                        .map(|a| a.keys.clone())
+                        .unwrap_or_default();
+                }
+            }
+            merged
+        })
+        .collect()
+}
+
+/// The index of the type a `BaseType` names: by its qualified name, or by bare
+/// name when the document wrote it unqualified and exactly one type has it.
+fn find_base(types: &[EdmEntityType], by_id: &HashMap<String, usize>, base: &str) -> Option<usize> {
+    if let Some(&i) = by_id.get(base) {
+        return Some(i);
+    }
+    if base.contains('.') {
+        return None;
+    }
+    let mut named = types
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.name == base)
+        .map(|(i, _)| i);
+    match (named.next(), named.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// The (resolved) entity type behind `set`: by its qualified name, or by bare
+/// name when the document wrote it unqualified and exactly one type has it.
+/// Never a guess between two.
+fn type_of<'a>(types: &'a [EdmEntityType], set: &EdmEntitySet) -> Option<&'a EdmEntityType> {
+    if set.entity_type.contains('.')
+        && let Some(t) = types.iter().find(|t| t.qualified() == set.entity_type)
+    {
+        return Some(t);
+    }
+    let mut named = types.iter().filter(|t| t.name == set.type_name);
+    match (named.next(), named.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
 }
 
 /// Parse `$metadata` and produce one [`DatasetDescriptor`] per entity set,
 /// each carrying a typed schema and a `config_patch` selecting the entity.
 pub fn descriptors_from_edmx(xml: &str) -> Result<Vec<DatasetDescriptor>, FaucetError> {
     let (types, sets) = parse_edmx(xml)?;
-    let by_name: HashMap<&str, &EdmEntityType> =
-        types.iter().map(|t| (t.name.as_str(), t)).collect();
+    let types = resolve_types(&types);
     let mut out = Vec::with_capacity(sets.len());
     for set in &sets {
-        let schema = by_name.get(set.type_name.as_str()).map(|t| {
+        let schema = type_of(&types, set).map(|t| {
             let cols = t.properties.iter().map(|p| {
                 let frag = edm_type_to_json(&p.edm_type);
                 let frag = if p.nullable {
@@ -240,17 +406,16 @@ pub fn descriptors_from_edmx_for_objects(
     table_template: &str,
 ) -> Result<Vec<DatasetDescriptor>, FaucetError> {
     let (types, sets) = parse_edmx(xml)?;
+    let types = resolve_types(&types);
     let set_by_name: HashMap<&str, &EdmEntitySet> =
         sets.iter().map(|s| (s.name.as_str(), s)).collect();
-    let type_by_name: HashMap<&str, &EdmEntityType> =
-        types.iter().map(|t| (t.name.as_str(), t)).collect();
 
     let mut out = Vec::with_capacity(objects.len());
     for obj in objects {
         let table_id = crate::discovery::render_template(table_template, obj, &[]);
         let mut sink_patch = json!({ "table_id": table_id });
         if let Some(set) = set_by_name.get(obj.as_str())
-            && let Some(t) = type_by_name.get(set.type_name.as_str())
+            && let Some(t) = type_of(&types, set)
             && !t.properties.is_empty()
         {
             let cols = t.properties.iter().map(|p| {
@@ -280,8 +445,9 @@ pub fn descriptors_from_edmx_for_objects(
 /// exactly one integer key to range-split on; anything else extracts sequentially.
 pub fn single_int_key_from_edmx(xml: &str, entity: &str) -> Option<String> {
     let (types, sets) = parse_edmx(xml).ok()?;
+    let types = resolve_types(&types);
     let set = sets.iter().find(|s| s.name == entity)?;
-    let ty = types.iter().find(|t| t.name == set.type_name)?;
+    let ty = type_of(&types, set)?;
     if ty.keys.len() != 1 {
         return None;
     }
@@ -431,6 +597,121 @@ mod tests {
         assert_eq!(
             ds[0].sink_patch,
             Some(json!({ "table_id": "raw_customersv3" }))
+        );
+    }
+
+    const DERIVED: &str = r#"<?xml version="1.0"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Base" Alias="B" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="Document">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="Title" Type="Edm.String"/>
+      </EntityType>
+      <EntityType Name="Invoice" BaseType="B.Document">
+        <Property Name="Total" Type="Edm.Decimal"/>
+        <Property Name="Title" Type="Edm.Int32"/>
+      </EntityType>
+      <EntityType Name="Final" BaseType="Base.Invoice">
+        <Property Name="Paid" Type="Edm.Boolean"/>
+      </EntityType>
+    </Schema>
+    <Schema Namespace="Other" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="Document">
+        <Key><PropertyRef Name="Code"/></Key>
+        <Property Name="Code" Type="Edm.String" Nullable="false"/>
+      </EntityType>
+      <EntityContainer Name="C">
+        <EntitySet Name="Invoices" EntityType="Base.Invoice"/>
+        <EntitySet Name="Finals" EntityType="B.Final"/>
+        <EntitySet Name="OtherDocs" EntityType="Other.Document"/>
+        <EntitySet Name="Docs" EntityType="Base.Document"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+    fn columns(d: &DatasetDescriptor) -> Vec<String> {
+        let mut names: Vec<String> = d.schema.as_ref().unwrap()["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_derived_entity_set_gets_its_inherited_columns_and_key() {
+        let ds = descriptors_from_edmx(DERIVED).unwrap();
+        let by: HashMap<&str, &DatasetDescriptor> =
+            ds.iter().map(|d| (d.name.as_str(), d)).collect();
+        assert_eq!(columns(by["Invoices"]), ["Id", "Title", "Total"]);
+        assert_eq!(columns(by["Finals"]), ["Id", "Paid", "Title", "Total"]);
+        // The same bare name in another namespace is its own type.
+        assert_eq!(columns(by["OtherDocs"]), ["Code"]);
+        assert_eq!(columns(by["Docs"]), ["Id", "Title"]);
+        // The derived declaration of a repeated property wins.
+        let title = &by["Invoices"].schema.as_ref().unwrap()["properties"]["Title"];
+        assert_eq!(title["type"], json!(["integer", "null"]));
+    }
+
+    #[test]
+    fn an_inherited_integer_key_range_partitions_and_types_stay_apart() {
+        assert_eq!(
+            single_int_key_from_edmx(DERIVED, "Finals").as_deref(),
+            Some("Id")
+        );
+        assert_eq!(
+            single_int_key_from_edmx(DERIVED, "Invoices").as_deref(),
+            Some("Id")
+        );
+        // `Other.Document` has a string key.
+        assert_eq!(single_int_key_from_edmx(DERIVED, "OtherDocs"), None);
+    }
+
+    #[test]
+    fn a_base_cycle_or_missing_base_keeps_the_own_members() {
+        let xml = r#"<Edmx><DataServices><Schema Namespace="N">
+          <EntityType Name="A" BaseType="N.B"><Property Name="a" Type="Edm.String"/></EntityType>
+          <EntityType Name="B" BaseType="N.A"><Property Name="b" Type="Edm.String"/></EntityType>
+          <EntityType Name="C" BaseType="N.Missing"><Property Name="c" Type="Edm.String"/></EntityType>
+        </Schema></DataServices></Edmx>"#;
+        let (types, _) = parse_edmx(xml).unwrap();
+        let resolved = resolve_types(&types);
+        let names = |i: usize| -> Vec<&str> {
+            resolved[i]
+                .properties
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(0), ["a"]);
+        assert_eq!(names(1), ["b"]);
+        assert_eq!(names(2), ["c"]);
+    }
+
+    #[test]
+    fn an_unqualified_legacy_entity_type_resolves_only_when_unique() {
+        let xml = r#"<Edmx><DataServices>
+          <Schema Namespace="X"><EntityType Name="T"><Key><PropertyRef Name="id"/></Key>
+            <Property Name="id" Type="Edm.Int32"/></EntityType>
+            <EntityContainer Name="C"><EntitySet Name="Ts" EntityType="T"/></EntityContainer></Schema>
+          </DataServices></Edmx>"#;
+        assert_eq!(single_int_key_from_edmx(xml, "Ts").as_deref(), Some("id"));
+        let two = r#"<Edmx><DataServices>
+          <Schema Namespace="X"><EntityType Name="T"><Key><PropertyRef Name="id"/></Key>
+            <Property Name="id" Type="Edm.Int32"/></EntityType></Schema>
+          <Schema Namespace="Y"><EntityType Name="T"><Key><PropertyRef Name="id"/></Key>
+            <Property Name="id" Type="Edm.Int32"/></EntityType>
+            <EntityContainer Name="C"><EntitySet Name="Ts" EntityType="T"/></EntityContainer></Schema>
+          </DataServices></Edmx>"#;
+        assert_eq!(
+            single_int_key_from_edmx(two, "Ts"),
+            None,
+            "never a guess between two"
         );
     }
 

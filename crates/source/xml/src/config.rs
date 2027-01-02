@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Authentication for XML API endpoints.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum XmlAuth {
     /// No authentication.
+    #[default]
     None,
     /// Bearer token.
     Bearer {
@@ -121,6 +122,39 @@ impl Default for SoapConfig {
     }
 }
 
+/// Escape `text` for an XML attribute value written in double quotes: the
+/// markup characters and control characters become references, so a URI with
+/// `&` or `"` cannot make the envelope ill-formed.
+fn xml_escape_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push_str(&format!("&#{};", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` as an RFC 7230 quoted-string (`\` and `"` backslash-escaped).
+fn quoted_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 impl SoapConfig {
     /// Assemble the SOAP request envelope wrapping `body_inner` inside
     /// `<soap:Body>`, declaring the version namespace plus any user-declared
@@ -138,7 +172,7 @@ impl SoapConfig {
             .collect();
         prefixes.sort_by(|a, b| a.0.cmp(b.0));
         for (prefix, uri) in prefixes {
-            attrs.push_str(&format!(" xmlns:{prefix}=\"{uri}\""));
+            attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", xml_escape_attr(uri)));
         }
         format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
@@ -154,7 +188,10 @@ impl SoapConfig {
             SoapVersion::Soap11 => "text/xml; charset=utf-8".to_string(),
             SoapVersion::Soap12 => match &self.action {
                 Some(action) => {
-                    format!("application/soap+xml; charset=utf-8; action=\"{action}\"")
+                    format!(
+                        "application/soap+xml; charset=utf-8; action={}",
+                        quoted_string(action)
+                    )
                 }
                 None => "application/soap+xml; charset=utf-8".to_string(),
             },
@@ -165,7 +202,7 @@ impl SoapConfig {
     /// SOAP 1.2, which carries the action inside `Content-Type` instead.
     pub fn soap_action_header(&self) -> Option<String> {
         match self.version {
-            SoapVersion::Soap11 => self.action.as_ref().map(|action| format!("\"{action}\"")),
+            SoapVersion::Soap11 => self.action.as_ref().map(|action| quoted_string(action)),
             SoapVersion::Soap12 => None,
         }
     }
@@ -222,6 +259,10 @@ pub enum XmlPagination {
 }
 
 /// Configuration for the XML source.
+fn default_method() -> reqwest::Method {
+    reqwest::Method::GET
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct XmlStreamConfig {
@@ -232,11 +273,12 @@ pub struct XmlStreamConfig {
     #[schemars(extend("x-faucet-format" = "name"))]
     pub path: String,
     /// HTTP method (GET or POST for SOAP).
-    #[serde(with = "crate::serde_helpers::http_method")]
+    #[serde(with = "crate::serde_helpers::http_method", default = "default_method")]
     #[schemars(with = "String")]
     pub method: reqwest::Method,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
+    #[serde(default)]
     pub auth: AuthSpec<XmlAuth>,
     /// Additional request headers.
     #[serde(skip, default)]
@@ -480,7 +522,65 @@ impl XmlStreamConfig {
     /// A no-op (always `Ok`) when no `soap` block is present, so non-SOAP
     /// configs are unaffected.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        for (name, value) in [
+            ("timeout", self.timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value == Some(std::time::Duration::ZERO) {
+                return Err(FaucetError::Config(format!(
+                    "{}: {name} must be at least 1 second (null for no limit); 0 expires every request at once",
+                    "xml"
+                )));
+            }
+        }
+        match &self.pagination {
+            Some(XmlPagination::Offset { limit: 0, .. }) => {
+                return Err(FaucetError::Config(
+                    "xml: offset pagination requires limit > 0".into(),
+                ));
+            }
+            Some(XmlPagination::PageNumber {
+                page_size,
+                page_size_param,
+                stop_when_short,
+                ..
+            }) => {
+                if *page_size == Some(0) {
+                    return Err(FaucetError::Config(
+                        "xml: page_number pagination requires page_size > 0".into(),
+                    ));
+                }
+                if *stop_when_short && (page_size.is_none() || page_size_param.is_none()) {
+                    return Err(FaucetError::Config(
+                        "xml: stop_when_short on page_number pagination needs both `page_size` \
+                         and `page_size_param` (the size is only sent with the parameter)"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
         if let Some(soap) = &self.soap {
+            if soap
+                .action
+                .as_deref()
+                .is_some_and(|a| a.chars().any(char::is_control))
+            {
+                return Err(FaucetError::Config(
+                    "xml: soap.action must not contain control characters".into(),
+                ));
+            }
+            for prefix in soap.namespaces.keys() {
+                let mut chars = prefix.chars();
+                let ncname = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                if !ncname || prefix == "xmlns" || prefix == "xml" {
+                    return Err(FaucetError::Config(format!(
+                        "xml: soap.namespaces prefix `{prefix}` is not a valid XML prefix"
+                    )));
+                }
+            }
             if self.body.is_some() && soap.body_inner.is_some() {
                 return Err(FaucetError::Config(
                     "xml: set either the top-level `body` or `soap.body_inner`, not both \
@@ -859,5 +959,121 @@ mod debug_redaction_tests {
                 .unwrap();
         let dbg = format!("{v:?}");
         assert!(!dbg.contains("S3CRET") && dbg.contains("***"), "{dbg}");
+    }
+}
+
+#[cfg(test)]
+mod api_l_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn method_and_auth_may_be_omitted_and_a_char_delimiter_is_read() {
+        let c: XmlStreamConfig =
+            serde_json::from_value(serde_json::json!({"base_url": "http://x", "path": "/p"}))
+                .unwrap();
+        assert_eq!(c.method, reqwest::Method::GET);
+        assert!(matches!(c.auth, AuthSpec::Inline(XmlAuth::None)));
+        let p: crate::decode::ParseSpec =
+            serde_json::from_value(serde_json::json!({"format": "csv", "delimiter": ";"})).unwrap();
+        assert_eq!(p.delimiter, Some(b';'));
+        let p: crate::decode::ParseSpec =
+            serde_json::from_value(serde_json::json!({"format": "csv", "delimiter": 9})).unwrap();
+        assert_eq!(p.delimiter, Some(9));
+    }
+}
+
+#[cfg(test)]
+mod api_l_limit_tests {
+    use super::*;
+
+    fn cfg(pagination: serde_json::Value) -> XmlStreamConfig {
+        serde_json::from_value(serde_json::json!({
+            "base_url": "http://x", "path": "/p", "pagination": pagination,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn zero_sizes_and_stop_when_short_without_the_size_parameter_are_refused() {
+        let zero = cfg(
+            serde_json::json!({"type": "Offset", "offset_param": "o", "limit_param": "l", "limit": 0}),
+        );
+        assert!(zero.validate().is_err());
+        let zero_page = cfg(
+            serde_json::json!({"type": "PageNumber", "param_name": "p", "start_page": 1, "page_size": 0}),
+        );
+        assert!(zero_page.validate().is_err());
+        let no_param = cfg(
+            serde_json::json!({"type": "PageNumber", "param_name": "p", "start_page": 1, "page_size": 5, "stop_when_short": true}),
+        );
+        let err = no_param.validate().unwrap_err().to_string();
+        assert!(err.contains("page_size_param"), "{err}");
+        let ok = cfg(
+            serde_json::json!({"type": "PageNumber", "param_name": "p", "start_page": 1, "page_size": 5, "page_size_param": "n", "stop_when_short": true}),
+        );
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused() {
+        let mut c = cfg(serde_json::json!(null));
+        c.timeout = Some(std::time::Duration::ZERO);
+        assert!(c.validate().unwrap_err().to_string().contains("timeout"));
+    }
+
+    #[test]
+    fn an_oversized_batch_is_refused() {
+        let mut c = cfg(serde_json::json!(null));
+        c.batch_size = 1_000_001;
+        assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod api_l_soap_tests {
+    use super::*;
+
+    fn soap(action: Option<&str>, ns: &[(&str, &str)], version: SoapVersion) -> SoapConfig {
+        SoapConfig {
+            version,
+            action: action.map(str::to_string),
+            namespaces: ns
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_namespace_uri_with_markup_characters_keeps_the_envelope_well_formed() {
+        let env = soap(
+            None,
+            &[("a", "http://x/ns?a=1&b=\"2\"<")],
+            SoapVersion::Soap11,
+        )
+        .build_envelope("<a:x/>");
+        assert!(
+            env.contains("xmlns:a=\"http://x/ns?a=1&amp;b=&quot;2&quot;&lt;\""),
+            "{env}"
+        );
+        assert!(crate::convert::xml_to_json(&env).is_ok());
+    }
+
+    #[test]
+    fn the_action_is_a_quoted_string_in_both_versions() {
+        let v12 = soap(Some("urn:a\"b\\c"), &[], SoapVersion::Soap12);
+        assert_eq!(
+            v12.content_type(),
+            "application/soap+xml; charset=utf-8; action=\"urn:a\\\"b\\\\c\""
+        );
+        let v11 = soap(Some("urn:a\"b"), &[], SoapVersion::Soap11);
+        assert_eq!(v11.soap_action_header().unwrap(), "\"urn:a\\\"b\"");
+        assert_eq!(
+            soap(Some("plain"), &[], SoapVersion::Soap11)
+                .soap_action_header()
+                .unwrap(),
+            "\"plain\""
+        );
     }
 }

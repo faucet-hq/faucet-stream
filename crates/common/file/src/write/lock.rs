@@ -321,7 +321,46 @@ pub(crate) async fn acquire(
 
 /// Take the lock of the output `label` names, waiting up to `wait_max`
 /// while another writer holds it, using explicit `t` timings.
+///
+/// An output whose swap-area name changed (`StorageBackend::legacy_view`) also
+/// takes the lock under its earlier release's name, so a writer of that
+/// release and this one exclude each other. The current lock is always taken
+/// first, and nothing waits for it while holding the old one, so the two
+/// cannot deadlock; a second lock only ever serialises writers more.
 pub(crate) async fn acquire_with(
+    backend: &Arc<dyn StorageBackend>,
+    label: &str,
+    purpose: Purpose,
+    wait_max: Duration,
+    t: LockTimings,
+    ctx: &CallContext,
+) -> Result<Acquired, FaucetError> {
+    let mut guard = match acquire_one(backend, label, purpose, wait_max, t, ctx).await? {
+        Acquired::Held(guard) => guard,
+        other => return Ok(other),
+    };
+    let Some(view) = backend.legacy_view() else {
+        return Ok(Acquired::Held(guard));
+    };
+    let legacy_label = format!("{label} (under its earlier name)");
+    match acquire_one(&view, &legacy_label, purpose, wait_max, t, ctx).await {
+        Ok(Acquired::Held(extra)) => {
+            guard.extra = Some(Box::new(extra));
+            Ok(Acquired::Held(guard))
+        }
+        Ok(Acquired::Unsupported) => Ok(Acquired::Held(guard)),
+        Ok(Acquired::Busy) => {
+            guard.release().await;
+            Ok(Acquired::Busy)
+        }
+        Err(e) => {
+            guard.release().await;
+            Err(e)
+        }
+    }
+}
+
+async fn acquire_one(
     backend: &Arc<dyn StorageBackend>,
     label: &str,
     purpose: Purpose,
@@ -514,6 +553,9 @@ pub(crate) struct LockGuard {
     stop: CancellationToken,
     renewal: Option<tokio::task::JoinHandle<()>>,
     done: bool,
+    /// The same output's lock under its earlier release's name, held along
+    /// with this one (see [`acquire_with`]).
+    extra: Option<Box<LockGuard>>,
 }
 
 impl LockGuard {
@@ -561,6 +603,7 @@ impl LockGuard {
             stop,
             renewal: Some(renewal),
             done: false,
+            extra: None,
         }
     }
 
@@ -575,9 +618,11 @@ impl LockGuard {
     /// Fail when the hold may have lapsed. No I/O.
     pub(crate) fn check(&self) -> Result<(), FaucetError> {
         if self.shared.fenced() {
-            Err(self.lost_error())
-        } else {
-            Ok(())
+            return Err(self.lost_error());
+        }
+        match &self.extra {
+            Some(extra) => extra.check(),
+            None => Ok(()),
         }
     }
 
@@ -585,6 +630,9 @@ impl LockGuard {
     /// highest epoch and name this holder. Run before each destructive phase.
     pub(crate) async fn verify(&self) -> Result<(), FaucetError> {
         self.check()?;
+        if let Some(extra) = &self.extra {
+            Box::pin(extra.verify()).await?;
+        }
         let top = self
             .backend
             .list_side_files(LOCK_PREFIX)
@@ -604,6 +652,17 @@ impl LockGuard {
     /// cut off at the instant it would.
     #[allow(clippy::disallowed_methods)] // lock fence polls sleep_until before fut; not a retry backoff wait
     pub(crate) async fn fenced<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, FaucetError>>,
+    ) -> Result<T, FaucetError> {
+        match &self.extra {
+            Some(extra) => extra.fenced_one(self.fenced_one(fut)).await,
+            None => self.fenced_one(fut).await,
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // lock fence polls sleep_until before fut; not a retry backoff wait
+    async fn fenced_one<T>(
         &self,
         fut: impl std::future::Future<Output = Result<T, FaucetError>>,
     ) -> Result<T, FaucetError> {
@@ -627,6 +686,9 @@ impl LockGuard {
 
     /// Stop renewing and mark the lock released.
     pub(crate) async fn release(mut self) {
+        if let Some(extra) = self.extra.take() {
+            Box::pin(extra.release()).await;
+        }
         self.done = true;
         self.stop.cancel();
         if let Some(t) = self.renewal.take() {

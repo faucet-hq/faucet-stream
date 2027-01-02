@@ -199,6 +199,18 @@ impl RedisSourceConfig {
     }
 }
 
+impl RedisSourceConfig {
+    /// Checks that need no connection: the batch size, the `tls` block and the
+    /// request timeout. The constructor runs them first, and `faucet validate`
+    /// runs them through the registry.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        self.tls.validate("redis source")?;
+        faucet_common_redis::validate_request_timeout("redis source", self.request_timeout_secs)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

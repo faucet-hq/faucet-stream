@@ -13,6 +13,7 @@ Reach for it when you want to pull a paginated GraphQL collection (users, reposi
 
 - **Native streaming** — overrides `Source::stream_pages`: every upstream GraphQL response is emitted as one `StreamPage` and written to the sink immediately, so a million-row collection never buffers client-side.
 - **Relay cursor pagination** — follows `pageInfo { hasNextPage, endCursor }`, injecting the `endCursor` back into the query's `after:` variable on each request. Stops cleanly when `hasNextPage` is false, the cursor is absent, the server sends back the cursor just used, or `max_pages` is reached; a cursor equal to an **earlier** one means pagination went round a loop and fails the run (unless an ordered incremental read with a `replication_bind` can keep its bookmark). If `has_next_page_path` can't be resolved to a boolean on a page, the signal is treated as "unknown" and pagination **defers to cursor presence** (and warns once) rather than silently stopping — so a missing has-next field never drops the remaining pages.
+- **Pagination block** — `pagination: {}` and partial blocks use the Relay defaults; `type` must be `Offset`, `Cursor` or absent, and an unknown key is refused at load (a typo no longer pages wrong silently).
 - **Offset pagination** — for query languages that page with `LIMIT … OFFSET …` (an SQL-like report query language). Injects an integer offset into a GraphQL variable (starting at `0`, advancing by the records each page returned) and terminates on a fully **empty page** rather than a `pageInfo` boolean — a page identical to the previous one **fails the run** (the server may ignore or clamp the offset, so rows may be unread) unless `allow_repeated_pages` is set, and one identical to an earlier page fails it as a loop; a server that caps the page below `page_size` is still read in full. Set `stop_when_short: true` to stop on the first short page when the API is known never to clamp. See [Offset pagination](#offset-pagination).
 - **Incremental replication** — `replication_method: incremental` + `replication_key` filters every page against the stored bookmark and persists a new one on the final page only; `replication_bind` renders the bookmark into a GraphQL variable (a name or a JSON Pointer into `variables`) so the server returns only newer rows. See [Incremental replication](#incremental-replication).
 - **Variable injection** — static `variables` from config, plus per-request cursor / page-size variables, plus parent-record context values (`${parent.path}` matrix fan-out) merged into the GraphQL variables map at runtime.
@@ -496,7 +497,7 @@ The crate exports `DESCRIPTOR` (RFC 0013). It declares no optional source capabi
 ## Timeouts, cancellation and redirects
 
 Every request runs through the pipeline's `CallContext` (#880): each attempt is
-bounded by `timeout` (300 s when unset), the run's cancel token stops an
+bounded by `timeout` (no per-attempt limit when it is `null`; a `timeout` above 300 s is honoured), the run's cancel token stops an
 in-flight request or backoff, and the retry policy is unchanged. Responses are
 read with a 1 GiB cap.
 Redirects are followed by `faucet_core::http::Client`: a hop to another

@@ -30,11 +30,19 @@ pub fn decode(bytes: &[u8], record_element: &str) -> Result<Vec<Value>, FaucetEr
         return parse(&text, encoding, Some(record_element)).map(|(_, records)| records);
     }
 
-    let doc = to_json(bytes)?;
-    if let Some(found) = default_records(&doc, record_element) {
-        return Ok(match found {
-            Value::Array(items) => items.clone(),
-            other => vec![other.clone()],
+    let mut doc = to_json(bytes)?;
+    if let Some(path) = default_records_path(&doc, record_element) {
+        // Moved out of the document, which is dropped right after.
+        let mut found = &mut doc;
+        for key in &path {
+            found = match found.get_mut(key.as_str()) {
+                Some(next) => next,
+                None => unreachable!("the path was read from this document"),
+            };
+        }
+        return Ok(match found.take() {
+            Value::Array(items) => items,
+            other => vec![other],
         });
     }
     match root_children(&doc) {
@@ -52,10 +60,16 @@ pub fn decode(bytes: &[u8], record_element: &str) -> Result<Vec<Value>, FaucetEr
 /// (`<export><rows><record/>…</rows></export>`). An element that has other
 /// children besides `name` is a record itself, so its `name` field is data;
 /// so is a `name` below a wrapper that holds only text.
-fn default_records<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
-    let root = doc.as_object()?.values().next()?.as_object()?;
-    if let Some(found) = root.get(name) {
-        return Some(found);
+///
+/// Returned as the keys leading to it from the document, so the caller can
+/// move the value out.
+fn default_records_path(doc: &Value, name: &str) -> Option<Vec<String>> {
+    let (root_key, root) = doc.as_object()?.iter().next()?;
+    let root = root.as_object()?;
+    let mut path = vec![root_key.clone()];
+    if root.contains_key(name) {
+        path.push(name.to_string());
+        return Some(path);
     }
     let mut map = root;
     loop {
@@ -66,9 +80,11 @@ fn default_records<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
             (Some((k, found)), None) if k == name => {
                 // A text-only element is a field of a one-row document, not
                 // the record list.
-                return matches!(found, Value::Object(_) | Value::Array(_)).then_some(found);
+                path.push(k.clone());
+                return matches!(found, Value::Object(_) | Value::Array(_)).then_some(path);
             }
-            (Some((_, Value::Object(child))), None) => {
+            (Some((k, Value::Object(child))), None) => {
+                path.push(k.clone());
                 map = child;
             }
             _ => return None,

@@ -386,11 +386,15 @@ pub fn row_hash(
     names.retain(|n| !is_excluded(n, exclude));
     names.sort_unstable();
     names.dedup();
+    // Each name and value is length-prefixed, so no value (one holding the
+    // old separators included) can read as another column.
     for name in names {
-        text.push_str(name);
-        text.push('=');
-        text.push_str(&norm.canonical_column(name, key, obj.and_then(|o| o.get(name))));
-        text.push('\u{1f}');
+        text.push_str(&length_prefixed(name));
+        text.push_str(&length_prefixed(&norm.canonical_column(
+            name,
+            key,
+            obj.and_then(|o| o.get(name)),
+        )));
     }
     let a = fnv1a_64(text.as_bytes(), FNV_BASIS_A);
     let b = fnv1a_64(text.as_bytes(), FNV_BASIS_B);
@@ -405,17 +409,20 @@ pub fn is_excluded(name: &str, exclude: &[String]) -> bool {
     })
 }
 
-/// The canonical text of a record's key tuple (`k1=…;k2=…`), used to match
+/// The canonical text of a record's key tuple (each name and value
+/// length-prefixed), used to match
 /// rows across the two sides.
 pub fn key_text(record: &Value, key: &[String], norm: &Normalizer) -> String {
     let obj = record.as_object();
     let norm = norm.for_key();
     let mut out = String::new();
     for k in key {
-        out.push_str(k);
-        out.push('=');
-        out.push_str(&norm.canonical(obj.and_then(|o| o.get(k))));
-        out.push(';');
+        // Length-prefixed, so a key value holding `;` or `=` cannot read as
+        // the next column.
+        out.push_str(&length_prefixed(k));
+        out.push_str(&length_prefixed(
+            &norm.canonical(obj.and_then(|o| o.get(k))),
+        ));
     }
     out
 }
@@ -586,15 +593,17 @@ fn changed_columns(
     exclude: &[String],
     norm: &Normalizer,
 ) -> Vec<String> {
-    let names: Vec<String> = match columns {
-        Some(cols) => cols.to_vec(),
+    let names: Vec<&str> = match columns {
+        Some(cols) => cols.iter().map(String::as_str).collect(),
         None => {
-            let mut set: Vec<String> = Vec::new();
+            // First-seen union through a set, not a linear `contains` per name.
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut set: Vec<&str> = Vec::new();
             for side in [a, b] {
                 if let Some(o) = side.as_object() {
                     for k in o.keys() {
-                        if !set.contains(k) {
-                            set.push(k.clone());
+                        if seen.insert(k.as_str()) {
+                            set.push(k.as_str());
                         }
                     }
                 }
@@ -606,10 +615,13 @@ fn changed_columns(
         .into_iter()
         .filter(|n| !is_excluded(n, exclude))
         .filter(|n| {
-            let (x, y) = (a.get(n.as_str()), b.get(n.as_str()));
-            norm.canonical_column(n, key, x) != norm.canonical_column(n, key, y)
+            let (x, y) = (a.get(*n), b.get(*n));
+            // Equal cells canonicalise alike: skip the work for them (most).
+            x != y
+                && norm.canonical_column(n, key, x) != norm.canonical_column(n, key, y)
                 && !norm.within_tolerance(x, y)
         })
+        .map(str::to_owned)
         .collect();
     out.sort();
     out
@@ -642,17 +654,18 @@ pub fn diff_rows(
     }
     // A key repeated on the source side cannot be matched row-for-row: it is
     // reported once as a duplicate and takes no part in the comparison.
-    let mut source_counts: HashMap<String, u64> = HashMap::with_capacity(source.len());
-    for s in source {
-        *source_counts.entry(key_text(s, key, norm)).or_insert(0) += 1;
+    let source_keys: Vec<String> = source.iter().map(|s| key_text(s, key, norm)).collect();
+    let mut source_counts: HashMap<&str, u64> = HashMap::with_capacity(source.len());
+    for kt in &source_keys {
+        *source_counts.entry(kt.as_str()).or_insert(0) += 1;
     }
     let mut out: Vec<(String, Difference)> = Vec::new();
-    let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for s in source {
-        let kt = key_text(s, key, norm);
-        let count = source_counts[&kt];
+    let mut reported: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (idx, s) in source.iter().enumerate() {
+        let kt = source_keys[idx].clone();
+        let count = source_counts[kt.as_str()];
         if count > 1 {
-            if reported.insert(kt.clone()) {
+            if reported.insert(source_keys[idx].as_str()) {
                 by_key.remove(&kt);
                 out.push((
                     kt,
@@ -1083,6 +1096,24 @@ mod tests {
         );
     }
 
+    /// CORE-DATA-L12: a value holding the old separators cannot pass for
+    /// another column, and composite key text is injective.
+    #[test]
+    fn fingerprints_and_key_text_are_framed() {
+        let n = norm();
+        let key = vec!["id".to_owned()];
+        let one = json!({"id": 1, "a": "x\u{1f}b=sy"});
+        let two = json!({"id": 1, "a": "x", "b": "y"});
+        assert_ne!(
+            row_hash(&one, &key, None, &[], &n),
+            row_hash(&two, &key, None, &[], &n)
+        );
+        let key2 = vec!["k1".to_owned(), "k2".to_owned()];
+        let left = json!({"k1": "x;k2=sy", "k2": ""});
+        let right = json!({"k1": "x", "k2": "y;k2=s"});
+        assert_ne!(key_text(&left, &key2, &n), key_text(&right, &key2, &n));
+    }
+
     #[test]
     fn row_hash_treats_absent_and_null_columns_alike() {
         let key = vec!["id".to_string()];
@@ -1144,7 +1175,7 @@ mod tests {
         assert_eq!(key_int(&json!({"id": "7"}), &key), Some(7));
         assert_eq!(key_int(&a, &["id".into(), "name".into()]), None);
         assert_eq!(key_int(&json!({"id": true}), &key), None);
-        assert_eq!(key_text(&a, &key, &norm()), "id=n1;");
+        assert_eq!(key_text(&a, &key, &norm()), "2:id2:n1");
     }
 
     #[test]

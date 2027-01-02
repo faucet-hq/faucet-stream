@@ -43,7 +43,7 @@
 //! re-sealed with the new key on their next write.
 
 use crate::error::FaucetError;
-use aes_gcm::aead::{Aead, AeadCore, Generate, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadCore, AeadInOut, Generate, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 /// The AES-256-GCM nonce array type (12 bytes).
@@ -62,6 +62,8 @@ const FORMAT_AES256GCM_BOUND: u8 = 0x02;
 const BOUND_AAD_PREFIX: &[u8] = b"faucet:FCT1:v2\0";
 /// AES-GCM nonce length in bytes.
 const NONCE_LEN: usize = 12;
+/// AES-GCM tag length in bytes.
+const TAG_LEN: usize = 16;
 /// Header length: magic + format byte + nonce.
 const HEADER_LEN: usize = 4 + 1 + NONCE_LEN;
 
@@ -122,6 +124,8 @@ pub struct CompiledEncryption {
     read: Vec<Aes256Gcm>,
     /// Refuse legacy unbound payloads in `decrypt_bound`.
     bound_only: bool,
+    /// The associated data of the three fixed line contexts, built once.
+    fixed_aad: [(&'static [u8], Vec<u8>); 3],
 }
 
 impl std::fmt::Debug for CompiledEncryption {
@@ -172,6 +176,12 @@ impl CompiledEncryption {
             write,
             read,
             bound_only: false,
+            fixed_aad: [
+                SEALED_LINE_CONTEXT,
+                SEALED_LINES_HEADER_CONTEXT,
+                SEALED_LINES_TRAILER_CONTEXT,
+            ]
+            .map(|context| (context, bound_aad(context))),
         })
     }
 
@@ -200,7 +210,7 @@ impl CompiledEncryption {
 
     /// Seal `plaintext` with the current key under a fresh random nonce.
     pub fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
-        self.seal(plaintext, FORMAT_AES256GCM, &[])
+        self.seal(plaintext, FORMAT_AES256GCM, None)
     }
 
     /// [`encrypt`](Self::encrypt), binding `context` (the identity of what is
@@ -208,28 +218,45 @@ impl CompiledEncryption {
     /// through [`decrypt_bound`](Self::decrypt_bound) with the same context,
     /// so a sealed file copied over another key's file no longer decrypts.
     pub fn encrypt_bound(&self, plaintext: &[u8], context: &[u8]) -> Vec<u8> {
-        self.seal(plaintext, FORMAT_AES256GCM_BOUND, &bound_aad(context))
+        self.seal(plaintext, FORMAT_AES256GCM_BOUND, Some(context))
     }
 
-    fn seal(&self, plaintext: &[u8], format: u8, aad: &[u8]) -> Vec<u8> {
-        let nonce = GcmNonce::generate();
-        let ciphertext = self
-            .write
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            // AES-GCM encryption only fails on plaintexts beyond 2^36 bytes;
-            // faucet payloads (bookmarks, JSON lines) are nowhere near it.
-            .expect("AES-GCM encryption of an in-memory payload cannot fail");
-        let mut out = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    /// The associated data of a bound payload under `context`: built once for
+    /// the per-line contexts, built per call for any other.
+    fn aad_for(&self, context: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+        match self.fixed_aad.iter().find(|(c, _)| *c == context) {
+            Some((_, aad)) => std::borrow::Cow::Borrowed(aad),
+            None => std::borrow::Cow::Owned(bound_aad(context)),
+        }
+    }
+
+    fn seal(&self, plaintext: &[u8], format: u8, context: Option<&[u8]>) -> Vec<u8> {
+        self.seal_with_nonce(plaintext, format, context, GcmNonce::generate())
+    }
+
+    /// One buffer holds the header, the ciphertext and the tag: the plaintext
+    /// is copied in once and encrypted where it lies. The bytes are those of
+    /// `header ‖ encrypt(plaintext)`.
+    fn seal_with_nonce(
+        &self,
+        plaintext: &[u8],
+        format: u8,
+        context: Option<&[u8]>,
+        nonce: GcmNonce,
+    ) -> Vec<u8> {
+        let aad = context.map(|c| self.aad_for(c)).unwrap_or_default();
+        let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
         out.extend_from_slice(MAGIC);
         out.push(format);
         out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ciphertext);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .write
+            .encrypt_inout_detached(&nonce, &aad, (&mut out[HEADER_LEN..]).into())
+            // AES-GCM encryption only fails on plaintexts beyond 2^36 bytes;
+            // faucet payloads (bookmarks, JSON lines) are nowhere near it.
+            .expect("AES-GCM encryption of an in-memory payload cannot fail");
+        out.extend_from_slice(&tag);
         out
     }
 
@@ -267,8 +294,8 @@ impl CompiledEncryption {
                         .into(),
                 ));
             }
-            (FORMAT_AES256GCM, _) => Vec::new(),
-            (FORMAT_AES256GCM_BOUND, Some(context)) => bound_aad(context),
+            (FORMAT_AES256GCM, _) => std::borrow::Cow::Borrowed(&[][..]),
+            (FORMAT_AES256GCM_BOUND, Some(context)) => self.aad_for(context),
             (FORMAT_AES256GCM_BOUND, None) => {
                 return Err(FaucetError::State(
                     "encrypted payload is bound to its identity and must be opened with it".into(),
@@ -388,6 +415,159 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    /// Payloads sealed by the release before CORE-DATA / G-CORE-A-L9 (produced
+    /// with the code as it was, keys `frozen-key-1` and `frozen-old-key`).
+    /// They must keep opening, byte for byte, whatever changes in how a seal
+    /// is built: the on-disk format is frozen.
+    const FROZEN: &[(&str, &str)] = &[
+        (
+            "V1",
+            "464354310141a4947cca26dcc898fbb4f86c7fcc60458fe6821b312f7808f8e3c8eee56a9a8cb563262c642075fe",
+        ),
+        (
+            "VB",
+            "464354310202efb7593d102bc4ed2cb97da723170de97ea8644cc5b48f3d857c10afc0f94ae177d9d129e7c0fff7",
+        ),
+        (
+            "VL",
+            "4643543102075be319b3ff85f308c2a8aafa80ddd9aeaf39ed3dce4aca725da17b48b667d09966ff",
+        ),
+        (
+            "VH",
+            "4643543102db28158b625122e8edc706907b289566bd0759a8b9de195428931e77b536eb8dfc64113eb46fcc60e48647",
+        ),
+        (
+            "VT",
+            "464354310222294e2fd10d843c4b4085ed4d0f9c4dcd79eb8da7aeac771da7e19d3016e9e9b15ad39ca79ced6043",
+        ),
+        (
+            "VO",
+            "4643543102c87f1d022ec427f9d4ea3f0b81f5dc610c433322accf09f958ec181997c188b1c05f1019424061a783d88fc6",
+        ),
+        (
+            "VE",
+            "4643543102f808e3524783b7671bda19d41e29bf7f0c0a10f3f3f91fc2c50b58d9",
+        ),
+        (
+            "VX",
+            "4643543101b6c01f475a39ee473e4bbf5242bd2a937c116112f2fcbf95bf731f391f50ebe8a021",
+        ),
+    ];
+
+    fn frozen(name: &str) -> Vec<u8> {
+        let hex = FROZEN.iter().find(|(n, _)| *n == name).unwrap().1;
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn frozen_enc() -> CompiledEncryption {
+        CompiledEncryption::compile(&EncryptionSpec {
+            key: "frozen-key-1".into(),
+            previous_keys: vec!["frozen-old-key".into()],
+            algorithm: EncryptionAlgorithm::default(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn frozen_payloads_from_the_previous_release_still_open() {
+        let enc = frozen_enc();
+        assert_eq!(enc.decrypt(&frozen("V1")).unwrap(), b"plaintext one");
+        assert_eq!(
+            enc.decrypt_bound(&frozen("VB"), b"state-key-A").unwrap(),
+            b"bound payload"
+        );
+        assert!(enc.decrypt_bound(&frozen("VB"), b"state-key-B").is_err());
+        assert!(
+            enc.decrypt(&frozen("VB")).is_err(),
+            "bound never opens unbound"
+        );
+        assert_eq!(
+            enc.open_line(&frozen("VL")).unwrap(),
+            SealedLine::Data(b"{\"a\":1}".to_vec())
+        );
+        assert_eq!(
+            enc.open_line(&frozen("VH")).unwrap(),
+            SealedLine::Header(b"{\"header\":true}".to_vec())
+        );
+        assert_eq!(
+            enc.open_line(&frozen("VT")).unwrap(),
+            SealedLine::Trailer(b"{\"records\":3}".to_vec())
+        );
+        // Sealed under a previous key.
+        assert_eq!(
+            enc.decrypt_bound(&frozen("VO"), b"state-key-B").unwrap(),
+            b"from the old key"
+        );
+        assert_eq!(
+            enc.open_line(&frozen("VE")).unwrap(),
+            SealedLine::Data(Vec::new())
+        );
+        assert_eq!(
+            enc.decrypt(&frozen("VX")).unwrap(),
+            [0u8, 255, 1, 2, 3, 128]
+        );
+        // Tampering anywhere is refused: header, nonce, body, tag, length.
+        for name in ["V1", "VB", "VL"] {
+            let good = frozen(name);
+            for i in 0..good.len() {
+                let mut bad = good.clone();
+                bad[i] ^= 0x01;
+                assert!(
+                    enc.decrypt_bound(&bad, b"state-key-A").is_err()
+                        && enc.decrypt_bound(&bad, SEALED_LINE_CONTEXT).is_err(),
+                    "{name} byte {i}"
+                );
+            }
+            assert!(enc.decrypt(&good[..good.len() - 1]).is_err());
+        }
+    }
+
+    /// An independent rendering of the seal (one `encrypt` call, a second
+    /// buffer for the header) — what the previous release wrote — so the
+    /// current seal is compared with it under one nonce, byte for byte.
+    fn reference_seal(key: &str, nonce: GcmNonce, format: u8, aad: &[u8], plain: &[u8]) -> Vec<u8> {
+        let cipher = derive_key(key);
+        let ct = cipher.encrypt(&nonce, Payload { msg: plain, aad }).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.push(format);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    #[test]
+    fn a_seal_is_the_bytes_the_previous_release_wrote_under_the_same_nonce() {
+        let enc = CompiledEncryption::compile(&spec("frozen-key-1")).unwrap();
+        let mut seed = 1u8;
+        for len in [0usize, 1, 15, 16, 17, 100, 5000] {
+            let plain: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+            seed = seed.wrapping_add(3);
+            let nonce = GcmNonce::from([seed; NONCE_LEN]);
+            for (ctx, format) in [
+                (None, FORMAT_AES256GCM),
+                (Some(&b"state-key-A"[..]), FORMAT_AES256GCM_BOUND),
+                (Some(SEALED_LINE_CONTEXT), FORMAT_AES256GCM_BOUND),
+                (Some(SEALED_LINES_HEADER_CONTEXT), FORMAT_AES256GCM_BOUND),
+                (Some(SEALED_LINES_TRAILER_CONTEXT), FORMAT_AES256GCM_BOUND),
+            ] {
+                let aad = ctx.map(bound_aad).unwrap_or_default();
+                let want = reference_seal("frozen-key-1", nonce, format, &aad, &plain);
+                let got = enc.seal_with_nonce(&plain, format, ctx, nonce);
+                assert_eq!(got, want, "len {len} ctx {ctx:?}");
+                // And it opens again under its context.
+                let opened = match ctx {
+                    Some(c) => enc.decrypt_bound(&got, c),
+                    None => enc.decrypt(&got),
+                };
+                assert_eq!(opened.unwrap(), plain);
+            }
+        }
+    }
 
     fn spec(key: &str) -> EncryptionSpec {
         EncryptionSpec {

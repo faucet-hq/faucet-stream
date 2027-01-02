@@ -1785,6 +1785,13 @@ async fn run_expanded_unredacted(
                 }
             } else if let Err(e) = sink.commit_overwrite().await {
                 tracing::error!(error = %e, dest = %group.dest, "overwrite: commit failed");
+                if let Err(abort) = sink.abort_overwrite().await {
+                    tracing::warn!(
+                        error = %abort, dest = %group.dest,
+                        "overwrite: discarding staging after a failed commit failed; \
+                         the destination is unchanged"
+                    );
+                }
                 unswapped.insert(
                     gi,
                     format!(

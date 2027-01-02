@@ -138,36 +138,52 @@ impl CredentialHost {
     /// Parse `host`, `host:port`, `*.suffix`, or any of them behind
     /// `scheme://`; `None` for anything else.
     pub fn parse(entry: &str) -> Option<Self> {
+        Self::check(entry).ok()
+    }
+
+    /// [`parse`](Self::parse) that says why an entry is refused.
+    pub fn check(entry: &str) -> Result<Self, String> {
         let entry = entry.trim().to_ascii_lowercase();
         let (scheme, rest) = match entry.split_once("://") {
             Some((scheme, rest)) => (Some(scheme.to_string()), rest),
             None => (None, entry.as_str()),
         };
         if scheme.as_deref().is_some_and(str::is_empty) {
-            return None;
+            return Err("the scheme before `://` is empty".into());
         }
         let rest = rest.strip_suffix('/').unwrap_or(rest);
-        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
-            return None;
+        if rest.is_empty() {
+            return Err("it names no host".into());
+        }
+        if rest.contains(['/', '?', '#', '@']) {
+            return Err("it contains a path, query or `@`".into());
         }
         if let Some(suffix) = rest.strip_prefix("*.") {
-            if suffix.is_empty() || suffix.contains([':', '*']) {
-                return None;
+            if suffix.is_empty() {
+                return Err("the wildcard has no suffix".into());
             }
-            return Some(Self {
+            if suffix.contains([':', '*']) {
+                return Err("a wildcard takes no port and only one `*`".into());
+            }
+            return Ok(Self {
                 scheme,
                 host: HostPattern::Suffix(suffix.to_string()),
                 port: None,
             });
         }
-        let (host, port) = split_authority(rest)?;
+        let (host, port) =
+            split_authority(rest).ok_or_else(|| "it is not `host` or `host:port`".to_string())?;
         let url = Url::parse(&format!(
             "{}://{host}",
             scheme.as_deref().unwrap_or("https")
         ))
-        .ok()?;
-        Some(Self {
-            host: HostPattern::Exact(url.host_str()?.to_string()),
+        .map_err(|_| "it is not a valid host".to_string())?;
+        Ok(Self {
+            host: HostPattern::Exact(
+                url.host_str()
+                    .ok_or_else(|| "it names no host".to_string())?
+                    .to_string(),
+            ),
             port,
             scheme,
         })
@@ -267,6 +283,8 @@ pub struct ClientBuilder {
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
     direct_only: bool,
+    /// A proxy was configured explicitly (`proxy`, `configure`, `try_configure`).
+    proxy_configured: bool,
     error: Option<FaucetError>,
 }
 
@@ -303,6 +321,7 @@ impl ClientBuilder {
             policy: None,
             lookup: system_lookup(),
             direct_only: false,
+            proxy_configured: false,
             error: None,
         }
     }
@@ -360,11 +379,16 @@ impl ClientBuilder {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.credential_hosts.extend(
-            hosts
-                .into_iter()
-                .filter_map(|h| CredentialHost::parse(h.as_ref())),
-        );
+        for h in hosts {
+            match CredentialHost::check(h.as_ref()) {
+                Ok(host) => self.credential_hosts.push(host),
+                Err(reason) => tracing::warn!(
+                    entry = %shown_credential_host(h.as_ref()),
+                    reason,
+                    "credential host ignored: it can never match"
+                ),
+            }
+        }
         self
     }
 
@@ -373,6 +397,7 @@ impl ClientBuilder {
     /// for the reference-policy screening: requests may go through a proxy.
     pub fn proxy(mut self, url: &str) -> Self {
         self.direct_only = false;
+        self.proxy_configured = true;
         match reqwest::Proxy::all(url) {
             Ok(p) => self.inner = self.inner.proxy(p),
             Err(e) => {
@@ -389,6 +414,7 @@ impl ClientBuilder {
     pub fn no_proxy(mut self) -> Self {
         self.inner = self.inner.no_proxy();
         self.direct_only = true;
+        self.proxy_configured = false;
         self
     }
 
@@ -501,6 +527,7 @@ impl ClientBuilder {
     ) -> Self {
         // The step may add a proxy; screen as if one could apply.
         self.direct_only = false;
+        self.proxy_configured = true;
         self.inner = f(self.inner);
         self
     }
@@ -511,6 +538,7 @@ impl ClientBuilder {
         f: impl FnOnce(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, FaucetError>,
     ) -> Result<Self, FaucetError> {
         self.direct_only = false;
+        self.proxy_configured = true;
         self.inner = f(self.inner)?;
         Ok(self)
     }
@@ -554,7 +582,7 @@ impl ClientBuilder {
             credential_hosts: self.credential_hosts.into(),
             policy: self.policy,
             lookup: self.lookup,
-            direct_only: self.direct_only,
+            screens_proxy: !self.direct_only && proxy_possible(self.proxy_configured, env_var),
             precheck: Arc::new(PrecheckCache::default()),
         })
     }
@@ -673,8 +701,34 @@ pub struct Client {
     credential_hosts: Arc<[CredentialHost]>,
     policy: Option<Arc<ReferencePolicy>>,
     lookup: Lookup,
-    direct_only: bool,
+    /// Whether a proxy can apply to this client: the per-hop screen through
+    /// the resolver is only needed then (or under a policy that refuses local
+    /// hosts).
+    screens_proxy: bool,
     precheck: Arc<PrecheckCache>,
+}
+
+/// The value of environment variable `name`, when set and non-empty.
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Whether a proxy can apply to a client: one was configured, a proxy
+/// environment variable is set (reqwest reads them at `build()`, as this does),
+/// or the platform has system proxy settings reqwest reads (macOS, Windows).
+fn proxy_possible(configured: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    configured
+        || cfg!(any(target_os = "macos", windows))
+        || [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|name| env(name).is_some())
 }
 
 /// How long a host's allowed pre-check answer is reused.
@@ -994,7 +1048,7 @@ impl Client {
             // under a policy that refuses private hosts every request and hop is
             // therefore resolved and screened here too.
             if let Some(p) = policy.as_ref()
-                && (!self.direct_only || p.refuses_local_hosts())
+                && (self.screens_proxy || p.refuses_local_hosts())
             {
                 screen_through_proxy(&self.lookup, &self.precheck, p, current.url(), hops).await?;
             }
@@ -1002,6 +1056,10 @@ impl Client {
             let method = current.method().clone();
             let url = current.url().clone();
             let headers = current.headers().clone();
+            // A hop rebuilt as a fresh GET would otherwise lose the request's
+            // own timeout and HTTP version.
+            let timeout = current.timeout().copied();
+            let version = current.version();
             let resp = match WRAPPED_REDIRECTS
                 .scope((), self.inner.execute(current))
                 .await
@@ -1062,7 +1120,7 @@ impl Client {
             }
             let next_url_seen = next_url.clone();
             let keep_headers = keeps_headers(&self.credential_hosts, &from, &next_url);
-            let Some(next) = redirect_request(
+            let Some(mut next) = redirect_request(
                 status,
                 method,
                 &from,
@@ -1078,6 +1136,10 @@ impl Client {
                 return Ok(resp);
             };
             hops += 1;
+            if next.timeout().is_none() {
+                *next.timeout_mut() = timeout;
+            }
+            *next.version_mut() = version;
             current = next;
         }
     }
@@ -1120,6 +1182,17 @@ impl Client {
         request: RequestBuilder,
     ) -> Result<Response, FaucetError> {
         let mut original = Some(request.build().map_err(transport_error)?);
+        // A streamed body cannot be sent twice: run it under a context that
+        // never retries, so the real failure of the one attempt is the error
+        // (instead of "a streamed request body cannot be sent again").
+        let replayable = original.as_ref().is_some_and(|r| r.try_clone().is_some());
+        let single;
+        let ctx = if replayable {
+            ctx
+        } else {
+            single = ctx.clone().without_retry();
+            &single
+        };
         ctx.call(op, || {
             let attempt = original
                 .as_ref()
@@ -1157,6 +1230,16 @@ impl Client {
     pub async fn json<T: DeserializeOwned>(&self, resp: Response) -> Result<T, FaucetError> {
         let bytes = self.bytes(resp).await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// [`json`](Self::json) that decodes a body of [`BLOCKING_DECODE_BYTES`] or
+    /// more on a blocking thread, so a large document does not hold an async
+    /// worker. Plain `serde_json` semantics (no fidelity rendering).
+    pub async fn json_typed<T>(&self, resp: Response) -> Result<T, FaucetError>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        decode_json(self.bytes(resp).await?).await
     }
 
     /// A JSON response body as a `Value` with exact numbers: a literal the
@@ -1299,6 +1382,37 @@ fn redirect_request(
     Some(next)
 }
 
+/// A credential-host entry as it may be shown or logged: an entry that carries
+/// userinfo (`user:secret@host`) is never echoed, any other is passed through
+/// the URI redactor.
+fn shown_credential_host(entry: &str) -> String {
+    if entry.contains('@') {
+        "<entry with userinfo omitted>".to_string()
+    } else {
+        crate::util::redact_uri_credentials(entry)
+    }
+}
+
+/// Refuse a credential-host list holding an entry that could never match
+/// (a path, a port on a wildcard, ...): the builder drops such entries, so the
+/// credentials are then stripped on a redirect with no hint why.
+pub fn validate_credential_hosts<I, S>(entries: I) -> Result<(), FaucetError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for entry in entries {
+        let entry = entry.as_ref();
+        CredentialHost::check(entry).map_err(|reason| {
+            FaucetError::Config(format!(
+                "credential host `{}` can never match: {reason}",
+                shown_credential_host(entry)
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Whether `b` is a different origin from `a`: another scheme, host or port.
 pub fn is_cross_origin(a: &Url, b: &Url) -> bool {
     a.scheme() != b.scheme()
@@ -1402,6 +1516,52 @@ where
     Ok(parsed?)
 }
 
+/// Run `decode` over a response body; a body of [`BLOCKING_DECODE_BYTES`] or
+/// more runs on a blocking thread so it does not hold an async worker
+/// (API-CONN-L5). Below the threshold `decode` runs inline, so one function
+/// gives one result either way. See [`offload_blocking`] for what the blocking
+/// run carries and how it fails.
+pub async fn decode_blocking<T, F>(bytes: Vec<u8>, decode: F) -> Result<T, FaucetError>
+where
+    T: Send + 'static,
+    F: FnOnce(&[u8]) -> Result<T, FaucetError> + Send + 'static,
+{
+    if bytes.len() < BLOCKING_DECODE_BYTES {
+        return decode(&bytes);
+    }
+    offload_blocking(move || decode(&bytes)).await
+}
+
+/// Run a CPU-bound `work` on a blocking thread and await it in place (so page
+/// order is untouched). The blocking run carries the caller's
+/// [`NonFiniteCounter`](crate::fidelity::NonFiniteCounter) and tracing span; a
+/// panic inside `work` is re-raised in the caller (the pipeline's panic
+/// isolation reports it as before) and a cancelled worker is
+/// [`FaucetError::Cancelled`]. A future dropped while the worker runs leaves
+/// it to finish on the blocking pool, holding only what `work` owns. The
+/// caller decides when a body is large enough to be worth it
+/// ([`BLOCKING_DECODE_BYTES`]).
+pub async fn offload_blocking<T, F>(work: F) -> Result<T, FaucetError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FaucetError> + Send + 'static,
+{
+    let counter = crate::fidelity::NonFiniteCounter::current();
+    let span = tracing::Span::current();
+    let joined = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        crate::fidelity::propagate(&counter, work)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(FaucetError::Cancelled {
+            operation: "decode".into(),
+        }),
+    }
+}
+
 /// Read a whole response body under `limit` (as [`read_body_limited`]) and
 /// decode it as JSON ([`decode_json`]) — the one bounded entry point for a
 /// connector holding a raw `reqwest` response.
@@ -1498,6 +1658,52 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(large.0, here);
+    }
+
+    /// API-CONN-L5: `decode_blocking` runs inline below the threshold and on a
+    /// blocking thread above it, counts non-finite values into the caller's
+    /// counter, and re-raises a worker panic.
+    #[tokio::test]
+    async fn decode_blocking_offloads_large_bodies_and_keeps_the_run_context() {
+        let here = std::thread::current().id();
+        let on = |b: Vec<u8>| decode_blocking(b, |_| Ok(std::thread::current().id()));
+        assert_eq!(on(vec![b'x'; 10]).await.unwrap(), here);
+        assert_ne!(on(vec![b'x'; BLOCKING_DECODE_BYTES]).await.unwrap(), here);
+
+        let counter = crate::fidelity::NonFiniteCounter::new();
+        let before = counter.count();
+        counter
+            .scope(async {
+                decode_blocking(vec![b'x'; BLOCKING_DECODE_BYTES], |_| {
+                    crate::fidelity::record_non_finite();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(counter.count(), before + 1);
+
+        // The closure's own error comes back unchanged.
+        let err = decode_blocking::<(), _>(vec![b'x'; BLOCKING_DECODE_BYTES], |_| {
+            Err(FaucetError::Source("nope".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Source(m) if m == "nope"));
+
+        // A worker panic is a panic in the caller, with its payload.
+        let task = tokio::spawn(decode_blocking::<(), _>(
+            vec![b'x'; BLOCKING_DECODE_BYTES],
+            |_| panic!("decoder exploded"),
+        ));
+        let join = task.await.unwrap_err();
+        assert!(join.is_panic());
+        let payload = join.into_panic();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("decoder exploded")
+        );
     }
 
     #[tokio::test]
@@ -2718,8 +2924,22 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_can_apply_only_when_configured_or_in_the_environment() {
+        let none = |_: &str| None;
+        let set = |name: &str| (name == "HTTPS_PROXY").then(|| "http://p:1".to_string());
+        assert_eq!(
+            proxy_possible(false, none),
+            cfg!(any(target_os = "macos", windows))
+        );
+        assert!(proxy_possible(true, none));
+        assert!(proxy_possible(false, set));
+        let lower = |name: &str| (name == "all_proxy").then(|| "socks5://p:1".to_string());
+        assert!(proxy_possible(false, lower));
+    }
+
+    #[test]
     fn a_proxy_after_no_proxy_is_screened_again() {
-        let direct = |b: ClientBuilder| b.build().unwrap().direct_only;
+        let direct = |b: ClientBuilder| b.direct_only;
         assert!(direct(Client::builder().no_proxy()));
         assert!(!direct(Client::builder()));
         assert!(!direct(
@@ -2863,7 +3083,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("cannot be sent again"), "{err}");
+        // The one attempt's own failure is the error (CORE-IO-L15), not a
+        // synthetic "cannot be sent again" that hid it.
+        assert!(matches!(err, FaucetError::Http(_)), "{err:?}");
         let err = refused
             .call(&ctx, "get", refused.get("http://127.0.0.1:1/x"))
             .await
@@ -3194,5 +3416,34 @@ mod tests {
         let resp = raw.post(&direct).body("rows").send().await.unwrap();
         assert!(refuse_followed_redirect(&direct, &resp).is_ok());
         assert!(refuse_followed_redirect("not a url", &resp).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod credential_host_reason_tests {
+    use super::*;
+
+    #[test]
+    fn check_says_why_and_parse_agrees() {
+        for (entry, why) in [
+            ("a.b/v1", "path"),
+            ("*.a.b:8443", "port"),
+            ("https://", "no host"),
+            ("://a.b", "scheme"),
+        ] {
+            let err = CredentialHost::check(entry).err().unwrap_or_default();
+            assert!(err.contains(why), "{entry}: {err}");
+            assert!(CredentialHost::parse(entry).is_none());
+        }
+        assert!(CredentialHost::check("*.a.b").is_ok());
+        assert!(validate_credential_hosts(["a.b", "*.c.d"]).is_ok());
+        assert!(validate_credential_hosts(["a.b/x"]).is_err());
+        let shown = validate_credential_hosts(["user:s3cret@host.example/p"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("user:"),
+            "{shown}"
+        );
     }
 }

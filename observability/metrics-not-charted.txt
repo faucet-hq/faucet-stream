@@ -82,3 +82,4 @@ faucet_serve_http_connections: open HTTP connections of the control-plane listen
 faucet_serve_connection_timeouts_total: connections closed for a slow request head (#1190); a slowloris or broken-client signal
 faucet_serve_connection_refused_total: connections answered 503 over --max-connections (#1190)
 faucet_serve_dataset_trigger_rate_limited_total: a dataset_updated fire waited for the 60-a-minute guard (#1190); alerted on by FaucetServeDatasetTriggerRateLimited
+faucet_auth_shared_failure_total: callers queued behind a failed token fetch that were answered with its failure instead of running their own (#1190)

@@ -117,7 +117,7 @@ impl RabbitMqSource {
 }
 
 /// Delivery metadata carried onto a record when `include_metadata` is set.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct DeliveryMeta {
     pub exchange: String,
     pub routing_key: String,
@@ -276,7 +276,12 @@ impl RabbitMqSource {
                         }
                         match decode_payload(&delivery.data, cfg.value_format) {
                             Ok(payload) => {
-                                let meta = DeliveryMeta::from_delivery(&delivery);
+                                // Metadata is built only when it is emitted.
+                                let meta = if cfg.include_metadata {
+                                    DeliveryMeta::from_delivery(&delivery)
+                                } else {
+                                    DeliveryMeta::default()
+                                };
                                 buffer.push(build_record(payload, &meta, cfg.include_metadata));
                                 if deferred {
                                     acks.record(delivery.delivery_tag);

@@ -5751,6 +5751,11 @@ components:
         skipped_columns:
           type: integer
           description: Columns seen beyond `profiling.max_columns` (absent when 0).
+        unprofiled_rows:
+          type: integer
+          description: >-
+            Rows a sink wrote only in part without saying which, so the profile
+            leaves them out (absent when 0).
     ColumnProfile:
       type: object
       required: [rows, present, nulls, null_rate, types, distinct]

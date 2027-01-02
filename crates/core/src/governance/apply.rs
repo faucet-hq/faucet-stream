@@ -90,6 +90,11 @@ pub(crate) struct GovernanceOutcome {
     /// when there is nothing to defer; with no DLQ configured the error is
     /// returned directly instead.
     pub deferred_abort: Option<FaucetError>,
+    /// Top-level fields `on_drift: ignore` removed from the page. The columnar
+    /// path re-encodes against the incoming schema, so it projects these out
+    /// rather than handing the sink an all-null column for each.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+    pub ignored_fields: Vec<String>,
 }
 
 /// Run the per-page governance passes in their load-bearing order —
@@ -103,6 +108,23 @@ pub(crate) struct GovernanceOutcome {
 /// remove rows, and `page_indices` is carried in lockstep so a later drift
 /// quarantine annotates an envelope with the record's **true** page position
 /// rather than a survivor-relative one (#321 L6, #466 M1).
+/// Pages of at least this many rows run their CPU-bound passes through
+/// `block_in_place`, so one large masked or validated page does not pin a
+/// runtime worker (CORE-PIPE-L4). Default batches (1,000 rows) stay inline.
+#[cfg_attr(
+    not(any(feature = "masking", feature = "quality", feature = "contract")),
+    allow(dead_code)
+)]
+const LARGE_PAGE_ROWS: usize = 2048;
+
+#[cfg_attr(
+    not(any(feature = "masking", feature = "quality", feature = "contract")),
+    allow(dead_code)
+)]
+fn heavy(rows: usize) -> bool {
+    rows >= LARGE_PAGE_ROWS
+}
+
 pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
     records: Vec<Value>,
     specs: &GovernanceSpecs<'_>,
@@ -131,7 +153,10 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
     #[cfg(feature = "masking")]
     let records = if let Some(m) = specs.masking {
         let labels = crate::observability::Labels::new(pipeline_name, row, specs.run_id);
-        crate::observability::instrumented_apply_masking(records, m, &labels).records
+        let heavy = heavy(records.len());
+        crate::stage::run_blocking(heavy, || {
+            crate::observability::instrumented_apply_masking_records(records, m, &labels)
+        })
     } else {
         records
     };
@@ -149,7 +174,10 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
         Option<Vec<usize>>,
     ) = if let Some(q) = specs.quality {
         let labels = crate::observability::Labels::new(pipeline_name, row, specs.run_id);
-        let outcome = crate::observability::instrumented_apply_quality(records, q, &labels)?;
+        let heavy = heavy(records.len());
+        let outcome = crate::stage::run_blocking(heavy, || {
+            crate::observability::instrumented_apply_quality(records, q, &labels)
+        })?;
         let quarantined_idx: std::collections::HashSet<usize> =
             outcome.quarantined.iter().map(|qr| qr.page_index).collect();
         let envelopes: Vec<Value> = outcome
@@ -200,7 +228,10 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
     ) = if let Some(c) = specs.contract {
         let offered = records.len();
         let labels = crate::observability::Labels::new(pipeline_name, row, specs.run_id);
-        let outcome = crate::observability::instrumented_apply_contract(records, c, &labels)?;
+        let heavy = heavy(offered);
+        let outcome = crate::stage::run_blocking(heavy, || {
+            crate::observability::instrumented_apply_contract(records, c, &labels)
+        })?;
         if !outcome.warned.is_empty() && !state.warned_contract_breach {
             tracing::warn!(
                 version = %c.version,
@@ -258,6 +289,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
 
     // ── Schema-drift pass ───────────────────────────────────────────────────
     let mut drift_envelopes: Vec<Value> = Vec::new();
+    let mut ignored_fields: Vec<String> = Vec::new();
     let (records, drift_abort): (Vec<Value>, Option<FaucetError>) = if let Some(policy) =
         specs.schema_drift.filter(|_| !records.is_empty())
     {
@@ -329,6 +361,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
                         row,
                         &mut state.dest_schema_cache,
                         &mut drift_envelopes,
+                        &mut ignored_fields,
                         &mut state.warned_drift,
                     )
                     .await?
@@ -359,6 +392,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
         page_indices,
         envelopes: GovernedEnvelopes::sealed(envelopes),
         deferred_abort: drift_abort,
+        ignored_fields,
     })
 }
 
@@ -430,6 +464,7 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
     row: &str,
     dest_schema_cache: &mut Option<Option<Value>>,
     drift_envelopes: &mut Vec<Value>,
+    ignored_fields: &mut Vec<String>,
     warned_drift: &mut bool,
 ) -> Result<(Vec<Value>, Option<FaucetError>), FaucetError> {
     use crate::drift::{OnDrift, OnIncompatible};
@@ -500,19 +535,26 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
             // matching rule; a case variant of a column is kept for the write
             // path to map.
             let columns = crate::drift::destination_columns(dest);
+            let mut dropped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             let trimmed = records
                 .into_iter()
                 .map(|r| match r {
                     Value::Object(map) => Value::Object(
                         map.into_iter()
                             .filter(|(k, _)| {
-                                crate::columns::column_for_field(k, &columns, matching).is_some()
+                                let keep = crate::columns::column_for_field(k, &columns, matching)
+                                    .is_some();
+                                if !keep && !dropped.contains(k) {
+                                    dropped.insert(k.clone());
+                                }
+                                keep
                             })
                             .collect(),
                     ),
                     other => other,
                 })
                 .collect();
+            ignored_fields.extend(dropped);
             Ok((trimmed, None))
         }
         OnDrift::Quarantine => {
@@ -746,6 +788,35 @@ mod tests {
         }
     }
 
+    /// CORE-PIPE-L4: a heavy pass hands its worker's other tasks off, so a task
+    /// on a one-worker runtime that the blocked one waits for can still run.
+    #[test]
+    fn a_large_page_pass_does_not_pin_the_only_worker() {
+        assert!(!heavy(1000) && heavy(LARGE_PAGE_ROWS));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel::<u8>();
+            let sender = tokio::spawn(async move {
+                tx.send(7).unwrap();
+            });
+            let got = tokio::spawn(async move {
+                crate::stage::run_blocking(true, || {
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                })
+            });
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), got)
+                .await
+                .expect("the worker was handed off")
+                .unwrap();
+            assert_eq!(got, Ok(7));
+            sender.await.unwrap();
+        });
+    }
+
     /// #1168 R251 / N2: the refusals and stops that must keep their type when
     /// the DLQ sink's own write fails; any other error is a DLQ sink failure.
     #[test]
@@ -823,6 +894,7 @@ mod tests {
                 "",
                 &mut cache,
                 &mut envelopes,
+                &mut Vec::new(),
                 &mut warned,
             )
             .await
@@ -865,6 +937,7 @@ mod tests {
             "",
             &mut None,
             &mut envelopes,
+            &mut Vec::new(),
             &mut false,
         )
         .await

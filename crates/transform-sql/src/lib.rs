@@ -7,6 +7,7 @@
 //! comes from a [`RelationSource`]). [`SqlTransform`] is the compiled runtime
 //! that owns the DuckDB connection and runs the query per page.
 
+mod absence;
 mod compile;
 mod config;
 mod http;

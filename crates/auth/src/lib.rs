@@ -22,6 +22,7 @@
 //!
 //! [`Arc`]: std::sync::Arc
 
+mod flight;
 mod flow;
 #[cfg(feature = "google-sa")]
 mod google_sa;
@@ -39,6 +40,9 @@ use std::time::Duration;
 use faucet_core::{FaucetError, SharedAuthProvider};
 use serde_json::Value;
 
+/// The most a token or login reply may hold (1 MiB).
+pub(crate) const TOKEN_RESPONSE_MAX: u64 = 1 << 20;
+
 /// Build the HTTP client the auth providers use, with a bounded request timeout.
 ///
 /// Providers hold a single-flight mutex across the token-fetch network call, so
@@ -49,6 +53,9 @@ pub(crate) fn auth_http_client() -> faucet_core::http::Client {
     const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
     faucet_core::http::Client::builder()
         .timeout(AUTH_HTTP_TIMEOUT)
+        // A token or login reply is hundreds of bytes; an operator-configured
+        // endpoint must not be able to stream an unbounded body into memory.
+        .max_response_bytes(Some(TOKEN_RESPONSE_MAX))
         .build()
         .expect("an HTTP client with only a timeout set always builds")
 }
@@ -58,7 +65,7 @@ pub use flow::{FLOW_SESSION_KEY, FlowProvider};
 pub use google_sa::{GoogleServiceAccountProvider, JWT_BEARER_GRANT};
 #[cfg(feature = "oauth1")]
 pub use oauth1::OAuth1Provider;
-pub use oauth2::{OAuth2ClientCredentialsProvider, OAuth2RefreshProvider};
+pub use oauth2::{OAuth2ClientCredentialsProvider, OAuth2RefreshProvider, wait_for_refreshes};
 pub use static_provider::StaticProvider;
 pub use token_endpoint::TokenEndpointProvider;
 

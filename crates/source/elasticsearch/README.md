@@ -134,7 +134,7 @@ pipeline:
       auth: { ref: es_token }
 ```
 
-A shared provider may only yield a `bearer` or `basic` credential — header- and token-style credentials have no Elasticsearch equivalent and surface as an auth error.
+A shared provider may only yield a `bearer` or `basic` credential — header- and token-style credentials have no Elasticsearch equivalent and surface as an auth error. When the server answers `401` to a shared provider's credential, the provider is told it is stale (it refreshes once however many requests hit the same `401`) and the request is sent once more with the fresh credential; a second `401` fails the request.
 
 ## TLS (private CA, client certificates)
 

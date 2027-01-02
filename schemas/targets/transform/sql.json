@@ -18,14 +18,14 @@
       }
     },
     "memory_limit": {
-      "description": "Optional DuckDB `memory_limit` pragma (e.g. \"1GB\"). Default: \"1GB\".",
+      "description": "Optional DuckDB `memory_limit` pragma (e.g. \"1GB\", \"512 MiB\" or \"80%\").\nDefault: \"1GB\". A size above 16 GiB, zero or unparseable text is refused.",
       "type": [
         "string",
         "null"
       ]
     },
     "threads": {
-      "description": "Optional DuckDB `threads` pragma. Default: DuckDB's own. Set to 1–2 for\nhigh-fan-out matrices to avoid CPU over-subscription across rows.",
+      "description": "Optional DuckDB `threads` pragma, 1 to 256. Default: DuckDB's own. Set\nto 1–2 for high-fan-out matrices to avoid CPU over-subscription across\nrows.",
       "type": [
         "integer",
         "null"

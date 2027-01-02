@@ -21,6 +21,9 @@ pub struct ElasticsearchSource {
     /// auth. Injected by the CLI (to resolve `auth: { ref }`) or directly by
     /// library callers who want to share one token across multiple sources.
     auth_provider: Option<SharedAuthProvider>,
+    /// The credential last taken from `auth_provider`, for re-authentication
+    /// after a `401`.
+    reauth: faucet_common_elasticsearch::Reauth,
     /// Backend-call context (#880): `request_timeout_secs` per attempt over
     /// the run's cancel token, recorder and deadline. One attempt — a retried
     /// scroll call could skip a page. Meters `search` / `scroll` / `discover`.
@@ -46,6 +49,7 @@ impl ElasticsearchSource {
             config,
             client,
             auth_provider: None,
+            reauth: faucet_common_elasticsearch::Reauth::default(),
             calls: CallSlot::new(CallContext::new().with_timeout(request_timeout)),
         })
     }
@@ -68,7 +72,9 @@ impl ElasticsearchSource {
     /// 3. If the config is a `Reference` with no provider, return an error.
     async fn resolve_auth(&self) -> Result<ElasticsearchAuth, FaucetError> {
         if let Some(p) = &self.auth_provider {
-            return faucet_common_elasticsearch::credential_to_auth(p.credential().await?);
+            let credential = p.credential().await?;
+            self.reauth.remember(&credential);
+            return faucet_common_elasticsearch::credential_to_auth(credential);
         }
         match &self.config.auth {
             AuthSpec::Inline(a) => Ok(a.clone()),
@@ -79,21 +85,35 @@ impl ElasticsearchSource {
         }
     }
 
+    /// Send `req` with `auth`. A `401` for a shared provider's credential makes
+    /// the provider refresh once and the same (read-only) request go out again
+    /// with the fresh one, so a token revoked before its client-side expiry
+    /// does not fail every scroll page (API-CONN-L4).
+    async fn send_authed(
+        &self,
+        req: reqwest::RequestBuilder,
+        auth: &ElasticsearchAuth,
+    ) -> Result<reqwest::Response, FaucetError> {
+        let retry = self.auth_provider.as_ref().and_then(|_| req.try_clone());
+        let resp = self.client.send(Self::apply_auth_value(req, auth)).await?;
+        if resp.status().as_u16() == 401
+            && let (Some(provider), Some(retry)) = (&self.auth_provider, retry)
+        {
+            let retry = self
+                .reauth
+                .refreshed(&self.calls.get(), provider, retry)
+                .await?;
+            return self.client.send(retry).await;
+        }
+        Ok(resp)
+    }
+
     /// Apply an [`ElasticsearchAuth`] to a request builder.
     fn apply_auth_value(
         req: reqwest::RequestBuilder,
         auth: &ElasticsearchAuth,
     ) -> reqwest::RequestBuilder {
-        match auth {
-            ElasticsearchAuth::None => req,
-            ElasticsearchAuth::Basic { username, password } => {
-                req.basic_auth(username, Some(password))
-            }
-            ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
-            ElasticsearchAuth::ApiKey { key } => {
-                req.header("Authorization", format!("ApiKey {key}"))
-            }
-        }
+        faucet_common_elasticsearch::apply_auth(req, auth)
     }
 
     /// Extract `hits.hits[*]._source` from an Elasticsearch search response.
@@ -243,7 +263,7 @@ impl faucet_core::Source for ElasticsearchSource {
                         // (or loses its `_scroll_id`) read everything.
                         "track_total_hits": true,
                     }));
-                    let resp = self.client.send(Self::apply_auth_value(req, &auth)).await?;
+                    let resp = self.send_authed(req, &auth).await?;
                     let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
                     self.client.json_value(resp).await
                 })
@@ -291,7 +311,7 @@ impl faucet_core::Source for ElasticsearchSource {
                                 "scroll": self.config.scroll_timeout,
                                 "scroll_id": sid,
                             }));
-                            let resp = self.client.send(Self::apply_auth_value(req, &auth)).await?;
+                            let resp = self.send_authed(req, &auth).await?;
                             let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
                             self.client.json_value(resp).await
                         })
@@ -399,15 +419,14 @@ impl faucet_core::Source for ElasticsearchSource {
         let resp = self
             .calls
             .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), &auth))
+                self.send_authed(self.client.get(&url), &auth)
             })
             .await
             .map_err(|e| {
                 FaucetError::Source(format!("elasticsearch: catalog discovery failed: {e}"))
             })?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let cat: Value = self.client.json(resp).await.map_err(|e| {
+        let cat: Value = self.client.json_typed(resp).await.map_err(|e| {
             FaucetError::Source(format!("elasticsearch: catalog discovery failed: {e}"))
         })?;
 
@@ -421,13 +440,12 @@ impl faucet_core::Source for ElasticsearchSource {
         let resp = self
             .calls
             .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), &auth))
+                self.send_authed(self.client.get(&url), &auth)
             })
             .await;
         if let Ok(resp) = resp
             && resp.status().is_success()
-            && let Ok(body) = self.client.json::<Value>(resp).await
+            && let Ok(body) = self.client.json_typed::<Value>(resp).await
         {
             entries.extend(
                 parse_data_streams(&body)
@@ -436,25 +454,44 @@ impl faucet_core::Source for ElasticsearchSource {
             );
         }
 
-        let mut datasets = Vec::with_capacity(entries.len());
-        for (index, doc_count, kind) in entries {
-            // One index whose mapping cannot be read (closed, permission) is
-            // skipped with a warning instead of failing discovery for the
-            // whole cluster (#789 MSG-83).
-            match self.read_mapping(&index, &auth).await {
-                Ok(body) => {
-                    let mut d = descriptor_for_index(&index, doc_count, &body);
-                    d.kind = kind.to_string();
-                    datasets.push(d);
+        // Mappings are read a few at a time (read-only requests), results in
+        // the catalog's order.
+        let entries: Vec<(String, Option<u64>, String)> = entries
+            .into_iter()
+            .map(|(i, c, k)| (i, c, k.to_string()))
+            .collect();
+        let read = faucet_core::batching::map_concurrent(
+            entries,
+            DISCOVER_CONCURRENCY,
+            |(index, doc_count, kind)| {
+                let auth = &auth;
+                async move {
+                    // One index whose mapping cannot be read (closed, permission)
+                    // is skipped with a warning instead of failing discovery for
+                    // the whole cluster (#789 MSG-83).
+                    Ok(match self.read_mapping(&index, auth).await {
+                        Ok(body) => {
+                            let mut d = descriptor_for_index(&index, doc_count, &body);
+                            d.kind = kind;
+                            Some(d)
+                        }
+                        Err(e @ FaucetError::Cancelled { .. }) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(index = %index, error = %e, "elasticsearch discover: skipping an index whose mapping could not be read");
+                            None
+                        }
+                    })
                 }
-                Err(e) => {
-                    tracing::warn!(index = %index, error = %e, "elasticsearch discover: skipping an index whose mapping could not be read")
-                }
-            }
-        }
+            },
+        )
+        .await?;
+        let datasets: Vec<_> = read.into_iter().flatten().collect();
         Ok(datasets)
     }
 }
+
+/// Index mappings read at once by discovery.
+const DISCOVER_CONCURRENCY: usize = 8;
 
 impl ElasticsearchSource {
     async fn read_mapping(
@@ -469,18 +506,17 @@ impl ElasticsearchSource {
         );
         let resp = self
             .calls
-            .call("discover", || {
-                self.client
-                    .send(Self::apply_auth_value(self.client.get(&url), auth))
-            })
+            .call("discover", || self.send_authed(self.client.get(&url), auth))
             .await
-            .map_err(|e| {
-                FaucetError::Source(format!(
+            .map_err(|e| match e {
+                // A cancelled run stays cancelled, not one more unreadable index.
+                e @ FaucetError::Cancelled { .. } => e,
+                e => FaucetError::Source(format!(
                     "elasticsearch: catalog discovery failed (mapping for {index:?}): {e}"
-                ))
+                )),
             })?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        self.client.json(resp).await.map_err(|e| {
+        self.client.json_typed(resp).await.map_err(|e| {
             FaucetError::Source(format!(
                 "elasticsearch: catalog discovery failed (mapping for {index:?}): {e}"
             ))
@@ -808,12 +844,7 @@ fn apply_auth_to(
     req: reqwest::RequestBuilder,
     auth: &ElasticsearchAuth,
 ) -> reqwest::RequestBuilder {
-    match auth {
-        ElasticsearchAuth::None => req,
-        ElasticsearchAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
-        ElasticsearchAuth::Bearer { token } => req.bearer_auth(token),
-        ElasticsearchAuth::ApiKey { key } => req.header("Authorization", format!("ApiKey {key}")),
-    }
+    faucet_common_elasticsearch::apply_auth(req, auth)
 }
 
 #[cfg(test)]

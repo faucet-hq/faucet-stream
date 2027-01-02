@@ -57,6 +57,7 @@ streams:
       replication_bind:
         template: ${bookmark}
         name: updated_since
+        encode_path: true
         format: iso8601
         into: query
         value_type: string
@@ -146,6 +147,7 @@ streams:
       replication_bind:
         template: ${bookmark}
         name: modified_after
+        encode_path: true
         format: iso8601
         into: query
         value_type: string

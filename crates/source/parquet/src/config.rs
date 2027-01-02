@@ -62,6 +62,27 @@ pub struct ParquetSourceConfig {
 }
 
 impl ParquetSourceConfig {
+    /// Checks that need no I/O: `concurrency` and the projected columns.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        use faucet_core::FaucetError;
+        if self.concurrency == 0 {
+            return Err(FaucetError::Config(
+                "parquet source: concurrency must be > 0".into(),
+            ));
+        }
+        faucet_core::ParquetReadOptions {
+            columns: self.columns.clone(),
+        }
+        .validate()
+        .map_err(|e| match e {
+            FaucetError::Config(m) => FaucetError::Config(format!(
+                "parquet source: {}",
+                m.trim_start_matches("parquet.")
+            )),
+            other => other,
+        })
+    }
+
     /// Build a config from a `ParquetLocation` with sensible defaults.
     pub fn new(source: ParquetLocation) -> Self {
         Self {

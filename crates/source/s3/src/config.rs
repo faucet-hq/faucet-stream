@@ -371,6 +371,17 @@ impl S3SourceConfig {
     }
 }
 
+impl S3SourceConfig {
+    /// Checks that need no connection: the Parquet read options and the
+    /// `include` glob patterns.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        self.parquet.validate()?;
+        faucet_common_file::ObjectFilter::new(self.include.as_deref())
+            .map_err(|e| faucet_common_file::config_context("S3 source", e))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

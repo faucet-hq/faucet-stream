@@ -288,20 +288,23 @@ fn constant_column(
     let (dt, arr): (DataType, ArrayRef) = match v {
         Value::Bool(b) => (
             DataType::Boolean,
-            Arc::new(BooleanArray::from(vec![*b; rows])),
+            Arc::new(BooleanArray::from_iter(std::iter::repeat_n(Some(*b), rows))),
         ),
         Value::Number(n) if n.is_i64() => (
             DataType::Int64,
-            Arc::new(Int64Array::from(vec![n.as_i64().unwrap(); rows])),
+            Arc::new(Int64Array::from_value(n.as_i64().unwrap(), rows)),
         ),
         Value::String(s) => (
             DataType::Utf8,
-            Arc::new(StringArray::from(vec![s.clone(); rows])),
+            Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                s.as_str(),
+                rows,
+            ))),
         ),
         // Null → an all-null Utf8 column, which round-trips to `key: null`.
         Value::Null => (
             DataType::Utf8,
-            Arc::new(StringArray::from(vec![None::<String>; rows])),
+            arrow::array::new_null_array(&DataType::Utf8, rows),
         ),
         // Unreachable: gated out by `is_columnar_safe_scalar`. Fail loudly
         // rather than silently corrupt if that gate is ever weakened.

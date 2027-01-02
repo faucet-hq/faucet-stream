@@ -339,6 +339,23 @@ pub fn enumerate_windows(
     lookback: Option<Duration>,
     max_windows: usize,
 ) -> (Vec<Window>, bool) {
+    enumerate_windows_granular(start, now, step, lookback, max_windows, None)
+}
+
+/// [`enumerate_windows`] for a spec with a `granularity`: the sent end is
+/// `end - granularity`, so a final window clamped to `now` that is shorter than
+/// the granularity would send an end before its start (and persist `now`,
+/// skipping rows that arrive later in that period). Such a window is not
+/// emitted: the sweep ends and the next run resumes from the last full
+/// window's end, which is the persisted bookmark.
+pub fn enumerate_windows_granular(
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    step: Duration,
+    lookback: Option<Duration>,
+    max_windows: usize,
+    granularity: Option<Duration>,
+) -> (Vec<Window>, bool) {
     let mut cur = match lookback {
         Some(lb) => start
             .checked_sub_signed(lb)
@@ -357,6 +374,13 @@ pub fn enumerate_windows(
         // clamp to `now` also keeps `end > cur` because the loop guard is
         // `cur < now`. This guard is belt-and-braces against a degenerate clock.
         if end <= cur {
+            break;
+        }
+        if let Some(g) = granularity
+            && end == now
+            && end - cur < g
+        {
+            tracing::debug!("window shorter than granularity deferred to the next run");
             break;
         }
         out.push(Window { start: cur, end });
@@ -391,6 +415,51 @@ mod tests {
         assert!(parse_step("").is_err());
         assert!(parse_step("10y").is_err());
         assert!(parse_step("abc").is_err());
+    }
+
+    #[test]
+    fn a_final_window_shorter_than_the_granularity_is_deferred() {
+        let day = Duration::days(1);
+        // Bookmark 06:00, now 18:00 the same day: a day-granular window would
+        // send an end before its start.
+        let (ws, trunc) = enumerate_windows_granular(
+            dt("2024-01-05T06:00:00Z"),
+            dt("2024-01-05T18:00:00Z"),
+            day,
+            None,
+            100,
+            Some(day),
+        );
+        assert!(ws.is_empty() && !trunc);
+        let (ws, _) = enumerate_windows_granular(
+            dt("2024-01-05T06:00:00Z"),
+            dt("2024-01-06T06:00:00Z"),
+            day,
+            None,
+            100,
+            Some(day),
+        );
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].end, dt("2024-01-06T06:00:00Z"));
+        // Full windows, then a short remainder that is dropped.
+        let (ws, _) = enumerate_windows_granular(
+            dt("2024-01-01T00:00:00Z"),
+            dt("2024-01-03T12:00:00Z"),
+            day,
+            None,
+            100,
+            Some(day),
+        );
+        assert_eq!(ws.len(), 2);
+        // Without a granularity nothing changes.
+        let (ws, _) = enumerate_windows(
+            dt("2024-01-05T06:00:00Z"),
+            dt("2024-01-05T18:00:00Z"),
+            day,
+            None,
+            100,
+        );
+        assert_eq!(ws.len(), 1);
     }
 
     #[test]

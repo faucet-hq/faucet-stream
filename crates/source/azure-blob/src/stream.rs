@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use faucet_common_azure::build_store;
+use faucet_common_azure::build_azure;
 use faucet_core::file_format::JsonLineError;
 use faucet_core::{FaucetError, Stream, StreamPage};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -93,20 +93,50 @@ impl faucet_core::file_format::parquet_io::RangeRead for BlobRange {
         Result<faucet_core::file_format::parquet_io::Bytes, FaucetError>,
     > {
         use futures::FutureExt as _;
+        async move { self.get_pinned(range).await }.boxed()
+    }
+
+    /// Merged ranges run [`RANGE_CONCURRENCY`](faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+    /// at a time, every one with the ETag pin, so an object replaced
+    /// mid-read still fails the read.
+    fn read_ranges(
+        &mut self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Vec<faucet_core::file_format::parquet_io::Bytes>, FaucetError>,
+    > {
+        use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
+        let this = &*self;
         async move {
-            let opts = range_options(range, self.etag.clone());
-            let (store, path) = (&self.store, &self.path);
-            self.calls
-                .call_once("get", async move {
-                    let got = store
-                        .get_opts(path, opts)
-                        .await
-                        .map_err(|e| range_error(path, e))?;
-                    got.bytes().await.map_err(|e| range_error(path, e))
-                })
+            futures::stream::iter(ranges)
+                .map(|range| this.get_pinned(range))
+                .buffered(faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+                .try_collect()
                 .await
         }
         .boxed()
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl BlobRange {
+    /// One pinned `get` of `range` (shared by both read paths).
+    async fn get_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> Result<faucet_core::file_format::parquet_io::Bytes, FaucetError> {
+        let opts = range_options(range, self.etag.clone());
+        let (store, path) = (&self.store, &self.path);
+        self.calls
+            .call_once("get", async move {
+                let got = store
+                    .get_opts(path, opts)
+                    .await
+                    .map_err(|e| range_error(path, e))?;
+                got.bytes().await.map_err(|e| range_error(path, e))
+            })
+            .await
     }
 }
 
@@ -121,6 +151,8 @@ use faucet_core::CallExt as _;
 pub struct AzureBlobSource {
     config: AzureBlobSourceConfig,
     store: Arc<dyn ObjectStore>,
+    /// The same store as a server-side prefix lister.
+    paginated: Option<Arc<dyn object_store::list::PaginatedListStore>>,
     filter: faucet_common_file::ObjectFilter,
     /// Backend-call context (#880) every request runs through.
     calls: faucet_core::CallSlot,
@@ -133,10 +165,12 @@ impl AzureBlobSource {
         config.validate()?;
         let filter = faucet_common_file::ObjectFilter::new(config.include.as_deref())
             .map_err(|e| faucet_common_file::config_context("azure source", e))?;
-        let store = build_store(&config.connection)?;
+        let azure = build_azure(&config.connection)?;
+        let store: Arc<dyn ObjectStore> = azure.clone();
         Ok(Self {
             config,
             store,
+            paginated: Some(azure),
             filter,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
         })
@@ -160,27 +194,80 @@ impl AzureBlobSource {
         let effective_prefix = prefix_override
             .or(self.config.prefix.as_deref())
             .unwrap_or_default();
-        let mut listing = self.store.list(list_root(effective_prefix).as_ref());
         let mut names: Vec<String> = Vec::new();
-        while let Some(item) = listing.next().within(&self.calls, "list").await? {
-            let meta = item.map_err(|e| {
-                FaucetError::Source(format!(
-                    "azure list error for container '{}': {e}",
-                    self.config.container()
-                ))
-            })?;
+        let container = self.config.container().to_string();
+        let list_err = move |e: &dyn std::fmt::Display| {
+            FaucetError::Source(format!("azure list error for container '{container}': {e}"))
+        };
+        // Accept one listed blob; false once `max_objects` is reached.
+        let take = |meta: object_store::ObjectMeta, names: &mut Vec<String>| -> bool {
             let name = meta.location.to_string();
-            if name.is_empty()
+            if !(name.is_empty()
                 || !name.starts_with(effective_prefix)
                 || faucet_common_file::write::is_unfinished_output_key(&name)
-                || !self.filter.keep(&name, Some(meta.size), effective_prefix)
+                || !self.filter.keep(&name, Some(meta.size), effective_prefix))
             {
-                continue;
+                names.push(name);
             }
-            names.push(name);
-            if let Some(max) = self.config.max_objects
-                && names.len() >= max
-            {
+            self.config.max_objects.is_none_or(|max| names.len() < max)
+        };
+        if let Some(paginated) = &self.paginated {
+            // Server-side `prefix=` (one request per page of the prefix's own
+            // blobs), not every blob under the prefix's directory (FILES-M5).
+            let raw = (!effective_prefix.is_empty()).then_some(effective_prefix);
+            // object_store reads a prefix as a directory and drops a blob whose
+            // name equals it, so `prefix: data/file.avro` would list nothing.
+            // That one blob is probed by name, and sorts before every other
+            // blob under the prefix.
+            if let Some(exact) = raw.filter(|p| !p.ends_with('/')) {
+                match self
+                    .store
+                    .head(&object_path(exact))
+                    .within(&self.calls, "head")
+                    .await?
+                {
+                    Ok(meta) => {
+                        if !take(meta, &mut names) {
+                            return Ok(names);
+                        }
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(list_err(&e)),
+                }
+            }
+            let mut token: Option<String> = None;
+            let mut seen = std::collections::HashSet::new();
+            'pages: loop {
+                let opts = object_store::list::PaginatedListOptions {
+                    page_token: token.take(),
+                    ..Default::default()
+                };
+                let page = paginated
+                    .list_paginated(raw, opts)
+                    .within(&self.calls, "list")
+                    .await?
+                    .map_err(|e| list_err(&e))?;
+                token = page.page_token.filter(|t| !t.is_empty());
+                if let Some(next) = &token
+                    && !seen.insert(next.clone())
+                {
+                    return Err(list_err(&"repeated continuation token"));
+                }
+                for meta in page.result.objects {
+                    if !take(meta, &mut names) {
+                        break 'pages;
+                    }
+                }
+                if token.is_none() {
+                    break;
+                }
+            }
+            return Ok(names);
+        }
+        let mut listing = self.store.list(list_root(effective_prefix).as_ref());
+        while let Some(item) = listing.next().within(&self.calls, "list").await? {
+            let meta = item.map_err(|e| list_err(&e))?;
+            if !take(meta, &mut names) {
                 break;
             }
         }
@@ -284,12 +371,14 @@ impl AzureBlobSource {
         let bytes = self.read_object_all(key).await?;
         let opts = self.config.parquet.clone();
         let display = key.to_string();
+        let limit = self.config.decoded_bytes_limit();
         tokio::task::spawn_blocking(move || {
-            faucet_core::file_format::parquet_io::read_bytes(
+            faucet_core::file_format::parquet_io::read_bytes_bounded(
                 bytes.into(),
                 &opts,
                 batch_size,
                 &display,
+                limit,
             )
         })
         .await

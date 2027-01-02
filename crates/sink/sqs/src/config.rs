@@ -178,9 +178,19 @@ impl SqsSinkConfig {
                 "sqs sink: concurrency must be at least 1".into(),
             ));
         }
-        if self.retry_max_attempts == 0 {
+        if self.retry_spec().max_attempts == 0 {
+            return Err(FaucetError::Config(match &self.retry {
+                Some(_) => "sqs sink: retry.max_attempts must be at least 1".into(),
+                None => "sqs sink: retry_max_attempts must be at least 1".into(),
+            }));
+        }
+        if self
+            .message_group_id
+            .as_deref()
+            .is_some_and(|g| g.trim().is_empty())
+        {
             return Err(FaucetError::Config(
-                "sqs sink: retry_max_attempts must be at least 1".into(),
+                "sqs sink: message_group_id must not be empty".into(),
             ));
         }
         if faucet_common_sqs::is_fifo(&self.queue_url) && self.message_group_id.is_none() {
@@ -228,6 +238,38 @@ impl SqsSinkConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_effective_retry_spec_and_group_id_are_validated() {
+        let mut c = SqsSinkConfig::new("https://q");
+        c.retry = Some(faucet_core::retry::PartialRetrySpec {
+            max_attempts: 0,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 1000,
+        });
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("retry.max_attempts")
+        );
+        // A flat 0 is not checked when a `retry:` block supersedes it.
+        c.retry = Some(faucet_core::retry::PartialRetrySpec {
+            max_attempts: 3,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 1000,
+        });
+        c.retry_max_attempts = 0;
+        assert!(c.validate().is_ok());
+        let mut c = SqsSinkConfig::new("https://q");
+        c.message_group_id = Some("  ".into());
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("message_group_id")
+        );
+    }
 
     #[test]
     fn defaults_are_the_api_limits() {

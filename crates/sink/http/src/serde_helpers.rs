@@ -10,6 +10,6 @@ pub mod http_method {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<reqwest::Method, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        faucet_core::config::http_method::parse(&s).map_err(serde::de::Error::custom)
     }
 }

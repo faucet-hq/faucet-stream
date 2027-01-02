@@ -50,22 +50,7 @@ impl ParquetSource {
         // `batch_size == 0` is the "no batching" sentinel — accepted, and
         // means "let the file's native row-group size drive page cadence".
         // See `ParquetSourceConfig::batch_size` for the full contract.
-        if config.concurrency == 0 {
-            return Err(FaucetError::Config(
-                "parquet source: concurrency must be > 0".into(),
-            ));
-        }
-        faucet_core::ParquetReadOptions {
-            columns: config.columns.clone(),
-        }
-        .validate()
-        .map_err(|e| match e {
-            FaucetError::Config(m) => FaucetError::Config(format!(
-                "parquet source: {}",
-                m.trim_start_matches("parquet.")
-            )),
-            other => other,
-        })?;
+        config.validate()?;
 
         let s3_store = match &config.source {
             ParquetLocation::S3(s3) => Some(build_s3_store(s3).await?),
@@ -313,9 +298,21 @@ impl ParquetSource {
         let member = self.shard_member();
         let mut selected = Vec::new();
         let mut reference: Option<(String, arrow::datatypes::SchemaRef)> = None;
-        for target in targets {
-            let display = target.display();
-            let opened = self.open_target_stream(&target, &display).await?;
+        // Footers are opened `concurrency` at a time (a 20,000-file glob
+        // otherwise pays one round trip per file before the first row); results
+        // are taken in file order, so the reference schema, the mismatch error
+        // and the shard selection are unchanged, and each opened stream is
+        // dropped right after its schemas are read (memory is bounded by
+        // `concurrency`, not by the file count).
+        let mut opened_all = futures::stream::iter(targets)
+            .map(|target| async move {
+                let display = target.display();
+                let opened = self.open_target_stream(&target, &display).await;
+                (target, display, opened)
+            })
+            .buffered(self.config.concurrency.max(1));
+        while let Some((target, display, opened)) = opened_all.next().await {
+            let opened = opened?;
             if let Some((first_path, first_schema)) = &reference {
                 if first_schema.fields() != opened.output_schema.fields() {
                     return Err(FaucetError::Source(schema_mismatch_message_pair(
@@ -369,6 +366,30 @@ struct PinnedRange {
     etag: Option<String>,
 }
 
+impl PinnedRange {
+    /// One pinned `get` of `range` (shared by both read paths).
+    async fn get_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> Result<faucet_core::file_format::parquet_io::Bytes, FaucetError> {
+        let opts = object_store::GetOptions {
+            if_match: self.etag.clone(),
+            range: Some(object_store::GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        let err = |e: object_store::Error| match e {
+            object_store::Error::Precondition { .. } => FaucetError::Source(format!(
+                "parquet object '{}' was replaced while it was being read (its ETag no \
+                 longer matches); rerun to read the new version",
+                self.path
+            )),
+            e => FaucetError::Source(format!("parquet object '{}': {e}", self.path)),
+        };
+        let got = self.store.get_opts(&self.path, opts).await.map_err(err)?;
+        got.bytes().await.map_err(err)
+    }
+}
+
 impl RangeRead for PinnedRange {
     fn read_range(
         &mut self,
@@ -378,22 +399,26 @@ impl RangeRead for PinnedRange {
         Result<faucet_core::file_format::parquet_io::Bytes, FaucetError>,
     > {
         use futures::FutureExt as _;
+        async move { self.get_pinned(range).await }.boxed()
+    }
+
+    /// Merged ranges run `RANGE_CONCURRENCY` at a time, each with the ETag
+    /// pin, so an object replaced mid-read still fails the read.
+    fn read_ranges(
+        &mut self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Vec<faucet_core::file_format::parquet_io::Bytes>, FaucetError>,
+    > {
+        use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
+        let this = &*self;
         async move {
-            let opts = object_store::GetOptions {
-                if_match: self.etag.clone(),
-                range: Some(object_store::GetRange::Bounded(range)),
-                ..Default::default()
-            };
-            let err = |e: object_store::Error| match e {
-                object_store::Error::Precondition { .. } => FaucetError::Source(format!(
-                    "parquet object '{}' was replaced while it was being read (its ETag no \
-                     longer matches); rerun to read the new version",
-                    self.path
-                )),
-                e => FaucetError::Source(format!("parquet object '{}': {e}", self.path)),
-            };
-            let got = self.store.get_opts(&self.path, opts).await.map_err(err)?;
-            got.bytes().await.map_err(err)
+            futures::stream::iter(ranges)
+                .map(|range| this.get_pinned(range))
+                .buffered(faucet_core::file_format::ranges::RANGE_CONCURRENCY)
+                .try_collect()
+                .await
         }
         .boxed()
     }

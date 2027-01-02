@@ -41,7 +41,7 @@ pub use install::{
 pub use install::{prune_idle_series, prune_interval, with_default_buckets, with_idle_timeout};
 pub use labels::Labels;
 #[cfg(feature = "masking")]
-pub use masking::instrumented_apply_masking;
+pub use masking::{instrumented_apply_masking, instrumented_apply_masking_records};
 pub use options::RunStreamOptions;
 #[cfg(feature = "quality")]
 pub use quality::instrumented_apply_quality;

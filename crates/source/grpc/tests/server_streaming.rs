@@ -1122,3 +1122,125 @@ async fn a_decode_failure_after_good_messages_delivers_them_then_errors() {
     );
     assert!(error.is_some());
 }
+
+/// A TCP forwarder in front of the echo server: counts the connections it
+/// accepted and can cut every live one (a server closing idle connections).
+struct Proxy {
+    endpoint: String,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    tasks: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Proxy {
+    async fn to(backend: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let tasks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (count, live) = (accepted.clone(), tasks.clone());
+        let accept = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let task = tokio::spawn(async move {
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+                live.lock().unwrap().push(task);
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}"),
+            accepted,
+            tasks,
+            accept,
+        }
+    }
+
+    fn connections(&self) -> u32 {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Drop every live connection, as a server timing out idle peers does.
+    async fn cut(&self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+fn list_config(endpoint: &str, idempotent: bool) -> GrpcStreamConfig {
+    GrpcStreamConfig::new(
+        endpoint,
+        "faucet.test.echo.EchoService",
+        "List",
+        common::descriptor_set_path(),
+    )
+    .request(json!({ "count": 2 }))
+    .records_path("$.items[*]")
+    .idempotent(idempotent)
+}
+
+/// API-CONN-L7: without the declaration every unary call dials its own
+/// connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unary_call_dials_its_own_connection_by_default() {
+    let server = common::start_server().await;
+    let proxy = Proxy::to(server.addr).await;
+    let stream = GrpcStream::new(list_config(&proxy.endpoint, false)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(stream.fetch_all().await.unwrap().len(), 2);
+    }
+    assert_eq!(proxy.connections(), 3);
+}
+
+/// API-CONN-L7: `idempotent: true` reuses one connection across calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idempotent_source_reuses_one_connection() {
+    let server = common::start_server().await;
+    let proxy = Proxy::to(server.addr).await;
+    let stream = GrpcStream::new(list_config(&proxy.endpoint, true)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(stream.fetch_all().await.unwrap().len(), 2);
+    }
+    assert_eq!(proxy.connections(), 1);
+}
+
+/// API-CONN-L7: a reused connection the server dropped while idle is redialled
+/// and the call still succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idempotent_source_recovers_from_a_dropped_idle_connection() {
+    let server = common::start_server().await;
+    let proxy = Proxy::to(server.addr).await;
+    let stream = GrpcStream::new(list_config(&proxy.endpoint, true)).unwrap();
+    assert_eq!(stream.fetch_all().await.unwrap().len(), 2);
+    proxy.cut().await;
+    assert_eq!(stream.fetch_all().await.unwrap().len(), 2);
+    assert_eq!(proxy.connections(), 2);
+}
+
+/// API-CONN-L7: the reauth retry still works over a reused connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idempotent_source_still_refreshes_a_rejected_token() {
+    let server = common::start_server().await;
+    let provider = std::sync::Arc::new(RotatingProvider::default());
+    let records = GrpcStream::new(list_config(&server.endpoint, true))
+        .unwrap()
+        .with_auth_provider(provider.clone())
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(provider.invalidations.load(Ordering::SeqCst), 1);
+}

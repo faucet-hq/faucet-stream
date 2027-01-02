@@ -130,14 +130,6 @@ pub fn refuse_env_vars(
     }
 }
 
-/// `url` with an empty `password` query parameter, which sqlx reads instead
-/// of `PGPASSWORD` or the password file.
-#[cfg(feature = "libpq-sqlx")]
-fn with_empty_password(url: &str) -> String {
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}password=")
-}
-
 /// sqlx connect options for `url`. With [`set_config_only`] off this is the
 /// URL parsed as sqlx parses it (environment and password file included);
 /// with it on, only what the URL names (see [`config_only`]). `parse_err`
@@ -171,12 +163,13 @@ pub fn connect_options_with(
     } else {
         LibpqPins::default()
     };
-    let url = if pins.empty_password {
-        with_empty_password(url)
-    } else {
-        url.to_string()
-    };
     let mut opts: sqlx::postgres::PgConnectOptions = url.parse().map_err(parse_err)?;
+    if pins.empty_password {
+        // An explicit empty password is neither replaced by `PGPASSWORD` nor
+        // looked up in the password file. Set on the parsed options, not
+        // appended to the URL text, where a `#fragment` would swallow it.
+        opts = opts.password("");
+    }
     if pins.default_host {
         opts = opts.host("localhost");
     }
@@ -345,6 +338,28 @@ mod tests {
                 connect_options_with("pg", "postgres://u:p@h:1/db", true, &env, parse_err).unwrap();
             assert_eq!((opts.get_host(), opts.get_port()), ("h", 1));
             assert_eq!(opts.get_database(), Some("db"));
+        }
+
+        #[test]
+        fn a_fragment_or_query_cannot_swallow_the_empty_password_pin() {
+            let env = env_of(&[]);
+            let plain =
+                connect_options_with("pg", "postgres://u@h/db", true, &env, parse_err).unwrap();
+            for url in [
+                "postgres://u@h/db#frag",
+                "postgres://u@h/db#?password=x",
+                "postgres://u@h/db?sslmode=disable#frag",
+            ] {
+                let opts = connect_options_with("pg", url, true, &env, parse_err).unwrap();
+                let shown = format!("{opts:?}");
+                assert!(!shown.contains("frag"), "{url}: {shown}");
+                // The pin is on the parsed options: the password is the
+                // explicit empty one, as for a URL without a fragment.
+                assert_eq!(
+                    format!("{:?}", opts.get_username()),
+                    format!("{:?}", plain.get_username())
+                );
+            }
         }
 
         #[test]

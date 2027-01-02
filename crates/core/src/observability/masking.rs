@@ -2,7 +2,7 @@
 //! `faucet_masking_fields_total` metric from the returned outcome. The pure
 //! logic lives in `crate::masking`.
 
-use crate::masking::{CompiledMasking, MaskingOutcome, apply_masking};
+use crate::masking::{CompiledMasking, MaskingOutcome, apply_masking, apply_masking_counted};
 use crate::observability::Labels;
 use metrics::{Label, SharedString, counter};
 use serde_json::Value;
@@ -16,15 +16,7 @@ pub fn instrumented_apply_masking(
     masking: &CompiledMasking,
     labels: &Labels,
 ) -> MaskingOutcome {
-    let records_in = records.len();
-    let span = tracing::info_span!(
-        "faucet.masking.apply",
-        pipeline = %labels.pipeline,
-        row = %labels.row,
-        run_id = %labels.run_id,
-        rules = masking.rule_count(),
-        records_in,
-    );
+    let span = masking_span(&records, masking, labels);
     let _enter = span.enter();
 
     let outcome = apply_masking(records, masking);
@@ -38,7 +30,54 @@ pub fn instrumented_apply_masking(
             .entry((hit.rule.as_str(), hit.action, hit.detector.unwrap_or("")))
             .or_default() += 1;
     }
-    for ((rule, action, detector), n) in tally {
+    emit(labels, tally.into_iter().map(|((r, a, d), n)| (r, a, d, n)));
+
+    outcome
+}
+
+/// [`instrumented_apply_masking`] for a caller that wants only the records:
+/// the fields are counted, not listed (no allocation per masked field), and
+/// the metric is the same.
+pub fn instrumented_apply_masking_records(
+    records: Vec<Value>,
+    masking: &CompiledMasking,
+    labels: &Labels,
+) -> Vec<Value> {
+    let span = masking_span(&records, masking, labels);
+    let _enter = span.enter();
+
+    let outcome = apply_masking_counted(records, masking);
+
+    // Rules that share a label share a series: sum them first, as the list
+    // form does.
+    let mut tally: std::collections::BTreeMap<(&str, &'static str, &'static str), u64> =
+        std::collections::BTreeMap::new();
+    for c in &outcome.counts {
+        *tally
+            .entry((&c.rule, c.action, c.detector.unwrap_or("")))
+            .or_default() += c.count;
+    }
+    emit(labels, tally.into_iter().map(|((r, a, d), n)| (r, a, d, n)));
+
+    outcome.records
+}
+
+fn masking_span(records: &[Value], masking: &CompiledMasking, labels: &Labels) -> tracing::Span {
+    tracing::info_span!(
+        "faucet.masking.apply",
+        pipeline = %labels.pipeline,
+        row = %labels.row,
+        run_id = %labels.run_id,
+        rules = masking.rule_count(),
+        records_in = records.len(),
+    )
+}
+
+fn emit<'a>(
+    labels: &Labels,
+    series: impl Iterator<Item = (&'a str, &'static str, &'static str, u64)>,
+) {
+    for (rule, action, detector, n) in series {
         counter!(
             "faucet_masking_fields_total",
             vec![
@@ -51,8 +90,6 @@ pub fn instrumented_apply_masking(
         )
         .increment(n);
     }
-
-    outcome
 }
 
 #[cfg(test)]

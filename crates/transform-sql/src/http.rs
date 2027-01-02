@@ -6,7 +6,6 @@
 
 use crate::config::HttpMethod;
 use faucet_core::FaucetError;
-use faucet_core::util::extract_records;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -27,7 +26,7 @@ pub(crate) fn fetch_http_rows(
     records_path: Option<&str>,
 ) -> Result<Vec<Value>, FaucetError> {
     let body = fetch_body(name, url, method, headers)?;
-    select_rows(name, &body, records_path)
+    select_rows(name, body, records_path)
 }
 
 /// The longest one reference-relation fetch may take.
@@ -140,25 +139,28 @@ async fn fetch_body_async(
 /// configuration error (naming the relation and the offending element).
 pub(crate) fn select_rows(
     name: &str,
-    body: &Value,
+    mut body: Value,
     records_path: Option<&str>,
 ) -> Result<Vec<Value>, FaucetError> {
+    // The body is taken by value: rows are moved out of it, not cloned, so the
+    // parsed response is never held twice.
     let selected: Vec<Value> = match records_path {
         Some(p) => {
-            let matched = extract_records(body, Some(p))
+            let matched = faucet_core::util::take_records(&mut body, Some(p), &[])
                 .map_err(|e| cfg_err(format!("http relation '{name}': records_path '{p}': {e}")))?;
             // A path without `[*]` yields the array itself as one match; unpack
             // it so both `$.items` and `$.items[*]` behave the same.
-            if matched.len() == 1
-                && let Some(arr) = matched[0].as_array()
-            {
-                arr.clone()
+            if matched.len() == 1 && matched[0].is_array() {
+                match matched.into_iter().next() {
+                    Some(Value::Array(arr)) => arr,
+                    _ => Vec::new(),
+                }
             } else {
                 matched
             }
         }
         None => match body {
-            Value::Array(arr) => arr.clone(),
+            Value::Array(arr) => arr,
             _ => {
                 return Err(cfg_err(format!(
                     "http relation '{name}': response body is not a JSON array; \
@@ -219,7 +221,7 @@ mod tests {
     #[test]
     fn selects_array_at_path() {
         let body = json!({"items": [{"id": 1}, {"id": 2}]});
-        let rows = select_rows("r", &body, Some("$.items[*]")).unwrap();
+        let rows = select_rows("r", body.clone(), Some("$.items[*]")).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["id"], json!(1));
     }
@@ -228,7 +230,7 @@ mod tests {
     fn unpacks_bare_array_path_without_star() {
         // `$.items` (no `[*]`) resolves to the array itself; it is unpacked.
         let body = json!({"items": [{"id": 1}, {"id": 2}]});
-        let rows = select_rows("r", &body, Some("$.items")).unwrap();
+        let rows = select_rows("r", body.clone(), Some("$.items")).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["id"], json!(2));
     }
@@ -236,14 +238,14 @@ mod tests {
     #[test]
     fn whole_body_array_used_when_no_path() {
         let body = json!([{"id": 1}, {"id": 2}, {"id": 3}]);
-        let rows = select_rows("r", &body, None).unwrap();
+        let rows = select_rows("r", body.clone(), None).unwrap();
         assert_eq!(rows.len(), 3);
     }
 
     #[test]
     fn non_array_body_without_path_is_config_error() {
         let body = json!({"id": 1});
-        let err = select_rows("r", &body, None).unwrap_err();
+        let err = select_rows("r", body.clone(), None).unwrap_err();
         assert!(matches!(err, FaucetError::Config(_)), "got: {err:?}");
         let msg = format!("{err}");
         assert!(msg.contains("not a JSON array"), "got: {msg}");
@@ -254,7 +256,7 @@ mod tests {
     fn path_selecting_scalars_is_config_error() {
         // `$.ids[*]` matches numbers, not objects → a clear mismatch error.
         let body = json!({"ids": [1, 2, 3]});
-        let err = select_rows("named_lists", &body, Some("$.ids[*]")).unwrap_err();
+        let err = select_rows("named_lists", body.clone(), Some("$.ids[*]")).unwrap_err();
         assert!(matches!(err, FaucetError::Config(_)), "got: {err:?}");
         let msg = format!("{err}");
         assert!(msg.contains("not a JSON object"), "got: {msg}");
@@ -265,7 +267,7 @@ mod tests {
     #[test]
     fn empty_selection_is_ok() {
         let body = json!({"items": []});
-        let rows = select_rows("r", &body, Some("$.items[*]")).unwrap();
+        let rows = select_rows("r", body.clone(), Some("$.items[*]")).unwrap();
         assert!(rows.is_empty());
     }
 

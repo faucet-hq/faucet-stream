@@ -18,5 +18,6 @@ pub use policy::{
     BackoffKind, CircuitBreakerConfig, PoisonAction, PoisonPolicy, ResiliencePolicy, RetryPolicy,
 };
 pub use response_matcher::{
-    BackoffFrom, DEFAULT_MAX_WAIT_SECS, RetryMatcher, WaitUnit, find_match,
+    BackoffFrom, DEFAULT_MAX_WAIT_SECS, ResponseBody, RetryMatcher, WaitUnit, find_match,
+    find_match_in,
 };

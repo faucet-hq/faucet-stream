@@ -69,7 +69,7 @@ faucet run pipeline.yaml
 |-------|------|---------|-------------|
 | `base_url` | string | — *(required)* | Base URL of the API. |
 | `path` | string | — *(required)* | Request path appended to `base_url`. A `{key}` placeholder (from a parent row or partition) and a `${parent.field}` fan-out token embedded in the path are filled percent-encoded, so a value holding `/`, `?` or `#` stays inside its segment; a value of `.` or `..` fails the request. A path that is exactly one fan-out token takes the value raw. |
-| `method` | string | `GET` | HTTP method. Use `POST` for SOAP. |
+| `method` | string | `GET` | HTTP method, any case (`post` works). Use `POST` for SOAP. |
 | `body` | string | *(unset)* | Optional **raw** request body — a hand-written SOAP envelope for `POST`. Mutually exclusive with `soap.body_inner`. |
 | `soap` | `SoapConfig` | *(unset)* | First-class SOAP ergonomics — see [SOAP](#soap). Sugar over the raw `body` path. |
 | `records_element_path` | string | *(unset)* | Dot-separated path to the repeating element in the converted JSON (e.g. `Envelope.Body.GetUsersResponse.Users.User`). When unset, the whole converted document is emitted as one record. With a `soap:` block and `path_relative_to_body` (the default), it is resolved relative to `Envelope.Body` — you write `GetUsersResponse.Users.User`. |
@@ -468,7 +468,7 @@ The crate exports `DESCRIPTOR` (RFC 0013). It declares no optional source capabi
 ## Timeouts, cancellation and redirects
 
 Every request runs through the pipeline's `CallContext` (#880): each attempt is
-bounded by `timeout` (300 s when unset), the run's cancel token stops an
+bounded by `timeout` (no per-attempt limit when it is `null`; a `timeout` above 300 s is honoured), the run's cancel token stops an
 in-flight request or backoff, and the retry policy is unchanged. Responses are
 read with a 1 GiB cap.
 Redirects are followed by `faucet_core::http::Client`: a hop to another

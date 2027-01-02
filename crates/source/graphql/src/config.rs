@@ -12,10 +12,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Authentication for GraphQL endpoints.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum GraphqlAuth {
     /// No authentication.
+    #[default]
     None,
     /// Bearer token in the Authorization header.
     Bearer {
@@ -40,6 +41,7 @@ impl std::fmt::Debug for GraphqlAuth {
 /// Most GraphQL APIs use the Relay cursor specification with
 /// `pageInfo { hasNextPage, endCursor }`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct GraphqlPagination {
     /// JSONPath to the `hasNextPage` boolean in the response.
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
@@ -158,7 +160,7 @@ pub struct GraphqlOffsetPagination {
 /// disjoint (cursor requires `cursor_path` / `has_next_page_path`; offset
 /// requires `type` / `offset_variable` / `page_size`), so serde routes each
 /// config to exactly one variant. The cursor variant is tried first.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(extend("x-faucet-union" = "untagged:the cursor block has no type field; the offset block requires type"))]
 #[serde(untagged)]
 pub enum GraphqlPaginationSpec {
@@ -166,6 +168,64 @@ pub enum GraphqlPaginationSpec {
     Cursor(GraphqlPagination),
     /// Offset-into-variable pagination — selected by `type: Offset`.
     Offset(GraphqlOffsetPagination),
+}
+
+/// Keys of a cursor pagination block that no field reads.
+fn unknown_cursor_keys(m: &serde_json::Map<String, Value>) -> Vec<String> {
+    const KNOWN: [&str; 4] = [
+        "has_next_page_path",
+        "cursor_path",
+        "cursor_variable",
+        "page_size_variable",
+    ];
+    m.keys()
+        .filter(|k| !KNOWN.contains(&k.as_str()))
+        .cloned()
+        .collect()
+}
+
+impl<'de> Deserialize<'de> for GraphqlPaginationSpec {
+    /// `type: Offset` selects offset paging; `type: Cursor` or no `type` is the
+    /// Relay cursor block (every field defaulted, so `{}` works); any other
+    /// `type` is an error that names it. An unknown key in a cursor block is kept
+    /// loading (the schema stays open for existing configs) and logged as a
+    /// warning that names it.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut v = serde_json::Value::deserialize(d)?;
+        let kind = match v.as_object().and_then(|m| m.get("type")) {
+            None => None,
+            Some(t) => Some(
+                t.as_str()
+                    .ok_or_else(|| D::Error::custom("pagination.type must be a string"))?
+                    .to_string(),
+            ),
+        };
+        match kind.as_deref() {
+            Some("Offset") => serde_json::from_value(v)
+                .map(Self::Offset)
+                .map_err(D::Error::custom),
+            None | Some("Cursor") => {
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("type");
+                    let unknown = unknown_cursor_keys(m);
+                    if !unknown.is_empty() {
+                        tracing::warn!(
+                            keys = %unknown.join(", "),
+                            "graphql pagination: ignoring unknown key(s); a misspelt \
+                             setting silently keeps its default"
+                        );
+                    }
+                }
+                serde_json::from_value(v)
+                    .map(Self::Cursor)
+                    .map_err(D::Error::custom)
+            }
+            Some(other) => Err(D::Error::custom(format!(
+                "pagination.type must be `Offset` or `Cursor` (or omitted), got `{other}`"
+            ))),
+        }
+    }
 }
 
 /// Binds the stored bookmark into a GraphQL **variable** (#751), so the server
@@ -226,6 +286,7 @@ pub struct GraphqlStreamConfig {
     pub variables: Value,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
+    #[serde(default)]
     pub auth: AuthSpec<GraphqlAuth>,
     /// Additional request headers.
     #[serde(skip, default)]
@@ -440,6 +501,17 @@ impl GraphqlStreamConfig {
     /// out-of-range `batch_size` (`> MAX_BATCH_SIZE`) and an empty `endpoint` or
     /// `query`.
     pub fn validate(&self) -> Result<(), FaucetError> {
+        for (name, value) in [
+            ("timeout", self.timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value == Some(std::time::Duration::ZERO) {
+                return Err(FaucetError::Config(format!(
+                    "{}: {name} must be at least 1 second (null for no limit); 0 expires every request at once",
+                    "graphql"
+                )));
+            }
+        }
         if self.endpoint.trim().is_empty() {
             return Err(FaucetError::Config(
                 "GraphQL source requires a non-empty `endpoint`".into(),
@@ -828,6 +900,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_block_with_an_unknown_key_still_loads() {
+        let spec: GraphqlPaginationSpec =
+            serde_json::from_str(r#"{"cursor_variable": "c", "cursro_path": "$.x"}"#).unwrap();
+        match spec {
+            GraphqlPaginationSpec::Cursor(c) => assert_eq!(c.cursor_variable, "c"),
+            other => panic!("expected cursor, got {other:?}"),
+        }
+        let m = serde_json::json!({"cursor_path": "a", "cursro_path": "b"});
+        assert_eq!(
+            unknown_cursor_keys(m.as_object().unwrap()),
+            vec!["cursro_path".to_string()]
+        );
+    }
+
+    #[test]
     fn offset_pagination_rejects_unknown_field() {
         let json = r#"{
             "type": "Offset",
@@ -1031,5 +1118,74 @@ mod debug_redaction_tests {
         // A quote outside brackets hides what follows it.
         assert!(!selects_a_subset("$.'a:b'"));
         assert!(!selects_a_subset("$.'a\\'b:c'"));
+    }
+}
+
+#[cfg(test)]
+mod api_l_pagination_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(v: serde_json::Value) -> Result<GraphqlPaginationSpec, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
+    #[test]
+    fn an_empty_or_partial_cursor_block_uses_the_defaults() {
+        let GraphqlPaginationSpec::Cursor(c) = spec(json!({})).unwrap() else {
+            panic!("cursor");
+        };
+        assert_eq!(c.cursor_variable, "after");
+        let GraphqlPaginationSpec::Cursor(c) = spec(json!({"cursor_variable": "cur"})).unwrap()
+        else {
+            panic!("cursor");
+        };
+        assert_eq!(
+            (c.cursor_variable.as_str(), c.page_size_variable.as_str()),
+            ("cur", "first")
+        );
+        assert!(matches!(
+            spec(json!({"type": "Cursor"})).unwrap(),
+            GraphqlPaginationSpec::Cursor(_)
+        ));
+    }
+
+    #[test]
+    fn type_offset_still_selects_offset_and_reports_its_own_errors() {
+        let ok = spec(json!({"type": "Offset", "offset_variable": "o", "page_size": 10})).unwrap();
+        assert!(matches!(ok, GraphqlPaginationSpec::Offset(_)));
+        let err = spec(json!({"type": "Offset", "page_size": 10}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("offset_variable"), "{err}");
+    }
+
+    #[test]
+    fn a_mistyped_type_fails_at_load_and_an_unknown_key_only_warns() {
+        let err = spec(json!({"type": "Offest"})).unwrap_err().to_string();
+        assert!(err.contains("Offest"), "{err}");
+        // An existing config with an unknown key keeps loading (the schema is
+        // not closed); the deserializer logs a warning naming the key.
+        assert!(matches!(
+            spec(json!({"cursor_varable": "x"})).unwrap(),
+            GraphqlPaginationSpec::Cursor(_)
+        ));
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused() {
+        for key in ["timeout", "connect_timeout"] {
+            let c: GraphqlStreamConfig =
+                serde_json::from_value(json!({"endpoint": "http://x", "query": "{a}", key: 0}))
+                    .unwrap();
+            assert!(c.validate().unwrap_err().to_string().contains(key));
+        }
+    }
+
+    #[test]
+    fn auth_may_be_omitted() {
+        let c: GraphqlStreamConfig =
+            serde_json::from_value(json!({"endpoint": "http://x", "query": "{a}"})).unwrap();
+        assert!(matches!(c.auth, AuthSpec::Inline(GraphqlAuth::None)));
     }
 }

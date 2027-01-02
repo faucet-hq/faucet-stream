@@ -239,7 +239,7 @@ pub fn adds_null(from: &Value, to: &Value) -> bool {
 
 /// Is `s` the exact text of a JSON number — the rendering
 /// [`crate::fidelity`] gives an exact decimal or an integer past `i64`?
-fn is_numeric_text(s: &str) -> bool {
+pub(crate) fn is_numeric_text(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     if b.first() == Some(&b'-') {
@@ -297,22 +297,29 @@ pub fn infer_page_schema_matching(
     matching: ColumnMatching,
 ) -> Value {
     let columns = destination_columns(destination);
-    let canonical: Vec<Value>;
-    let records = if matching == ColumnMatching::Exact || columns.is_empty() {
-        records
-    } else {
-        canonical = records
-            .iter()
-            .map(|r| match r {
-                Value::Object(m) => {
-                    Value::Object(crate::columns::canonical_record(m, &columns, matching))
-                }
-                other => other.clone(),
-            })
-            .collect();
-        &canonical
-    };
-    infer_canonical(destination, records)
+    if matching == ColumnMatching::Exact || columns.is_empty() {
+        return infer_canonical(destination, records);
+    }
+    // Each object is viewed under the destination's spelling; one whose
+    // fields already match its columns (the common case) is borrowed, not
+    // copied. A record that is not an object is skipped, as inference does.
+    let resolver = crate::columns::ColumnResolver::new(columns, matching);
+    let canonical: Vec<std::borrow::Cow<'_, serde_json::Map<String, Value>>> = records
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|m| resolver.canonical_record(m))
+        .collect();
+    let views: Vec<&serde_json::Map<String, Value>> = canonical.iter().map(AsRef::as_ref).collect();
+    infer_canonical_of(
+        destination,
+        crate::schema::infer_schema_of_objects(&views),
+        |name| {
+            views
+                .iter()
+                .filter_map(|m| m.get(name))
+                .all(|v| v.as_str().is_none_or(is_numeric_text))
+        },
+    )
 }
 
 /// The destination's column names, as `current_schema` reports them.
@@ -325,7 +332,21 @@ pub(crate) fn destination_columns(destination: &Value) -> Vec<String> {
 }
 
 fn infer_canonical(destination: &Value, records: &[Value]) -> Value {
-    let mut inferred = crate::schema::infer_schema(records);
+    infer_canonical_of(destination, crate::schema::infer_schema(records), |name| {
+        records
+            .iter()
+            .filter_map(|r| r.get(name))
+            .all(|v| v.as_str().is_none_or(is_numeric_text))
+    })
+}
+
+/// [`infer_canonical`] over an inferred page schema; `all_numeric(column)` says
+/// whether every string the page holds for the column is numeric text.
+fn infer_canonical_of(
+    destination: &Value,
+    mut inferred: Value,
+    all_numeric: impl Fn(&str) -> bool,
+) -> Value {
     let Some(dest_props) = destination.get("properties").and_then(Value::as_object) else {
         return inferred;
     };
@@ -344,11 +365,7 @@ fn infer_canonical(destination: &Value, records: &[Value]) -> Value {
         if !dn.iter().any(|t| t == "number") || !pn.iter().any(|t| t == "string") {
             continue;
         }
-        let all_numeric = records
-            .iter()
-            .filter_map(|r| r.get(name))
-            .all(|v| v.as_str().is_none_or(is_numeric_text));
-        if !all_numeric {
+        if !all_numeric(name) {
             continue;
         }
         let mut names: Vec<String> = pn
@@ -604,6 +621,92 @@ pub fn json_schema_base_type(fragment: &Value) -> Option<SqlBaseType> {
 
 #[cfg(test)]
 mod tests {
+    /// CORE-PIPE-L3: the page inferred through borrowed canonical records is
+    /// the page inferred through the clone-based canonical page it replaced,
+    /// for every matching rule and for pages of case variants, shadowed twins,
+    /// nested values and non-objects.
+    #[test]
+    fn borrowed_page_inference_equals_the_cloning_oracle() {
+        use super::*;
+        use serde_json::json;
+        fn oracle(destination: &Value, records: &[Value], matching: ColumnMatching) -> Value {
+            let columns = destination_columns(destination);
+            let canonical: Vec<Value>;
+            let records = if matching == ColumnMatching::Exact || columns.is_empty() {
+                records
+            } else {
+                canonical = records
+                    .iter()
+                    .map(|r| match r {
+                        Value::Object(m) => {
+                            Value::Object(crate::columns::canonical_record(m, &columns, matching))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                &canonical
+            };
+            infer_canonical(destination, records)
+        }
+        let dest = json!({"type": "object", "properties": {
+            "id": {"type": "integer"}, "name": {"type": "string"},
+            "AMOUNT": {"type": "number"}, "Tags": {"type": "array"},
+            "price": {"type": "number"}}});
+        let pages = [
+            vec![json!({"id": 1, "name": "a"}), json!({"id": 2, "name": "b"})],
+            vec![
+                json!({"ID": 1, "NAME": "a", "amount": 1.5}),
+                json!({"Id": 2}),
+            ],
+            vec![
+                json!({"id": 1, "ID": "x", "extra": {"k": [1, 2]}}),
+                json!(5),
+                json!("s"),
+            ],
+            vec![
+                json!({"tags": ["a"], "Tags": [1], "price": "12.50"}),
+                json!({"PRICE": 3}),
+            ],
+            vec![
+                json!({"name": null, "Name": "b"}),
+                json!({"n2": {"a": {"b": 1}}}),
+            ],
+            vec![],
+            vec![json!([1, 2]), json!(null)],
+        ];
+        for matching in [
+            ColumnMatching::Exact,
+            ColumnMatching::CaseInsensitive,
+            ColumnMatching::FoldUnique,
+            ColumnMatching::UpperFold,
+        ] {
+            for page in &pages {
+                assert_eq!(
+                    infer_page_schema_matching(&dest, page, matching),
+                    oracle(&dest, page, matching),
+                    "{matching:?} {page:?}"
+                );
+            }
+            // No destination columns: the zero-work path.
+            let empty = json!({"type": "object", "properties": {}});
+            assert_eq!(
+                infer_page_schema_matching(&empty, &pages[1], matching),
+                oracle(&empty, &pages[1], matching)
+            );
+        }
+    }
+
+    #[test]
+    fn infer_schema_of_objects_equals_infer_schema() {
+        use serde_json::json;
+        let records = [json!({"a": 1, "b": [1, "x"]}), json!({"a": 2.5}), json!(7)];
+        let objects: Vec<_> = records.iter().filter_map(|r| r.as_object()).collect();
+        assert_eq!(
+            crate::schema::infer_schema_of_objects(&objects),
+            crate::schema::infer_schema(&records)
+        );
+    }
+
     #[test]
     fn a_non_object_record_is_kept_as_is_when_columns_are_folded() {
         use super::*;

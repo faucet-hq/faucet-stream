@@ -386,16 +386,17 @@ impl NatsSource {
                 let lease = (progress > 0).then(|| {
                     LeaseExtender::spawn(Duration::from_secs(progress), mark_in_progress)
                 });
-                let hold = |page: &[async_nats::jetstream::Message], yielded: &[async_nats::jetstream::Message]| {
-                    if let Some(l) = &lease {
-                        l.hold(page.iter().chain(yielded).cloned().collect());
-                    }
-                };
-
                 loop {
                     if !to_ack.is_empty() {
+                        // Pages are acked in arrival order, so the acked page
+                        // is the prefix of the held set.
+                        let acked = to_ack.len();
                         ack_page(&calls, &client, std::mem::take(&mut to_ack)).await;
-                        hold(&page_msgs, &to_ack);
+                        if let Some(l) = &lease {
+                            l.update(|v| {
+                                v.drain(..acked.min(v.len()));
+                            });
+                        }
                     }
                     // The pull window is capped at the poll interval so an empty
                     // window is noticed, and a partial page flushed, at least
@@ -433,8 +434,10 @@ impl NatsSource {
                             let seq = msg.info().ok().map(|i| i.stream_sequence);
                             record = with_metadata(record, &msg.subject, seq, message_id(msg.headers.as_ref()));
                         }
+                        if let Some(l) = &lease {
+                            l.push(msg.clone());
+                        }
                         page_msgs.push(msg);
-                        hold(&page_msgs, if defer.is_some() { &kept } else { &to_ack });
                         buffer.push(record);
                         total += 1;
                         got += 1;
@@ -476,7 +479,6 @@ impl NatsSource {
                         let records = std::mem::replace(&mut buffer, Vec::with_capacity(cap));
                         if defer.is_some() {
                             kept.append(&mut page_msgs);
-                            hold(&page_msgs, &kept);
                         } else {
                             to_ack = std::mem::take(&mut page_msgs);
                         }

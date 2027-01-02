@@ -4661,6 +4661,7 @@ dependencies = [
  "hmac 0.12.1",
  "jsonpath-rust",
  "jsonwebtoken 10.4.0",
+ "metrics",
  "percent-encoding",
  "reqwest 0.13.5",
  "serde",
@@ -4965,9 +4966,12 @@ name = "faucet-common-elasticsearch"
 version = "1.2.3"
 dependencies = [
  "faucet-core",
+ "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5867,6 +5871,7 @@ dependencies = [
  "tempfile",
  "testcontainers",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 
@@ -6243,6 +6248,7 @@ dependencies = [
  "testcontainers",
  "testcontainers-modules",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 
@@ -6699,6 +6705,7 @@ dependencies = [
  "base64 0.22.1",
  "faucet-conformance",
  "faucet-core",
+ "faucet-source-grpc",
  "futures",
  "futures-core",
  "prost 0.13.5",
@@ -7081,6 +7088,7 @@ dependencies = [
  "faucet-core",
  "futures",
  "gcloud-gax",
+ "gcloud-googleapis",
  "gcloud-pubsub",
  "schemars 1.2.3",
  "serde",
@@ -7365,6 +7373,7 @@ dependencies = [
  "faucet-conformance",
  "faucet-core",
  "hmac 0.12.1",
+ "hyper-util",
  "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",

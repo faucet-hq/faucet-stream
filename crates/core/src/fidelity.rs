@@ -365,9 +365,50 @@ pub fn float32(v: f32) -> Value {
         record_non_finite();
         return Value::Null;
     }
-    match v.to_string().parse::<f64>() {
+    // The shortest text goes to a stack buffer (the longest `f32` rendering
+    // is under 50 bytes); a longer one, which cannot happen, takes the heap.
+    let mut buf = StackText::new();
+    let parsed = if std::fmt::Write::write_fmt(&mut buf, format_args!("{v}")).is_ok() {
+        buf.as_str().parse::<f64>()
+    } else {
+        v.to_string().parse::<f64>()
+    };
+    match parsed {
         Ok(d) if (d as f32).to_bits() == v.to_bits() => float64(d),
         _ => float64(f64::from(v)),
+    }
+}
+
+/// A fixed stack buffer `fmt::Write` fills; an overflow is an error, never a
+/// truncation.
+struct StackText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl StackText {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // Only whole `&str`s are ever copied in, so this is valid UTF-8.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -633,10 +674,18 @@ pub fn timestamp_from_epoch(
 /// of its exact digits instead of the nearest `f64`. A 17-digit rendering of a
 /// double (`0.10000000000000001`) names that double and stays a number.
 pub fn from_str(text: &str) -> Result<Value, serde_json::Error> {
+    from_str_counting(text).map(|(v, _)| v)
+}
+
+/// [`from_str`] that also returns how many number literals it rewrote to
+/// strings. A count of `0` means the value is exactly what a plain
+/// `serde_json` parse of `text` yields, so a caller that also needs the
+/// as-written value (to validate against a schema) can reuse it.
+pub fn from_str_counting(text: &str) -> Result<(Value, usize), serde_json::Error> {
     let value: Value = serde_json::from_str(text)?;
     let lossy = crate::file_format::json::unfaithful_literals(text.as_bytes());
     if lossy.is_empty() {
-        return Ok(value);
+        return Ok((value, 0));
     }
     let mut rewritten = String::with_capacity(text.len() + 2 * lossy.len());
     let mut last = 0;
@@ -648,7 +697,7 @@ pub fn from_str(text: &str) -> Result<Value, serde_json::Error> {
         last = r.end;
     }
     rewritten.push_str(&text[last..]);
-    serde_json::from_str(&rewritten)
+    serde_json::from_str(&rewritten).map(|v| (v, lossy.len()))
 }
 
 /// [`from_str`] for JSON text from a writer that spells non-finite floats as
@@ -731,8 +780,13 @@ fn rewrite_non_finite(text: &str) -> (String, usize) {
 
 /// [`from_str`] over bytes, for a body that should be UTF-8.
 pub fn from_slice(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    from_slice_counting(bytes).map(|(v, _)| v)
+}
+
+/// [`from_str_counting`] over bytes, for a body that should be UTF-8.
+pub fn from_slice_counting(bytes: &[u8]) -> Result<(Value, usize), serde_json::Error> {
     match std::str::from_utf8(bytes) {
-        Ok(text) => from_str(text),
+        Ok(text) => from_str_counting(text),
         Err(e) => Err(serde::de::Error::custom(format!(
             "invalid UTF-8 in JSON at byte {}",
             e.valid_up_to()
@@ -885,6 +939,72 @@ pub(crate) fn cmp_numbers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap-allocating rendering `float32` replaced: the oracle.
+    fn float32_by_string(v: f32) -> Value {
+        match v.to_string().parse::<f64>() {
+            Ok(d) if (d as f32).to_bits() == v.to_bits() => float64(d),
+            _ => float64(f64::from(v)),
+        }
+    }
+
+    #[test]
+    fn float32_through_a_stack_buffer_matches_the_string_rendering() {
+        let specials = [
+            0.0f32,
+            -0.0,
+            0.1,
+            2.488_281_3,
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            7.038_531e-26,
+            -7.038_531e-26,
+            1.0e-45,
+            3.4e38,
+            16_777_217.0,
+        ];
+        for v in specials {
+            assert_eq!(float32(v), float32_by_string(v), "{v:e}");
+        }
+        // A stride over the whole bit space (about 1e6 values).
+        let mut bits = 0u32;
+        while bits < u32::MAX - 4099 {
+            let v = f32::from_bits(bits);
+            if v.is_finite() {
+                assert_eq!(float32(v), float32_by_string(v), "{bits:#x}");
+            }
+            bits += 4099;
+        }
+    }
+
+    #[test]
+    fn the_stack_buffer_errors_on_overflow_instead_of_truncating() {
+        use std::fmt::Write;
+        let mut buf = StackText::new();
+        assert!(buf.write_str(&"9".repeat(64)).is_ok());
+        assert!(buf.write_str("9").is_err());
+        assert_eq!(buf.as_str().len(), 64);
+    }
+
+    #[test]
+    fn counting_parse_agrees_with_from_str_and_counts_rewrites() {
+        let plain = r#"{"a": 1, "b": [2.5, "x"]}"#;
+        let (v, n) = from_str_counting(plain).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(v, serde_json::from_str::<Value>(plain).unwrap());
+        assert_eq!(v, from_str(plain).unwrap());
+        let big = r#"{"a": 123456789012345678901234567890, "b": 1}"#;
+        let (v, n) = from_slice_counting(big.as_bytes()).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(v, from_slice(big.as_bytes()).unwrap());
+        assert_eq!(
+            v["a"],
+            Value::String("123456789012345678901234567890".into())
+        );
+        assert!(from_slice_counting(&[0xff, 0xfe]).is_err());
+    }
 
     const PINNED_SINGLE_FLOATS: &[(u32, u64)] = &[
         (0x401f_4000, 0x4003_e800_06b5_fca7),

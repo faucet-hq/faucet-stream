@@ -246,6 +246,30 @@ pub trait FeedStore: Send + Sync {
         ttl: Duration,
     ) -> Result<bool>;
 
+    /// Allow the store to decide the undelivered-bytes limit from its running
+    /// counter instead of summing the backlog on every append that nears it.
+    /// The counter only ever answers "there is room"; every refusal is still
+    /// confirmed by the exact sum, and the counter cannot be stale (an append
+    /// by a release that does not keep it is detected), so this changes cost,
+    /// never what is refused. Off by default: a server turns it on once every
+    /// live peer advertises the counter. The default ignores it.
+    fn set_undelivered_hint(&self, _enabled: bool) {}
+
     /// What this backend can do.
     fn capabilities(&self) -> StoreCaps;
+}
+
+static HINT_ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many appends, in this process, skipped the exact backlog sum because
+/// the undelivered-bytes counter said there was room. Lets a test prove the
+/// counter is consulted at all.
+#[doc(hidden)]
+pub fn undelivered_hint_answers() -> u64 {
+    HINT_ANSWERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn note_hint_answer() {
+    HINT_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

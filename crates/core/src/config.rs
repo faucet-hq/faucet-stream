@@ -149,6 +149,87 @@ pub mod duration_secs_option {
     }
 }
 
+/// Serde helper for `reqwest::Method` fields: a string such as `"POST"`. A
+/// standard method name is accepted in any case (`post`, `Post`), as the docs
+/// show it; a custom extension method keeps the case it was written in.
+pub mod http_method {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const STANDARD: [&str; 9] = [
+        "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "PATCH", "TRACE",
+    ];
+
+    /// Serialize as the method's name.
+    pub fn serialize<S: Serializer>(method: &reqwest::Method, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(method.as_str())
+    }
+
+    /// Parse a method name, normalising a standard method's case.
+    pub fn parse(text: &str) -> Result<reqwest::Method, String> {
+        let upper = text.to_ascii_uppercase();
+        let name = if STANDARD.contains(&upper.as_str()) {
+            upper.as_str()
+        } else {
+            text
+        };
+        name.parse::<reqwest::Method>()
+            .map_err(|e| format!("invalid HTTP method {text:?}: {e}"))
+    }
+
+    /// Deserialize a method name.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<reqwest::Method, D::Error> {
+        let s = String::deserialize(d)?;
+        parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde helper for a single-byte field (a CSV delimiter or quote): an integer
+/// `0..=255` or a one-character ASCII string (`";"`, `"\t"`). Serializes as the
+/// integer, so a round trip is unchanged.
+pub mod byte_char {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Int(i64),
+        Text(String),
+    }
+
+    fn to_byte(raw: Raw) -> Result<u8, String> {
+        match raw {
+            Raw::Int(n) => u8::try_from(n).map_err(|_| format!("{n} is not a byte (0..=255)")),
+            Raw::Text(t) => {
+                let mut chars = t.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii() => Ok(c as u8),
+                    _ => Err(format!(
+                        "{t:?} is not one ASCII character (use a one-character string or a byte 0..=255)"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Serialize as the byte's integer value.
+    pub fn serialize<S: Serializer>(b: &u8, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(*b)
+    }
+
+    /// Deserialize an integer or a one-character string.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        to_byte(Raw::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+
+    /// [`deserialize`] for an `Option<u8>` field.
+    pub fn deserialize_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+        Option::<Raw>::deserialize(d)?
+            .map(to_byte)
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
@@ -340,4 +421,56 @@ mod tests {
     }
     // The per-connector check is behavioural and lives in
     // `cli/tests/pool_size_validation.rs` (core cannot depend on the connectors).
+}
+
+#[cfg(test)]
+mod byte_and_method_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct B {
+        #[serde(deserialize_with = "byte_char::deserialize")]
+        d: u8,
+        #[serde(default, deserialize_with = "byte_char::deserialize_option")]
+        o: Option<u8>,
+    }
+
+    #[derive(Deserialize)]
+    struct M {
+        #[serde(with = "http_method")]
+        m: reqwest::Method,
+    }
+
+    #[test]
+    fn byte_char_takes_an_integer_or_one_ascii_character() {
+        let b: B = serde_json::from_value(serde_json::json!({"d": ";", "o": "\t"})).unwrap();
+        assert_eq!((b.d, b.o), (b';', Some(b'\t')));
+        let b: B = serde_json::from_value(serde_json::json!({"d": 59})).unwrap();
+        assert_eq!((b.d, b.o), (59, None));
+        for bad in [
+            serde_json::json!({"d": 256}),
+            serde_json::json!({"d": -1}),
+            serde_json::json!({"d": ";;"}),
+            serde_json::json!({"d": "é"}),
+            serde_json::json!({"d": ""}),
+        ] {
+            assert!(serde_json::from_value::<B>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn http_method_is_case_insensitive_for_standard_methods_only() {
+        for (text, want) in [
+            ("post", reqwest::Method::POST),
+            ("Patch", reqwest::Method::PATCH),
+            ("GET", reqwest::Method::GET),
+        ] {
+            let m: M = serde_json::from_value(serde_json::json!({"m": text})).unwrap();
+            assert_eq!(m.m, want);
+        }
+        let custom: M = serde_json::from_value(serde_json::json!({"m": "Purge"})).unwrap();
+        assert_eq!(custom.m.as_str(), "Purge");
+        assert!(serde_json::from_value::<M>(serde_json::json!({"m": "bad method"})).is_err());
+    }
 }

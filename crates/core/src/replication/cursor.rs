@@ -177,6 +177,10 @@ pub struct CursorTracker {
     /// The database's text fold for values that differ beyond ASCII case (accent
     /// insensitivity); see [`with_accent_fold`](Self::with_accent_fold).
     fold: Option<fn(&str) -> String>,
+    /// The fold of `start` and of `value`, kept so a row costs one fold of its
+    /// own instead of four.
+    start_fold: Option<String>,
+    value_fold: Option<String>,
     resolved: bool,
 }
 
@@ -196,6 +200,8 @@ impl CursorTracker {
             overflow_warned: false,
             collation: false,
             fold: None,
+            start_fold: None,
+            value_fold: None,
             resolved: false,
         }
     }
@@ -267,14 +273,9 @@ impl CursorTracker {
     pub fn with_accent_fold(mut self, fold: fn(&str) -> String) -> Self {
         self.collation = true;
         self.fold = Some(fold);
+        self.start_fold = self.start.as_str().map(fold);
+        self.value_fold = self.value.as_str().map(fold);
         self
-    }
-
-    fn possibly_equal(&self, a: &Value, b: &Value) -> bool {
-        match (self.fold, a, b) {
-            (Some(fold), Value::String(x), Value::String(y)) => fold(x) == fold(y),
-            _ => false,
-        }
     }
 
     fn same_value(&self, a: &Value, b: &Value) -> bool {
@@ -317,7 +318,13 @@ impl CursorTracker {
             return true;
         };
         let fingerprint = fingerprint(row);
-        if (self.same_value(v, &self.start) || self.possibly_equal(v, &self.start))
+        // This row's fold, once: it is compared with the cached folds of the
+        // start and the current value (both strings, as `possibly_equal` needed).
+        let v_fold = match (self.fold, v) {
+            (Some(fold), Value::String(x)) => Some(fold(x)),
+            _ => None,
+        };
+        if (self.same_value(v, &self.start) || v_fold.is_some() && v_fold == self.start_fold)
             && let Some(left) = self
                 .start_boundary
                 .as_mut()
@@ -327,11 +334,13 @@ impl CursorTracker {
             *left -= 1;
             return false;
         }
-        let fuzzy = !self.same_value(v, &self.value) && self.possibly_equal(v, &self.value);
+        let fuzzy =
+            !self.same_value(v, &self.value) && v_fold.is_some() && v_fold == self.value_fold;
         if fuzzy || self.same_value(v, &self.value) {
             if !fuzzy {
                 // the bookmark keeps the spelling of the last row emitted
                 self.value = v.clone();
+                self.value_fold = v_fold;
             }
             if let Some(b) = self.boundary.as_mut() {
                 *b.rows.entry(fingerprint).or_insert(0) += 1;
@@ -351,6 +360,7 @@ impl CursorTracker {
             }
         } else {
             self.value = v.clone();
+            self.value_fold = v_fold;
             self.boundary = Some(Boundary {
                 rows: HashMap::from([(fingerprint, 1)]),
                 opaque: Vec::new(),

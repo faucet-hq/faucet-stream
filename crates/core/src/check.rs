@@ -35,6 +35,71 @@ pub enum ProbeStatus {
     Skip { reason: String },
 }
 
+/// The `io` probe for a local output directory, shared by the file sinks
+/// (FILES-L2): the nearest existing ancestor is used when `create_dirs`, a path
+/// component that exists as a regular file fails the probe (it is not "missing"),
+/// and the probe file is created exclusively (`O_EXCL`) under a random name so it
+/// can neither follow a planted symlink nor truncate an existing file. The probe
+/// file is removed afterwards.
+pub fn probe_writable_dir(dir: &std::path::Path, create_dirs: bool) -> Probe {
+    use std::io::Write as _;
+    let start = std::time::Instant::now();
+    let mut target = dir.to_path_buf();
+    if !target.is_dir() {
+        if target.exists() {
+            return Probe::fail_hint(
+                "io",
+                start.elapsed(),
+                format!("{} exists and is not a directory", dir.display()),
+                "point the sink at a directory, or remove the file",
+            );
+        }
+        if !create_dirs {
+            return Probe::fail_hint(
+                "io",
+                start.elapsed(),
+                format!("directory {} does not exist", dir.display()),
+                "create it, or set `create_dirs: true`",
+            );
+        }
+        while !target.is_dir() {
+            if target.exists() {
+                return Probe::fail_hint(
+                    "io",
+                    start.elapsed(),
+                    format!("{} exists and is not a directory", target.display()),
+                    "point the sink at a directory, or remove the file",
+                );
+            }
+            match target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => target = p.to_path_buf(),
+                _ => {
+                    target = std::path::PathBuf::from(".");
+                    break;
+                }
+            }
+        }
+    }
+    let probe_file = target.join(format!(".faucet_doctor_probe-{}", uuid::Uuid::new_v4()));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_file)
+        .and_then(|mut f| f.flush());
+    match created {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe_file);
+            Probe::pass("io", start.elapsed())
+        }
+        Err(e) => Probe::fail_hint(
+            "io",
+            start.elapsed(),
+            format!("cannot write to directory {}: {e}", target.display()),
+            "make the directory writable by the current user",
+        ),
+    }
+}
+
 /// One named probe within a [`CheckReport`] (e.g. `"read"`, `"auth"`,
 /// `"network"`, `"permissions"`, `"schema"`, `"io"`, `"sentinel"`).
 #[derive(Debug, Clone, Serialize)]
@@ -180,5 +245,58 @@ mod tests {
         assert_eq!(v["status"], "fail");
         assert_eq!(v["reason"], "nope");
         assert_eq!(v["elapsed_ms"], 1);
+    }
+}
+
+#[cfg(test)]
+mod probe_writable_dir_tests {
+    use super::*;
+
+    fn failed(p: &Probe) -> bool {
+        matches!(p.status, ProbeStatus::Fail { .. })
+    }
+
+    #[test]
+    fn a_regular_file_is_not_a_missing_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("out.jsonl");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(failed(&probe_writable_dir(&file, false)));
+        assert!(failed(&probe_writable_dir(&file, true)));
+        assert!(failed(&probe_writable_dir(&file.join("sub"), true)));
+    }
+
+    #[test]
+    fn missing_directories_follow_create_dirs_and_leave_no_probe_file() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("a/b");
+        assert!(failed(&probe_writable_dir(&missing, false)));
+        assert!(matches!(
+            probe_writable_dir(&missing, true).status,
+            ProbeStatus::Pass
+        ));
+        assert!(!missing.exists(), "the probe creates no directory");
+        assert!(matches!(
+            probe_writable_dir(d.path(), false).status,
+            ProbeStatus::Pass
+        ));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_is_never_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let planted = d
+            .path()
+            .join(format!(".faucet_doctor_probe-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        assert!(matches!(
+            probe_writable_dir(d.path(), false).status,
+            ProbeStatus::Pass
+        ));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 }

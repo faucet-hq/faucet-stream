@@ -1001,6 +1001,7 @@ impl FeedsRuntime {
 
     /// The lease tick's check: start when a feed exists somewhere.
     pub async fn lease_tick(&self, state: &ServerState) {
+        self.refresh_undelivered_hint(state).await;
         if self.started() {
             return;
         }
@@ -1008,6 +1009,26 @@ impl FeedsRuntime {
             || matches!(state.history().feed_count().await, Ok(n) if n > 0);
         if exists {
             self.ensure_started(state);
+        }
+    }
+
+    /// Let each opened store answer the undelivered-bytes limit from its
+    /// counter only while every live member keeps it (always, on a single
+    /// server). Off is the exact sum, so an unreadable membership or a store
+    /// opened since the last tick costs time, never correctness.
+    async fn refresh_undelivered_hint(&self, state: &ServerState) {
+        let opened = self.stores.opened();
+        if opened.is_empty() {
+            return;
+        }
+        let on = crate::runtime::server::members_have(
+            state,
+            crate::serve::history::CAP_FEED_BYTES_COUNTER,
+        )
+        .await
+        .unwrap_or(false);
+        for (_, store) in opened {
+            store.set_undelivered_hint(on);
         }
     }
 

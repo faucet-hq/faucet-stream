@@ -139,6 +139,8 @@ pub struct MetadataContext {
 pub struct MetadataSink {
     inner: Box<dyn Sink>,
     meta: CompiledMetadata,
+    /// Each metadata column with its final name, built once.
+    names: Vec<(MetadataColumn, String)>,
     ctx: MetadataContext,
     seq: AtomicU64,
     /// Source fields a metadata column replaced (each warned about once).
@@ -160,9 +162,16 @@ impl std::fmt::Debug for MetadataSink {
 impl MetadataSink {
     /// Wrap a sink so every written row carries the configured metadata columns.
     pub fn new(inner: Box<dyn Sink>, meta: CompiledMetadata, ctx: MetadataContext) -> Self {
+        // Column names are fixed for the run: build them once, not per record.
+        let names = meta
+            .columns
+            .iter()
+            .map(|&c| (c, meta.column_name(c)))
+            .collect();
         Self {
             inner,
             meta,
+            names,
             ctx,
             seq: AtomicU64::new(0),
             collided: std::sync::Mutex::new(std::collections::BTreeSet::new()),
@@ -205,9 +214,8 @@ impl MetadataSink {
     }
 
     fn inject(&self, map: &mut Map<String, Value>, now: &str, seq: u64, note: bool) {
-        for &col in &self.meta.columns {
-            let name = self.meta.column_name(col);
-            let value = match col {
+        for (col, name) in &self.names {
+            let value = match *col {
                 MetadataColumn::ExtractedAt | MetadataColumn::LoadedAt => {
                     Value::String(now.to_owned())
                 }
@@ -216,7 +224,7 @@ impl MetadataSink {
                 MetadataColumn::Sequence => Value::from(seq),
             };
             if map.insert(name.clone(), value).is_some() && note {
-                self.note_collision(name);
+                self.note_collision(name.clone());
             }
         }
     }

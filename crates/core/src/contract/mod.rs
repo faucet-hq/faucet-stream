@@ -15,7 +15,7 @@ pub use compile::{CompiledContract, CompiledField};
 pub use config::{ContractFieldType, ContractSpec, FieldContract, OnBreach};
 pub use export::{OPENLINEAGE_SCHEMA_FACET_URL, to_json_schema, to_openlineage_facet};
 
-use crate::contract::compile::type_matches;
+use crate::contract::compile::type_matches_with;
 use crate::error::FaucetError;
 use crate::fidelity::cmp_number_to_bound;
 use serde_json::Value;
@@ -147,7 +147,7 @@ fn evaluate_record(
                 "field is null but not nullable".into(),
             ));
         }
-        if !type_matches(value, f.field_type) {
+        if !type_matches_with(value, f.field_type, f.exact_strings) {
             return Some(violation(
                 "type",
                 Some(&f.name),
@@ -174,11 +174,17 @@ fn evaluate_record(
                 ));
             }
         }
-        if (f.min.is_some() || f.max.is_some())
-            && let Value::Number(n) = value
-        {
+        if f.min.is_some() || f.max.is_some() {
+            let order = |bound: f64| match value {
+                Value::Number(n) => cmp_number_to_bound(n, bound),
+                // `exact_strings` admitted this string: compare exactly.
+                Value::String(s) => crate::replication::Decimal::parse(s).and_then(|d| {
+                    crate::replication::Decimal::parse(&bound.to_string()).map(|b| d.cmp(&b))
+                }),
+                _ => None,
+            };
             if let Some(min) = f.min
-                && cmp_number_to_bound(n, min) == Some(std::cmp::Ordering::Less)
+                && order(min) == Some(std::cmp::Ordering::Less)
             {
                 return Some(violation(
                     "range",
@@ -187,7 +193,7 @@ fn evaluate_record(
                 ));
             }
             if let Some(max) = f.max
-                && cmp_number_to_bound(n, max) == Some(std::cmp::Ordering::Greater)
+                && order(max) == Some(std::cmp::Ordering::Greater)
             {
                 return Some(violation(
                     "range",
@@ -261,6 +267,52 @@ fn enum_contains(allowed: &[Value], value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn exact(ty: &str, extra: serde_json::Value) -> crate::contract::CompiledContract {
+        let mut field = json!({"name": "amount", "type": ty, "exact_strings": true});
+        field
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let spec: crate::contract::config::ContractSpec =
+            serde_json::from_value(json!({"version": "1", "fields": [field]})).unwrap();
+        crate::contract::CompiledContract::compile(&spec).unwrap()
+    }
+
+    fn check(c: &crate::contract::CompiledContract, v: serde_json::Value) -> Option<&'static str> {
+        evaluate_record(&json!({"amount": v}), c, 0).map(|violation| violation.rule)
+    }
+
+    #[test]
+    fn exact_strings_accept_decimal_text_and_apply_bounds_exactly() {
+        let c = exact("number", json!({"max": 10.0}));
+        assert_eq!(check(&c, json!("9.50")), None);
+        assert!(check(&c, json!("12.50")).is_some());
+        assert!(check(&c, json!("abc")).is_some());
+        let i = exact("integer", json!({}));
+        assert_eq!(check(&i, json!("9223372036854775808")), None);
+        assert!(check(&i, json!("1.5")).is_some());
+    }
+
+    #[test]
+    fn without_the_flag_a_numeric_string_still_breaches() {
+        let spec: crate::contract::config::ContractSpec = serde_json::from_value(
+            json!({"version": "1", "fields": [{"name": "amount", "type": "number"}]}),
+        )
+        .unwrap();
+        let c = crate::contract::CompiledContract::compile(&spec).unwrap();
+        assert!(check(&c, json!("12.5")).is_some());
+    }
+
+    #[test]
+    fn exact_strings_is_refused_on_a_string_field() {
+        let spec: crate::contract::config::ContractSpec = serde_json::from_value(json!({
+            "version": "1",
+            "fields": [{"name": "a", "type": "string", "exact_strings": true}]
+        }))
+        .unwrap();
+        assert!(crate::contract::CompiledContract::compile(&spec).is_err());
+    }
+
     use super::*;
     use serde_json::json;
 

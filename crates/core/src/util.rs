@@ -216,12 +216,119 @@ pub fn hash_value<H: std::hash::Hasher>(value: &Value, hasher: &mut H) {
 /// Content fingerprint of a page's records, for pagination loop guards. It is
 /// compared within one run only and never stored.
 pub fn records_fingerprint(records: &[Value]) -> u64 {
+    values_fingerprint(records)
+}
+
+/// [`records_fingerprint`] over any sequence of borrowed values, so a caller
+/// holding references (query hits) hashes them without copying the values.
+pub fn values_fingerprint<'a>(values: impl IntoIterator<Item = &'a Value>) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for r in records {
-        hash_value(r, &mut hasher);
+    for v in values {
+        hash_value(v, &mut hasher);
     }
     hasher.finish()
+}
+
+/// The most distinct tokens a [`TokenSet`] remembers.
+pub const MAX_SEEN_TOKENS: usize = 10_000_000;
+
+/// The cursors, links and locators a pagination pass has followed, kept as
+/// 128-bit digests (two independently seeded SipHash passes) so a long opaque
+/// token costs 16 bytes, not its length. A digest collision (odds 2^-128 per
+/// pair) reads as a repeat and fails the pass; it can never skip a page.
+/// Compared within one run only and never stored.
+#[derive(Debug, Clone, Default)]
+pub struct TokenSet {
+    seen: std::collections::HashSet<u128>,
+}
+
+impl TokenSet {
+    /// The 128-bit digest of `token`.
+    pub fn digest(token: &str) -> u128 {
+        use std::hash::Hasher;
+        let pass = |seed: u8| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            h.write_u8(seed);
+            h.write(token.as_bytes());
+            h.finish()
+        };
+        (u128::from(pass(1)) << 64) | u128::from(pass(2))
+    }
+
+    /// Record `token`: `Ok(true)` when it is new, `Ok(false)` when an earlier
+    /// call saw it. Past [`MAX_SEEN_TOKENS`] distinct tokens it fails rather
+    /// than forget one, which would hide a cycle.
+    pub fn insert(&mut self, token: &str) -> Result<bool, FaucetError> {
+        let digest = Self::digest(token);
+        if self.seen.contains(&digest) {
+            return Ok(false);
+        }
+        if self.seen.len() >= MAX_SEEN_TOKENS {
+            return Err(FaucetError::Source(format!(
+                "a paginated read followed more than {MAX_SEEN_TOKENS} distinct cursors or \
+                 links; failing rather than forgetting one, which would hide a cycle"
+            )));
+        }
+        self.seen.insert(digest);
+        Ok(true)
+    }
+
+    /// Whether `token` was recorded.
+    pub fn contains(&self, token: &str) -> bool {
+        self.seen.contains(&Self::digest(token))
+    }
+
+    /// How many distinct tokens are recorded.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether nothing is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// The single keys of a MongoDB extended-JSON *type wrapper*: a value of that
+/// type, not an operator (`{"$oid": "..."}` is how an ObjectId is written).
+/// `$code`, `$regularExpression` and `$symbol` are deliberately absent: they
+/// carry code or a pattern.
+const EXTENDED_JSON_TYPES: [&str; 11] = [
+    "$oid",
+    "$date",
+    "$numberLong",
+    "$numberInt",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$timestamp",
+    "$minKey",
+    "$maxKey",
+];
+
+/// Whether `value` is, or contains at any depth, an object with a
+/// `$`-prefixed key: what a document database reads as an operator when the
+/// value is spliced into a query filter. A single-key extended-JSON type
+/// wrapper (`{"$oid": ...}`, `{"$date": ...}`, `{"$numberLong": ...}`, ...) is
+/// a typed value, not an operator, so an ObjectId or a date from a parent row
+/// may feed a child filter; what is inside the wrapper is still checked.
+pub fn reads_as_query_operator(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => {
+            if m.len() == 1
+                && let Some((k, v)) = m.iter().next()
+                && EXTENDED_JSON_TYPES.contains(&k.as_str())
+            {
+                return reads_as_query_operator(v);
+            }
+            m.iter()
+                .any(|(k, v)| k.starts_with('$') || reads_as_query_operator(v))
+        }
+        Value::Array(a) => a.iter().any(reads_as_query_operator),
+        _ => false,
+    }
 }
 
 /// `$` + `.name` segments + an optional trailing `[*]`; `None` for anything
@@ -236,11 +343,9 @@ fn plain_path(p: &str) -> Option<(Vec<&str>, bool)> {
         return Some((Vec::new(), wildcard));
     }
     let segments: Vec<&str> = rest.strip_prefix('.')?.split('.').collect();
-    let ident = |s: &&str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
+    // The names the generic evaluator accepts as a member: a letter or `_`,
+    // then letters, digits and `_` (no `-`, no leading digit).
+    let ident = |s: &&str| member_name_len(s) == s.len();
     segments.iter().all(ident).then_some((segments, wildcard))
 }
 
@@ -317,7 +422,14 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Du
         return Some(std::time::Duration::from_secs(secs.ceil() as u64));
     }
     let when = parse_http_date(raw)?;
-    Some((when - chrono::Utc::now()).to_std().unwrap_or_default())
+    // Measure against the server's own clock (its `Date` header) when it sent
+    // one, so a skewed local clock neither stretches nor cuts the wait.
+    let now = headers
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|d| parse_http_date(d.trim()))
+        .unwrap_or_else(chrono::Utc::now);
+    Some((when - now).to_std().unwrap_or_default())
 }
 
 /// An HTTP date in any of the three forms RFC 9110 §5.6.7 requires a recipient
@@ -772,6 +884,8 @@ fn is_secret_kv_key(key: &str, strong: bool) -> bool {
         "oauthcode",
         "jwt",
         "accesskeyid",
+        "sessid",
+        "phpsessid",
     ];
     const SUFFIXES: &[&str] = &[
         "token",
@@ -788,6 +902,13 @@ fn is_secret_kv_key(key: &str, strong: bool) -> bool {
         "accountkey",
         "sharedaccesskey",
         "signingkey",
+        "subscriptionkey",
+        "passphrase",
+        "sessionid",
+        "sessionkey",
+        "appkey",
+        "clientkey",
+        "licensekey",
     ];
     // Pagination and sync cursors end in `token` but name a position, not a
     // credential, and a dataset URI may carry one.
@@ -1158,5 +1279,47 @@ mod encode_tests {
         );
         assert_eq!(encode_url_component("é"), "%C3%A9");
         assert_eq!(encode_url_component(""), "");
+    }
+}
+
+#[cfg(test)]
+mod retry_after_date_tests {
+    use super::*;
+    use reqwest::header::{DATE, HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn a_date_is_measured_against_the_responses_own_date_header() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            DATE,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:00 GMT"),
+        );
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        // 37 s by the server's clock, whatever the local clock says.
+        assert_eq!(retry_after(&h), Some(std::time::Duration::from_secs(37)));
+        h.remove(DATE);
+        assert_eq!(
+            retry_after(&h),
+            Some(std::time::Duration::ZERO),
+            "in the past locally"
+        );
+    }
+}
+
+/// Names a value's kind (and a string's length) without quoting it, for error
+/// text: transform errors describe a value, they never print it.
+#[allow(dead_code)] // used by feature-gated transforms
+pub(crate) fn describe_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => format!("a string of {} characters", s.chars().count()),
+        Value::Number(n) if n.is_i64() || n.is_u64() => "an integer".to_owned(),
+        Value::Number(_) => "a number".to_owned(),
+        Value::Bool(_) => "a boolean".to_owned(),
+        Value::Null => "null".to_owned(),
+        Value::Array(_) => "an array".to_owned(),
+        Value::Object(_) => "an object".to_owned(),
     }
 }

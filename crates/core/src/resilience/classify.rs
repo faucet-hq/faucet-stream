@@ -63,7 +63,7 @@ impl RetryClassSet {
 }
 
 impl Default for RetryClassSet {
-    /// All four classes — reproduces today's `FaucetError::is_retriable`.
+    /// All four classes — the classes the policy retries by default.
     fn default() -> Self {
         RetryClassSet([true; 4])
     }
@@ -80,14 +80,18 @@ impl FromIterator<RetryClass> for RetryClassSet {
 }
 
 /// Map a [`FaucetError`] to its [`RetryClass`], or `None` if it is not a
-/// transient failure. The single source of truth for retriability — both the
-/// policy runner and `FaucetError::is_retriable` defer to this.
+/// transient failure. The resilience policy runner classifies through this;
+/// `FaucetError::is_retriable` keeps its own, wider rule (a reqwest error with
+/// no status is retriable, whatever its kind).
 pub fn classify(err: &FaucetError) -> Option<RetryClass> {
     match err {
         FaucetError::HttpStatus { status, .. } if *status == 429 => Some(RetryClass::RateLimited),
         FaucetError::HttpStatus { status, .. } if *status >= 500 => Some(RetryClass::Http5xx),
         FaucetError::RateLimited(_) => Some(RetryClass::RateLimited),
         FaucetError::Timeout { .. } => Some(RetryClass::Timeout),
+        // A request that could not be built, or that the redirect policy
+        // refused, fails the same way on every attempt.
+        FaucetError::Http(e) if e.is_builder() || e.is_redirect() => None,
         FaucetError::Http(e) => classify_transport(
             e.is_timeout(),
             e.status().map(|s| s.as_u16()),

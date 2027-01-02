@@ -69,24 +69,54 @@ fn split_ancestor_path(records_path: &str) -> Option<(String, String)> {
     Some((ancestor, remainder))
 }
 
-/// Run a dot/bracket path *relative to* a node, returning the matched values.
-/// An empty relative path yields the node itself.
-fn query_relative(node: &Value, rel: &str) -> Result<Vec<Value>, FaucetError> {
+/// The JSONPath a path relative to a node stands for: an empty one is the
+/// node itself (`None`).
+fn relative_query(rel: &str) -> Option<String> {
     let rel = rel.trim();
     if rel.is_empty() {
-        return Ok(vec![node.clone()]);
-    }
-    let query = if rel.starts_with('$') {
-        rel.to_owned()
+        None
+    } else if rel.starts_with('$') {
+        Some(rel.to_owned())
     } else if rel.starts_with('.') || rel.starts_with('[') {
-        format!("${rel}")
+        Some(format!("${rel}"))
     } else {
-        format!("$.{rel}")
-    };
-    let results = node
-        .query(&query)
-        .map_err(|e| FaucetError::JsonPath(format!("{e}")))?;
-    Ok(results.into_iter().cloned().collect())
+        Some(format!("$.{rel}"))
+    }
+}
+
+/// A relative path parsed at most once per extraction, at its first use (so a
+/// bad path fails exactly where it used to: never on a page with no ancestor
+/// element, at the first element otherwise).
+struct Relative {
+    query: Option<String>,
+    compiled: std::cell::OnceCell<Result<jsonpath_rust::parser::model::JpQuery, String>>,
+}
+
+impl Relative {
+    fn new(rel: &str) -> Self {
+        Self {
+            query: relative_query(rel),
+            compiled: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The values matched relative to `node`; an empty path is the node.
+    /// Same result as `node.query(..)` on the equivalent absolute path: that
+    /// call is `js_path_process(&parse_json_path(path)?, node)`.
+    fn run(&self, node: &Value) -> Result<Vec<Value>, FaucetError> {
+        let Some(query) = &self.query else {
+            return Ok(vec![node.clone()]);
+        };
+        let compiled = self.compiled.get_or_init(|| {
+            jsonpath_rust::parser::parse_json_path(query).map_err(|e| format!("{e}"))
+        });
+        let compiled = compiled
+            .as_ref()
+            .map_err(|e| FaucetError::JsonPath(e.clone()))?;
+        let results = jsonpath_rust::query::js_path_process(compiled, node)
+            .map_err(|e| FaucetError::JsonPath(format!("{e}")))?;
+        Ok(results.into_iter().map(|r| r.val().clone()).collect())
+    }
 }
 
 /// Envelope-ancestor lifting (#549): select each `[*]` array-element ancestor,
@@ -108,17 +138,25 @@ pub fn extract_with_ancestors(
         .query(&ancestor_path)
         .map_err(|e| FaucetError::JsonPath(format!("{e}")))?;
 
+    // Each relative path is parsed once for the whole page, not once per
+    // ancestor element (GAP12-L2).
+    let lifted_paths: Vec<(&String, Relative)> = ancestors
+        .iter()
+        .map(|(dest, rel)| (dest, Relative::new(rel)))
+        .collect();
+    let leaf_path = Relative::new(&remainder);
+
     let mut out = Vec::new();
     for anc in ancestor_nodes {
         // Resolve the ancestor field values once per ancestor element.
         let mut lifted: Vec<(String, Value)> = Vec::with_capacity(ancestors.len());
-        for (dest, rel) in ancestors {
-            if let Some(v) = query_relative(anc, rel)?.into_iter().next() {
-                lifted.push((dest.clone(), v));
+        for (dest, rel) in &lifted_paths {
+            if let Some(v) = rel.run(anc)?.into_iter().next() {
+                lifted.push(((*dest).clone(), v));
             }
         }
         // Resolve the leaf record(s) beneath this ancestor and stamp them.
-        for mut leaf in query_relative(anc, &remainder)? {
+        for mut leaf in leaf_path.run(anc)? {
             if let Some(map) = leaf.as_object_mut() {
                 for (dest, v) in &lifted {
                     map.insert(dest.clone(), v.clone());
@@ -154,6 +192,114 @@ mod tests {
                 }
             ]
         })
+    }
+
+    /// `query_relative` and `extract_with_ancestors` as they were before the
+    /// paths were parsed once: the oracle for the differential test.
+    fn reference_query_relative(node: &Value, rel: &str) -> Result<Vec<Value>, FaucetError> {
+        let rel = rel.trim();
+        if rel.is_empty() {
+            return Ok(vec![node.clone()]);
+        }
+        let query = if rel.starts_with('$') {
+            rel.to_owned()
+        } else if rel.starts_with('.') || rel.starts_with('[') {
+            format!("${rel}")
+        } else {
+            format!("$.{rel}")
+        };
+        let results = node
+            .query(&query)
+            .map_err(|e| FaucetError::JsonPath(format!("{e}")))?;
+        Ok(results.into_iter().cloned().collect())
+    }
+
+    fn reference_extract(
+        body: &Value,
+        records_path: &str,
+        ancestors: &HashMap<String, String>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        let (ancestor_path, remainder) = split_ancestor_path(records_path).unwrap();
+        let nodes = body
+            .query(&ancestor_path)
+            .map_err(|e| FaucetError::JsonPath(format!("{e}")))?;
+        let mut out = Vec::new();
+        for anc in nodes {
+            let mut lifted: Vec<(String, Value)> = Vec::new();
+            for (dest, rel) in ancestors {
+                if let Some(v) = reference_query_relative(anc, rel)?.into_iter().next() {
+                    lifted.push((dest.clone(), v));
+                }
+            }
+            for mut leaf in reference_query_relative(anc, &remainder)? {
+                if let Some(map) = leaf.as_object_mut() {
+                    for (dest, v) in &lifted {
+                        map.insert(dest.clone(), v.clone());
+                    }
+                }
+                out.push(leaf);
+            }
+        }
+        Ok(out)
+    }
+
+    /// GAP12-L2: the once-parsed paths extract what the per-element parse did,
+    /// for absolute, dotted, bracketed and empty relative paths, filters, a
+    /// path that matches nothing, a malformed path on a page with ancestors
+    /// (same error) and on a page with none (no error).
+    #[test]
+    fn compiled_relative_paths_equal_the_per_element_parse() {
+        let body = json!({"data": [
+            {"id": "a", "meta": {"k": 1}, "tags": ["x", "y"], "items": [{"n": 1}, {"n": 2}]},
+            {"id": "b", "meta": {"k": 2}, "tags": [], "items": []},
+            {"id": "c", "items": [{"n": 3}]}
+        ], "empty": []});
+        let leafs = [
+            "$.data[*]",
+            "$.data[*].items[*]",
+            "$.data[*].items[?@.n > 1]",
+            "$.data[*].meta",
+            "$.data[*].tags[*]",
+            "$.data[*].missing",
+        ];
+        let rels: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("i", "id")],
+            &[("i", ".id"), ("k", "meta.k"), ("t", "$.tags[0]")],
+            &[("n", "items[0].n"), ("none", "nope.deeper"), ("w", " ")],
+            &[("f", "items[?@.n > 1].n")],
+        ];
+        for leaf in leafs {
+            for r in rels {
+                let ancestors: HashMap<String, String> = r
+                    .iter()
+                    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                    .collect();
+                let new = extract_with_ancestors(&body, leaf, &ancestors);
+                let old = reference_extract(&body, leaf, &ancestors);
+                match (new, old) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{leaf} {r:?}"),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                    (a, b) => panic!("{leaf} {r:?}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+        // A malformed relative path: an error where there is an element, none
+        // where there is not.
+        let bad = HashMap::from([("x".to_owned(), "a[".to_owned())]);
+        let new = extract_with_ancestors(&body, "$.data[*].id", &bad).unwrap_err();
+        let old = reference_extract(&body, "$.data[*].id", &bad).unwrap_err();
+        assert_eq!(new.to_string(), old.to_string());
+        assert!(
+            extract_with_ancestors(&body, "$.empty[*].id", &bad)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reference_extract(&body, "$.empty[*].id", &bad)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

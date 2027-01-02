@@ -270,6 +270,11 @@ pub fn run_main(registry: PluginRegistry) -> std::process::ExitCode {
 /// ones (up to 30 s, 3 s after a Ctrl-C) before returning, on every outcome.
 pub async fn run_command(cli: Cli) -> CliResult<()> {
     let result = Box::pin(dispatch(cli)).await;
+    // A refresh-token rotation running detached from a cancelled run finishes
+    // (its rotated token is stored) before the process exits (CORE-IO-M3).
+    if !faucet_auth::wait_for_refreshes(std::time::Duration::from_secs(10)).await {
+        tracing::warn!("a refresh-token rotation was still in flight at exit");
+    }
     #[cfg(feature = "notify")]
     notify::flush(match &result {
         Err(CliError::Cancelled) => notify::queue::INTERRUPTED_FLUSH_TIMEOUT,

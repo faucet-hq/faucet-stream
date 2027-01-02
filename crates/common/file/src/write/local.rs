@@ -33,6 +33,9 @@ pub struct LocalBackend {
     /// coordinates through the lease lock's side files alone, as remote
     /// backends do.
     fence_unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This backend is the view of the output under its earlier release's
+    /// names (see [`StorageBackend::legacy_view`]).
+    legacy_names: bool,
 }
 
 /// The scratch directory one writer builds destination files in, beside the
@@ -103,6 +106,7 @@ impl LocalBackend {
             template: template.clone(),
             create_dirs,
             fence_unavailable: std::sync::Arc::default(),
+            legacy_names: false,
         }
     }
 
@@ -123,7 +127,8 @@ impl LocalBackend {
     }
 
     fn side_dir(&self) -> PathBuf {
-        self.dir.join(self.template.commit_ledger_dir_name())
+        self.dir
+            .join(self.template.commit_ledger_dir_name_in(self.legacy_names))
     }
 
     /// The destination directory.
@@ -140,7 +145,9 @@ impl LocalBackend {
         if let Some(token) = run {
             faucet_core::idempotency::check_overwrite_run_token(token)?;
         }
-        Ok(self.dir.join(self.template.swap_run_dir_name(run)))
+        Ok(self
+            .dir
+            .join(self.template.swap_run_dir_name_in(run, self.legacy_names)))
     }
 
     fn area(&self, area: Area) -> &Path {
@@ -161,7 +168,12 @@ impl LocalBackend {
         #[cfg(unix)]
         if let Some(fence) = ExecutionFence::current() {
             let dir = self.dir.clone();
-            let lock_path = self.side_dir().join(EXECUTION_FENCE_FILE);
+            // The fence is this output's current one, whichever names the
+            // backend (a legacy view included) reads its files under.
+            let lock_path = self
+                .dir
+                .join(self.template.commit_ledger_dir_name())
+                .join(EXECUTION_FENCE_FILE);
             return fs(move || {
                 fence.check_family(&dir, &lock_path)?;
                 let result = f();
@@ -745,7 +757,10 @@ impl StorageBackend for LocalBackend {
 
     fn join_overwrite_run(&self, token: &str) -> Result<(), FaucetError> {
         faucet_core::idempotency::check_overwrite_run_token(token)?;
-        let dir = self.dir.join(self.template.swap_run_dir_name(Some(token)));
+        let dir = self.dir.join(
+            self.template
+                .swap_run_dir_name_in(Some(token), self.legacy_names),
+        );
         if self.run_swap.get_or_init(|| dir.clone()) != &dir {
             return Err(FaucetError::Config(
                 "file sink: already joined another overwrite run".into(),
@@ -754,9 +769,49 @@ impl StorageBackend for LocalBackend {
         Ok(())
     }
 
+    fn legacy_view(&self) -> Option<std::sync::Arc<dyn StorageBackend>> {
+        if self.legacy_names
+            || self.template.legacy_swap_dir_name() == self.template.swap_dir_name()
+        {
+            return None;
+        }
+        let mut view = self.clone();
+        view.legacy_names = true;
+        view.swap = self.dir.join(self.template.legacy_swap_dir_name());
+        view.run_swap = std::sync::OnceLock::new();
+        Some(std::sync::Arc::new(view))
+    }
+
+    async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
+        let legacy = self.template.legacy_swap_dir_name();
+        if self.legacy_names || legacy == self.template.swap_dir_name() {
+            return Ok(Vec::new());
+        }
+        let dir = self.dir.clone();
+        self.fs(move || {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(io_err("listing", &dir, e)),
+            };
+            let mut found: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.strip_prefix(&legacy)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+                .collect();
+            found.sort();
+            Ok(found)
+        })
+        .await
+    }
+
     async fn swap_runs(&self) -> Result<Vec<String>, FaucetError> {
         let dir = self.dir.clone();
         let template = self.template.clone();
+        let legacy = self.legacy_names;
         self.fs(move || {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
@@ -767,7 +822,9 @@ impl StorageBackend for LocalBackend {
             for entry in entries {
                 let entry = entry.map_err(|e| io_err("listing", &dir, e))?;
                 let name = entry.file_name();
-                let Some(token) = name.to_str().and_then(|name| template.swap_run_token(name))
+                let Some(token) = name
+                    .to_str()
+                    .and_then(|name| template.swap_run_token_in(name, legacy))
                 else {
                     continue;
                 };
@@ -1145,6 +1202,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_swap_areas_are_listed_only_for_a_changed_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        // A safe template keeps its tag: nothing is ever "legacy".
+        std::fs::create_dir(dir.path().join(template().legacy_swap_dir_name())).unwrap();
+        assert!(
+            backend(dir.path(), false)
+                .legacy_swap_areas()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // An unsafe character adds a digest, so the old lossy name is reported.
+        let odd = NameTemplate {
+            name: "x y-{part}.jsonl".into(),
+        };
+        let old = odd.legacy_swap_dir_name();
+        assert_ne!(old, odd.swap_dir_name());
+        std::fs::create_dir(dir.path().join(&old)).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{old}.run-67000000abcdef"))).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{old}x"))).unwrap();
+        let b = LocalBackend::new(&dir.path().to_string_lossy(), &odd, false);
+        assert_eq!(
+            b.legacy_swap_areas().await.unwrap(),
+            vec![old.clone(), format!("{old}.run-67000000abcdef")]
+        );
+        let empty = LocalBackend::new(&dir.path().join("none").to_string_lossy(), &odd, false);
+        assert!(empty.legacy_swap_areas().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn overwrite_runs_join_once_and_surface_listing_and_removal_errors() {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), true);
@@ -1205,9 +1292,12 @@ mod tests {
             second.try_execution_fence().await.unwrap(),
             ExecutionFenceAttempt::Busy
         ));
+        // A literal `f-_part_` is a different output from `f-{part}`: its swap
+        // area carries a digest now, so it no longer shares the fence (FILES-L9;
+        // the aliasing this used to assert was the defect).
         assert!(matches!(
             colliding.try_execution_fence().await.unwrap(),
-            ExecutionFenceAttempt::Busy
+            ExecutionFenceAttempt::Held(_)
         ));
         fence
             .scope(fence.scope(second.write_side_file("ledger", "held")))

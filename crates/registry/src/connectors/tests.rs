@@ -1600,3 +1600,73 @@ fn rest_bookmarks_are_versioned_with_the_per_entry_shape() {
         source_state_schema("rest")
     );
 }
+
+#[test]
+fn a_built_in_schema_is_generated_once_and_equal_each_time() {
+    let kind = source_kinds()
+        .into_iter()
+        .next()
+        .expect("a source is compiled in");
+    let first = source_schema(kind).unwrap();
+    let again = source_schema(kind).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first, source_schema_uncached(kind).unwrap());
+    // A role does not borrow another role's entry.
+    assert!(source_schema("no-such-kind").is_err());
+}
+
+/// PLATFORM-L5: the unknown-key gate over a built-in kind's remembered keys
+/// answers what the schema walk answers, for every compiled kind and for
+/// configs that are empty, typo'd, fully declared, executor-injected or not
+/// objects. Asked twice, so the second answer comes from the memo.
+#[test]
+fn the_remembered_key_gate_equals_the_schema_walk_for_every_builtin_kind() {
+    for (role, kinds) in [("source", source_kinds()), ("sink", sink_kinds())] {
+        for kind in kinds {
+            let Ok(schema) = (if role == "source" {
+                source_schema(kind)
+            } else {
+                sink_schema(kind)
+            }) else {
+                continue;
+            };
+            let declared: Vec<String> = schema_known_keys(&schema)
+                .map(|k| k.into_iter().collect())
+                .unwrap_or_default();
+            let mut all = serde_json::Map::new();
+            for k in &declared {
+                all.insert(k.clone(), json!(1));
+            }
+            let mut one = serde_json::Map::new();
+            if let Some(k) = declared.first() {
+                one.insert(k.clone(), json!(1));
+            }
+            let mut typo = one.clone();
+            typo.insert("definitely_not_a_key".into(), json!(1));
+            let mut near = serde_json::Map::new();
+            if let Some(k) = declared.first() {
+                near.insert(format!("{k}x"), json!(1));
+            }
+            let mut injected = all.clone();
+            injected.insert("_overwrite_staging".into(), json!(true));
+            for config in [
+                json!({}),
+                Value::Object(one),
+                Value::Object(all),
+                Value::Object(typo),
+                Value::Object(near),
+                Value::Object(injected),
+                json!("${vars.x}"),
+                json!(null),
+            ] {
+                let want = reject_unknown_config_keys(role, kind, "row", &config, &schema)
+                    .map_err(|e| e.to_string());
+                for _ in 0..2 {
+                    let got = reject_unknown_builtin_keys(role, kind, "row", &config)
+                        .map_err(|e| e.to_string());
+                    assert_eq!(got, want, "{role} {kind} {config}");
+                }
+            }
+        }
+    }
+}

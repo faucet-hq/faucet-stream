@@ -768,6 +768,11 @@ struct Attempt {
 /// [`insert_header`] for a value that may carry a credential: it is marked
 /// sensitive, so it is redacted from debug output and dropped on a redirect to
 /// another origin.
+/// Most of a non-success response body read so a `retry_on_response` rule can
+/// match it. A larger body is cut; a rule that needs the missing tail does not
+/// match, which falls through to the ordinary error (the safe direction).
+const RETRY_RULE_BODY_MAX: usize = 1 << 20;
+
 fn insert_sensitive_header(
     headers: &mut HeaderMap,
     name: &str,
@@ -1295,10 +1300,7 @@ impl RestDriver {
             .as_deref()
             .map(ReplicationKey::parse)
             .transpose()?;
-        let calls = CallSlot::new(match config.timeout {
-            Some(t) => CallContext::new().with_timeout(t),
-            None => CallContext::new(),
-        });
+        let calls = CallSlot::new(CallContext::new().with_request_timeout(config.timeout));
         Ok(Self {
             config,
             client: builder.build()?,
@@ -1336,7 +1338,24 @@ impl RestDriver {
         headers: &HeaderMap,
         body: &str,
     ) -> Option<FaucetError> {
-        let m = crate::retry::matcher::find_match(
+        self.classify_retry_response_in(
+            status,
+            url,
+            headers,
+            &crate::retry::matcher::ResponseBody::new(body),
+        )
+    }
+
+    /// [`classify_retry_response`](Self::classify_retry_response) over a body
+    /// whose JSON is parsed at most once.
+    fn classify_retry_response_in(
+        &self,
+        status: u16,
+        url: &str,
+        headers: &HeaderMap,
+        body: &crate::retry::matcher::ResponseBody<'_>,
+    ) -> Option<FaucetError> {
+        let m = crate::retry::matcher::find_match_in(
             &self.config.retry_on_response,
             status,
             headers,
@@ -1358,7 +1377,7 @@ impl RestDriver {
                 "retry_on_response matched {hits} consecutive time(s); retries exhausted"
             );
             let url = faucet_core::redact_uri_credentials(url);
-            let shown = truncated_body(body);
+            let shown = truncated_body(body.text());
             return Some(FaucetError::Source(if hits == 0 {
                 format!(
                     "rest: HTTP {status} from {url} matched retry_on_response; not retried: \
@@ -1374,7 +1393,7 @@ impl RestDriver {
         let retry_after = headers
             .contains_key(reqwest::header::RETRY_AFTER)
             .then(|| parse_retry_after(headers));
-        let wait = match m.wait(headers, body, retry_after, self.retry_policy.base, hits) {
+        let wait = match m.wait_in(headers, body, retry_after, self.retry_policy.base, hits) {
             Ok(w) => w,
             Err(e) => {
                 self.reset_matcher_hits();
@@ -1407,15 +1426,22 @@ impl RestDriver {
         if !self.has_success_rules() {
             return None;
         }
-        let text = String::from_utf8_lossy(body);
-        if crate::retry::matcher::find_match(&self.config.retry_on_response, status, headers, &text)
-            .is_none()
+        // One body, one JSON parse: the match, the retry verdict and the wait
+        // all read it.
+        let shared = crate::retry::matcher::ResponseBody::new(String::from_utf8_lossy(body));
+        if crate::retry::matcher::find_match_in(
+            &self.config.retry_on_response,
+            status,
+            headers,
+            &shared,
+        )
+        .is_none()
         {
             self.reset_matcher_hits();
             return None;
         }
-        // A rule matched just above, so `classify_retry_response` always answers.
-        self.classify_retry_response(status, url, headers, &text)
+        // A rule matched just above, so `classify_retry_response_in` always answers.
+        self.classify_retry_response_in(status, url, headers, &shared)
     }
 
     /// Count one `retry_on_response` match for the current backend call and
@@ -2073,8 +2099,14 @@ impl RestDriver {
                 let now = self.run_now();
                 let step = win.step_duration()?;
                 let lookback = win.lookback_duration()?;
-                let (windows, truncated) =
-                    faucet_core::enumerate_windows(start_instant, now, step, lookback, win.max_windows);
+                let (windows, truncated) = faucet_core::enumerate_windows_granular(
+                    start_instant,
+                    now,
+                    step,
+                    lookback,
+                    win.max_windows,
+                    win.granularity_duration()?,
+                );
                 if truncated {
                     tracing::warn!(
                         max_windows = win.max_windows,
@@ -2129,6 +2161,8 @@ impl RestDriver {
                 }
                 let mut pages_fetched = 0usize;
                 let mut running_max: Option<Value> = effective_start.clone();
+                // Until a page observes a value, `running_max` is the seed.
+                let mut running_is_seed = running_max.is_some();
                 // #547: the terminal cursor to persist as this run's bookmark.
                 let mut running_cursor: Option<Value> = effective_start.clone();
                 let mut bookmark_emitted = false;
@@ -2272,9 +2306,13 @@ impl RestDriver {
                         };
                         if let Some(page_max) = page_max {
                             running_max = Some(match running_max.take() {
+                                Some(prev) if running_is_seed => {
+                                    faucet_core::replication::max_over_seed(prev, page_max)
+                                }
                                 Some(prev) => max_value(prev, page_max),
                                 None => page_max,
                             });
+                            running_is_seed = false;
                         }
                     }
 
@@ -2599,7 +2637,11 @@ impl RestDriver {
                 name: bind.name.clone(),
                 path: bind.path.clone(),
                 value_type: bind.value_type,
-                rendered: bind.render(bm)?,
+                rendered: if bind.into == faucet_core::BindTarget::Path {
+                    bind.render_path(bm)?
+                } else {
+                    bind.render(bm)?
+                },
             })),
             None => Ok(None),
         }
@@ -2728,7 +2770,7 @@ impl RestDriver {
         let status = resp.status();
         if !status.is_success() && !self.config.retry_on_response.is_empty() {
             let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+            let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
             if let Some(e) = self.classify_retry_response(status.as_u16(), url, &headers, &text) {
                 return Err(e);
             }
@@ -3601,7 +3643,7 @@ impl RestDriver {
         if !status.is_success() && !self.config.retry_on_response.is_empty() {
             let headers = resp.headers().clone();
             let resp_url = redact_error_url(resp.url(), &self.config.auth);
-            let text = resp.text().await.unwrap_or_default();
+            let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
             if let Some(e) =
                 self.classify_retry_response(status.as_u16(), &resp_url, &headers, &text)
             {
@@ -3648,7 +3690,11 @@ impl RestDriver {
             // sensitive like a Bearer/Basic header and would otherwise leak on
             // any 4xx/5xx (audit #321 L2).
             let resp_url = redact_error_url(resp.url(), &self.config.auth);
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = faucet_core::http::bounded_error_text(
+                resp,
+                faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+            )
+            .await;
             return Err(http_status_error(status.as_u16(), resp_url, body_text));
         }
         if !self.has_success_rules() {
@@ -3698,7 +3744,14 @@ impl RestDriver {
         // extraction passes it straight through. `validate()` guarantees
         // pagination is `none`, so a single response is fetched.
         let body: Value = match self.config.response_format {
-            crate::config::ResponseFormat::Json => faucet_core::fidelity::from_slice(&bytes)?,
+            // Json, Excel and Jsonl parse on a blocking thread from 1 MiB up
+            // (the body is moved in; the parsers are the same functions).
+            crate::config::ResponseFormat::Json => {
+                faucet_core::http::decode_blocking(bytes, |b| {
+                    faucet_core::fidelity::from_slice(b).map_err(FaucetError::from)
+                })
+                .await?
+            }
             crate::config::ResponseFormat::Csv => Value::Array(
                 crate::format::parse_csv_with_nulls(
                     &bytes,
@@ -3711,14 +3764,19 @@ impl RestDriver {
                 )
                 .await?,
             ),
-            crate::config::ResponseFormat::Excel => Value::Array(crate::format::parse_excel(
-                &bytes,
-                self.config.excel_sheet.as_deref(),
-                self.config.excel_header_row,
-            )?),
-            crate::config::ResponseFormat::Jsonl => {
-                Value::Array(crate::format::parse_jsonl(&bytes)?)
+            crate::config::ResponseFormat::Excel => {
+                let sheet = self.config.excel_sheet.clone();
+                let header_row = self.config.excel_header_row;
+                Value::Array(
+                    faucet_core::http::decode_blocking(bytes, move |b| {
+                        crate::format::parse_excel(b, sheet.as_deref(), header_row)
+                    })
+                    .await?,
+                )
             }
+            crate::config::ResponseFormat::Jsonl => Value::Array(
+                faucet_core::http::decode_blocking(bytes, crate::format::parse_jsonl).await?,
+            ),
         };
         Ok((body, resp_headers))
     }
@@ -3789,24 +3847,9 @@ fn plain_rate_limit(headers: &HeaderMap) -> FaucetError {
 
 fn parse_retry_after(headers: &HeaderMap) -> Duration {
     const DEFAULT: Duration = Duration::from_secs(60);
-    let Some(raw) = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    else {
-        return DEFAULT;
-    };
-    // delta-seconds form.
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Duration::from_secs(secs);
-    }
-    // HTTP-date form (IMF-fixdate / RFC 850 / asctime).
-    if let Ok(when) = httpdate::parse_http_date(raw) {
-        return when
-            .duration_since(std::time::SystemTime::now())
-            .unwrap_or(Duration::ZERO);
-    }
-    DEFAULT
+    // Seconds, fractional seconds or an HTTP date measured against the
+    // response's own `Date` (the shared core reader).
+    faucet_core::util::retry_after(headers).unwrap_or(DEFAULT)
 }
 
 /// Whether `path` addresses something in `body`, telling "no records" from "the
@@ -4468,7 +4511,7 @@ impl RestDriver {
             let code = status.as_u16();
             let resp_headers = resp.headers().clone();
             if !self.config.retry_on_response.is_empty() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = faucet_core::http::bounded_error_text(resp, RETRY_RULE_BODY_MAX).await;
                 if let Some(e) =
                     self.classify_retry_response(code, &final_url, &resp_headers, &text)
                 {
@@ -4492,8 +4535,9 @@ impl RestDriver {
             });
         }
         let resp_headers = resp.headers().clone();
-        let text = resp
-            .text()
+        let text = self
+            .client
+            .text(resp)
             .await
             .map_err(|e| FaucetError::Source(format!("rest: reading {what} failed: {e}")))?;
         if let Some(e) = self.classify_success_response(

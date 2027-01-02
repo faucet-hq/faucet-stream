@@ -187,6 +187,39 @@ impl std::fmt::Debug for HttpSinkConfig {
     }
 }
 
+/// The most requests one page may have in flight.
+pub const MAX_HTTP_CONCURRENCY: usize = 1024;
+
+impl HttpSinkConfig {
+    /// Refuse values that cannot work: an empty `url`, a `batch_size` over the
+    /// cap, `concurrency` outside `1..=`[`MAX_HTTP_CONCURRENCY`], a zero
+    /// `timeout` / `connect_timeout` (reqwest reads zero as already expired).
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        use faucet_core::FaucetError::Config;
+        if self.url.trim().is_empty() {
+            return Err(Config("http sink: url must not be empty".into()));
+        }
+        faucet_core::validate_batch_size(self.batch_size)?;
+        if !(1..=MAX_HTTP_CONCURRENCY).contains(&self.concurrency) {
+            return Err(Config(format!(
+                "http sink: concurrency must be between 1 and {MAX_HTTP_CONCURRENCY}, got {}",
+                self.concurrency
+            )));
+        }
+        for (name, value) in [
+            ("timeout", self.timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value == Some(std::time::Duration::ZERO) {
+                return Err(Config(format!(
+                    "http sink: {name} must be at least 1 second (null for no limit)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl HttpSinkConfig {
     /// Create a new config with the given URL and sensible defaults.
     pub fn new(url: impl Into<String>) -> Self {
@@ -407,5 +440,40 @@ mod tests {
         assert!(matches!(cfg.batch_mode, HttpBatchMode::Individual));
         assert_eq!(cfg.max_retries, 0);
         assert_eq!(cfg.concurrency, 10);
+    }
+}
+
+#[cfg(test)]
+mod api_l_validate_tests {
+    use super::*;
+
+    fn cfg(v: serde_json::Value) -> HttpSinkConfig {
+        let mut base = serde_json::json!({"url": "http://x"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(v.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn validate_refuses_what_cannot_work_and_accepts_the_boundaries() {
+        assert!(cfg(serde_json::json!({})).validate().is_ok());
+        assert!(
+            cfg(serde_json::json!({"batch_size": 1_000_000, "concurrency": 1024}))
+                .validate()
+                .is_ok()
+        );
+        assert!(cfg(serde_json::json!({"batch_size": 0})).validate().is_ok());
+        for bad in [
+            serde_json::json!({"batch_size": 1_000_001}),
+            serde_json::json!({"concurrency": 0}),
+            serde_json::json!({"concurrency": 1025}),
+            serde_json::json!({"timeout": 0}),
+            serde_json::json!({"connect_timeout": 0}),
+            serde_json::json!({"url": "  "}),
+        ] {
+            assert!(cfg(bad.clone()).validate().is_err(), "{bad}");
+        }
+        assert!(cfg(serde_json::json!({"timeout": null})).validate().is_ok());
     }
 }

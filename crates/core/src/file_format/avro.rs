@@ -215,7 +215,7 @@ pub(crate) fn read_with<R: std::io::Read>(
     let mut buf = Vec::with_capacity(chunk.min(4096));
     for datum in r {
         let datum = datum.map_err(|e| refusal(e, "avro datum"))?;
-        let json = root_to_json(&datum, &schema, &names, mode)?;
+        let json = root_to_json_owned(datum, &schema, &names, mode)?;
         budget.charge_value(&json, "an avro batch")?;
         buf.push(json);
         if buf.len() >= chunk {
@@ -382,6 +382,9 @@ pub fn datum_from_json_with(
         .map_err(|e| FaucetError::Sink(format!("json->avro: {e}")))
 }
 
+/// The borrowing form; the decoder now converts by value, and this stays as the
+/// reference the tests compare it with.
+#[cfg(test)]
 fn root_to_json(v: &Av, schema: &Schema, names: &Names, mode: Mode) -> Result<Value, FaucetError> {
     let mut stack = Vec::new();
     let resolved = resolve(schema, names)?;
@@ -393,6 +396,112 @@ fn root_to_json(v: &Av, schema: &Schema, names: &Names, mode: Mode) -> Result<Va
             m.insert(VALUE_FIELD.into(), j);
             Value::Object(m)
         }
+    })
+}
+
+/// [`root_to_json`] for a datum the caller is done with: strings, enum
+/// symbols and field names move into the result instead of being copied.
+fn root_to_json_owned(
+    v: Av,
+    schema: &Schema,
+    names: &Names,
+    mode: Mode,
+) -> Result<Value, FaucetError> {
+    let mut stack = Vec::new();
+    let resolved = resolve(schema, names)?;
+    let j = to_json_owned(v, schema, names, mode, &mut stack)?;
+    Ok(match (resolved, j) {
+        (Schema::Record(_), j @ Value::Object(_)) => j,
+        (_, j) => {
+            let mut m = Map::new();
+            m.insert(VALUE_FIELD.into(), j);
+            Value::Object(m)
+        }
+    })
+}
+
+/// [`to_json`] taking the datum by value (G-CORE-A-L7). Containers and text
+/// move; every other arm, and every case that needs the whole datum (the
+/// Arrow recursion guard, a complex union on the Arrow path), is handed to
+/// [`to_json`], so the result and the first error are the same in the same
+/// order.
+fn to_json_owned(
+    v: Av,
+    schema: &Schema,
+    names: &Names,
+    mode: Mode,
+    stack: &mut Vec<String>,
+) -> Result<Value, FaucetError> {
+    let s = resolve(schema, names)?;
+    if mode == Mode::Arrow
+        && let Some(n) = ref_name(schema)
+        && stack.contains(&n)
+    {
+        return to_json(&v, schema, names, mode, stack);
+    }
+    Ok(match (v, s) {
+        (Av::Union(i, inner), Schema::Union(u)) => {
+            let branch = u.variants().get(i as usize).ok_or_else(|| {
+                FaucetError::Source(format!("avro: union branch {i} out of range"))
+            })?;
+            if mode == Mode::Arrow && is_complex_union(u) {
+                return to_json(&Av::Union(i, inner), schema, names, mode, stack);
+            }
+            to_json_owned(*inner, branch, names, mode, stack)?
+        }
+        (Av::Union(_, inner), other) => to_json_owned(*inner, other, names, mode, stack)?,
+        (Av::String(t), _) => Value::String(t),
+        (Av::Enum(_, sym), _) => Value::String(sym),
+        (Av::Array(items), s) => {
+            let item_schema = match s {
+                Schema::Array(a) => &*a.items,
+                _ => s,
+            };
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|i| to_json_owned(i, item_schema, names, mode, stack))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        (Av::Map(m), s) => {
+            let value_schema = match s {
+                Schema::Map(m) => &*m.types,
+                _ => s,
+            };
+            let mut entries: Vec<(String, Av)> = m.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = Map::new();
+            for (k, v) in entries {
+                out.insert(k, to_json_owned(v, value_schema, names, mode, stack)?);
+            }
+            Value::Object(out)
+        }
+        (Av::Record(fields), s) => {
+            let rec = match s {
+                Schema::Record(r) => Some(r),
+                _ => None,
+            };
+            let pushed = match (mode, rec) {
+                (Mode::Arrow, Some(r)) => {
+                    stack.push(r.name.fullname(None));
+                    true
+                }
+                _ => false,
+            };
+            let mut out = Map::new();
+            for (name, fv) in fields {
+                let fs = rec
+                    .and_then(|r| r.lookup.get(&name).map(|i| &r.fields[*i].schema))
+                    .unwrap_or(&Schema::Null);
+                out.insert(name, to_json_owned(fv, fs, names, mode, stack)?);
+            }
+            if pushed {
+                stack.pop();
+            }
+            Value::Object(out)
+        }
+        (other, _) => to_json(&other, schema, names, mode, stack)?,
     })
 }
 
@@ -469,10 +578,15 @@ fn to_json(
                 Schema::Record(r) => Some(r),
                 _ => None,
             };
-            let pushed = rec.map(|r| r.name.fullname(None));
-            if let Some(n) = &pushed {
-                stack.push(n.clone());
-            }
+            // The stack only guards recursion on the Arrow path; elsewhere no
+            // name is built. One `String` per nested record, not two.
+            let pushed = match (mode, rec) {
+                (Mode::Arrow, Some(r)) => {
+                    stack.push(r.name.fullname(None));
+                    true
+                }
+                _ => false,
+            };
             let mut out = Map::new();
             for (name, fv) in fields {
                 let fs = rec
@@ -480,7 +594,7 @@ fn to_json(
                     .unwrap_or(&Schema::Null);
                 out.insert(name.clone(), to_json(fv, fs, names, mode, stack)?);
             }
-            if pushed.is_some() {
+            if pushed {
                 stack.pop();
             }
             Value::Object(out)
@@ -493,7 +607,7 @@ fn to_json(
             };
             let bytes = <Vec<u8>>::try_from(d)
                 .map_err(|e| FaucetError::Source(format!("avro decimal: {e}")))?;
-            Value::String(decimal_to_string(&bytes, scale))
+            Value::String(decimal_to_string(&bytes, scale)?)
         }
         (Av::BigDecimal(d), _) => Value::String(d.to_string()),
         (Av::TimeMillis(ms), _) => Value::String(time_string(i64::from(*ms) * 1_000_000, 3)?),
@@ -530,13 +644,26 @@ fn non_finite_text(f: f64) -> Value {
     )
 }
 
+/// A string value as it appears in an error: its size, never its content
+/// (the text is data and may be personal or secret).
+fn shown_text(s: &str) -> String {
+    format!("a string of {} bytes", s.len())
+}
+
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
-        return Err(format!("{s:?} is not hex (odd length)"));
+        return Err(format!("{} is not hex (odd length)", shown_text(s)));
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("{s:?} is not hex")))
+    // Decode byte pairs, never slice the text: a multi-byte character would
+    // put a slice boundary inside it (a panic), where a non-hex byte is
+    // an ordinary error the row can be dead-lettered for.
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    s.as_bytes()
+        .chunks(2)
+        .map(|pair| match (digit(pair[0]), digit(pair[1])) {
+            (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
+            _ => Err(format!("{} is not hex", shown_text(s))),
+        })
         .collect()
 }
 
@@ -587,8 +714,31 @@ fn local_string(t: i64, nanos_per_unit: i64, digits: usize) -> Result<String, Fa
     ))
 }
 
-/// Render a big-endian two's-complement unscaled integer at `scale`.
-pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
+/// The most significant bytes a decoded Avro decimal may carry (2^1024, 308
+/// digits; every real decimal is 38 to 76 digits). Rendering repeats a division
+/// over all the bytes per output digit, so the cap bounds the work per value.
+const MAX_DECIMAL_BYTES: usize = 128;
+
+/// Render a big-endian two's-complement unscaled integer at `scale`. Refuses a
+/// value of more than [`MAX_DECIMAL_BYTES`] significant bytes (redundant sign
+/// bytes do not count); the error names the size, never the value.
+pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> Result<String, FaucetError> {
+    let mut start = 0;
+    while start + 1 < bytes.len() {
+        let redundant = (bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0);
+        if !redundant {
+            break;
+        }
+        start += 1;
+    }
+    let bytes = &bytes[start..];
+    if bytes.len() > MAX_DECIMAL_BYTES {
+        return Err(FaucetError::Source(format!(
+            "avro decimal: value of {} bytes exceeds the {MAX_DECIMAL_BYTES}-byte limit",
+            bytes.len()
+        )));
+    }
     let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
     let mut mag: Vec<u8> = if negative {
         negate(bytes)
@@ -619,7 +769,7 @@ pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
         s.push('.');
         s.push_str(std::str::from_utf8(frac).expect("ascii digits"));
     }
-    s
+    Ok(s)
 }
 
 fn negate(bytes: &[u8]) -> Vec<u8> {
@@ -754,6 +904,42 @@ fn sign_extend(bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, String> {
 
 /// Encode records into one OCF, against `opts.schema` or an inferred schema.
 pub fn encode(records: &[Value], opts: &AvroOptions) -> Result<Vec<u8>, FaucetError> {
+    with_truncation(opts.allow_truncation, || encode_records(records, opts))
+}
+
+thread_local! {
+    /// Whether the conversions running on this thread may round a value down
+    /// to the schema's time unit. Set only around a synchronous encode.
+    static ALLOW_TRUNCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with sub-unit truncation allowed or refused; the previous setting
+/// comes back afterwards, including when `f` panics.
+fn with_truncation<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALLOW_TRUNCATION.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ALLOW_TRUNCATION.with(|c| c.replace(allow)));
+    f()
+}
+
+/// The error for a value finer than the schema's unit, unless truncation is
+/// allowed (`avro.allow_truncation`).
+fn refuse_truncation(t: &str, remainder: i128) -> Result<(), String> {
+    if remainder != 0 && !ALLOW_TRUNCATION.with(std::cell::Cell::get) {
+        return Err(format!(
+            "{} has digits finer than the schema's time unit; set `avro.allow_truncation: true` \
+             to round it down",
+            shown_text(t)
+        ));
+    }
+    Ok(())
+}
+
+fn encode_records(records: &[Value], opts: &AvroOptions) -> Result<Vec<u8>, FaucetError> {
     let schema = match opts.parsed_schema()? {
         Some(s) => s,
         None => infer_schema(records)?,
@@ -867,7 +1053,16 @@ fn from_json_at(
             )
         }
         Schema::Long => Av::Long(v.as_i64().ok_or_else(|| want("an integer"))?),
-        Schema::Float => Av::Float(float_from(v).ok_or_else(|| want("a number"))? as f32),
+        Schema::Float => {
+            let x = float_from(v).ok_or_else(|| want("a number"))?;
+            let narrowed = x as f32;
+            // A finite value beyond `f32::MAX` would be written as Infinity,
+            // which reads back as a null (CORE-DATA L2).
+            if x.is_finite() && narrowed.is_infinite() {
+                return Err(format!("{}: does not fit an Avro float", at(path)));
+            }
+            Av::Float(narrowed)
+        }
         Schema::Double => Av::Double(float_from(v).ok_or_else(|| want("a number"))?),
         Schema::Bytes => Av::Bytes(bytes_from(v, text).map_err(|e| format!("{}: {e}", at(path)))?),
         Schema::String => Av::String(match v {
@@ -903,8 +1098,15 @@ fn from_json_at(
             let mut fields = Vec::with_capacity(r.fields.len());
             for f in &r.fields {
                 let key = source_name(f);
-                let fv = obj.get(key).unwrap_or(&Value::Null);
+                let present = obj.get(key);
+                let fv = present.unwrap_or(&Value::Null);
                 let datum = match (fv, accepts_null(&f.schema, names), &f.default) {
+                    // A key that is absent takes the field's declared default,
+                    // whether or not the field could hold null; an explicit
+                    // null stays null where the schema allows it.
+                    (_, _, Some(default)) if present.is_none() => {
+                        from_json_at(default, &f.schema, names, text, AvPath::Key(&path, key))?
+                    }
                     (Value::Null, false, Some(default)) => {
                         from_json_at(default, &f.schema, names, text, AvPath::Key(&path, key))?
                     }
@@ -956,10 +1158,14 @@ fn from_json_at(
         }
         Schema::Enum(e) => {
             let sym = v.as_str().ok_or_else(|| want("an enum symbol"))?;
-            let i =
-                e.symbols.iter().position(|x| x == sym).ok_or_else(|| {
-                    format!("{}: {sym:?} is not one of {:?}", at(path), e.symbols)
-                })?;
+            let i = e.symbols.iter().position(|x| x == sym).ok_or_else(|| {
+                format!(
+                    "{}: {} is not one of {:?}",
+                    at(path),
+                    shown_text(sym),
+                    e.symbols
+                )
+            })?;
             Av::Enum(i as u32, sym.to_string())
         }
         Schema::Fixed(x) => {
@@ -1005,15 +1211,15 @@ fn from_json_at(
             let t = v.as_str().ok_or_else(|| want("a UUID string"))?;
             Av::Uuid(
                 apache_avro::Uuid::parse_str(t)
-                    .map_err(|_| format!("{}: {t:?} is not a UUID", at(path)))?,
+                    .map_err(|_| format!("{}: {} is not a UUID", at(path), shown_text(t)))?,
             )
         }
         Schema::Date => Av::Date(match v {
             Value::String(t) => {
                 let d = NaiveDate::parse_from_str(t, "%Y-%m-%d")
-                    .map_err(|_| format!("{}: {t:?} is not YYYY-MM-DD", at(path)))?;
+                    .map_err(|_| format!("{}: {} is not YYYY-MM-DD", at(path), shown_text(t)))?;
                 i32::try_from((d - EPOCH).num_days())
-                    .map_err(|_| format!("{}: {t:?} is out of range", at(path)))?
+                    .map_err(|_| format!("{}: {} is out of range", at(path), shown_text(t)))?
             }
             _ => i32::try_from(v.as_i64().ok_or_else(|| want("a date"))?)
                 .map_err(|_| format!("{}: date out of range", at(path)))?,
@@ -1084,12 +1290,16 @@ fn join(path: &str, k: &str) -> String {
     }
 }
 
+/// What a value is, for an error message: its kind and size, never its
+/// content (CORE-DATA-L9).
 fn short(v: &Value) -> String {
-    let s = v.to_string();
-    if s.len() > 60 {
-        format!("{}…", &s[..s.floor_char_boundary(60)])
-    } else {
-        s
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(_) => "a boolean".to_owned(),
+        Value::Number(_) => "a number".to_owned(),
+        Value::String(s) => shown_text(s),
+        Value::Array(a) => format!("an array of {} items", a.len()),
+        Value::Object(o) => format!("an object of {} fields", o.len()),
     }
 }
 
@@ -1114,7 +1324,7 @@ fn bytes_from(v: &Value, text: BytesText) -> Result<Vec<u8>, String> {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD
                 .decode(s)
-                .map_err(|_| format!("{s:?} is not base64"))
+                .map_err(|_| format!("{} is not base64", shown_text(s)))
         }
         Value::Array(items) => items
             .iter()
@@ -1132,10 +1342,11 @@ fn time_from(v: &Value, nanos_per_unit: i64) -> Result<i64, String> {
     match v {
         Value::String(t) => {
             let parsed = NaiveTime::parse_from_str(t, "%H:%M:%S%.f")
-                .map_err(|_| format!("{t:?} is not HH:MM:SS[.fff]"))?;
+                .map_err(|_| format!("{} is not HH:MM:SS[.fff]", shown_text(t)))?;
             let nanos = i64::from(parsed.num_seconds_from_midnight()) * 1_000_000_000
                 + i64::from(parsed.nanosecond());
-            Ok(nanos / nanos_per_unit)
+            refuse_truncation(t, i128::from(nanos.rem_euclid(nanos_per_unit)))?;
+            Ok(nanos.div_euclid(nanos_per_unit))
         }
         other => other
             .as_i64()
@@ -1163,7 +1374,7 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
         ]
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(t, f).ok())
-        .ok_or_else(|| format!("{t:?} is not an RFC 3339 / ISO 8601 timestamp"))?,
+        .ok_or_else(|| format!("{} is not an RFC 3339 / ISO 8601 timestamp", shown_text(t)))?,
     };
     let nanos = dt
         .and_utc()
@@ -1173,7 +1384,10 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
             i128::from(dt.and_utc().timestamp()) * 1_000_000_000
                 + i128::from(dt.and_utc().timestamp_subsec_nanos())
         });
-    i64::try_from(nanos / i128::from(nanos_per_unit)).map_err(|_| format!("{t:?} is out of range"))
+    refuse_truncation(t, nanos.rem_euclid(i128::from(nanos_per_unit)))?;
+    // Floor, so a value before the epoch rounds down rather than toward zero.
+    i64::try_from(nanos.div_euclid(i128::from(nanos_per_unit)))
+        .map_err(|_| format!("{} is out of range", shown_text(t)))
 }
 
 // ── Schema inference ─────────────────────────────────────────────────────────
@@ -1182,13 +1396,21 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
 pub fn infer_schema(records: &[Value]) -> Result<Schema, FaucetError> {
     let json_schema = crate::schema::infer_schema(records);
     let order = super::header_union(records);
-    let avro =
-        record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order)).map_err(FaucetError::Sink)?;
+    // Generated record names must be unique across the whole schema, or
+    // `Schema::parse` refuses it (`a_item` beside an array item of `a`).
+    let mut used: HashSet<String> = HashSet::from([INFERRED_RECORD_NAME.to_string()]);
+    let avro = record_json(INFERRED_RECORD_NAME, &json_schema, Some(&order), &mut used)
+        .map_err(FaucetError::Sink)?;
     Schema::parse(&avro)
         .map_err(|e| FaucetError::Sink(format!("avro: inferred schema is invalid: {e}")))
 }
 
-fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value, String> {
+fn record_json(
+    name: &str,
+    js: &Value,
+    order: Option<&[String]>,
+    used: &mut HashSet<String>,
+) -> Result<Value, String> {
     let props = js
         .get("properties")
         .and_then(Value::as_object)
@@ -1215,7 +1437,7 @@ fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value
                 "avro: fields {prev:?} and {key:?} both sanitize to the Avro name {clean:?}"
             ));
         }
-        let (ty, nullable) = type_json(&props[&key], &format!("{name}_{clean}"))?;
+        let (ty, nullable) = type_json(&props[&key], &format!("{name}_{clean}"), used)?;
         let mut f = Map::new();
         f.insert("name".into(), Value::String(clean.clone()));
         if nullable {
@@ -1232,7 +1454,7 @@ fn record_json(name: &str, js: &Value, order: Option<&[String]>) -> Result<Value
     Ok(json!({"type": "record", "name": name, "fields": fields}))
 }
 
-fn type_json(js: &Value, name: &str) -> Result<(Value, bool), String> {
+fn type_json(js: &Value, name: &str, used: &mut HashSet<String>) -> Result<(Value, bool), String> {
     let types: HashSet<&str> = match js.get("type") {
         Some(Value::String(t)) => std::iter::once(t.as_str()).collect(),
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
@@ -1249,14 +1471,24 @@ fn type_json(js: &Value, name: &str) -> Result<(Value, bool), String> {
         ["array"] => {
             let items = match js.get("items") {
                 Some(i) => {
-                    let (t, n) = type_json(i, &format!("{name}_item"))?;
+                    let (t, n) = type_json(i, &format!("{name}_item"), used)?;
                     if n { json!(["null", t]) } else { t }
                 }
                 None => json!(["null", "string"]),
             };
             json!({"type": "array", "items": items})
         }
-        ["object"] => record_json(name, js, None)?,
+        ["object"] => {
+            // The first use of a generated name keeps it; a later one gets a
+            // numeric suffix, in the fixed field order.
+            let mut unique = name.to_string();
+            let mut n = 2;
+            while !used.insert(unique.clone()) {
+                unique = format!("{name}_{n}");
+                n += 1;
+            }
+            record_json(&unique, js, None, used)?
+        }
         _ => json!("string"),
     };
     Ok((ty, nullable))
@@ -1468,6 +1700,92 @@ pub(crate) fn read_batches_checked<R: std::io::Read>(
 
 #[cfg(test)]
 mod tests {
+    /// G-CORE-A-L7: the by-value conversion gives the result (or the error) of
+    /// the by-reference one for every datum shape, in both modes, including a
+    /// recursive record and a complex union on the Arrow path.
+    #[test]
+    fn owned_avro_conversion_equals_the_borrowing_one() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"R","fields":[
+                {"name":"s","type":"string"},
+                {"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}},
+                {"name":"n","type":["null","string"]},
+                {"name":"cx","type":["null","string","long"]},
+                {"name":"arr","type":{"type":"array","items":"string"}},
+                {"name":"m","type":{"type":"map","values":{"type":"array","items":"long"}}},
+                {"name":"b","type":"bytes"},
+                {"name":"d","type":{"type":"int","logicalType":"date"}},
+                {"name":"next","type":["null","R"]}]}"#,
+        )
+        .unwrap();
+        let names = named(&schema);
+        let inner = Av::Record(vec![
+            ("s".into(), Av::String("in".into())),
+            ("e".into(), Av::Enum(0, "A".into())),
+            ("n".into(), Av::Union(0, Box::new(Av::Null))),
+            ("cx".into(), Av::Union(0, Box::new(Av::Null))),
+            ("arr".into(), Av::Array(vec![])),
+            ("m".into(), Av::Map(Default::default())),
+            ("b".into(), Av::Bytes(vec![])),
+            ("d".into(), Av::Date(1)),
+            ("next".into(), Av::Union(0, Box::new(Av::Null))),
+        ]);
+        let datum = Av::Record(vec![
+            ("s".into(), Av::String("héllo".into())),
+            ("e".into(), Av::Enum(1, "B".into())),
+            ("n".into(), Av::Union(1, Box::new(Av::String("x".into())))),
+            ("cx".into(), Av::Union(2, Box::new(Av::Long(5)))),
+            (
+                "arr".into(),
+                Av::Array(vec![Av::String("p".into()), Av::String("q".into())]),
+            ),
+            (
+                "m".into(),
+                Av::Map(
+                    [
+                        ("z".to_string(), Av::Array(vec![Av::Long(1)])),
+                        ("a".to_string(), Av::Array(vec![])),
+                        ("m".to_string(), Av::Array(vec![Av::Long(2), Av::Long(3)])),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            ),
+            ("b".into(), Av::Bytes(vec![0, 255, 7])),
+            ("d".into(), Av::Date(19000)),
+            ("next".into(), Av::Union(1, Box::new(inner))),
+        ]);
+        // A datum with a date out of range fails at the same place either way.
+        let broken = Av::Record(vec![
+            ("s".into(), Av::String("x".into())),
+            ("e".into(), Av::Enum(0, "A".into())),
+            ("d".into(), Av::Date(i32::MAX)),
+            ("arr".into(), Av::Array(vec![Av::String("y".into())])),
+        ]);
+        for mode in [Mode::Record, Mode::Arrow] {
+            for d in [&datum, &broken] {
+                let old = root_to_json(d, &schema, &names, mode);
+                let new = root_to_json_owned(d.clone(), &schema, &names, mode);
+                match (old, new) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{mode:?}"),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                    (a, b) => panic!("{mode:?}: {a:?} vs {b:?}"),
+                }
+            }
+            let ok = root_to_json_owned(datum.clone(), &schema, &names, mode).unwrap();
+            assert_eq!(
+                ok["m"].as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["a", "m", "z"]
+            );
+        }
+        // A non-record root is wrapped the same way.
+        let long = Schema::Long;
+        assert_eq!(
+            root_to_json_owned(Av::Long(3), &long, &Names::new(), Mode::Record).unwrap(),
+            root_to_json(&Av::Long(3), &long, &Names::new(), Mode::Record).unwrap()
+        );
+    }
+
     #[test]
     fn union_branch_rank_matches_an_array_to_an_array_branch() {
         let arr = Schema::parse_str(r#"{"type":"array","items":"long"}"#).unwrap();
@@ -1721,6 +2039,7 @@ mod tests {
             let opts = AvroOptions {
                 schema: Some(logical_schema()),
                 codec,
+                ..Default::default()
             };
             let bytes = encode(&[logical_record()], &opts).expect("encode");
             let back = decode(&bytes, &AvroOptions::default()).expect("decode");
@@ -1873,24 +2192,32 @@ mod tests {
         ];
         for (text, scale) in cases {
             let bytes = decimal_from_str(text, scale, 60).expect(text);
-            assert_eq!(decimal_to_string(&bytes, scale), text, "{text}");
+            assert_eq!(decimal_to_string(&bytes, scale).unwrap(), text, "{text}");
         }
         assert_eq!(
-            decimal_to_string(&decimal_from_str("1.5e1", 1, 5).expect("exp"), 1),
+            decimal_to_string(&decimal_from_str("1.5e1", 1, 5).expect("exp"), 1).unwrap(),
             "15.0"
         );
         assert_eq!(
-            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2),
+            decimal_to_string(&decimal_from_str("1.230", 2, 5).expect("trailing zero"), 2).unwrap(),
             "1.23"
         );
         assert!(decimal_from_str("1.234", 2, 5).is_err());
+        // An oversize value is refused; redundant sign bytes do not count.
+        assert!(decimal_to_string(&[0x01; 129], 0).is_err());
+        let mut padded = vec![0x00; 200];
+        padded.push(0x05);
+        assert_eq!(decimal_to_string(&padded, 0).unwrap(), "5");
+        let mut negative = vec![0xff; 200];
+        negative.push(0xfb);
+        assert_eq!(decimal_to_string(&negative, 0).unwrap(), "-5");
         // A huge exponent is refused before any padding (CORE-35).
         for huge in ["1e18", "1e9223372036854775807", "-5e400000000000"] {
             let err = decimal_from_str(huge, 2, 10).unwrap_err();
             assert!(err.contains("precision"), "{huge}: {err}");
         }
         assert_eq!(
-            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2),
+            decimal_to_string(&decimal_from_str("0e400000000000", 2, 5).expect("zero"), 2).unwrap(),
             "0.00"
         );
         assert!(decimal_from_str("1e-9223372036854775807", 2, 5).is_err());
@@ -2035,7 +2362,89 @@ mod tests {
         let un = parse_schema(&json!(["long", "boolean"])).unwrap();
         assert!(from_json(&json!("x"), &un, &names, BytesText::Hex, "u").is_err());
         assert!(from_json(&Value::Null, &un, &names, BytesText::Hex, "u").is_err());
-        assert!(short(&json!("x".repeat(100))).ends_with('…'));
+        // Error text names a value's kind and size, never its content.
+        assert_eq!(short(&json!("x".repeat(100))), "a string of 100 bytes");
+    }
+
+    /// G-CORE-A-L2, L3, GAP7-L3: a float that does not fit is an error, an absent
+    /// key takes the declared default, non-ASCII "hex" is an error not a panic,
+    /// and a value before the epoch floors.
+    #[test]
+    fn writer_conversions_refuse_instead_of_corrupting() {
+        let names = Names::default();
+        let float = Schema::Float;
+        assert!(from_json(&json!(1e39), &float, &names, BytesText::Hex, "f").is_err());
+        assert!(from_json(&json!(1.5), &float, &names, BytesText::Hex, "f").is_ok());
+        assert!(unhex("aéb").is_err());
+        assert!(unhex("zz").is_err());
+        assert_eq!(unhex("0aFf").unwrap(), vec![0x0a, 0xff]);
+        let err = unhex("zzzz").unwrap_err();
+        assert!(!err.contains("zzzz"), "{err}");
+        let schema = parse_schema(&json!({
+            "type": "record", "name": "r",
+            "fields": [{"name": "s", "type": ["string", "null"], "default": "new"}]
+        }))
+        .unwrap();
+        let datum = datum_from_json(&json!({}), &schema).unwrap();
+        let back = datum_to_json(&datum, &schema).unwrap();
+        assert_eq!(back["s"], json!("new"));
+        let datum = datum_from_json(&json!({"s": null}), &schema).unwrap();
+        assert_eq!(datum_to_json(&datum, &schema).unwrap()["s"], Value::Null);
+        // 1969-12-31T23:59:59.9995Z to milliseconds is -1, not 0.
+        assert!(
+            ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).is_err(),
+            "a sub-unit value is refused by default"
+        );
+        assert_eq!(
+            with_truncation(true, || ts_from(
+                &json!("1969-12-31T23:59:59.9995Z"),
+                1_000_000,
+                true
+            ))
+            .unwrap(),
+            -1
+        );
+    }
+
+    #[test]
+    fn generated_record_names_stay_unique_across_the_inferred_schema() {
+        // `a: [{x}]` names its item record `faucet_record_a_item`, the same
+        // name the object field `a_item` would get.
+        let recs = vec![json!({"a": [{"x": 1}], "a_item": {"y": "s"}})];
+        let bytes = encode(&recs, &AvroOptions::default()).expect("infers and parses");
+        let back = decode(&bytes, &AvroOptions::default()).unwrap();
+        assert_eq!(back, recs);
+    }
+
+    #[test]
+    fn a_value_finer_than_the_time_unit_is_refused_unless_truncation_is_allowed() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "t", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+            {"name": "d", "type": {"type": "int", "logicalType": "time-millis"}}
+        ]});
+        let fine = json!({"t": "2024-01-02T03:04:05.123456Z", "d": "12:00:00.123456"});
+        let exact = json!({"t": "2024-01-02T03:04:05.123Z", "d": "12:00:00.123"});
+        let strict = AvroOptions {
+            schema: Some(schema.clone()),
+            ..Default::default()
+        };
+        let err = encode(std::slice::from_ref(&fine), &strict)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_truncation"), "{err}");
+        assert!(!err.contains("123456"), "no data in the message: {err}");
+        assert!(encode(std::slice::from_ref(&exact), &strict).is_ok());
+        let lenient = AvroOptions {
+            schema: Some(schema),
+            allow_truncation: true,
+            ..Default::default()
+        };
+        let bytes = encode(&[fine], &lenient).expect("allowed");
+        let back = decode(&bytes, &AvroOptions::default()).unwrap();
+        assert_eq!(back[0]["d"], json!("12:00:00.123"));
+        // The setting is restored after the encode.
+        assert!(encode(&[exact], &strict).is_ok());
+        assert!(!ALLOW_TRUNCATION.with(std::cell::Cell::get));
     }
 
     #[test]
@@ -2204,7 +2613,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("`items[1].n`: expected an integer, got \"x\""),
+            e.contains("`items[1].n`: expected an integer, got a string of 1 bytes"),
             "{e}"
         );
         let e = datum_from_json(&json!({"items": [{"n": 1, "m": {"k": "v"}}]}), &schema)
@@ -2238,7 +2647,7 @@ mod tests {
             Ok(Av::Union(0, b)) if *b == Av::Long(5)
         ));
         let e = from_json(&json!("x"), &only, &names, BytesText::Hex, "u").unwrap_err();
-        assert_eq!(e, "`u`: expected an integer, got \"x\"");
+        assert_eq!(e, "`u`: expected an integer, got a string of 1 bytes");
         let two = Schema::parse_str(r#"["null","string","long"]"#).unwrap();
         assert!(matches!(
             from_json(&json!(42), &two, &names, BytesText::Hex, "u"),

@@ -285,6 +285,30 @@ impl AsyncFileReader for S3RangeReader {
         self.fetch(range).boxed()
     }
 
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ParquetError>> {
+        async move {
+            // Every original range is validated before any request.
+            for r in &ranges {
+                if r.end > r.start {
+                    check_range(&self.key, r, self.len, self.max_range_bytes)?;
+                }
+            }
+            let max_merged = self.max_range_bytes.min(32 << 20);
+            let this = &*self;
+            faucet_core::file_format::ranges::get_coalesced(
+                &ranges,
+                faucet_core::file_format::ranges::DEFAULT_COALESCE_GAP,
+                max_merged,
+                |r| this.fetch(r).boxed(),
+            )
+            .await
+        }
+        .boxed()
+    }
+
     fn get_metadata<'a>(
         &'a mut self,
         options: Option<&'a ArrowReaderOptions>,

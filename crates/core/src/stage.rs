@@ -922,28 +922,54 @@ impl CompiledCdcUnwrap {
         Ok(Self { spec: spec.clone() })
     }
 
-    fn apply(&self, rec: Value) -> Result<Vec<Value>, FaucetError> {
+    fn apply(&self, mut rec: Value) -> Result<Vec<Value>, FaucetError> {
         let s = &self.spec;
-        let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
-        if s.drop_ops.iter().any(|d| d == op) {
+        // The op is read through a borrow each time it is needed (it is a
+        // string, so moving the row images out never touches it).
+        let op_of = |rec: &Value| -> String {
+            rec.get(&s.op_field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let (is_drop, is_delete) = {
+            let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
+            (
+                s.drop_ops.iter().any(|d| d == op),
+                s.delete_ops.iter().any(|d| d == op),
+            )
+        };
+        if is_drop {
             return Ok(vec![]);
         }
-        let is_delete = s.delete_ops.iter().any(|d| d == op);
-        let row = if is_delete {
-            match rec.get(&s.before_field) {
-                Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                _ => match rec.get(&s.key_field) {
-                    Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                    _ => None,
-                },
-            }
-        } else {
-            match rec.get(&s.after_field) {
-                Some(Value::Object(m)) => Some(Value::Object(m.clone())),
-                _ => None,
+        // The row image is moved out of the envelope instead of cloned. The
+        // `before` image and the `schema` / `table` names are read again later
+        // for non-deletes, so an image configured under one of those names is
+        // still cloned.
+        let shared = |field: &str| {
+            field == s.before_field
+                || field == s.key_field && !is_delete
+                || field == "schema"
+                || field == "table"
+        };
+        let mut take = |field: &str| -> Option<Value> {
+            let slot = rec
+                .as_object_mut()?
+                .get_mut(field)
+                .filter(|v| v.is_object())?;
+            if shared(field) && !(is_delete && field == s.before_field) {
+                Some(slot.clone())
+            } else {
+                Some(std::mem::take(slot))
             }
         };
+        let row = if is_delete {
+            take(&s.before_field).or_else(|| take(&s.key_field))
+        } else {
+            take(&s.after_field)
+        };
         let Some(Value::Object(mut map)) = row else {
+            let op = op_of(&rec);
             let what = if is_delete {
                 format!(
                     "a delete event (op {op:?}) has no `{}` object and no `{}` object to take its key from",
@@ -969,6 +995,7 @@ impl CompiledCdcUnwrap {
         };
         let elided = map.remove(CDC_UNCHANGED_TOAST_FIELD);
         if !is_delete {
+            let op = rec.get(&s.op_field).and_then(Value::as_str).unwrap_or("");
             self.complete_partial_row(&rec, &mut map, elided, op)?;
         }
         let marker = if is_delete { "d" } else { "u" };
@@ -1086,9 +1113,11 @@ pub struct UnpivotSpec {
     /// Fields copied verbatim onto every output row.
     #[serde(default)]
     pub id_fields: Vec<String>,
-    /// Name of the emitted key column (holds the column name / entry key).
+    /// Name of the emitted key column (holds the column name / entry key). Must
+    /// differ from `value_name` and from every `id_fields` entry.
     pub key_name: String,
-    /// Name of the emitted value column (holds the cell / entry value).
+    /// Name of the emitted value column (holds the cell / entry value). Must
+    /// differ from `key_name` and from every `id_fields` entry.
     pub value_name: String,
     /// Wide form: columns to unpivot. Empty = every field except `id_fields`.
     #[serde(default)]
@@ -1137,6 +1166,21 @@ impl CompiledUnpivot {
             return Err(FaucetError::Transform(
                 "unpivot: `key_name` and `value_name` must be non-empty".to_owned(),
             ));
+        }
+        if spec.key_name == spec.value_name {
+            return Err(FaucetError::Transform(format!(
+                "unpivot: key_name '{}' equals value_name; the label column would be \
+                 overwritten by the value. Give them different names",
+                spec.key_name
+            )));
+        }
+        for name in [&spec.key_name, &spec.value_name] {
+            if spec.id_fields.iter().any(|f| f == name) {
+                return Err(FaucetError::Transform(format!(
+                    "unpivot: '{name}' is also an id_field; the output column would overwrite \
+                     the id value. Rename key_name/value_name or drop it from id_fields"
+                )));
+            }
         }
         Ok(Self { spec: spec.clone() })
     }
@@ -1237,6 +1281,30 @@ pub(crate) fn run_blocking<T>(heavy: bool, f: impl FnOnce() -> T) -> T {
     } else {
         f()
     }
+}
+
+/// Whether the caller runs on a multi-thread tokio runtime, where
+/// [`run_in_place`] hands the worker's other tasks off before blocking.
+///
+/// `false` on a current-thread runtime and outside any runtime: there a
+/// blocking call would stall the only thread, so a caller that would block
+/// keeps its own off-thread route (e.g. `spawn_blocking` with owned data).
+pub fn in_place_blocking_available() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+/// Run blocking work that only borrows its inputs without pinning a runtime
+/// worker (`tokio::task::block_in_place`): the worker hands its other tasks
+/// off first, so the work needs no `'static` data and no clone to satisfy
+/// `spawn_blocking`.
+///
+/// Only call it when [`in_place_blocking_available`] is `true`; on any other
+/// runtime flavour the work runs inline and blocks the calling thread. The
+/// work runs to completion before this returns: no `.await` point inside, so a
+/// cancelled caller can never observe it half done.
+pub fn run_in_place<T>(f: impl FnOnce() -> T) -> T {
+    run_blocking(true, f)
 }
 
 tokio::task_local! {
@@ -3095,6 +3163,37 @@ mod tests {
 
     #[cfg(feature = "transform-unpivot")]
     #[test]
+    fn unpivot_refuses_name_collisions() {
+        let mut same = upspec(&[], None, &[]);
+        same.value_name = "k".into();
+        assert!(
+            same.compile()
+                .unwrap_err()
+                .to_string()
+                .contains("equals value_name")
+        );
+        let mut key_id = upspec(&["k"], None, &[]);
+        assert!(
+            key_id
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("also an id_field")
+        );
+        key_id = upspec(&["v"], None, &[]);
+        assert!(
+            key_id
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("also an id_field")
+        );
+        // An explicit column list that overlaps the ids is allowed: the id is kept.
+        assert!(upspec(&["a"], None, &["a", "b"]).compile().is_ok());
+    }
+
+    #[cfg(feature = "transform-unpivot")]
+    #[test]
     fn unpivot_non_object_passes_through() {
         // A scalar (non-object) record is emitted unchanged, never dropped.
         let out = apply_stages(json!("scalar"), &unpivot(upspec(&["id"], None, &[]))).unwrap();
@@ -3110,5 +3209,24 @@ mod tests {
         let compiled = spec.compile().unwrap();
         assert!(format!("{compiled:?}").contains("CompiledUnpivot"));
         let _ = compiled.clone();
+    }
+
+    #[test]
+    fn in_place_blocking_is_unavailable_outside_a_runtime() {
+        assert!(!in_place_blocking_available());
+        assert_eq!(run_in_place(|| 3), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn in_place_blocking_is_unavailable_on_a_current_thread_runtime() {
+        assert!(!in_place_blocking_available());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_place_blocking_runs_borrowing_work_on_a_multi_thread_runtime() {
+        assert!(in_place_blocking_available());
+        let data = [1, 2, 3];
+        let sum = run_in_place(|| data.iter().sum::<i32>());
+        assert_eq!(sum, 6);
     }
 }

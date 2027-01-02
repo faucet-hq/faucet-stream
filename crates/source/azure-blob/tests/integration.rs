@@ -261,6 +261,45 @@ async fn source_reads_json_lines_via_fetch() {
     assert_eq!(ids, vec![1, 2, 3, 4, 5]);
 }
 
+// ── A prefix that is not a whole directory lists server-side (FILES-M5) ──────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_lists_a_partial_name_prefix() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_azurite().await;
+    create_container(port).await;
+    let store = seed_store(port);
+    put_object(&store, "data/2026-05-01.jsonl", b"{\"id\":1}\n".to_vec()).await;
+    put_object(&store, "data/2026-05-02.jsonl", b"{\"id\":2}\n".to_vec()).await;
+    put_object(&store, "data/2026-04-30.jsonl", b"{\"id\":3}\n".to_vec()).await;
+    put_object(&store, "events-2026-a.jsonl", b"{\"id\":4}\n".to_vec()).await;
+    put_object(&store, "other/x.jsonl", b"{\"id\":5}\n".to_vec()).await;
+    put_object(&store, "exact.jsonl", b"{\"id\":6}\n".to_vec()).await;
+    put_object(&store, "exact.jsonl.bak", b"{\"id\":7}\n".to_vec()).await;
+
+    // A prefix naming one whole blob reads that blob (object_store itself drops
+    // a blob whose name equals the prefix), plus anything longer under it.
+    for (prefix, want) in [
+        ("data/2026-05-", vec![1, 2]),
+        ("events-2026", vec![4]),
+        ("exact.jsonl", vec![6, 7]),
+        ("data/2026-05-01.jsonl", vec![1]),
+    ] {
+        let source = AzureBlobSource::new(source_config(port).prefix(prefix))
+            .await
+            .expect("source new");
+        let mut ids: Vec<i64> = source
+            .fetch_with_context(&HashMap::new())
+            .await
+            .expect("fetch")
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, want, "prefix {prefix}");
+    }
+}
+
 // ── JSON Lines: stream_pages splits into batch_size pages ────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

@@ -358,3 +358,59 @@ async fn a_one_session_server_lists_over_a_second_connection() {
     let first = admin.read("/data/r/part-00001.jsonl").await.unwrap();
     assert_eq!(first, b"{\"a\":2}\n");
 }
+
+/// A run that crashed after writing its commit marker leaves a swap directory
+/// of its own; the next run finishes that commit and deletes the directory on
+/// the server (the directory cache forgets it), then works in a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_crashed_runs_swap_directory_is_removed_from_the_server() {
+    use faucet_core::idempotency::new_overwrite_run_token;
+    let Some((_c, port)) = server().await else {
+        return;
+    };
+    let overwrite = json!({"if_exists": "replace", "write_mode": "overwrite", "file_name": "part-{part}.jsonl"});
+    let (a, b) = (new_overwrite_run_token(), new_overwrite_run_token());
+    let open = |token: &str| {
+        sink(port, "/data/ab/", overwrite.clone())
+            .with_overwrite_run(token)
+            .unwrap()
+    };
+    let crashed = open(&a);
+    crashed.begin_overwrite().await.unwrap();
+    write_and_flush(&crashed, &[json!({"a": 1})]).await.unwrap();
+    let admin = session(port).await;
+    let area = format!("/data/ab/.faucet-overwrite-part-_part_.jsonl.run-{a}");
+    assert!(
+        admin.try_exists(&area).await.unwrap(),
+        "the swap area exists"
+    );
+    // The crashed run had written its commit marker and moved nothing.
+    let mut marker = admin
+        .create(format!("{area}/.faucet-commit"))
+        .await
+        .expect("create the marker");
+    marker
+        .write_all(b"#faucet-commit 7 0\npart-00001.jsonl")
+        .await
+        .unwrap();
+    marker.shutdown().await.unwrap();
+
+    let next = open(&b);
+    next.begin_overwrite().await.unwrap();
+    assert_eq!(
+        admin.read("/data/ab/part-00001.jsonl").await.unwrap(),
+        b"{\"a\":1}\n",
+        "the crashed commit was finished"
+    );
+    assert!(
+        !admin.try_exists(&area).await.unwrap(),
+        "its swap directory is gone from the server"
+    );
+    // The run goes on in a swap directory of its own.
+    write_and_flush(&next, &[json!({"a": 2})]).await.unwrap();
+    next.commit_overwrite().await.unwrap();
+    assert_eq!(
+        admin.read("/data/ab/part-00001.jsonl").await.unwrap(),
+        b"{\"a\":2}\n"
+    );
+}

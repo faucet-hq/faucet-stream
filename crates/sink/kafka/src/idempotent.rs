@@ -506,6 +506,7 @@ fn read_last_token_blocking(
     // folded in and discarded.
     let mut found: Vec<Option<String>> = vec![None; keys.len()];
     let mut drained: u64 = 0;
+    let mut seen_next: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
     if position_reached(&consumer, &ends) {
         // Every partition empty (or already at its watermark) — nothing to read.
         return Ok(None);
@@ -518,7 +519,16 @@ fn read_last_token_blocking(
                     *slot = fold_token_for_key(slot.take(), key, msg.payload(), wanted);
                 }
                 drained += 1;
-                if position_reached(&consumer, &ends) {
+                let next = seen_next.entry(msg.partition()).or_insert(0);
+                *next = (*next).max(msg.offset() + 1);
+                // The position check allocates a partition list, so it runs
+                // only when a partition could be near its end (trailing
+                // commit markers are a few offsets) or now and then. The
+                // position decides; this only rations the calls. A skipped
+                // call is caught by the next record or the empty-poll arm.
+                if (near_end(&seen_next, &ends) || drained.is_multiple_of(256))
+                    && position_reached(&consumer, &ends)
+                {
                     break;
                 }
             }
@@ -549,6 +559,18 @@ fn read_last_token_blocking(
     }
 
     Ok(highest_token(found))
+}
+
+/// Whether every non-empty partition has delivered a record within a few
+/// offsets of its end (the gap left by transaction markers).
+fn near_end(seen_next: &std::collections::HashMap<i32, i64>, ends: &[(i32, i64, bool)]) -> bool {
+    const MARKER_GAP: i64 = 8;
+    ends.iter().all(|(pid, high, is_empty)| {
+        *is_empty
+            || seen_next
+                .get(pid)
+                .is_some_and(|n| n.saturating_add(MARKER_GAP) >= *high)
+    })
 }
 
 /// The token with the highest sequence among those found under each key.
@@ -734,6 +756,20 @@ pub(crate) async fn abort_txn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn near_end_needs_every_non_empty_partition_close_to_its_end() {
+        use std::collections::HashMap;
+        let ends = [(0, 100, false), (1, 50, true), (2, 10, false)];
+        let mut seen = HashMap::new();
+        assert!(!super::near_end(&seen, &ends), "nothing read yet");
+        seen.insert(0, 99);
+        assert!(!super::near_end(&seen, &ends), "partition 2 unread");
+        seen.insert(2, 9);
+        assert!(super::near_end(&seen, &ends));
+        seen.insert(0, 50);
+        assert!(!super::near_end(&seen, &ends), "partition 0 far from end");
+    }
+
     use super::*;
 
     #[test]

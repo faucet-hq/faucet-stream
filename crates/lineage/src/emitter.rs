@@ -16,8 +16,12 @@ pub struct LineageEmitter {
     transport: Arc<dyn TransportTrait>,
 }
 
+/// The shortest heartbeat interval the emitter will tick at.
+const MIN_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(1);
+
 impl LineageEmitter {
     pub fn new(cfg: LineageConfig) -> Result<Arc<Self>, FaucetError> {
+        cfg.validate()?;
         if cfg.include_source_code_facet {
             tracing::warn!(
                 "lineage.include_source_code_facet is enabled — the resolved config may \
@@ -260,9 +264,17 @@ impl LineageEmitter {
         mut ctx: RunLifecycle,
         records: impl Fn() -> Option<u64> + Send + 'static,
     ) -> HeartbeatGuard {
+        use tracing::Instrument as _;
         let em = Arc::clone(self);
-        HeartbeatGuard(tokio::spawn(async move {
+        // A zero interval cannot tick (it panics the task): floor it.
+        let interval = interval.max(MIN_HEARTBEAT);
+        // The task keeps the run's span and the caller's reference policy,
+        // which a bare spawn would drop.
+        let beat = async move {
             let mut tick = tokio::time::interval(interval);
+            // After a slow send the next beat is a full interval later, so the
+            // cadence is never burstier than configured.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -273,7 +285,10 @@ impl LineageEmitter {
                 em.emit_with(EventType::Running, &ctx, known.is_some())
                     .await;
             }
-        }))
+        };
+        HeartbeatGuard(tokio::spawn(
+            faucet_core::http::inherit_reference_policy(beat).in_current_span(),
+        ))
     }
 
     /// A RUNNING heartbeat that only proves the run is alive: every beat omits

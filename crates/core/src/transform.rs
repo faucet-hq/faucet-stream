@@ -2167,12 +2167,14 @@ fn capitalize_token(s: &str) -> String {
 #[cfg(feature = "transform-select")]
 fn select_fields(value: Value, fields: &[String]) -> Value {
     match value {
-        Value::Object(map) => {
+        Value::Object(mut map) => {
             let mut out = Map::with_capacity(fields.len().min(map.len()));
             // Preserve `fields` order so downstream consumers get a stable layout.
+            // The entry is moved out of the record, not cloned (a name listed
+            // twice is taken the first time, which yields the same row).
             for f in fields {
-                if let Some(v) = map.get(f) {
-                    out.insert(f.clone(), v.clone());
+                if let Some((k, v)) = map.remove_entry(f.as_str()) {
+                    out.insert(k, v);
                 }
             }
             Value::Object(out)
@@ -2414,15 +2416,7 @@ fn cast_value(v: &Value, target: CastType) -> Result<Value, String> {
 /// Names a value's kind (and a string's length) without quoting it, for error text.
 #[cfg(any(feature = "transform-cast", feature = "transform-lookup"))]
 fn describe_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => format!("a string of {} characters", s.chars().count()),
-        Value::Number(n) if n.is_i64() || n.is_u64() => "an integer".to_owned(),
-        Value::Number(_) => "a number".to_owned(),
-        Value::Bool(_) => "a boolean".to_owned(),
-        Value::Null => "null".to_owned(),
-        Value::Array(_) => "an array".to_owned(),
-        Value::Object(_) => "an object".to_owned(),
-    }
+    crate::util::describe_value(v)
 }
 
 #[cfg(feature = "transform-cast")]
@@ -3818,6 +3812,23 @@ mod tests {
     }
 
     #[cfg(feature = "transform-select")]
+    /// CORE-PIPE-L12: fields are moved out of the record; a name listed twice or
+    /// missing, and nested values, give the same row as before.
+    #[test]
+    fn select_moves_fields_and_handles_duplicates() {
+        let rec = json!({"a": {"deep": [1, 2]}, "b": 2, "c": 3});
+        let fields = [
+            "b".to_owned(),
+            "a".to_owned(),
+            "b".to_owned(),
+            "zz".to_owned(),
+        ];
+        assert_eq!(
+            select_fields(rec, &fields),
+            json!({"b": 2, "a": {"deep": [1, 2]}})
+        );
+    }
+
     #[test]
     fn select_missing_field_is_no_op() {
         // Listed field is absent — must not introduce a null.

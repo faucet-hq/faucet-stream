@@ -28,6 +28,21 @@ impl ProfilingSink {
             p.observe_page(records);
         }
     }
+
+    /// Profile the rows a write accepted, and only those: a page a sink wrote
+    /// only in part without saying which rows is counted, not guessed.
+    fn observe_accepted(&self, accepted: crate::accounting::AcceptedRows<'_>) {
+        let rows = accepted.rows();
+        let unattributed = accepted.unattributed();
+        if let Ok(mut p) = self.profiler.lock() {
+            if !rows.is_empty() {
+                p.observe_page(rows);
+            }
+            if unattributed > 0 {
+                p.note_unprofiled(unattributed);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -41,7 +56,11 @@ impl Sink for ProfilingSink {
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch(records).await?;
-        self.observe(records);
+        self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+            records,
+            n,
+            self.inner.dedups_by_key(),
+        ));
         Ok(n)
     }
 
@@ -50,7 +69,7 @@ impl Sink for ProfilingSink {
         records: &[Value],
     ) -> Result<crate::accounting::WriteReport, FaucetError> {
         let r = self.inner.write_batch_reported(records).await?;
-        self.observe(records);
+        self.observe_accepted(crate::accounting::AcceptedRows::from_report(records, &r));
         Ok(r)
     }
 
@@ -59,7 +78,10 @@ impl Sink for ProfilingSink {
         page: &crate::governance::GovernedPage<'_>,
     ) -> Result<crate::accounting::WriteReport, FaucetError> {
         let r = self.inner.write_governed(page).await?;
-        self.observe(page.records());
+        self.observe_accepted(crate::accounting::AcceptedRows::from_report(
+            page.records(),
+            &r,
+        ));
         Ok(r)
     }
 
@@ -92,7 +114,11 @@ impl Sink for ProfilingSink {
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        self.observe(records);
+        self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+            records,
+            n,
+            self.inner.dedups_by_key(),
+        ));
         Ok(n)
     }
 
@@ -107,7 +133,7 @@ impl Sink for ProfilingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.observe(records);
+        self.observe_accepted(crate::accounting::AcceptedRows::from_report(records, &r));
         Ok(r)
     }
 
@@ -118,7 +144,11 @@ impl Sink for ProfilingSink {
     ) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch_columnar(batch).await?;
         if let Ok(values) = crate::columnar::record_batch_to_values(batch) {
-            self.observe(&values);
+            self.observe_accepted(crate::accounting::AcceptedRows::from_count_for(
+                &values,
+                n,
+                self.inner.dedups_by_key(),
+            ));
         }
         Ok(n)
     }
@@ -189,6 +219,53 @@ mod tests {
         assert_eq!(profile.rows, 4, "the rejected row is not profiled");
         assert_eq!(profile.columns["a"].nulls, 0);
         assert!(!profile.columns.contains_key("bad"));
+    }
+
+    /// CORE-DATA-L13: a sink that wrote fewer rows than offered and says so is
+    /// not profiled as if it had stored them all.
+    #[tokio::test]
+    async fn rows_a_sink_skipped_are_not_profiled() {
+        use crate::accounting::WriteReport;
+        struct Capped(WriteReport);
+        #[async_trait]
+        impl Sink for Capped {
+            async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
+                Ok(r.len().min(self.0.accepted))
+            }
+            async fn write_batch_reported(&self, _r: &[Value]) -> Result<WriteReport, FaucetError> {
+                Ok(self.0)
+            }
+        }
+        let rows = [json!({"a": 1}), json!({"a": 2}), json!({"a": 3})];
+        // Trailing cap: the leading two landed and are profiled.
+        let profiler = Arc::new(Mutex::new(Profiler::new(ProfilingSpec::default())));
+        let sink = ProfilingSink::new(
+            Box::new(Capped(
+                WriteReport::accepted(2)
+                    .with_skipped(1)
+                    .with_trailing_skips(),
+            )),
+            Arc::clone(&profiler),
+        );
+        sink.write_batch_reported(&rows).await.unwrap();
+        assert_eq!(profiler.lock().unwrap().finish().rows, 2);
+        // A skip the sink cannot place: nothing is guessed, the rows are counted.
+        let profiler = Arc::new(Mutex::new(Profiler::new(ProfilingSpec::default())));
+        let sink = ProfilingSink::new(
+            Box::new(Capped(WriteReport::accepted(2).with_skipped(1))),
+            Arc::clone(&profiler),
+        );
+        sink.write_batch_reported(&rows).await.unwrap();
+        let profile = profiler.lock().unwrap().finish();
+        assert_eq!((profile.rows, profile.unprofiled_rows), (0, 3));
+        // Keyed coalescing keeps every row's data: profiled whole.
+        let profiler = Arc::new(Mutex::new(Profiler::new(ProfilingSpec::default())));
+        let sink = ProfilingSink::new(
+            Box::new(Capped(WriteReport::accepted(2).with_coalesced(1))),
+            Arc::clone(&profiler),
+        );
+        sink.write_batch_reported(&rows).await.unwrap();
+        assert_eq!(profiler.lock().unwrap().finish().rows, 3);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! Cached HTTP client for the Confluent Schema Registry REST API.
 
-use crate::schema_registry::SchemaRegistryConfig;
+use crate::schema_registry::{SchemaRegistryConfig, fault};
 use faucet_core::FaucetError;
 use lru::LruCache;
 use serde::Deserialize;
@@ -36,6 +36,69 @@ fn default_schema_type() -> String {
 /// The most references followed from one schema, transitively.
 const MAX_REFERENCES: usize = 256;
 
+/// The largest registry response read (schemas are far smaller; Confluent's
+/// own request limit is 8 MiB).
+const SCHEMA_RESPONSE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Extra looks at an id the registry calls unknown, to ride out a follower
+/// that has not yet replicated a just-registered schema.
+const ID_NOT_FOUND_RETRIES: u32 = 2;
+
+/// Whether a 404 body is the registry's "schema not found" (`40403`) rather
+/// than a wrong URL or a gateway's own 404 page.
+fn is_id_not_found(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error_code").and_then(serde_json::Value::as_i64))
+        == Some(40403)
+}
+
+/// Split URL userinfo off `url`: credentials move into Basic auth (an explicit
+/// `auth` wins) and the base URL is kept without them, so no error text,
+/// log line or Debug output can carry the password.
+fn split_userinfo(
+    url: &str,
+    auth: Option<crate::BasicAuth>,
+) -> Result<(String, Option<crate::BasicAuth>), FaucetError> {
+    let mut parsed = url::Url::parse(url)
+        .map_err(|_| FaucetError::Config("schema_registry.url is not a valid URL".to_string()))?;
+    let mut auth = auth;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        if auth.is_none() {
+            auth = Some(crate::BasicAuth {
+                username: percent_decode(parsed.username()),
+                password: percent_decode(parsed.password().unwrap_or("")),
+            });
+        } else {
+            tracing::warn!(
+                "schema_registry.url carries credentials and `auth` is set; the URL's are ignored"
+            );
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    Ok((parsed.as_str().trim_end_matches('/').to_string(), auth))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 impl RegistrySchema {
     /// Refuse a schema registered as another type than the codec reads
     /// (`AVRO`, `PROTOBUF`, `JSON`).
@@ -57,7 +120,7 @@ impl RegistrySchema {
 /// Cloning is cheap (`Arc`); the cache is shared across clones.
 #[derive(Clone)]
 pub struct SchemaRegistryClient {
-    http: reqwest::Client,
+    http: faucet_core::http::Client,
     base_url: String,
     auth: Option<crate::BasicAuth>,
     cache: Arc<Mutex<LruCache<u32, RegistrySchema>>>,
@@ -130,20 +193,28 @@ impl SchemaRegistryClient {
         config.validate()?;
         let http = faucet_core::http::Client::builder()
             .timeout(config.request_timeout)
-            .build_reqwest()
+            .max_response_bytes(Some(SCHEMA_RESPONSE_MAX_BYTES))
+            .build()
             .map_err(|e| FaucetError::Config(format!("schema-registry HTTP client: {e}")))?;
         let capacity = NonZeroUsize::new(config.cache_capacity).unwrap();
+        let (base_url, auth) = split_userinfo(&config.url, config.auth.clone())?;
         Ok(Self {
             http,
-            base_url: config.url.trim_end_matches('/').to_string(),
-            auth: config.auth.clone(),
+            base_url,
+            auth,
             cache: Arc::new(Mutex::new(LruCache::new(capacity))),
             register_cache: Arc::new(Mutex::new(LruCache::new(capacity))),
             parsed: Arc::new(std::sync::Mutex::new(LruCache::new(capacity))),
             versions: Arc::new(Mutex::new(LruCache::new(capacity))),
             compiled: Arc::new(std::sync::Mutex::new(LruCache::new(capacity))),
             calls: Arc::new(faucet_core::CallSlot::new(
-                faucet_core::CallContext::new().without_timeout(),
+                faucet_core::CallContext::new()
+                    .without_timeout()
+                    .with_retry(faucet_core::RetryPolicy {
+                        max_attempts: 3,
+                        base: std::time::Duration::from_millis(200),
+                        ..faucet_core::RetryPolicy::default()
+                    }),
             )),
         })
     }
@@ -233,29 +304,51 @@ impl SchemaRegistryClient {
         }
 
         let url = format!("{}/schemas/ids/{schema_id}", self.base_url);
-        let schema: RegistrySchema = self
-            .calls
-            .call_once("schema", async {
-                let resp = self
-                    .apply_auth(self.http.get(&url))
-                    .send()
-                    .await
-                    .map_err(FaucetError::Http)?;
-                if !resp.status().is_success() {
+        let mut lag_retries = 0;
+        let schema = loop {
+            match self.fetch_schema(&url).await {
+                Ok(schema) => break schema,
+                Err(FaucetError::HttpStatus {
+                    status: 404, body, ..
+                }) if is_id_not_found(&body) => {
+                    // A follower that has not replicated a just-registered
+                    // schema answers 40403; look again briefly before calling
+                    // the id unknown.
+                    if lag_retries < ID_NOT_FOUND_RETRIES {
+                        lag_retries += 1;
+                        self.calls
+                            .wait(std::time::Duration::from_millis(200))
+                            .await
+                            .map_err(fault::registry)?;
+                        continue;
+                    }
+                    // The message's own writer schema id does not exist: a
+                    // property of the payload.
                     return Err(FaucetError::Source(format!(
-                        "schema registry GET {url} returned {}",
-                        resp.status()
+                        "schema registry: schema id {schema_id} not found"
                     )));
                 }
-                resp.json()
-                    .await
-                    .map_err(|e| FaucetError::Source(format!("schema registry JSON decode: {e}")))
-            })
-            .await?;
+                Err(e) => return Err(fault::registry(e)),
+            }
+        };
 
         let mut cache = self.cache.lock().await;
         cache.put(schema_id, schema.clone());
         Ok(schema)
+    }
+
+    /// GET one schema document from `url` through the call context: retried
+    /// under the context's policy, body size bounded, errors credential-free.
+    async fn fetch_schema(&self, url: &str) -> Result<RegistrySchema, FaucetError> {
+        self.calls
+            .call("schema", || async {
+                let resp = self.http.send(self.apply_auth(self.http.get(url))).await?;
+                if !resp.status().is_success() {
+                    return Err(faucet_core::http::status_error(resp).await);
+                }
+                self.http.json(resp).await
+            })
+            .await
     }
 
     /// Every schema `schema` references, transitively, each named by the
@@ -269,7 +362,9 @@ impl SchemaRegistryClient {
         let mut done: std::collections::HashSet<(String, i32)> = Default::default();
         let mut path: Vec<(String, i32)> = Vec::new();
         for r in &schema.references {
-            Box::pin(self.collect_reference(r, &mut out, &mut done, &mut path)).await?;
+            Box::pin(self.collect_reference(r, &mut out, &mut done, &mut path))
+                .await
+                .map_err(fault::registry)?;
         }
         Ok(out)
     }
@@ -322,25 +417,7 @@ impl SchemaRegistryClient {
             self.base_url,
             faucet_core::encode_url_component(subject)
         );
-        let schema: RegistrySchema = self
-            .calls
-            .call_once("schema", async {
-                let resp = self
-                    .apply_auth(self.http.get(&url))
-                    .send()
-                    .await
-                    .map_err(FaucetError::Http)?;
-                if !resp.status().is_success() {
-                    return Err(FaucetError::Source(format!(
-                        "schema registry GET {url} returned {}",
-                        resp.status()
-                    )));
-                }
-                resp.json()
-                    .await
-                    .map_err(|e| FaucetError::Source(format!("schema registry JSON decode: {e}")))
-            })
-            .await?;
+        let schema = self.fetch_schema(&url).await.map_err(fault::registry)?;
         self.versions.lock().await.put(key, schema.clone());
         Ok(schema)
     }
@@ -376,28 +453,33 @@ impl SchemaRegistryClient {
         struct RegisterResp {
             id: u32,
         }
+        // The body is built once so a resend is byte-identical. Confluent's
+        // register endpoint is idempotent (an existing identical schema
+        // returns its id), so a retry after an unknown outcome cannot create a
+        // second schema.
+        let bytes = serde_json::to_vec(&body).map_err(FaucetError::Json)?;
         let parsed: RegisterResp = self
             .calls
-            .call_once("register", async {
+            .call("register", || async {
                 let resp = self
-                    .apply_auth(
-                        self.http
-                            .post(&url)
-                            .header("Content-Type", "application/vnd.schemaregistry.v1+json")
-                            .json(&body),
+                    .http
+                    .send(
+                        self.apply_auth(
+                            self.http
+                                .post(&url)
+                                .header("Content-Type", "application/vnd.schemaregistry.v1+json")
+                                .body(bytes.clone()),
+                        ),
                     )
-                    .send()
-                    .await
-                    .map_err(FaucetError::Http)?;
+                    .await?;
                 if !resp.status().is_success() {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(FaucetError::Sink(format!(
-                        "schema registry POST {url} returned {status}: {body}"
-                    )));
+                    return Err(faucet_core::http::status_error(resp).await);
                 }
-                resp.json().await.map_err(|e| {
-                    FaucetError::Sink(format!("schema registry register JSON decode: {e}"))
+                self.http.json(resp).await.map_err(|e| match e {
+                    FaucetError::Json(e) => {
+                        FaucetError::Sink(format!("schema registry register JSON decode: {e}"))
+                    }
+                    other => other,
                 })
             })
             .await?;
@@ -562,6 +644,98 @@ mod tests {
             .await;
         let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(server.uri())).unwrap();
         assert!(client.get_schema(99).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_503_is_retried_and_a_persistent_one_is_a_registry_fault() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/5"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schema": "\"string\""
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/6"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(server.uri())).unwrap();
+        assert_eq!(client.get_schema(5).await.unwrap().schema, "\"string\"");
+        let err = client.get_schema(6).await.unwrap_err();
+        assert!(!fault::is_payload_fault(&err), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_40403_body_is_a_payload_fault() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/40"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error_code": 40403, "message": "Schema 40 not found"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/41"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("<html>gateway</html>"))
+            .mount(&server)
+            .await;
+        let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(server.uri())).unwrap();
+        let unknown = client.get_schema(40).await.unwrap_err();
+        assert!(fault::is_payload_fault(&unknown), "{unknown:?}");
+        let gateway = client.get_schema(41).await.unwrap_err();
+        assert!(!fault::is_payload_fault(&gateway), "{gateway:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversize_or_malformed_body_is_a_registry_fault() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(server.uri())).unwrap();
+        let err = client.get_schema(8).await.unwrap_err();
+        assert!(!fault::is_payload_fault(&err), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn url_credentials_move_to_basic_auth_and_never_appear_in_errors() {
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/9"))
+            .and(header("authorization", "Basic dXNlcjpwdw=="))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let url = server.uri().replacen("http://", "http://user:pw@", 1);
+        let client = SchemaRegistryClient::new(&SchemaRegistryConfig::new(url.clone())).unwrap();
+        let err = client.get_schema(9).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("500"),
+            "the basic credentials were sent: {text}"
+        );
+        assert!(!text.contains("pw"), "{text}");
+        let dbg = format!("{:?}", SchemaRegistryConfig::new(url));
+        assert!(!dbg.contains("pw"), "{dbg}");
+    }
+
+    #[test]
+    fn a_zero_request_timeout_is_refused() {
+        let mut c = SchemaRegistryConfig::new("http://localhost:8081");
+        c.request_timeout = std::time::Duration::ZERO;
+        assert!(c.validate().is_err());
     }
 
     #[tokio::test]

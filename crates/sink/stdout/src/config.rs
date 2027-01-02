@@ -35,6 +35,22 @@ pub enum StdoutFormat {
     Csv,
 }
 
+/// When control characters in CSV and TSV text cells are written as visible
+/// escapes (`\x1b`, `\u{85}`) instead of raw bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EscapeControl {
+    /// Escape only when the destination stream is a terminal, where a raw
+    /// escape sequence in data is executed as a command (default). Piped and
+    /// redirected bytes are unchanged.
+    #[default]
+    Auto,
+    /// Always escape.
+    Always,
+    /// Never escape.
+    Never,
+}
+
 /// Configuration for the stdout/stderr sink.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +81,13 @@ pub struct StdoutSinkConfig {
     /// the page.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Write control characters (ESC, C1, BEL, NUL, ...) in CSV and TSV text
+    /// cells as visible escapes. `auto` escapes only when writing to a
+    /// terminal, so a record cannot inject terminal commands while piped
+    /// output keeps its exact bytes. Tab, newline and carriage return keep
+    /// their layout handling. JSON formats always escape controls.
+    #[serde(default)]
+    pub escape_control: EscapeControl,
 }
 
 fn default_batch_size() -> usize {
@@ -79,6 +102,7 @@ impl Default for StdoutSinkConfig {
             flush_per_record: false,
             max_records: None,
             batch_size: DEFAULT_BATCH_SIZE,
+            escape_control: EscapeControl::default(),
         }
     }
 }

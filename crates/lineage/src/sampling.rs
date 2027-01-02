@@ -13,19 +13,62 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::lifecycle::InferredSchema;
 
+/// The most records a sample ever holds, whatever was configured.
+pub const MAX_SAMPLE_RECORDS: usize = 10_000;
+/// The most estimated bytes a sample holds: a few very large rows cannot use the
+/// record cap to pin gigabytes.
+pub const MAX_SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
+/// The longest unfinished line the native tap buffers before it stops sampling.
+const MAX_SAMPLE_LINE_BYTES: usize = 1 << 20;
+
 /// Shared sampling/counter state for one dataset side.
 pub struct SampleState {
     cap: usize,
     count: AtomicU64,
+    /// Estimated bytes held by the sample.
+    bytes: AtomicU64,
     sample: Mutex<Vec<Value>>,
 }
 
 impl SampleState {
     pub fn new(cap: usize) -> Self {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if cap > MAX_SAMPLE_RECORDS && !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                requested = cap,
+                limit = MAX_SAMPLE_RECORDS,
+                "sample_records is clamped to the ceiling"
+            );
+        }
         Self {
-            cap,
+            cap: cap.min(MAX_SAMPLE_RECORDS),
             count: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             sample: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether `v` still fits the byte budget; charges it when it does. A record
+    /// that alone exceeds what is left is skipped (never cloned).
+    fn take_budget(&self, v: &Value) -> bool {
+        let size = faucet_core::usage::estimate_json_bytes(v);
+        let used = self.bytes.load(Ordering::Relaxed);
+        if used.saturating_add(size) > MAX_SAMPLE_BYTES {
+            return false;
+        }
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        true
+    }
+
+    /// Observe what a write accepted: count and sample exactly the rows that
+    /// landed; when the sink did not say which, count what it reported and
+    /// sample nothing from the page.
+    fn observe_accepted(&self, accepted: faucet_core::accounting::AcceptedRows<'_>) {
+        use faucet_core::accounting::AcceptedRows;
+        match accepted {
+            AcceptedRows::All(rows) | AcceptedRows::Leading(rows) => self.observe(rows),
+            AcceptedRows::Partial { accepted, .. } => self.add_count(accepted as u64),
+            _ => {}
         }
     }
     pub fn count(&self) -> u64 {
@@ -46,7 +89,9 @@ impl SampleState {
             if s.len() >= self.cap {
                 break;
             }
-            s.push(r.clone());
+            if self.take_budget(r) {
+                s.push(r.clone());
+            }
         }
     }
     /// Bump only the throughput counter (no sampling) — used by the native
@@ -62,7 +107,7 @@ impl SampleState {
             return;
         }
         let mut s = self.sample.lock().unwrap();
-        if s.len() < self.cap {
+        if s.len() < self.cap && self.take_budget(&v) {
             s.push(v);
         }
     }
@@ -73,14 +118,16 @@ impl SampleState {
             return true;
         }
         let mut s = self.sample.lock().unwrap();
-        if s.len() < self.cap {
+        if s.len() < self.cap && self.take_budget(&v) {
             s.push(v);
         }
-        s.len() >= self.cap
+        s.len() >= self.cap || self.bytes.load(Ordering::Relaxed) >= MAX_SAMPLE_BYTES
     }
     /// Whether the sample is full — lets the native tap stop parsing early.
     fn sample_full(&self) -> bool {
-        self.cap == 0 || self.sample.lock().unwrap().len() >= self.cap
+        self.cap == 0
+            || self.sample.lock().unwrap().len() >= self.cap
+            || self.bytes.load(Ordering::Relaxed) >= MAX_SAMPLE_BYTES
     }
     /// How many more records the sample can still take (0 once full).
     #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
@@ -220,9 +267,12 @@ fn tap_native_payload(
                     state.add_count(count_lines(&chunk, &mut line_open));
                     if sampling {
                         buf.extend_from_slice(&chunk);
-                        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = buf.drain(..=pos).collect();
-                            let trimmed = &line[..line.len() - 1];
+                        // Walk the complete lines by offset (no copy per line),
+                        // and drop what was consumed once.
+                        let mut start = 0usize;
+                        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+                            let trimmed = &buf[start..start + rel];
+                            start += rel + 1;
                             let full = if !trimmed.is_empty()
                                 && let Ok(v) = serde_json::from_slice::<Value>(trimmed)
                             {
@@ -232,9 +282,19 @@ fn tap_native_payload(
                             };
                             if full {
                                 sampling = false;
-                                buf.clear();
                                 break;
                             }
+                        }
+                        if sampling {
+                            buf.drain(..start);
+                            // One line longer than the cap stops sampling (the
+                            // rows are still counted by `count_lines`).
+                            if buf.len() > MAX_SAMPLE_LINE_BYTES {
+                                sampling = false;
+                            }
+                        }
+                        if !sampling {
+                            buf.clear();
                         }
                     }
                     yield chunk;
@@ -280,7 +340,10 @@ impl Sink for SamplingSink {
         records: &[Value],
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let r = self.inner.write_batch_reported(records).await?;
-        self.state.observe(records);
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                records, &r,
+            ));
         Ok(r)
     }
 
@@ -289,7 +352,11 @@ impl Sink for SamplingSink {
         page: &faucet_core::governance::GovernedPage<'_>,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let r = self.inner.write_governed(page).await?;
-        self.state.observe(page.records());
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                page.records(),
+                &r,
+            ));
         Ok(r)
     }
 
@@ -300,7 +367,12 @@ impl Sink for SamplingSink {
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let n = self.inner.write_batch(records).await?;
-        self.state.observe(records);
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count_for(
+                records,
+                n,
+                self.inner.dedups_by_key(),
+            ));
         Ok(n)
     }
     async fn write_batch_partial(&self, records: &[Value]) -> Result<Vec<RowOutcome>, FaucetError> {
@@ -327,7 +399,12 @@ impl Sink for SamplingSink {
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        self.state.observe(records);
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_count_for(
+                records,
+                n,
+                self.inner.dedups_by_key(),
+            ));
         Ok(n)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -341,7 +418,10 @@ impl Sink for SamplingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.state.observe(records);
+        self.state
+            .observe_accepted(faucet_core::accounting::AcceptedRows::from_report(
+                records, &r,
+            ));
         Ok(r)
     }
     async fn load_native(
@@ -495,6 +575,27 @@ impl Source for SamplingSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PLATFORM-L9, L15: the sample is bounded, and only accepted rows count.
+    #[test]
+    fn the_sample_is_clamped_and_follows_what_the_sink_accepted() {
+        use faucet_core::accounting::AcceptedRows;
+        let state = SampleState::new(usize::MAX);
+        assert_eq!(state.cap, MAX_SAMPLE_RECORDS);
+        let rows: Vec<Value> = (0..3).map(|i| serde_json::json!({ "n": i })).collect();
+        let state = SampleState::new(100);
+        state.observe_accepted(AcceptedRows::from_count(&rows, 3));
+        assert_eq!((state.count(), state.samples().len()), (3, 3));
+        // The sink took 2 of 3 and cannot say which: counted, not sampled.
+        let state = SampleState::new(100);
+        state.observe_accepted(AcceptedRows::from_count(&rows, 2));
+        assert_eq!((state.count(), state.samples().len()), (2, 0));
+        // A row larger than the byte budget is skipped, never cloned.
+        let state = SampleState::new(100);
+        let huge = serde_json::json!({ "blob": "x".repeat(MAX_SAMPLE_BYTES as usize + 1) });
+        state.observe(&[huge, serde_json::json!({"n": 1})]);
+        assert_eq!((state.count(), state.samples().len()), (2, 1));
+    }
 
     #[test]
     fn sampling_wrappers_keep_their_auto_traits() {

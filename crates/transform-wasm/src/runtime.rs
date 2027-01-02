@@ -131,6 +131,7 @@ fn execute_page(
     check_cancel(cancel.as_ref())?;
     let mut inst = inst?;
     let mut peak_memory = 0u64;
+    let mut pm = metrics::PageMetrics::new(module_label);
 
     let mut out = Vec::with_capacity(records.len());
     let mut output_bytes = 0;
@@ -149,16 +150,29 @@ fn execute_page(
         let result = inst.run(&input);
         check_cancel(cancel.as_ref())?;
         let result = result?;
-        metrics::invocation_duration(module_label, start.elapsed().as_secs_f64());
-        metrics::fuel_consumed(module_label, result.fuel_consumed);
+        pm.duration(start.elapsed().as_secs_f64());
+        pm.fuel(result.fuel_consumed);
 
         let err_msg: String = match result.outcome {
             Outcome::Emit(bytes) => {
                 let total = admit_output(output_bytes, bytes.len(), output_limit)?;
                 match faucet_core::fidelity::from_slice(&bytes) {
+                    Ok(v) if !v.is_object() => {
+                        let kind = match &v {
+                            Value::Null => "null",
+                            Value::Bool(_) => "a boolean",
+                            Value::Number(_) => "a number",
+                            Value::String(_) => "a string",
+                            _ => "an array",
+                        };
+                        format!(
+                            "wasm transform: module returned a non-object JSON value ({kind}); \
+                             a transform must return one JSON object per record"
+                        )
+                    }
                     Ok(v) => {
                         output_bytes = total;
-                        metrics::invocation(module_label, "ok");
+                        pm.outcome("ok");
                         out.push(v);
                         continue;
                     }
@@ -166,35 +180,50 @@ fn execute_page(
                 }
             }
             Outcome::Drop => {
-                metrics::invocation(module_label, "filter");
+                pm.outcome("filter");
                 continue;
             }
             Outcome::Error(msg) => msg,
         };
 
         // Error path — apply the on_error policy.
-        metrics::invocation(module_label, "error");
+        pm.outcome("error");
         match on_error {
             WasmOnError::Fail => return Err(FaucetError::Transform(err_msg)),
-            WasmOnError::Skip => tracing::warn!(
-                target: "faucet::transform::wasm",
-                module = %module_label,
-                error = %err_msg,
-                "dropping record after wasm error (on_error: skip)"
-            ),
+            WasmOnError::Skip => {
+                if eng.error_warns.admit() {
+                    tracing::warn!(
+                        target: "faucet::transform::wasm",
+                        module = %module_label,
+                        error = %err_msg,
+                        "dropping record after wasm error (on_error: skip)"
+                    );
+                }
+            }
             WasmOnError::Passthrough => {
                 output_bytes = admit_output(output_bytes, input.len(), output_limit)?;
-                tracing::warn!(
-                    target: "faucet::transform::wasm",
-                    module = %module_label,
-                    error = %err_msg,
-                    "passing record through unchanged after wasm error (on_error: passthrough)"
-                );
+                if eng.error_warns.admit() {
+                    tracing::warn!(
+                        target: "faucet::transform::wasm",
+                        module = %module_label,
+                        error = %err_msg,
+                        "passing record through unchanged after wasm error (on_error: passthrough)"
+                    );
+                }
                 out.push(rec);
             }
         }
     }
     metrics::memory_bytes(module_label, peak_memory.max(inst.peak_memory()));
+    if let Some(suppressed) = eng.error_warns.report() {
+        tracing::warn!(
+            target: "faucet::transform::wasm",
+            module = %module_label,
+            suppressed,
+            "wasm error warnings exceeded their budget; further ones this run are suppressed \
+             (the error metric still counts each)"
+        );
+    }
     if let Some(dropped) = eng.logs.report() {
         tracing::warn!(
             target: "faucet::transform::wasm",
@@ -388,6 +417,16 @@ mod tests {
             (data (i32.const 200) "notjson")
             (func (export "transform") (param i32) (param i32) (result i64)
                 (i64.or (i64.shl (i64.const 200) (i64.const 32)) (i64.const 7))))"#
+        )
+    }
+
+    /// Emits `[1]`: valid JSON, but not one object per record.
+    fn array_output_wat() -> String {
+        format!(
+            r#"(module {PREAMBLE}
+            (data (i32.const 200) "[1]")
+            (func (export "transform") (param i32) (param i32) (result i64)
+                (i64.or (i64.shl (i64.const 200) (i64.const 32)) (i64.const 3))))"#
         )
     }
 
@@ -615,6 +654,17 @@ mod tests {
         let (t, _f) = build(&invalid_json_wat(), |_| {});
         let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
         assert!(format!("{err}").contains("invalid JSON"), "{err}");
+    }
+
+    /// PLATFORM-L23: a transform returns one object per record.
+    #[test]
+    fn non_object_output_is_an_error() {
+        let (t, _f) = build(&array_output_wat(), |_| {});
+        let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
+        assert!(
+            format!("{err}").contains("non-object JSON value (an array)"),
+            "{err}"
+        );
     }
 
     #[test]

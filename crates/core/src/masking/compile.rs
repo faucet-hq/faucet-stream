@@ -79,6 +79,8 @@ impl CompiledMasking {
 pub(crate) struct CompiledRule {
     /// Stable label for logs + the `rule` metric dimension.
     pub(crate) label: String,
+    /// `label`, shared: the count API hands it out without copying the text.
+    pub(crate) shared_label: std::sync::Arc<str>,
     /// Compiled field-name (dot-path) regex.
     pub(crate) field_pattern: Option<Regex>,
     /// Value-based detector.
@@ -237,6 +239,7 @@ fn compile_rule(rule: &MaskRule, index: usize) -> Result<CompiledRule, FaucetErr
     let label = rule.name.clone().unwrap_or_else(|| format!("rule_{index}"));
 
     Ok(CompiledRule {
+        shared_label: std::sync::Arc::from(label.as_str()),
         label,
         field_pattern,
         value_detector: *value_detector,

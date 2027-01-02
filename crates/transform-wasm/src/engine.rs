@@ -32,16 +32,32 @@ pub(crate) struct HostState {
 /// The `faucet_v1::log` budget of one compiled transform, shared by every
 /// instance it creates (one per page, plus one after each trap), so the cap
 /// holds for the whole run.
-#[derive(Default)]
 pub(crate) struct LogBudget {
+    limit: u32,
     emitted: AtomicU32,
     pub(crate) dropped: AtomicU64,
     warned: AtomicBool,
 }
 
+impl Default for LogBudget {
+    fn default() -> Self {
+        Self::with_limit(MAX_LOGS_PER_RUN)
+    }
+}
+
 impl LogBudget {
-    fn admit(&self) -> bool {
-        if self.emitted.load(Ordering::Relaxed) >= MAX_LOGS_PER_RUN {
+    /// A budget of `limit` lines per run.
+    pub(crate) fn with_limit(limit: u32) -> Self {
+        Self {
+            limit,
+            emitted: AtomicU32::new(0),
+            dropped: AtomicU64::new(0),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn admit(&self) -> bool {
+        if self.emitted.load(Ordering::Relaxed) >= self.limit {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -59,8 +75,13 @@ impl LogBudget {
 
 /// Longest `faucet_v1::log` message forwarded; longer ones are truncated.
 pub(crate) const MAX_LOG_BYTES: usize = 4096;
+/// The most bytes of a module-supplied error message the host reads.
+pub(crate) const MAX_ERROR_BYTES: usize = 4096;
 /// Log lines one transform may emit per run; the rest are counted and reported.
 pub(crate) const MAX_LOGS_PER_RUN: u32 = 100;
+/// `on_error: skip` / `passthrough` warnings one transform may log per run;
+/// the rest are counted (the error metric counts every one) and reported once.
+pub(crate) const MAX_ERROR_WARNS_PER_RUN: u32 = 100;
 /// Table-element ceiling, so a module cannot grow a table past the memory cap.
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
@@ -118,6 +139,8 @@ pub(crate) struct WasmEngine {
     installed_bytes: Vec<u8>,
     reload_on_change: bool,
     pub(crate) logs: Arc<LogBudget>,
+    /// Budget of the per-record error warnings of `skip` / `passthrough`.
+    pub(crate) error_warns: Arc<LogBudget>,
 }
 
 impl Drop for WasmEngine {
@@ -165,6 +188,7 @@ impl WasmEngine {
             installed_bytes: bytes,
             reload_on_change: cfg.reload_on_change,
             logs: Arc::default(),
+            error_warns: Arc::new(LogBudget::with_limit(MAX_ERROR_WARNS_PER_RUN)),
         };
 
         // Validate the ABI by instantiating once and resolving the required
@@ -397,7 +421,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, FaucetError> {
                 if !caller.data().logs.admit() {
                     return;
                 }
-                let capped = len.clamp(0, MAX_LOG_BYTES as i32);
+                // The length is unsigned in the guest: cap it, do not drop it.
+                let capped = crate::abi::guest_len(len).min(MAX_LOG_BYTES) as i32;
                 let msg = read_host_string(&mut caller, ptr, capped);
                 emit_log(level, &msg);
             },
@@ -431,7 +456,7 @@ fn read_host_string(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> S
     let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
         return String::new();
     };
-    let (ptr, len) = (ptr as usize, len as usize);
+    let (ptr, len) = (crate::abi::guest_offset(ptr), crate::abi::guest_len(len));
     let data = mem.data(&caller);
     match data.get(ptr..ptr.saturating_add(len)) {
         Some(slice) => String::from_utf8_lossy(slice).into_owned(),
@@ -454,6 +479,16 @@ pub(crate) fn memory_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_budget_admits_its_limit_then_counts_and_reports_once() {
+        let b = LogBudget::with_limit(3);
+        assert!((0..3).all(|_| b.admit()));
+        assert!(!b.admit() && !b.admit());
+        assert_eq!(b.report(), Some(2));
+        assert_eq!(b.report(), None, "reported once per run");
+        assert_eq!(LogBudget::default().limit, MAX_LOGS_PER_RUN);
+    }
 
     /// #862 I-008: a cache entry under the same digest but other bytes is a
     /// miss, never the wrong module.

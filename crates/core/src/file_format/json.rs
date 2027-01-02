@@ -18,6 +18,12 @@ pub fn decode_lines(bytes: &[u8]) -> Result<Vec<Value>, FaucetError> {
     let text = as_utf8(bytes, "json_lines")?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
+        // A byte-order mark opens the file, not each line.
+        let line = if i == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -33,6 +39,7 @@ pub fn decode_lines(bytes: &[u8]) -> Result<Vec<Value>, FaucetError> {
 
 /// A single JSON array (or a single object, which becomes one record).
 pub fn decode_array(bytes: &[u8]) -> Result<Vec<Value>, FaucetError> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| FaucetError::Source(format!("json_array: {e}")))?;
     check_numbers_exact(bytes).map_err(|e| FaucetError::Source(format!("json_array: {e}")))?;
@@ -289,6 +296,25 @@ fn as_utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str, FaucetError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// CORE-DATA-L1: a UTF-8 byte-order mark opens the file, and only the file.
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped() {
+        let lines = "\u{feff}{\"a\":1}\n{\"a\":2}\n";
+        assert_eq!(
+            decode_lines(lines.as_bytes()).unwrap(),
+            vec![json!({"a": 1}), json!({"a": 2})]
+        );
+        let later = "{\"a\":1}\n\u{feff}{\"a\":2}\n";
+        assert!(
+            decode_lines(later.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("line 2")
+        );
+        let array = b"\xEF\xBB\xBF[{\"a\":1}]";
+        assert_eq!(decode_array(array).unwrap(), vec![json!({"a": 1})]);
+    }
 
     #[test]
     fn the_numeric_byte_table_marks_exactly_the_number_bytes() {

@@ -75,7 +75,8 @@ fn defined_metrics(root: &Path) -> BTreeSet<String> {
 }
 
 /// The crates whose source emits metrics.
-const METRIC_SOURCE_DIRS: [&str; 4] = [
+const METRIC_SOURCE_DIRS: [&str; 5] = [
+    "crates/auth/src",
     "crates/core/src",
     "crates/lineage/src",
     "crates/transform-wasm/src",

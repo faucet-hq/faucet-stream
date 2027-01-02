@@ -1160,7 +1160,7 @@ impl DuckdbDriver {
 impl DuckdbSink {
     /// Create a new DuckDB sink, opening (and reusing) one read-write connection.
     pub async fn new(config: DuckdbSinkConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
+        config.validate()?;
         let path = config.resolved_path().to_string();
         let confine = config.sandbox;
         let (conn, instance) = tokio::task::spawn_blocking(move || {

@@ -73,21 +73,13 @@ fn pull_timed_out(code: i32) -> bool {
 
 /// Return messages to the subscription for immediate redelivery (a pull
 /// response the run will not process). Best-effort. Thin SDK shim.
-async fn nack_messages(acks: &CallContext, messages: Vec<ReceivedMessage>) {
-    use futures::StreamExt;
-    futures::stream::iter(messages)
-        .map(|m| async move {
-            let nacked = match m.nack().within_ctx(acks, "nack").await {
-                Ok(r) => r.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(e) = nacked {
-                tracing::warn!(error = %e, "pubsub: nack failed; the message redelivers after its ack deadline");
-            }
-        })
-        .buffer_unordered(RENEW_CONCURRENCY)
-        .collect::<Vec<()>>()
-        .await;
+async fn nack_messages(
+    acks: &CallContext,
+    subscription: &Subscription,
+    messages: Vec<ReceivedMessage>,
+) {
+    let ids = messages.iter().map(|m| m.ack_id().to_string()).collect();
+    modify_deadlines(acks, subscription, ids, 0, NACK_BATCH, "nack").await;
 }
 
 /// How many messages one pull asks for: never more than the run still needs,
@@ -199,23 +191,83 @@ fn lease_handle<T: HeldPayload>(m: &mut T) -> T {
     handle
 }
 
-/// Renew the ack deadline of every held message. Best-effort. Thin SDK shim.
-async fn renew_deadlines(acks: CallContext, messages: Vec<ReceivedMessage>, secs: i32) {
+/// Ack ids per `ModifyAckDeadline` request when nacking (the SDK's own chunk).
+const NACK_BATCH: usize = 100;
+
+/// Split `ack_ids` into requests of at most `size` ids. Pure.
+pub(crate) fn id_chunks(ack_ids: &[String], size: usize) -> Vec<Vec<String>> {
+    ack_ids
+        .chunks(size.max(1))
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
+/// Change the ack deadline of `ack_ids` with one `ModifyAckDeadline` request
+/// per chunk (renewal: [`ACK_BATCH`] ids, nack: [`NACK_BATCH`], deadline 0),
+/// chunks bounded by [`RENEW_CONCURRENCY`]. A chunk the service rejects as a
+/// whole (one expired id poisons the request) falls back to one request per id
+/// so a dead id never stops the others being renewed. Best-effort.
+async fn modify_deadlines(
+    acks: &CallContext,
+    subscription: &Subscription,
+    ack_ids: Vec<String>,
+    secs: i32,
+    chunk: usize,
+    op: &'static str,
+) {
     use futures::StreamExt;
-    let acks = &acks;
-    futures::stream::iter(messages)
-        .map(|m| async move {
-            let renewed = match m.modify_ack_deadline(secs).within_ctx(acks, "renew").await {
-                Ok(r) => r.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(e) = renewed {
-                tracing::warn!(error = %e, "pubsub: ack deadline renewal failed");
+    use gcloud_googleapis::pubsub::v1::ModifyAckDeadlineRequest;
+    let client = subscription.get_client();
+    let name = subscription.fully_qualified_name().to_string();
+    let send = |ids: Vec<String>| {
+        let client = client.clone();
+        let req = ModifyAckDeadlineRequest {
+            subscription: name.clone(),
+            ack_deadline_seconds: secs,
+            ack_ids: ids,
+        };
+        async move {
+            match (async { client.modify_ack_deadline(req, None).await })
+                .within_ctx(acks, op)
+                .await
+            {
+                Ok(r) => r.map(|_| ()).map_err(|e| (e.code() as i32, e.to_string())),
+                Err(e) => Err((0, e.to_string())),
+            }
+        }
+    };
+    futures::stream::iter(id_chunks(&ack_ids, chunk))
+        .map(|ids| {
+            let send = &send;
+            async move {
+                let Err((code, text)) = send(ids.clone()).await else {
+                    return;
+                };
+                // gRPC INVALID_ARGUMENT: retry each id alone.
+                if code == 3 && ids.len() > 1 {
+                    for id in ids {
+                        if let Err((_, e)) = send(vec![id]).await {
+                            tracing::warn!(error = %e, op, "pubsub: ack deadline change failed");
+                        }
+                    }
+                } else {
+                    tracing::warn!(error = %text, op, "pubsub: ack deadline change failed");
+                }
             }
         })
         .buffer_unordered(RENEW_CONCURRENCY)
         .collect::<Vec<()>>()
         .await;
+}
+
+/// Renew the ack deadline of every held message. Best-effort.
+async fn renew_deadlines(
+    acks: CallContext,
+    subscription: Subscription,
+    ack_ids: Vec<String>,
+    secs: i32,
+) {
+    modify_deadlines(&acks, &subscription, ack_ids, secs, ACK_BATCH, "renew").await;
 }
 
 /// The context acks, nacks and lease renewals run in: the run's recorder and
@@ -284,13 +336,19 @@ impl faucet_core::Source for PubsubSource {
             let acks = ack_context(&calls);
             let lease = (extension > 0).then(|| {
                 let acks = acks.clone();
-                LeaseExtender::spawn(renew_every(extension), move |held: Vec<ReceivedMessage>| {
-                    renew_deadlines(acks.clone(), held, extension as i32)
+                let renew_sub = subscription.clone();
+                LeaseExtender::spawn(renew_every(extension), move |held: Vec<String>| {
+                    renew_deadlines(acks.clone(), renew_sub.clone(), held, extension as i32)
                 })
             });
             let hold = |page: &[ReceivedMessage], yielded: &[ReceivedMessage]| {
                 if let Some(l) = &lease {
-                    l.hold(page.iter().chain(yielded).cloned().collect());
+                    l.hold(
+                        page.iter()
+                            .chain(yielded)
+                            .map(|m| m.ack_id().to_string())
+                            .collect(),
+                    );
                 }
             };
 
@@ -345,7 +403,7 @@ impl faucet_core::Source for PubsubSource {
                             // leases nothing.
                             match tokio::time::timeout(LATE_PULL_GRACE, &mut pull).await {
                                 Ok(Ok(Ok(late))) if !late.is_empty() => {
-                                    nack_messages(&acks, late).await
+                                    nack_messages(&acks, &subscription, late).await
                                 }
                                 Ok(_) => {}
                                 Err(_) => pull.abort(),
@@ -424,7 +482,7 @@ impl faucet_core::Source for PubsubSource {
                         // Defensive: a server returning more than requested.
                         let rest: Vec<ReceivedMessage> = messages.collect();
                         if !rest.is_empty() {
-                            nack_messages(&acks, rest).await;
+                            nack_messages(&acks, &subscription, rest).await;
                         }
                         if !skipped.is_empty() {
                             ack_messages(&acks, &subscription, &skipped).await;
@@ -614,6 +672,24 @@ mod tests {
         assert_eq!(skipped, vec![1, 3], "skipped messages are acked now");
         assert_eq!(settle_class(&None), Settle::Now);
         assert_eq!(settle_class(&Some(Value::Null)), Settle::WithPage);
+    }
+
+    #[test]
+    fn renewals_and_nacks_are_chunked_not_sent_per_message() {
+        let ids: Vec<String> = (0..1200).map(|i| format!("a{i}")).collect();
+        let renew = id_chunks(&ids, ACK_BATCH);
+        assert_eq!(renew.len(), 3, "1,200 ids renew in 3 requests, not 1,200");
+        assert_eq!(
+            renew.iter().map(Vec::len).collect::<Vec<_>>(),
+            [500, 500, 200]
+        );
+        assert_eq!(id_chunks(&ids, NACK_BATCH).len(), 12);
+        assert!(id_chunks(&[], ACK_BATCH).is_empty());
+        assert_eq!(
+            id_chunks(&ids[..2], 0).len(),
+            2,
+            "a zero size is clamped to 1"
+        );
     }
 
     #[test]

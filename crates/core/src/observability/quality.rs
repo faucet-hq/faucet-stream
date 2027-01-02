@@ -4,12 +4,12 @@
 
 use crate::error::FaucetError;
 use crate::observability::Labels;
-use crate::quality::{CompiledQuality, QualityOutcome, apply_quality};
+use crate::quality::{CompiledQuality, QualityOutcome};
 use metrics::{Label, SharedString, counter, histogram};
 use serde_json::Value;
 
 /// Apply the quality pass and emit metrics. Returns the same outcome as
-/// [`apply_quality`]; on abort, increments `faucet_quality_aborts_total` before
+/// [`apply_quality`](crate::quality::apply_quality); on abort, increments `faucet_quality_aborts_total` before
 /// propagating the error.
 pub fn instrumented_apply_quality(
     records: Vec<Value>,
@@ -34,10 +34,13 @@ pub fn instrumented_apply_quality(
         ]
     };
 
-    let result = apply_quality(records, quality);
+    let mut outcome = crate::quality::QualityOutcome::default();
+    let run = crate::quality::apply_quality_into(records, quality, &mut outcome);
 
-    match &result {
-        Ok(outcome) => {
+    // The tally is emitted whether or not the page aborted: the checks that ran
+    // (and the one that failed) are counted either way.
+    {
+        {
             for (check, t) in &outcome.tally {
                 let base_labels = base(check);
                 let mut pass = base_labels.clone();
@@ -68,13 +71,12 @@ pub fn instrumented_apply_quality(
                 counter!("faucet_quality_records_quarantined_total", lbl).increment(n);
             }
         }
-        Err(FaucetError::QualityFailure { check, .. }) => {
-            counter!("faucet_quality_aborts_total", base(check)).increment(1);
-        }
-        Err(_) => {}
+    }
+    if let Err(FaucetError::QualityFailure { check, .. }) = &run {
+        counter!("faucet_quality_aborts_total", base(check)).increment(1);
     }
 
-    result
+    run.map(|()| outcome)
 }
 
 #[cfg(test)]
@@ -221,5 +223,15 @@ mod tests {
             found,
             "expected faucet_quality_aborts_total with check=not_null"
         );
+        // G-CORE-B-L2: the aborted page's counts (the failing check) are reported too.
+        let counted = snapshot.iter().any(|(key, _, _, v)| {
+            key.key().name() == "faucet_quality_checks_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "outcome" && l.value() == "fail")
+                && matches!(v, DebugValue::Counter(c) if *c >= 1)
+        });
+        assert!(counted, "the aborting check's failure is counted");
     }
 }

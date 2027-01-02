@@ -197,6 +197,13 @@ impl CompiledTreeFlatten {
                 )));
             }
         }
+        if spec.path_as.is_some() && spec.ancestors.is_none() {
+            return Err(FaucetError::Transform(
+                "tree_flatten: `path_as` needs an `ancestors` block: the path is built from \
+                 the ancestor labels"
+                    .to_owned(),
+            ));
+        }
         if spec.max_depth == 0 {
             return Err(FaucetError::Transform(
                 "tree_flatten: `max_depth` must be greater than zero".to_owned(),
@@ -640,6 +647,7 @@ mod tests {
     fn header_cell_length_mismatch_zips_to_shorter() {
         let mut s = spec();
         s.ancestors = None;
+        s.path_as = None;
         s.root = None;
         s.children = "children".to_owned();
         let report = json!({
@@ -705,6 +713,7 @@ mod tests {
         s.drop_empty = true;
         s.columns.header = None;
         s.ancestors = None;
+        s.path_as = None;
         s.root = None;
         s.children = "children".to_owned();
         let report = json!({ "ColData": [ {"value": ""}, {"value": null} ] });
@@ -724,6 +733,7 @@ mod tests {
         s.children = "children".to_owned();
         s.columns.header = None;
         s.ancestors = None;
+        s.path_as = None;
         s.max_depth = 3;
         let err = s.compile().unwrap().try_apply(node).unwrap_err();
         assert!(
@@ -742,6 +752,7 @@ mod tests {
         s.root = None;
         s.children = "children".to_owned();
         s.ancestors = None;
+        s.path_as = None;
         s.columns.header = Some("Header.ColData".to_owned());
         s.columns.header_label = Some("value".to_owned());
         let c = s.compile().unwrap();
@@ -766,6 +777,19 @@ mod tests {
         s.root = None;
         let passed = s.compile().unwrap().apply(json!("scalar"));
         assert_eq!(passed, vec![json!("scalar")]);
+    }
+
+    /// G-CORE-B-L4: `path_as` without `ancestors` would write an empty path into
+    /// every row.
+    #[test]
+    fn path_as_needs_ancestors() {
+        let mut spec = spec();
+        spec.ancestors = None;
+        let err = spec.compile().unwrap_err().to_string();
+        assert!(
+            err.contains("`path_as` needs an `ancestors` block"),
+            "{err}"
+        );
     }
 
     #[test]

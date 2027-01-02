@@ -123,13 +123,7 @@ impl SftpSource {
     /// Create a new SFTP source. Lazy: performs no I/O and never connects here.
     /// The batch size is validated up front so a bad config fails fast.
     pub fn new(config: SftpSourceConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
-        if config.max_listed_entries == 0 {
-            return Err(FaucetError::Config(
-                "SFTP source: max_listed_entries must be at least 1".into(),
-            ));
-        }
-        config.parquet.validate()?;
+        config.validate()?;
         Ok(Self {
             config,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
@@ -199,13 +193,22 @@ impl SftpSource {
         let entries = lister
             .list_dir(path, self.config.max_listed_entries, |name, attrs| {
                 !attrs.file_type().is_dir()
-                    && !faucet_common_file::write::is_scratch_name(name)
+                    && !faucet_common_file::write::is_unfinished_output_name(name)
                     && glob.is_none_or(|pattern| glob_match(pattern, name))
             })
             .await
             .map_err(source_err)?;
         select_directory_files(entries, |path| async move {
-            lister.metadata(&path).await.map_err(source_err)
+            // An entry removed since the listing, or a dangling link, has
+            // nothing to read: skip it rather than failing every run.
+            match lister.metadata(&path).await {
+                Ok(meta) => Ok(Some(meta)),
+                Err(e) if e.is_no_such_file() => {
+                    tracing::warn!(path = %path, "SFTP source: skipping an entry that vanished or is a dangling link");
+                    Ok(None)
+                }
+                Err(e) => Err(source_err(e)),
+            }
         })
         .await
     }
@@ -845,7 +848,7 @@ fn has_file_type(metadata: &SftpMetadata) -> bool {
 }
 
 async fn select_directory_files<
-    F: std::future::Future<Output = Result<SftpMetadata, FaucetError>> + Send,
+    F: std::future::Future<Output = Result<Option<SftpMetadata>, FaucetError>> + Send,
 >(
     entries: Vec<ListedEntry>,
     mut stat: impl FnMut(String) -> F,
@@ -854,7 +857,9 @@ async fn select_directory_files<
     for entry in entries {
         let kind = entry.metadata.file_type();
         let regular = if kind.is_symlink() || !has_file_type(&entry.metadata) {
-            let target = stat(entry.path.clone()).await?;
+            let Some(target) = stat(entry.path.clone()).await? else {
+                continue;
+            };
             if has_file_type(&target) {
                 target.file_type().is_file()
             } else {

@@ -45,6 +45,9 @@ pub struct SingerSource {
     calls: faucet_core::CallSlot,
 }
 
+/// Lines taken from the channel without a contextual wait before one is made.
+const MAX_FAST_READS: usize = 256;
+
 impl SingerSource {
     /// Build a source from its configuration.
     pub fn new(config: SingerSourceConfig) -> Self {
@@ -100,13 +103,27 @@ impl Source for SingerSource {
                 assembler = assembler.with_alias(alias);
             }
 
+            // Lines already waiting are taken without a contextual wait; a run
+            // deadline or cancel is still observed at least every
+            // `MAX_FAST_READS` lines (and whenever the channel runs dry).
+            let mut fast_reads = 0usize;
             loop {
-                let received = match process.recv(idle).within_ctx(&reads, "read").await {
-                    Ok(received) => received,
-                    Err(spent) => {
-                        process.shutdown().await;
-                        Err(spent)?;
-                        return;
+                let ready = if fast_reads < MAX_FAST_READS { process.try_recv() } else { None };
+                let received = match ready {
+                    Some(received) => {
+                        fast_reads += 1;
+                        received
+                    }
+                    None => {
+                        fast_reads = 0;
+                        match process.recv(idle).within_ctx(&reads, "read").await {
+                            Ok(received) => received,
+                            Err(spent) => {
+                                process.shutdown().await;
+                                Err(spent)?;
+                                return;
+                            }
+                        }
                     }
                 };
                 match received {

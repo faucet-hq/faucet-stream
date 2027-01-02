@@ -22,7 +22,17 @@ pub fn hash64<T: Hash + ?Sized>(v: &T) -> u64 {
 #[derive(Debug, Clone)]
 pub struct HyperLogLog {
     registers: Vec<u8>,
+    /// Registers still 0.
+    zeros: u32,
+    /// The harmonic sum of `2^-register` as an exact fixed-point number:
+    /// `sum of 2^(HLL_SCALE - register)`, kept up to date when a register
+    /// rises, so `estimate` does not revisit all 4096 registers.
+    sum: u128,
 }
+
+/// Fixed-point scale of the harmonic sum: the largest register value (rank of
+/// a 52-bit remainder, 1-based) plus none to spare.
+const HLL_SCALE: u32 = 64 - HLL_P + 1;
 
 const HLL_P: u32 = 12;
 const HLL_M: usize = 1 << HLL_P;
@@ -37,7 +47,19 @@ impl HyperLogLog {
     pub fn new() -> Self {
         Self {
             registers: vec![0; HLL_M],
+            zeros: HLL_M as u32,
+            sum: (HLL_M as u128) << HLL_SCALE,
         }
+    }
+
+    /// Recompute the running zero count and harmonic sum from the registers.
+    fn recount(&mut self) {
+        self.zeros = self.registers.iter().filter(|&&r| r == 0).count() as u32;
+        self.sum = self
+            .registers
+            .iter()
+            .map(|&r| 1u128 << (HLL_SCALE - u32::from(r)))
+            .sum();
     }
 
     /// Observe one already-hashed value.
@@ -51,8 +73,14 @@ impl HyperLogLog {
         } else {
             rest.leading_zeros() as u8 + 1
         };
-        if rank > self.registers[idx] {
+        let old = self.registers[idx];
+        if rank > old {
             self.registers[idx] = rank;
+            if old == 0 {
+                self.zeros -= 1;
+            }
+            self.sum = self.sum - (1u128 << (HLL_SCALE - u32::from(old)))
+                + (1u128 << (HLL_SCALE - u32::from(rank)));
         }
     }
 
@@ -68,15 +96,16 @@ impl HyperLogLog {
                 *a = *b;
             }
         }
+        self.recount();
     }
 
     /// The distinct-count estimate (rounded).
     pub fn estimate(&self) -> u64 {
         let m = HLL_M as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
-        let sum: f64 = self.registers.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
+        let sum = self.sum as f64 / (1u128 << HLL_SCALE) as f64;
         let raw = alpha * m * m / sum;
-        let zeros = self.registers.iter().filter(|&&r| r == 0).count();
+        let zeros = self.zeros as usize;
         let est = if raw <= 2.5 * m && zeros > 0 {
             // Linear counting for the small range.
             m * (m / zeros as f64).ln()
@@ -121,8 +150,14 @@ impl TopK {
             .min_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| a.0.cmp(b.0)))
             .map(|(k, (c, _))| (k.clone(), *c))
             .expect("capacity >= 1");
-        self.counters.remove(&victim);
-        self.counters.insert(value.to_string(), (min + 1, min));
+        // The victim's owned key is reused for the new value.
+        let mut key = self
+            .counters
+            .remove_entry(&victim)
+            .map_or(victim, |(key, _)| key);
+        key.clear();
+        key.push_str(value);
+        self.counters.insert(key, (min + 1, min));
     }
 
     /// The `k` most frequent values as `(value, count, error)`, count
@@ -237,6 +272,28 @@ impl Welford {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_sum_and_zero_count_match_a_recount() {
+        let mut h = HyperLogLog::new();
+        let mut other = HyperLogLog::new();
+        for i in 0..20_000u64 {
+            h.insert(&format!("a-{i}"));
+            if i % 3 == 0 {
+                other.insert(&format!("b-{i}"));
+            }
+        }
+        let check = |h: &HyperLogLog| {
+            let mut fresh = h.clone();
+            fresh.recount();
+            assert_eq!(h.zeros, fresh.zeros);
+            assert_eq!(h.sum, fresh.sum);
+        };
+        check(&h);
+        h.merge(&other);
+        check(&h);
+        assert_eq!(HyperLogLog::new().estimate(), 0);
+    }
 
     #[test]
     fn hll_estimates_within_tolerance() {

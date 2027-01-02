@@ -358,6 +358,15 @@ pub fn values_to_record_batch(
     columns: &[String],
     rows: &[Vec<Value>],
 ) -> Result<RecordBatch, FaucetError> {
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for c in columns {
+        if let Some(prev) = seen.insert(c.to_lowercase(), c.as_str()) {
+            return Err(FaucetError::Config(format!(
+                "sql transform: values relation has duplicate column '{c}' ('{prev}'); SQL \
+                 identifiers are case-insensitive"
+            )));
+        }
+    }
     let mut objs = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         if row.len() != columns.len() {
@@ -397,6 +406,16 @@ pub fn schema_eq(a: &Schema, b: &Schema) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_values_relation_with_a_repeated_column_is_refused() {
+        for columns in [["id", "ID"], ["id", "id"]] {
+            let cols: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+            let err =
+                values_to_record_batch(&cols, &[vec![Value::from(1), Value::from(2)]]).unwrap_err();
+            assert!(matches!(err, FaucetError::Config(_)), "{err:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

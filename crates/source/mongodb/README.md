@@ -11,6 +11,7 @@ Built on the official `mongodb` driver, which maintains an internal connection p
 
 ## Feature highlights
 
+- **Validated at load** — a negative `limit` is refused (the server reads it as "one batch, then close the cursor"; omit it or use `0` for no limit) as is a `batch_size` over the cap.
 - **`find()` with the full query surface** — JSON `filter`, `projection`, `sort`, and `limit`, all converted to BSON at query time.
 - **Native cursor streaming** — `stream_pages` pulls documents off the driver cursor incrementally and yields a `StreamPage` once the buffer fills; the full result set is never materialized in memory.
 - **Two independent batching knobs** — `batch_size` (records per emitted page) and `cursor_batch_size` (the driver's per-round-trip fetch size), tunable separately to trade network round-trips against buffering.

@@ -80,7 +80,11 @@ pub struct ParseSpec {
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// CSV delimiter byte (default `,`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "faucet_core::config::byte_char::deserialize_option"
+    )]
     pub delimiter: Option<u8>,
     /// Whether the first CSV row is a header (default `true`).
     #[serde(default = "default_has_headers")]
@@ -281,6 +285,9 @@ pub(crate) fn xml_extract_text(
         match &event {
             Event::Eof => break,
             Event::Start(e) => {
+                if stack.len() >= crate::convert::MAX_XML_DEPTH {
+                    return Err(crate::convert::too_deep());
+                }
                 stack.push(local(e.name().as_ref()));
                 if capture_depth.is_none() && ends_with(&stack) {
                     capture_depth = Some(stack.len());
@@ -288,6 +295,9 @@ pub(crate) fn xml_extract_text(
                 }
             }
             Event::Empty(e) => {
+                if stack.len() >= crate::convert::MAX_XML_DEPTH {
+                    return Err(crate::convert::too_deep());
+                }
                 stack.push(local(e.name().as_ref()));
                 if capture_depth.is_none() && ends_with(&stack) {
                     return Ok(Some(String::new()));
@@ -868,6 +878,23 @@ mod tests {
             let err = xml_to_json(doc(d).as_bytes()).unwrap_err();
             assert!(err.to_string().contains("nesting exceeds"), "{err}");
         }
+    }
+
+    #[test]
+    fn extract_text_refuses_nesting_beyond_the_limit() {
+        let max = crate::convert::MAX_XML_DEPTH;
+        let doc = |d: usize| format!("{}x{}", "<a>".repeat(d), "</a>".repeat(d));
+        assert_eq!(
+            xml_extract_text(doc(max).as_bytes(), "zzz").unwrap(),
+            None,
+            "the deepest allowed document scans to the end"
+        );
+        for d in [max + 1, 500_000] {
+            let err = xml_extract_text(doc(d).as_bytes(), "zzz").unwrap_err();
+            assert!(err.to_string().contains("nesting exceeds"), "{err}");
+        }
+        let empty = format!("{}<a/>{}", "<a>".repeat(max), "</a>".repeat(max));
+        assert!(xml_extract_text(empty.as_bytes(), "zzz").is_err());
     }
 
     #[test]

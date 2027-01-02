@@ -212,6 +212,15 @@ pub trait StorageBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Names of hidden swap areas an earlier release left for this output
+    /// under the lossy pre-digest name
+    /// ([`NameTemplate::legacy_swap_dir_name`](super::NameTemplate::legacy_swap_dir_name)),
+    /// empty when the current name is that name. They are reported, never
+    /// adopted. Default: none.
+    async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
+        Ok(Vec::new())
+    }
+
     /// Delete the swap area of overwrite run `run` (`None`: the untokened
     /// area) and everything in it. A missing area is not an error. Default:
     /// nothing to delete.
@@ -314,6 +323,16 @@ pub trait StorageBackend: Send + Sync {
     async fn list_side_files(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let _ = prefix;
         Ok(Vec::new())
+    }
+
+    /// This output as it was named by an earlier release: a view whose swap
+    /// areas, commit ledger and lock side files use the old lossy name
+    /// ([`NameTemplate::legacy_swap_dir_name`](super::NameTemplate::legacy_swap_dir_name)),
+    /// so a writer can exclude an older release's writers of the same output
+    /// and recover a commit one left half done. `None` when the current name
+    /// is that name (or the backend keeps no such areas). Default: `None`.
+    fn legacy_view(&self) -> Option<Arc<dyn StorageBackend>> {
+        None
     }
 
     /// A non-mutating preflight probe of the storage (reachability,
@@ -461,6 +480,19 @@ macro_rules! delegate_storage_backend {
                 $crate::__private::FaucetError,
             > {
                 $crate::write::StorageBackend::swap_runs(&self.$field).await
+            }
+            fn legacy_view(
+                &self,
+            ) -> ::std::option::Option<::std::sync::Arc<dyn $crate::write::StorageBackend>> {
+                $crate::write::StorageBackend::legacy_view(&self.$field)
+            }
+            async fn legacy_swap_areas(
+                &self,
+            ) -> ::std::result::Result<
+                ::std::vec::Vec<::std::string::String>,
+                $crate::__private::FaucetError,
+            > {
+                $crate::write::StorageBackend::legacy_swap_areas(&self.$field).await
             }
             async fn drop_swap_run(
                 &self,

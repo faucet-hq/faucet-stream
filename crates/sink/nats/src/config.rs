@@ -92,6 +92,12 @@ impl NatsSinkConfig {
                 "nats sink: `subject` must not be empty".into(),
             ));
         }
+        if let Some(problem) = crate::subject::syntax_problem(self.subject.trim()) {
+            return Err(FaucetError::Config(format!(
+                "nats sink: `subject` '{}' cannot be published: {problem}",
+                self.subject
+            )));
+        }
         if let Some(field) = &self.subject_field
             && field.trim().is_empty()
         {
@@ -138,6 +144,14 @@ impl NatsSinkConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_fixed_subject_that_cannot_be_published_is_refused() {
+        for bad in ["a.*", "a..b", "a b", "a.>"] {
+            assert!(NatsSinkConfig::new(bad).validate().is_err(), "{bad}");
+        }
+        assert!(NatsSinkConfig::new("a.b.c").validate().is_ok());
+    }
 
     #[test]
     fn validate_accepts_minimal() {

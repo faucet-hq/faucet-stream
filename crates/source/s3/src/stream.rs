@@ -90,7 +90,7 @@ impl S3Source {
     ///
     /// Builds the S3 client eagerly so it is reused across calls.
     pub async fn new(config: S3SourceConfig) -> Result<Self, FaucetError> {
-        config.parquet.validate()?;
+        config.validate()?;
         let filter = faucet_common_file::ObjectFilter::new(config.include.as_deref())
             .map_err(|e| faucet_common_file::config_context("S3 source", e))?;
         let client = Self::build_client(&config).await?;
@@ -284,6 +284,7 @@ impl S3Source {
             self.read_object_bytes(key).await?,
             key,
             &self.config.parquet,
+            self.config.decoded_bytes_limit(),
         )
         .await
     }
@@ -456,14 +457,17 @@ impl S3Source {
         data: bytes::Bytes,
         key: &str,
         opts: &faucet_core::ParquetReadOptions,
+        max_decoded_bytes: u64,
     ) -> Result<(arrow::datatypes::SchemaRef, Vec<arrow::array::RecordBatch>), FaucetError> {
         let key_owned = key.to_string();
         let opts = opts.clone();
-        tokio::task::spawn_blocking(move || decode_parquet_bytes(data, &key_owned, &opts))
-            .await
-            .map_err(|e| {
-                FaucetError::Source(format!("parquet decode task for '{key}' panicked: {e}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            decode_parquet_bytes_bounded(data, &key_owned, &opts, max_decoded_bytes)
+        })
+        .await
+        .map_err(|e| {
+            FaucetError::Source(format!("parquet decode task for '{key}' panicked: {e}"))
+        })?
     }
 
     /// Read the full body of a single S3 object into a UTF-8 `String`.
@@ -525,6 +529,8 @@ impl S3Source {
                     crc64nvme: response.checksum_crc64_nvme().map(str::to_string),
                     sha256: response.checksum_sha256().map(str::to_string),
                     etag: response.e_tag().map(str::to_string),
+                    etag_opaque: response.server_side_encryption().is_some()
+                        || response.sse_customer_algorithm().is_some(),
                 },
                 matches!(
                     response.checksum_type(),
@@ -535,8 +541,10 @@ impl S3Source {
                 Some(check) => checks.push(check),
                 None => tracing::warn!(
                     key = %key,
+                    encrypted = advertised.etag_opaque,
                     "verify_checksum is enabled but S3 advertised no verifiable checksum for \
-                     this object; relying on the length check only"
+                     this object (a server-side encrypted object's ETag is not a body digest); \
+                     relying on the length check only"
                 ),
             }
         }
@@ -803,7 +811,7 @@ impl S3Source {
                         // row path. Rows accumulate across objects and chunk at
                         // `batch_size`; `batch_size == 0` emits one page per
                         // object.
-                        let (_schema, batches) = Self::decode_parquet(data, key, &self.config.parquet).await?;
+                        let (_schema, batches) = Self::decode_parquet(data, key, &self.config.parquet, self.config.decoded_bytes_limit()).await?;
                         for batch in &batches {
                             let rows = faucet_core::columnar::record_batch_to_values(batch)?;
                             for record in rows {
@@ -1121,7 +1129,7 @@ impl faucet_core::Source for S3Source {
                 match opened? {
                     Fetched::ParquetStream(s) => streaming = Some(s),
                     Fetched::Parquet(data) => {
-                        let (schema, batches) = Self::decode_parquet(data, key, &self.config.parquet).await?;
+                        let (schema, batches) = Self::decode_parquet(data, key, &self.config.parquet, self.config.decoded_bytes_limit()).await?;
                         check_schema(&mut reference, &schema, key)?;
                         pending = batches;
                     }
@@ -1329,13 +1337,29 @@ fn check_schema(
 /// `parquet`'s `ChunkReader`, so the in-memory reader needs no temp file. The
 /// schema is captured before the reader is consumed so an object with zero
 /// row-groups still reports a schema for cross-object consistency checks.
-#[cfg(feature = "arrow")]
+#[cfg(all(feature = "arrow", test))]
 fn decode_parquet_bytes(
     data: bytes::Bytes,
     key: &str,
     opts: &faucet_core::ParquetReadOptions,
 ) -> Result<(arrow::datatypes::SchemaRef, Vec<arrow::array::RecordBatch>), FaucetError> {
-    faucet_core::file_format::parquet_io::read_bytes(data, opts, 0, key)
+    decode_parquet_bytes_bounded(
+        data,
+        key,
+        opts,
+        faucet_core::file_format::budget::MAX_DEFAULT_DECODED_BYTES,
+    )
+}
+
+/// [`decode_parquet_bytes`] refusing output past `max_decoded_bytes`.
+#[cfg(feature = "arrow")]
+fn decode_parquet_bytes_bounded(
+    data: bytes::Bytes,
+    key: &str,
+    opts: &faucet_core::ParquetReadOptions,
+    max_decoded_bytes: u64,
+) -> Result<(arrow::datatypes::SchemaRef, Vec<arrow::array::RecordBatch>), FaucetError> {
+    faucet_core::file_format::parquet_io::read_bytes_bounded(data, opts, 0, key, max_decoded_bytes)
 }
 
 /// Return a human-readable name for a JSON value type.

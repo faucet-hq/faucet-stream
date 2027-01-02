@@ -30,7 +30,7 @@ Source-specific fields:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `prefix` | string | — | Object-name prefix filter. Ignored when `object_keys` is set. |
+| `prefix` | string | — | Object-name prefix filter, applied server-side (`prefix=` on List Blobs: one request per page of matching blobs, whatever the directory holds). Ignored when `object_keys` is set. |
 | `object_keys` | list | — | Explicit object names; skips listing. |
 | `file_format` | enum | `json_lines` | `json_lines` / `json_array` / `raw_text` / `csv` / `xml` / `xlsx`. |
 | `include` | string | *(unset)* | Glob over the whole object key selecting what to read (e.g. `exports/*.parquet`). Without it, zero-byte folder markers and keys with a `_`- or `.`-prefixed segment below the prefix (`_SUCCESS`, `_temporary/…`, `.crc`) are skipped; with it, exactly the matching keys are read. |

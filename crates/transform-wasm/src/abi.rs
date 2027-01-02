@@ -20,6 +20,18 @@ pub(crate) enum RawOutcome {
     Emit { ptr: u32, len: u32 },
 }
 
+/// A wasm32 guest pointer held in an `i32`, as the host offset it names: the
+/// address space is unsigned, so `0x8000_0000` is 2 GiB, not a negative number
+/// (`as usize` would sign-extend it).
+pub(crate) fn guest_offset(ptr: i32) -> usize {
+    ptr as u32 as usize
+}
+
+/// A wasm32 length held in an `i32`, read as unsigned (see [`guest_offset`]).
+pub(crate) fn guest_len(len: i32) -> usize {
+    len as u32 as usize
+}
+
 /// Split a packed `u64` into `(ptr, len)` — high 32 bits are the pointer, low
 /// 32 bits the length.
 pub(crate) fn unpack(ret: u64) -> (u32, u32) {
@@ -40,6 +52,14 @@ pub(crate) fn classify(ret: u64) -> RawOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_addresses_are_unsigned() {
+        assert_eq!(super::guest_offset(i32::MIN), 0x8000_0000);
+        assert_eq!(super::guest_offset(-1), 0xFFFF_FFFF);
+        assert_eq!(super::guest_len(-1), 0xFFFF_FFFF);
+        assert_eq!(super::guest_offset(16), 16);
+    }
+
     use super::*;
 
     #[test]

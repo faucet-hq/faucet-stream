@@ -69,7 +69,7 @@ fn err(what: &str, path: &str, e: impl std::fmt::Display) -> FaucetError {
 
 /// `Ok(false)` for the server's typed "no such file", the error otherwise.
 /// Suffix of the old file while a plain-RENAME replacement is in flight.
-const REPLACED_SUFFIX: &str = ".faucet-replaced";
+use faucet_common_file::write::REPLACED_SUFFIX;
 
 fn missing(what: &str, path: &str, e: SftpError) -> Result<bool, FaucetError> {
     if is_no_such_file(&e) {
@@ -579,10 +579,20 @@ impl SftpObjects {
 
     async fn remove_dir_now(&self, dir: &str) -> Result<(), FaucetError> {
         let conn = self.connection().await?;
-        match conn.session().remove_dir(dir).await {
+        let removed = match conn.session().remove_dir(dir).await {
             Ok(()) => Ok(()),
             Err(e) => missing("delete", dir, e).map(|_| ()),
+        };
+        if removed.is_ok() {
+            // The directory no longer exists: forget it and anything cached
+            // below it, so a later upload creates it again.
+            let below = format!("{}/", dir.trim_end_matches('/'));
+            self.dirs
+                .lock()
+                .await
+                .retain(|d| d != dir && !d.starts_with(&below));
         }
+        removed
     }
 
     async fn delete_now(&self, key: &str) -> Result<(), FaucetError> {

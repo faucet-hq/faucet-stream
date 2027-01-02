@@ -52,7 +52,7 @@ pub use bytes::Bytes;
 #[cfg(feature = "file-format-parquet")]
 pub use imp::{
     BatchStream, RangeRead, RangedParquetReader, open_ranged, projection_mask, range_stream,
-    read_bytes,
+    read_bytes, read_bytes_bounded,
 };
 
 #[cfg(feature = "file-format-parquet")]
@@ -111,6 +111,24 @@ mod imp {
     pub trait RangeRead: Send + Unpin + 'static {
         /// The bytes of `range` (end exclusive).
         fn read_range(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, FaucetError>>;
+
+        /// The bytes of each of `ranges`, in the same order. The reader has
+        /// already merged nearby ranges and checked each one's bounds and
+        /// size. The default reads them one after another; a transport that
+        /// can run several requests at once overrides it (keeping whatever
+        /// pin [`read_range`](Self::read_range) carries).
+        fn read_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, Result<Vec<Bytes>, FaucetError>> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    out.push(self.read_range(range).await?);
+                }
+                Ok(out)
+            })
+        }
     }
 
     /// A Parquet [`AsyncFileReader`] over byte ranges (#619, #783): the
@@ -166,10 +184,11 @@ mod imp {
             self.len == 0
         }
 
-        async fn fetch(&mut self, range: Range<u64>) -> Result<Bytes, ParquetError> {
+        /// The bounds and size checks of a read of `range`.
+        fn check(&self, range: &Range<u64>) -> Result<(), ParquetError> {
             let wanted = range.end.saturating_sub(range.start);
             if wanted == 0 {
-                return Ok(Bytes::new());
+                return Ok(());
             }
             let (start, end) = (range.start, range.end);
             if end > self.len {
@@ -189,6 +208,16 @@ mod imp {
                     self.display, self.max_range_bytes
                 )));
             }
+            Ok(())
+        }
+
+        async fn fetch(&mut self, range: Range<u64>) -> Result<Bytes, ParquetError> {
+            let wanted = range.end.saturating_sub(range.start);
+            if wanted == 0 {
+                return Ok(Bytes::new());
+            }
+            self.check(&range)?;
+            let (start, end) = (range.start, range.end);
             let bytes = self.inner.read_range(range).await.map_err(|e| {
                 external(format!(
                     "ranged read of '{}' (bytes {start}..{end}) failed: {e}",
@@ -214,6 +243,56 @@ mod imp {
     impl<R: RangeRead> AsyncFileReader for RangedParquetReader<R> {
         fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ParquetError>> {
             self.fetch(range).boxed()
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, Result<Vec<Bytes>, ParquetError>> {
+            async move {
+                // Each original range passes the same checks a single read
+                // does; only then are nearby ones merged into one request.
+                for r in &ranges {
+                    self.check(r)?;
+                }
+                let max_merged = self.max_range_bytes.min(32 << 20);
+                let plans = crate::file_format::ranges::plan_ranges(
+                    &ranges,
+                    crate::file_format::ranges::DEFAULT_COALESCE_GAP,
+                    max_merged,
+                );
+                let wanted: Vec<Range<u64>> = plans.iter().map(|p| p.range.clone()).collect();
+                let fetched = self.inner.read_ranges(wanted).await.map_err(|e| {
+                    external(format!("ranged read of '{}' failed: {e}", self.display))
+                })?;
+                if fetched.len() != plans.len() {
+                    return Err(external(format!(
+                        "'{}' answered {} of {} range requests",
+                        self.display,
+                        fetched.len(),
+                        plans.len()
+                    )));
+                }
+                let mut out = vec![Bytes::new(); ranges.len()];
+                for (plan, merged) in plans.iter().zip(&fetched) {
+                    let want = plan.range.end - plan.range.start;
+                    if merged.len() as u64 != want {
+                        return Err(external(format!(
+                            "'{}' returned {} bytes for range {}..{} but {want} were \
+                             requested; the object is truncated or was replaced mid-read",
+                            self.display,
+                            merged.len(),
+                            plan.range.start,
+                            plan.range.end
+                        )));
+                    }
+                    for (i, b) in crate::file_format::ranges::slice_parts(merged, plan) {
+                        out[i] = b;
+                    }
+                }
+                Ok(out)
+            }
+            .boxed()
         }
 
         fn get_metadata<'a>(
@@ -295,6 +374,25 @@ mod imp {
         batch_size: usize,
         display: &str,
     ) -> Result<(SchemaRef, Vec<RecordBatch>), FaucetError> {
+        read_bytes_bounded(
+            data,
+            opts,
+            batch_size,
+            display,
+            crate::file_format::budget::MAX_DEFAULT_DECODED_BYTES,
+        )
+    }
+
+    /// [`read_bytes`] that refuses once the decoded batches hold more than
+    /// `max_decoded_bytes` (by their Arrow memory size, so dictionary / RLE
+    /// expansion counts): at most the limit plus one batch is ever resident.
+    pub fn read_bytes_bounded(
+        data: bytes::Bytes,
+        opts: &ParquetReadOptions,
+        batch_size: usize,
+        display: &str,
+        max_decoded_bytes: u64,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), FaucetError> {
         let src = |e: &dyn std::fmt::Display| {
             FaucetError::Source(format!("parquet: failed to read '{display}': {e}"))
         };
@@ -307,7 +405,16 @@ mod imp {
         }
         let reader = builder.build().map_err(|e| src(&e))?;
         let schema = arrow::array::RecordBatchReader::schema(&reader);
-        let batches = reader.collect::<Result<Vec<_>, _>>().map_err(|e| src(&e))?;
+        let mut budget = crate::file_format::budget::DecodeBudget::new(max_decoded_bytes);
+        let mut batches = Vec::new();
+        for batch in reader {
+            let batch = batch.map_err(|e| src(&e))?;
+            budget.charge(
+                batch.get_array_memory_size() as u64,
+                &format!("parquet '{display}'"),
+            )?;
+            batches.push(batch);
+        }
         Ok((schema, batches))
     }
 }
@@ -350,6 +457,15 @@ mod tests {
         w.write(&batch).unwrap();
         w.close().unwrap();
         buf.into()
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    #[test]
+    fn decoded_output_past_the_limit_is_refused() {
+        let opts = ParquetReadOptions::default();
+        assert!(read_bytes_bounded(object(), &opts, 0, "o", 1 << 20).is_ok());
+        let err = read_bytes_bounded(object(), &opts, 0, "o", 8).unwrap_err();
+        assert!(err.to_string().contains("max_decoded_bytes"), "{err}");
     }
 
     #[cfg(feature = "file-format-parquet")]
@@ -442,6 +558,63 @@ mod tests {
             let out = self.data.slice(range.start as usize..end as usize);
             async move { Ok(out) }.boxed()
         }
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    struct Batched {
+        data: bytes::Bytes,
+        batches: std::sync::Arc<std::sync::Mutex<Vec<Vec<std::ops::Range<u64>>>>>,
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    impl RangeRead for Batched {
+        fn read_range(
+            &mut self,
+            range: std::ops::Range<u64>,
+        ) -> futures::future::BoxFuture<'_, Result<bytes::Bytes, crate::FaucetError>> {
+            use futures::FutureExt;
+            let out = self.data.slice(range.start as usize..range.end as usize);
+            async move { Ok(out) }.boxed()
+        }
+
+        fn read_ranges(
+            &mut self,
+            ranges: Vec<std::ops::Range<u64>>,
+        ) -> futures::future::BoxFuture<'_, Result<Vec<bytes::Bytes>, crate::FaucetError>> {
+            use futures::FutureExt;
+            self.batches.lock().unwrap().push(ranges.clone());
+            let out = ranges
+                .iter()
+                .map(|r| self.data.slice(r.start as usize..r.end as usize))
+                .collect();
+            async move { Ok(out) }.boxed()
+        }
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    #[tokio::test]
+    async fn byte_ranges_reach_the_transport_as_one_merged_batch() {
+        use parquet::arrow::async_reader::AsyncFileReader;
+        let data: bytes::Bytes = (0..200u8).collect::<Vec<_>>().into();
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = RangedParquetReader::new(
+            Batched {
+                data: data.clone(),
+                batches: batches.clone(),
+            },
+            data.len() as u64,
+            "o",
+        );
+        let got = reader
+            .get_byte_ranges(vec![100..110, 0..10, 20..30])
+            .await
+            .unwrap();
+        assert_eq!(got[0].as_ref(), &data[100..110]);
+        assert_eq!(got[1].as_ref(), &data[0..10]);
+        assert_eq!(got[2].as_ref(), &data[20..30]);
+        let seen = batches.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one read_ranges call");
+        assert_eq!(seen[0], vec![0..110]);
     }
 
     #[cfg(feature = "file-format-parquet")]
@@ -620,5 +793,33 @@ mod tests {
         let e = default.get_bytes(0..over).await.unwrap_err().to_string();
         assert!(e.contains("(max_object_bytes)"), "{e}");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    #[tokio::test]
+    async fn byte_ranges_are_merged_into_fewer_reads_with_identical_bytes() {
+        use ::parquet::arrow::async_reader::AsyncFileReader;
+        let data = object();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mem = Mem {
+            data: data.clone(),
+            truncate: false,
+            reads: reads.clone(),
+        };
+        let mut r = RangedParquetReader::new(mem, data.len() as u64, "f");
+        let ranges = vec![0..4, 8..12, 4..8];
+        let got = r.get_byte_ranges(ranges.clone()).await.unwrap();
+        for (rg, b) in ranges.iter().zip(&got) {
+            assert_eq!(&b[..], &data[rg.start as usize..rg.end as usize]);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A range past the end is refused before any read.
+        let before = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            r.get_byte_ranges(vec![0..4, 0..data.len() as u64 + 1])
+                .await
+                .is_err()
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), before);
     }
 }

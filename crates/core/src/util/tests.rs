@@ -963,3 +963,90 @@ fn secret_names_are_matched_in_every_spelling() {
         "https://h/x?a%=1"
     );
 }
+
+#[test]
+fn extract_records_owned_rejects_what_the_evaluator_rejects() {
+    for path in ["$.data-x[*]", "$.2data[*]"] {
+        let body = json!({"data-x": [1], "2data": [2]});
+        assert_eq!(
+            extract_records_owned(body.clone(), Some(path)).is_ok(),
+            extract_records(&body, Some(path)).is_ok(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn more_credential_parameter_names_are_masked_and_identity_names_are_not() {
+    for name in [
+        "subscription-key",
+        "passphrase",
+        "sessionId",
+        "appKey",
+        "licenseKey",
+    ] {
+        let out = redact_uri_credentials(&format!("https://h/p?{name}=sekret"));
+        assert!(!out.contains("sekret"), "{name}: {out}");
+    }
+    for name in ["sid", "key", "code"] {
+        let out = redact_uri_credentials(&format!("oracle://h/p?{name}=ORCL"));
+        assert!(out.contains("ORCL"), "{name}: {out}");
+    }
+}
+
+#[test]
+fn a_scan_of_false_openers_is_linear_and_still_covers_the_text() {
+    use crate::util::sql_scan::{Lex, scan};
+    let started = std::time::Instant::now();
+    let cases = [
+        ("/*".repeat(100_000), Lex::Postgres),
+        (
+            (0..20_000).map(|i| format!("$t{i}$ ")).collect::<String>(),
+            Lex::Postgres,
+        ),
+        ("'\\".repeat(50_000), Lex::Mysql),
+        ("[ ".repeat(100_000), Lex::Mssql),
+    ];
+    for (q, lex) in cases {
+        let spans = scan(&q, lex);
+        let mut end = 0;
+        for (r, _) in &spans {
+            assert_eq!(r.start, end, "spans must tile the text");
+            end = r.end;
+        }
+        assert_eq!(end, q.len());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn a_realistic_query_never_reaches_the_work_budget() {
+    use crate::util::sql_scan::{Kind, Lex, scan};
+    let q = "SELECT '$1', \"c\" FROM t WHERE a = $1 AND b = $2 /* x */ AND c = 'it''s'";
+    let spans = scan(q, Lex::Postgres);
+    assert!(spans.iter().any(|(_, k)| *k == Kind::Comment));
+    assert_eq!(spans.iter().filter(|(_, k)| *k == Kind::Literal).count(), 2);
+}
+
+#[test]
+fn a_token_set_reports_repeats_and_values_fingerprint_matches_records() {
+    use serde_json::json;
+    let mut set = super::TokenSet::default();
+    assert!(set.is_empty());
+    assert!(set.insert("a").unwrap());
+    assert!(set.insert("b").unwrap());
+    assert!(!set.insert("a").unwrap());
+    assert!(set.contains("b") && !set.contains("c"));
+    assert_eq!(set.len(), 2);
+    assert_eq!(super::TokenSet::digest("a"), super::TokenSet::digest("a"));
+    assert_ne!(super::TokenSet::digest("a"), super::TokenSet::digest("b"));
+    let rows = vec![json!({"a": 1}), json!([1, 2]), json!("x")];
+    assert_eq!(
+        super::records_fingerprint(&rows),
+        super::values_fingerprint(&rows)
+    );
+    assert_ne!(
+        super::values_fingerprint(&rows[..1]),
+        super::values_fingerprint(&rows[1..])
+    );
+}

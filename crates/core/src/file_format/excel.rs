@@ -22,6 +22,7 @@ fn check_sheet_extent<RS: std::io::Read + std::io::Seek>(
     name: &str,
     header_row: usize,
     what: &str,
+    max_decoded_bytes: u64,
 ) -> Result<(), FaucetError> {
     let mut cells = match wb.worksheet_cells_reader(name) {
         Ok(cells) => cells,
@@ -51,7 +52,7 @@ fn check_sheet_extent<RS: std::io::Read + std::io::Seek>(
             extent.add(cell.pos);
         }
     }
-    extent.check(what)
+    extent.check_within(what, max_decoded_bytes)
 }
 
 /// Check each part's declared size, and read the shared-string table through
@@ -207,7 +208,7 @@ pub fn decode_bounded(
         .map_err(|e| FaucetError::Source(format!("xlsx: opening workbook: {e}")))?;
     let names = wb.sheet_names().to_vec();
     let name = resolve_sheet(&names, sheet)?;
-    check_sheet_extent(&mut wb, &name, header_row, "xlsx")?;
+    check_sheet_extent(&mut wb, &name, header_row, "xlsx", max_decoded_bytes)?;
     let range = wb
         .worksheet_range(&name)
         .map_err(|e| FaucetError::Source(format!("xlsx: reading sheet '{name}': {e}")))?;
@@ -250,6 +251,19 @@ pub fn decode_bounded(
     // A calamine range is rectangular, so every row is exactly as wide as the
     // header and each cell has its own (now unique) key.
     let timestamps = timestamp_columns(range.rows().skip(header_at + 1));
+    // Every row is an object holding one value per header: charge the least it
+    // can hold before any row is built, then each row as it is built, so a
+    // sheet decoding past `max_decoded_bytes` is refused rather than exhausting
+    // memory.
+    let mut budget = super::budget::DecodeBudget::new(max_decoded_bytes);
+    let what = format!("xlsx sheet '{name}'");
+    let per_row = headers.iter().fold(0u64, |acc, h| {
+        acc.saturating_add(std::mem::size_of::<Value>() as u64)
+            .saturating_add(h.len() as u64)
+    });
+    let rows = range.height().saturating_sub(header_at + 1) as u64;
+    budget.charge(rows.saturating_mul(per_row), &what)?;
+    budget.reset();
     let mut out = Vec::new();
     for row in range.rows().skip(header_at + 1) {
         let obj: Map<String, Value> = headers
@@ -261,7 +275,9 @@ pub fn decode_bounded(
                     .map(|(i, c)| cell_to_value_in(c, timestamps.get(i).copied().unwrap_or(false))),
             )
             .collect();
-        out.push(Value::Object(obj));
+        let obj = Value::Object(obj);
+        budget.charge_value(&obj, &what)?;
+        out.push(obj);
     }
     Ok(out)
 }

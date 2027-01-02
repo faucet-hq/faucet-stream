@@ -124,6 +124,23 @@ pub(crate) struct KinesisDriver {
 /// [`KinesisDriver::encode`] to [`KinesisDriver::publish`].
 const HASH_KEY_HEADER: &str = "ExplicitHashKey";
 
+/// The `PutRecords` entries for `pending`, in order.
+fn build_entries(pending: &[Encoded]) -> Result<Vec<PutRecordsRequestEntry>, FaucetError> {
+    pending
+        .iter()
+        .map(|e| {
+            let mut b = PutRecordsRequestEntry::builder()
+                .partition_key(&e.partition_key)
+                .data(Blob::new(e.data.clone()));
+            if let Some(h) = &e.hash_key {
+                b = b.explicit_hash_key(h);
+            }
+            b.build()
+                .map_err(|err| FaucetError::Sink(format!("kinesis: entry build failed: {err}")))
+        })
+        .collect()
+}
+
 impl KinesisSink {
     /// Create a new Kinesis sink. Validates the config and builds the AWS
     /// client (no network I/O).
@@ -233,28 +250,21 @@ impl KinesisDriver {
         // failed entry that lands after a later entry of its key.
         let mut confirmed_max: HashMap<String, usize> = HashMap::new();
         loop {
-            let entries: Vec<PutRecordsRequestEntry> = pending
-                .iter()
-                .map(|e| {
-                    let mut b = PutRecordsRequestEntry::builder()
-                        .partition_key(&e.partition_key)
-                        .data(Blob::new(e.data.clone()));
-                    if let Some(h) = &e.hash_key {
-                        b = b.explicit_hash_key(h);
-                    }
-                    b.build().map_err(|err| {
-                        FaucetError::Sink(format!("kinesis: entry build failed: {err}"))
-                    })
-                })
-                .collect::<Result<_, _>>()?;
-
+            // Built once per attempt and handed to the call by value; only a
+            // context that runs the closure again (a retry policy on the slot)
+            // rebuilds it from `pending`.
+            let entries = std::sync::Mutex::new(Some(build_entries(pending)?));
             let response = calls
                 .call("put", || async {
+                    let records = match entries.lock().map_or(None, |mut g| g.take()) {
+                        Some(records) => records,
+                        None => build_entries(pending)?,
+                    };
                     Ok(self
                         .client
                         .put_records()
                         .stream_name(&self.config.stream_name)
-                        .set_records(Some(entries.clone()))
+                        .set_records(Some(records))
                         .send()
                         .await)
                 })
@@ -658,6 +668,20 @@ mod tests {
             hash_key: None,
             data: Vec::new(),
         }
+    }
+
+    #[test]
+    fn entries_keep_order_keys_and_data() {
+        let mut first = keyed(0, "a");
+        first.data = b"one".to_vec();
+        first.hash_key = Some("42".into());
+        let built = build_entries(&[first, keyed(1, "b")]).unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0].partition_key(), Some("a"));
+        assert_eq!(built[0].data().as_ref(), b"one");
+        assert_eq!(built[0].explicit_hash_key(), Some("42"));
+        assert_eq!(built[1].partition_key(), Some("b"));
+        assert_eq!(built[1].explicit_hash_key(), None);
     }
 
     #[test]

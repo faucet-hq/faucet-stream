@@ -31,20 +31,19 @@ pub struct GrpcStream {
     /// The run's cancel token, taken by the next server-streaming read so a
     /// cancel flushes the buffered tail (R94).
     cancel: std::sync::Mutex<Option<faucet_core::CancellationToken>>,
+    /// Unary channels kept per endpoint, only when the config declares the RPC
+    /// `idempotent` (API-CONN-L7). Empty (and never filled) otherwise.
+    channels: std::sync::Mutex<std::collections::HashMap<String, Channel>>,
 }
+
+/// Most endpoints one source keeps a cached channel for; a fan-out that
+/// resolves more distinct endpoints drops the cache rather than growing it.
+const MAX_CACHED_CHANNELS: usize = 16;
 
 impl GrpcStream {
     /// Create a new gRPC stream. Loads the `FileDescriptorSet` from disk.
     pub fn new(config: GrpcStreamConfig) -> Result<Self, FaucetError> {
-        // A zero initial backoff keeps every `reconnect_delay` at zero (the
-        // exponential and the jitter are both multiplicative), so a
-        // server-streaming reconnect loop would busy-spin with no delay.
-        if config.reconnect_initial_backoff.is_zero() {
-            return Err(FaucetError::Config(
-                "grpc reconnect_initial_backoff must be > 0 (a zero backoff busy-spins reconnects)"
-                    .into(),
-            ));
-        }
+        config.validate()?;
         let descriptor_bytes = std::fs::read(&config.descriptor_set_path).map_err(|e| {
             FaucetError::Config(format!(
                 "failed to read descriptor set at {}: {e}",
@@ -74,6 +73,7 @@ impl GrpcStream {
             auth_provider: None,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
             cancel: std::sync::Mutex::new(None),
+            channels: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -148,13 +148,20 @@ impl GrpcStream {
         request_bytes: Vec<u8>,
     ) -> Result<Vec<Value>, FaucetError> {
         let mut reauthed = false;
+        // A reused channel that fails `Unavailable` is redialled and the call
+        // resent once; only ever with the declared `idempotent` opt-in.
+        let mut redialed = false;
         loop {
-            let channel = self.connect_channel(endpoint).await?;
+            let (channel, reused) = self.unary_channel(endpoint).await?;
             let mut grpc_client = self.configure_client(tonic::client::Grpc::new(channel));
-            grpc_client
-                .ready()
-                .await
-                .map_err(|e| FaucetError::Source(format!("gRPC channel not ready: {e}")))?;
+            if let Err(e) = grpc_client.ready().await {
+                if reused && !redialed {
+                    redialed = true;
+                    self.evict_channel(endpoint);
+                    continue;
+                }
+                return Err(FaucetError::Source(format!("gRPC channel not ready: {e}")));
+            }
 
             let (request, sent) = self.build_grpc_request(request_bytes.clone()).await?;
             let call = grpc_client.unary(
@@ -166,6 +173,11 @@ impl GrpcStream {
                 match with_timeout(self.config.timeout, call).await {
                     Some(Ok(r)) => r,
                     Some(Err(status)) => {
+                        if reused && !redialed && status.code() == tonic::Code::Unavailable {
+                            redialed = true;
+                            self.evict_channel(endpoint);
+                            continue;
+                        }
                         if !reauthed && self.reauth(&status, sent.as_ref()).await? {
                             reauthed = true;
                             continue;
@@ -532,6 +544,29 @@ impl GrpcStream {
         Ok(tls)
     }
 
+    /// The channel for one unary call and whether it was reused from the cache.
+    /// Without `idempotent` every call dials its own (today's behaviour).
+    async fn unary_channel(&self, endpoint: &str) -> Result<(Channel, bool), FaucetError> {
+        if !self.config.idempotent {
+            return Ok((self.connect_channel(endpoint).await?, false));
+        }
+        if let Some(channel) = self.channels.lock().unwrap().get(endpoint) {
+            return Ok((channel.clone(), true));
+        }
+        let channel = self.connect_channel(endpoint).await?;
+        let mut cache = self.channels.lock().unwrap();
+        if cache.len() >= MAX_CACHED_CHANNELS {
+            cache.clear();
+        }
+        cache.insert(endpoint.to_string(), channel.clone());
+        Ok((channel, false))
+    }
+
+    /// Forget the cached channel of `endpoint` (it failed; the next call dials).
+    fn evict_channel(&self, endpoint: &str) {
+        self.channels.lock().unwrap().remove(endpoint);
+    }
+
     /// Connect a tonic `Channel`, honouring the configured TLS mode.
     async fn connect_channel(&self, endpoint: &str) -> Result<Channel, FaucetError> {
         let use_tls = self
@@ -878,10 +913,12 @@ fn apply_grpc_auth(
     match auth {
         GrpcAuth::None => {}
         GrpcAuth::Bearer { token } => {
-            let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            let mut val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
                 format!("Bearer {token}")
                     .parse()
                     .map_err(|e| FaucetError::Auth(format!("invalid bearer token: {e}")))?;
+            // A credential: redacted from Debug and never indexed by HPACK.
+            val.set_sensitive(true);
             request.metadata_mut().insert("authorization", val);
         }
         GrpcAuth::Metadata { entries } => {
@@ -901,16 +938,16 @@ fn apply_grpc_auth(
                         })?;
                     let key = tonic::metadata::BinaryMetadataKey::from_bytes(entry.key.as_bytes())
                         .map_err(|e| FaucetError::Auth(format!("invalid metadata key: {e}")))?;
-                    request.metadata_mut().append_bin(
-                        key,
-                        tonic::metadata::BinaryMetadataValue::from_bytes(&bytes),
-                    );
+                    let mut val = tonic::metadata::BinaryMetadataValue::from_bytes(&bytes);
+                    val.set_sensitive(true);
+                    request.metadata_mut().append_bin(key, val);
                     continue;
                 }
-                let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = entry
+                let mut val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = entry
                     .value
                     .parse()
                     .map_err(|e| FaucetError::Auth(format!("invalid metadata value: {e}")))?;
+                val.set_sensitive(true);
                 let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> =
                     entry
                         .key
@@ -1246,6 +1283,35 @@ impl Decoder for DynamicDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_metadata_values_are_marked_sensitive() {
+        let mut request = tonic::Request::new(Vec::new());
+        apply_grpc_auth(&GrpcAuth::Bearer { token: "t".into() }, &mut request).unwrap();
+        assert!(
+            request
+                .metadata()
+                .get("authorization")
+                .unwrap()
+                .is_sensitive()
+        );
+        let auth = GrpcAuth::Metadata {
+            entries: vec![
+                crate::config::MetadataEntry {
+                    key: "x-key".into(),
+                    value: "v".into(),
+                },
+                crate::config::MetadataEntry {
+                    key: "y-bin".into(),
+                    value: "AQ".into(),
+                },
+            ],
+        };
+        let mut request = tonic::Request::new(Vec::new());
+        apply_grpc_auth(&auth, &mut request).unwrap();
+        assert!(request.metadata().get("x-key").unwrap().is_sensitive());
+        assert!(request.metadata().get_bin("y-bin").unwrap().is_sensitive());
+    }
 
     #[test]
     fn binary_metadata_must_be_base64() {

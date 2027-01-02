@@ -1041,7 +1041,7 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `write_mode` | `WriteMode`, `WriteSpec`, `DeleteMarker`, `plan_writes`, `plan_writes_borrowed`, `WritePlan`, `WritePlanRef` |
 | `quality` | Per-record / per-batch checks (`quality` / `quality-jsonschema` features) |
 | `contract` | Versioned data contracts — `ContractSpec`, `CompiledContract`, `apply_contract`, JSON-Schema / OpenLineage exports (the `contract` feature) |
-| `masking` | PII detection + column-level masking — `MaskingSpec`, `CompiledMasking`, `apply_masking`, `Detector`, `MaskAction`; `MaskingProof` / `proof::{rules_fingerprint, derive_key}` sign a DLQ envelope's `masking` object (`DlqGovernance::with_masking_proof`) (the `masking` feature) |
+| `masking` | PII detection + column-level masking — `MaskingSpec`, `CompiledMasking`, `apply_masking` (and `apply_masking_counted`, the same masking with counts per rule instead of a hit list), `Detector`, `MaskAction`; `MaskingProof` / `proof::{rules_fingerprint, derive_key}` sign a DLQ envelope's `masking` object (`DlqGovernance::with_masking_proof`) (the `masking` feature) |
 | `replication` | `ReplicationMethod`, `filter_incremental`, `max_replication_value`, `bookmark_after_pass` (`PassEnd`, `Truncation`, `ResumeRules`): the bookmark a paginated pass that stopped early (page cap, repeated cursor, loop) may keep |
 | `retry` | `execute_with_retry` (exponential backoff + jitter) |
 | `io` | `CallContext`, `CallSlot`, `DEFAULT_CALL_TIMEOUT` — the backend-call wrapper (#880); `CallContext::non_idempotent` retries only attempts that provably never took effect (a decline or a failed connect) |
@@ -1067,6 +1067,11 @@ For Avro reads across files, `ContainerDecoder` checks the inferred reader
 schema for fields that could be dropped at any depth. An explicit
 `avro.schema` enables the projection that it declares. References to named
 fixed Avro types retain their decimal precision and scale or UUID type.
+When writing, a timestamp or time value with digits finer than the schema's
+unit (`12:00:00.123456` into `time-millis`) is refused unless
+`avro.allow_truncation: true`; a missing key on a nullable field with a
+declared default writes the default; generated record names of an inferred
+schema are kept unique (`_2`, `_3`, ...).
 
 The shared XML codec accepts UTF-8 and BOM-marked UTF-16. A custom
 `xml.record_element` selects the outermost matching descendants in document

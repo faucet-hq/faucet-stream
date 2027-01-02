@@ -27,7 +27,10 @@
     },
     "auth": {
       "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
-      "$ref": "#/$defs/AuthSpec"
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
     },
     "max_pages": {
       "description": "Maximum number of scroll pages to fetch. `None` means no limit.",
@@ -69,8 +72,7 @@
   "additionalProperties": false,
   "required": [
     "base_url",
-    "index",
-    "auth"
+    "index"
   ],
   "$defs": {
     "AuthSpec": {

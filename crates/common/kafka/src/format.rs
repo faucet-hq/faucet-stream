@@ -102,7 +102,9 @@ impl CompressionType {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OnDecodeError {
-    /// Drop the message and continue (logs a warning).
+    /// Drop a message whose own bytes cannot be decoded and continue (logs a
+    /// warning). A schema-registry or other infrastructure failure still fails
+    /// the run: skipping it would move the bookmark past healthy messages.
     Skip,
     /// Surface `FaucetError::Source` and abort the batch.
     #[default]

@@ -324,6 +324,21 @@ pub struct JournalSql {
     pub primary_key: &'static str,
 }
 
+/// How [`JournalSql::later_matching_keys_by`] decides that another run
+/// journaled a key "later".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaterKeys<'a> {
+    /// By the journal's `recorded_at` clock.
+    Clock,
+    /// By the clock, and also whenever the two rows' `column` (a marker of the
+    /// clock's time basis) differs: rows written before the marker existed
+    /// carry a clock whose zone is unknown, so they never order reliably
+    /// against newer rows and count as later (a false block, never a miss).
+    ClockOrUnknownBasis(&'a str),
+    /// Any other run that journaled the key.
+    AnyRun,
+}
+
 /// The `key_json` definition for dialects that can index the text directly.
 pub const KEY_COLUMN_TEXT: &str = "key_json TEXT NOT NULL";
 /// The primary key over the JSON text itself.
@@ -403,22 +418,49 @@ impl JournalSql {
     /// intersection runs in the database, so only this run's own keys come
     /// back. Binds: `p1` table, `p2` run, `p3` run, `p4` table, `p5` run.
     pub fn later_matching_keys(&self) -> String {
+        self.later_matching_keys_by(LaterKeys::Clock)
+    }
+
+    /// [`later_matching_keys`](Self::later_matching_keys) with the rule that
+    /// decides "journaled at or after the run's first row".
+    pub fn later_matching_keys_by(&self, by: LaterKeys<'_>) -> String {
         let m = if self.key_column.contains("key_hash") {
             "key_hash"
         } else {
             "key_json"
         };
+        let later = match by {
+            LaterKeys::Clock => format!(
+                "AND l.recorded_at >= (SELECT MIN(recorded_at) FROM {t} WHERE table_name = {p4} \
+                 AND run_id = {p5})",
+                t = self.t(),
+                p4 = (self.placeholder)(4),
+                p5 = (self.placeholder)(5),
+            ),
+            LaterKeys::ClockOrUnknownBasis(column) => format!(
+                "AND (l.recorded_at >= (SELECT MIN(recorded_at) FROM {t} WHERE table_name = {p4} \
+                 AND run_id = {p5}) OR l.{c} IS DISTINCT FROM r.{c})",
+                t = self.t(),
+                c = (self.quote)(column),
+                p4 = (self.placeholder)(4),
+                p5 = (self.placeholder)(5),
+            ),
+            // The clock cannot be trusted: any other run that journaled the
+            // key counts. Bind 4 and 5 are still sent (and ignored).
+            LaterKeys::AnyRun => format!(
+                "AND ({p4} IS NOT NULL AND {p5} IS NOT NULL)",
+                p4 = (self.placeholder)(4),
+                p5 = (self.placeholder)(5),
+            ),
+        };
         format!(
             "SELECT DISTINCT r.key_json FROM {t} r JOIN {t} l ON l.table_name = r.table_name \
              AND l.{m} = r.{m} WHERE r.table_name = {p1} AND r.run_id = {p2} AND l.run_id <> {p3} \
-             AND l.recorded_at >= (SELECT MIN(recorded_at) FROM {t} WHERE table_name = {p4} \
-             AND run_id = {p5})",
+             {later}",
             t = self.t(),
             p1 = (self.placeholder)(1),
             p2 = (self.placeholder)(2),
             p3 = (self.placeholder)(3),
-            p4 = (self.placeholder)(4),
-            p5 = (self.placeholder)(5),
         )
     }
 
@@ -607,6 +649,21 @@ mod tests {
                 && sql.contains("l.run_id <> $3")
                 && sql.contains("run_id = $5"),
             "{sql}"
+        );
+        let basis = j.later_matching_keys_by(LaterKeys::ClockOrUnknownBasis("utc_basis"));
+        assert!(
+            basis.contains("l.recorded_at >= (SELECT MIN(recorded_at)")
+                && basis.contains("l.\"utc_basis\" IS DISTINCT FROM r.\"utc_basis\""),
+            "{basis}"
+        );
+        let any = j.later_matching_keys_by(LaterKeys::AnyRun);
+        assert!(
+            !any.contains("recorded_at") && any.contains("l.run_id <> $3"),
+            "{any}"
+        );
+        assert_eq!(
+            j.later_matching_keys(),
+            j.later_matching_keys_by(LaterKeys::Clock)
         );
         let hashed = JournalSql {
             key_column: "key_json TEXT NOT NULL, key_hash CHAR(64)",

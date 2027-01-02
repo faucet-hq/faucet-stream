@@ -1,6 +1,7 @@
 //! Generic token-endpoint provider: fetch a token from an arbitrary HTTP
 //! endpoint and extract it from the JSON response via JSONPath.
 
+use crate::flight::Flight;
 use async_trait::async_trait;
 use faucet_core::http::Client;
 use faucet_core::{AuthProvider, Credential, FaucetError};
@@ -54,6 +55,7 @@ pub struct TokenEndpointProvider {
     expiry_ratio: f64,
     apply_as: ApplyAs,
     state: Mutex<CachedToken>,
+    flight: Flight,
 }
 
 // Hand-written so `{:?}` never prints the cached token in `state` or the request
@@ -121,6 +123,7 @@ impl TokenEndpointProvider {
             expiry_ratio: crate::parse_expiry_ratio(config)?,
             apply_as,
             state: Mutex::new(CachedToken::default()),
+            flight: Flight::default(),
         })
     }
 
@@ -152,11 +155,9 @@ impl TokenEndpointProvider {
             })
             .await?;
         if !reply.is_success() {
-            return Err(FaucetError::Auth(format!(
-                "token endpoint request failed (HTTP {}): {}",
-                reply.status,
-                reply.text()
-            )));
+            return Err(FaucetError::Auth(
+                reply.failure_text("token endpoint request failed"),
+            ));
         }
         let body: Value = serde_json::from_slice(&reply.body)?;
         let token = extract_string(&body, &self.token_path).ok_or_else(|| {
@@ -183,6 +184,7 @@ impl TokenEndpointProvider {
 #[async_trait]
 impl AuthProvider for TokenEndpointProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         let still_valid = match (&state.token, state.expires_at) {
             (Some(_), Some(exp)) => Instant::now() < exp,
@@ -192,13 +194,17 @@ impl AuthProvider for TokenEndpointProvider {
         if still_valid {
             return Ok(self.make_credential(state.token.clone().unwrap()));
         }
-        let (token, expires_in) = self.fetch().await?;
+        if let Some(e) = self.flight.failed_since(&ticket, "token_endpoint") {
+            return Err(e);
+        }
+        let (token, expires_in) = self.flight.run(self.fetch()).await?;
         state.token = Some(token.clone());
         state.expires_at = expiry_instant(expires_in, self.expiry_ratio);
         Ok(self.make_credential(token))
     }
 
     async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         // CAS: if the cache already holds a *different* still-valid credential, a
         // concurrent caller already refreshed after the same 401 — hand that
@@ -219,7 +225,10 @@ impl AuthProvider for TokenEndpointProvider {
         {
             return Ok(cur.clone());
         }
-        let (token, expires_in) = self.fetch().await?;
+        if let Some(e) = self.flight.failed_since(&ticket, "token_endpoint") {
+            return Err(e);
+        }
+        let (token, expires_in) = self.flight.run(self.fetch()).await?;
         state.token = Some(token.clone());
         state.expires_at = expiry_instant(expires_in, self.expiry_ratio);
         Ok(self.make_credential(token))

@@ -547,6 +547,18 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
         #[allow(unused_mut)]
         let mut on: Vec<(bool, F)> = vec![
             (self.schema_drift.is_some(), F::SchemaDrift),
+            (
+                self.schema_drift
+                    .as_ref()
+                    .is_some_and(|p| p.on_drift == crate::drift::OnDrift::Fail),
+                F::SchemaDriftFail,
+            ),
+            (
+                self.schema_drift
+                    .as_ref()
+                    .is_some_and(|p| p.on_drift == crate::drift::OnDrift::Evolve),
+                F::SchemaDriftEvolve,
+            ),
             (self.adaptive.is_some(), F::Adaptive),
             (self.resilience.is_some(), F::Resilience),
             (self.cleanup.is_some(), F::Cleanup),
@@ -909,6 +921,26 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                      would not apply"
                         .into(),
                 ));
+            }
+            // The combinations `compat::RULES` refuses are refused again here, so
+            // an embedder that skips the CLI's load-time gate cannot run one
+            // (CORE-PIPE-L5). Nothing has been staged or written yet.
+            // Cleanup against a sink without it keeps its own check below (the
+            // policy may be inert for a source that gives no completeness signal).
+            if let Some((_, _, reason)) = crate::compat::refusals(
+                &self.compat_features(
+                    wrapped_sink.is_overwrite(),
+                    wrapped_sink.dedups_by_key(),
+                    wrapped_sink.batch_atomicity() == crate::dlq::BatchAtomicity::PerRow,
+                ),
+                Some(&wrapped_sink.capabilities()),
+            )
+            .iter()
+            .find(|(f, t, _)| {
+                !(*f == crate::compat::Feature::Cleanup
+                    && matches!(t, crate::compat::Target::Capability(_)))
+            }) {
+                return Err(FaucetError::Config((*reason).to_owned()));
             }
             if let Some(dlq) = &self.dlq {
                 crate::dlq::check_dlq_all_policy(
@@ -1431,7 +1463,36 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                 let cancelled = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
                 match &run_result {
                     Ok(_) if !cancelled => {
-                        wrapped_sink.commit_overwrite().await?;
+                        if let Err(e) = wrapped_sink.commit_overwrite().await {
+                            // A failed swap leaves the staging copy behind:
+                            // discard it now rather than leaving it to the
+                            // abandoned-staging sweep (CORE-PIPE-L6). The commit
+                            // error is the one returned. A commit whose outcome
+                            // is unknown (a timeout, a cut connection) may still
+                            // land, so its staging is left for the sweep that the
+                            // next run's begin does: dropping it now could race
+                            // the swap that is still in flight.
+                            let outcome_unknown = matches!(
+                                e,
+                                FaucetError::Timeout { .. }
+                                    | FaucetError::OutcomeUnknown { .. }
+                                    | FaucetError::Cancelled { .. }
+                            );
+                            if outcome_unknown {
+                                tracing::warn!(
+                                    error = %e,
+                                    "overwrite commit failed with an unknown outcome; the \
+                                     staging copy is left for the next run to recover"
+                                );
+                            } else if let Err(abort) = wrapped_sink.abort_overwrite().await {
+                                tracing::warn!(
+                                    error = %abort,
+                                    "failed to discard overwrite staging after a failed commit; \
+                                     the destination is unchanged"
+                                );
+                            }
+                            return Err(e);
+                        }
                         if let Some(accounts) = self.row_accounts.as_deref() {
                             accounts.confirm();
                         }
@@ -1709,7 +1770,9 @@ where
             let mut account = crate::accounting::PageAccount::new(rows);
             let clearance = specs.clearance();
             let batch = if clearance.is_none() && rows > 0 {
-                let records = crate::columnar::record_batch_to_values(&page.batch)?;
+                let records = crate::stage::run_blocking(page.batch.num_rows() >= 2048, || {
+                    crate::columnar::record_batch_to_values(&page.batch)
+                })?;
                 let schema = page.batch.schema();
                 #[cfg(feature = "masking")]
                 if let Some(m) = specs.masking {
@@ -1792,8 +1855,11 @@ where
                 // removes rows cannot silently re-type a column via inference —
                 // except the columns masking rewrote into strings, which are
                 // widened to Utf8.
+                let schema = crate::columnar::project_out(&schema, &gov.ignored_fields);
                 let schema = crate::columnar::widen_to_utf8(&schema, &widened);
-                crate::governance::GovernedBatch::encode(&gov.records, schema)?
+                crate::stage::run_blocking(gov.records.len() >= 2048, || {
+                    crate::governance::GovernedBatch::encode(&gov.records, schema)
+                })?
             } else {
                 crate::governance::GovernedBatch::passthrough(page.batch, clearance.as_ref())?
             };
@@ -3508,6 +3574,100 @@ mod tests {
             !log.contains(&"commit".to_string()),
             "a failed run must never commit the swap: {log:?}"
         );
+    }
+
+    /// CORE-PIPE-L5: `compat::RULES` refusals hold for a library caller too.
+    #[tokio::test]
+    async fn run_refuses_drift_fail_on_a_sink_that_drops_unknown_fields() {
+        struct Drops(Arc<std::sync::Mutex<usize>>);
+        #[async_trait]
+        impl Sink for Drops {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                *self.0.lock().unwrap() += records.len();
+                Ok(records.len())
+            }
+            fn capabilities(&self) -> crate::capabilities::Capabilities {
+                crate::capabilities::Capabilities::builder()
+                    .schema_report(crate::capabilities::SchemaReport::DropsUnknownFields)
+                    .build()
+            }
+        }
+        let written = Arc::new(std::sync::Mutex::new(0));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let spec: crate::drift::SchemaDriftSpec =
+            serde_json::from_value(json!({"on_drift": "fail"})).unwrap();
+        let policy = crate::drift::SchemaDriftPolicy::compile(&spec);
+        let err = Pipeline::new(&source, &Drops(written.clone()))
+            .with_schema_drift(policy)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FaucetError::Config(_)), "{err}");
+        assert_eq!(*written.lock().unwrap(), 0, "nothing is written");
+    }
+
+    struct CommitFails(Arc<std::sync::Mutex<Vec<String>>>, fn() -> FaucetError);
+    #[async_trait]
+    impl Sink for CommitFails {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            Ok(records.len())
+        }
+        fn is_overwrite(&self) -> bool {
+            true
+        }
+        fn supported_write_modes(&self) -> &'static [crate::write_mode::WriteMode] {
+            &[
+                crate::write_mode::WriteMode::Append,
+                crate::write_mode::WriteMode::Overwrite,
+            ]
+        }
+        async fn begin_overwrite(&self) -> Result<(), FaucetError> {
+            Ok(())
+        }
+        async fn commit_overwrite(&self) -> Result<(), FaucetError> {
+            self.0.lock().unwrap().push("commit".into());
+            Err((self.1)())
+        }
+        async fn abort_overwrite(&self) -> Result<(), FaucetError> {
+            self.0.lock().unwrap().push("abort".into());
+            Ok(())
+        }
+    }
+    /// CORE-PIPE-L6: a swap that fails leaves staging behind, so the run
+    /// discards it and still returns the commit error.
+    #[tokio::test]
+    async fn a_failed_overwrite_commit_discards_staging() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let err = Pipeline::new(
+            &source,
+            &CommitFails(events.clone(), || FaucetError::Sink("swap failed".into())),
+        )
+        .run()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("swap failed"), "{err}");
+        assert_eq!(*events.lock().unwrap(), vec!["commit", "abort"]);
+    }
+
+    /// A commit with an unknown outcome may still land: its staging is left
+    /// for the next run's recovery instead of being dropped under it.
+    #[tokio::test]
+    async fn an_overwrite_commit_with_an_unknown_outcome_keeps_staging() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let err = Pipeline::new(
+            &source,
+            &CommitFails(events.clone(), || FaucetError::OutcomeUnknown {
+                operation: "swap".into(),
+                message: "connection reset".into(),
+            }),
+        )
+        .run()
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err}");
+        assert_eq!(*events.lock().unwrap(), vec!["commit"]);
     }
 
     #[tokio::test]

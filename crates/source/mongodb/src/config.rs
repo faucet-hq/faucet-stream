@@ -70,6 +70,19 @@ fn default_batch_size() -> usize {
 }
 
 impl MongoSourceConfig {
+    /// Refuse a `batch_size` over the cap and a negative `limit` (the server
+    /// reads a negative limit as "one batch, then close the cursor", not as
+    /// "unlimited").
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        if self.limit.is_some_and(|l| l < 0) {
+            return Err(faucet_core::FaucetError::Config(
+                "mongodb: limit must not be negative (omit it or use 0 for no limit)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new config with the required connection URI, database, and collection.
     pub fn new(
         connection_uri: impl Into<String>,
@@ -245,5 +258,29 @@ mod tests {
         let config: MongoSourceConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.cursor_batch_size, Some(100));
         assert_eq!(config.batch_size, 500);
+    }
+}
+
+#[cfg(test)]
+mod api_l_validate_tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_limit_and_an_oversized_batch_are_refused() {
+        let base = |v: serde_json::Value| -> MongoSourceConfig {
+            let mut b = serde_json::json!({"connection_uri": "mongodb://h", "database": "d", "collection": "c"});
+            b.as_object_mut()
+                .unwrap()
+                .extend(v.as_object().unwrap().clone());
+            serde_json::from_value(b).unwrap()
+        };
+        assert!(base(serde_json::json!({})).validate().is_ok());
+        assert!(base(serde_json::json!({"limit": 0})).validate().is_ok());
+        assert!(base(serde_json::json!({"limit": -1})).validate().is_err());
+        assert!(
+            base(serde_json::json!({"batch_size": 1_000_001}))
+                .validate()
+                .is_err()
+        );
     }
 }

@@ -392,28 +392,45 @@ impl StagingLocation {
                 let account = host.split('.').next().unwrap_or_default();
                 if account.is_empty() {
                     return Err(FaucetError::Config(format!(
-                        "staging: location `{uri}` names no storage account after `@`"
+                        "staging: location `{}` names no storage account after `@`",
+                        crate::util::redact_uri_credentials(uri)
                     )));
                 }
                 (container, Some(account.to_string()))
             }
             (_, Some(_)) => {
                 return Err(FaucetError::Config(format!(
-                    "staging: location `{uri}`: `@` is only valid in an Azure \
-                     `container@account.host` location"
+                    "staging: location `{}`: `@` is only valid in an Azure \
+                     `container@account.host` location",
+                    crate::util::redact_uri_credentials(uri)
                 )));
             }
             (_, None) => (bucket, None),
         };
         if bucket.trim().is_empty() {
             return Err(FaucetError::Config(format!(
-                "staging: location `{uri}` has no bucket/container"
+                "staging: location `{}` has no bucket/container",
+                crate::util::redact_uri_credentials(uri)
             )));
+        }
+        // One spelling of the prefix: empty segments are dropped so the key we
+        // upload to and the URI the warehouse is told agree, and a segment the
+        // object store would refuse is a config error, not a silent rewrite.
+        let mut segments: Vec<&str> = Vec::new();
+        for segment in prefix.split('/').filter(|s| !s.is_empty()) {
+            if segment == "." || segment == ".." || segment.chars().any(char::is_control) {
+                return Err(FaucetError::Config(format!(
+                    "staging: location `{}` has a prefix segment that is `.`, `..` or holds a \
+                     control character",
+                    crate::util::redact_uri_credentials(uri)
+                )));
+            }
+            segments.push(segment);
         }
         Ok(StagingLocation {
             scheme,
             bucket: bucket.to_string(),
-            prefix: prefix.trim_matches('/').to_string(),
+            prefix: segments.join("/"),
             account,
         })
     }
@@ -501,11 +518,17 @@ pub fn serialize_records(records: &[Value], format: StagingFormat) -> Result<Vec
 }
 
 fn serialize_jsonl(records: &[Value]) -> Result<Vec<u8>, FaucetError> {
-    let mut out = Vec::new();
+    // One buffer, each record written straight into it (no per-record Vec),
+    // sized from the first record.
+    let hint = records
+        .first()
+        .and_then(|r| serde_json::to_vec(r).ok())
+        .map_or(0, |one| (one.len() + 1).saturating_mul(records.len()))
+        .min(64 << 20);
+    let mut out = Vec::with_capacity(hint);
     for r in records {
-        let line = serde_json::to_vec(r)
+        serde_json::to_writer(&mut out, r)
             .map_err(|e| FaucetError::Sink(format!("staging: jsonl encode failed: {e}")))?;
-        out.extend_from_slice(&line);
         out.push(b'\n');
     }
     Ok(out)
@@ -654,13 +677,15 @@ mod upload {
             StagingScheme::Gcs => {
                 let builder = match credentials {
                     StagingCredentials::ServiceAccountJsonFile { path } => {
-                        crate::google_credentials::check_object_store_credentials_file(
+                        // Read once: the client is built from the text that was
+                        // checked, not from a path that may change afterwards.
+                        let key = crate::google_credentials::read_object_store_credentials_file(
                             "staging",
                             "credentials",
                             std::path::Path::new(path),
                         )?;
                         object_store::gcp::GoogleCloudStorageBuilder::new()
-                            .with_service_account_path(path)
+                            .with_service_account_key(key)
                     }
                     StagingCredentials::ServiceAccountJsonInline { json } => {
                         crate::google_credentials::check_object_store_credentials(
@@ -794,11 +819,16 @@ mod upload {
             records: &[Value],
             pre_encoded: Option<Vec<u8>>,
         ) -> Result<StagedFile, FaucetError> {
-            let raw = match pre_encoded {
-                Some(bytes) => bytes,
-                None => serialize_records(records, spec.format)?,
-            };
-            let body = compress(raw, spec.compression)?;
+            // Serialising and compressing a page is CPU work: hand the worker's
+            // other tasks off (heartbeats, sibling pipelines) instead of
+            // stalling them; a current-thread runtime runs it inline.
+            let body = crate::stage::run_blocking(records.len() >= 1024, || {
+                let raw = match pre_encoded {
+                    Some(bytes) => bytes,
+                    None => serialize_records(records, spec.format)?,
+                };
+                compress(raw, spec.compression)
+            })?;
             let key = self
                 .location
                 .object_key(scope, run_id, seq, spec.format, spec.compression);
@@ -1015,6 +1045,20 @@ mod tests {
             StagingLocation::parse("gcs://b/p").unwrap().scheme,
             StagingScheme::Gcs
         );
+    }
+
+    /// G-CORE-B-L3: doubled slashes collapse once, so the uploaded key and the
+    /// URI agree; a path-traversal or control segment is refused.
+    #[test]
+    fn parse_location_normalises_the_prefix_once() {
+        let loc = StagingLocation::parse("gs://b/a//b/").unwrap();
+        assert_eq!(loc.prefix, "a/b");
+        let key = loc.object_key("s", "r", 0, StagingFormat::Jsonl, StagingCompression::None);
+        assert!(!key.contains("//"), "{key}");
+        assert!(loc.uri_for(&key).ends_with(&key));
+        assert!(StagingLocation::parse("gs://b/a/../b").is_err());
+        assert!(StagingLocation::parse("gs://b/a/./b").is_err());
+        assert!(StagingLocation::parse("gs://b/a\u{7}b").is_err());
     }
 
     #[test]

@@ -462,3 +462,50 @@ async fn csv_numbered_append_reuses_the_claimed_part_after_a_clean_rejection() {
     assert_eq!(std::fs::read_to_string(second).unwrap(), "n\n2\n");
     assert!(!third.exists());
 }
+
+/// An output whose file name has unsafe characters keeps a swap area under a
+/// new (digest) name; this release also takes the lock under the name an
+/// earlier release used, and finishes a half-done commit that release left
+/// there when its files are this output's. Another output's marker under the
+/// same old name is left alone.
+#[tokio::test]
+async fn an_output_with_an_unsafe_name_finishes_an_earlier_releases_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "path": p(dir.path(), "odd name-{part}.jsonl"),
+        "write_mode": "overwrite",
+        "max_records_per_file": 1,
+    });
+    let legacy = dir.path().join(".faucet-overwrite-odd_name-_part_.jsonl");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("odd name-00001.jsonl"), "{\"n\":7}\n").unwrap();
+    let written = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 600;
+    std::fs::write(
+        legacy.join(".faucet-commit"),
+        format!("#faucet-commit 5 {written}\nodd name-00001.jsonl"),
+    )
+    .unwrap();
+
+    sink(cfg.clone()).begin_overwrite().await.unwrap();
+    assert_eq!(
+        lines(&dir.path().join("odd name-00001.jsonl")),
+        vec![json!({"n": 7})]
+    );
+
+    // A marker of another output (files that are not this template's) under
+    // the old name is never adopted.
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("other.jsonl"), "x\n").unwrap();
+    let other = format!("#faucet-commit 6 {written}\nother.jsonl");
+    std::fs::write(legacy.join(".faucet-commit"), &other).unwrap();
+    sink(cfg.clone()).begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(legacy.join(".faucet-commit")).unwrap(),
+        other
+    );
+    assert!(!dir.path().join("other.jsonl").exists());
+}

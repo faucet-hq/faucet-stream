@@ -84,6 +84,7 @@ impl GovernedPage<'static> {
     /// empty one (nothing to govern). Anything else is refused, exactly as
     /// `GovernedBatch::passthrough` refuses it. Used by the scalar columnar
     /// loop for a rows page that follows a batch page (#1191).
+    #[cfg(feature = "arrow")]
     pub(crate) fn passthrough(
         records: Vec<Value>,
         clearance: Option<&Clearance>,
@@ -239,6 +240,15 @@ impl GovernedBatch {
         page: &GovernedPage<'_>,
         schema: arrow::datatypes::SchemaRef,
     ) -> Result<Self, crate::FaucetError> {
+        // A schema with no columns (every field ignored) still has N rows:
+        // arrow-json would yield none, so build the batch with its row count.
+        if schema.fields().is_empty() && !page.records().is_empty() {
+            let options =
+                arrow::array::RecordBatchOptions::new().with_row_count(Some(page.records().len()));
+            let batch = arrow::array::RecordBatch::try_new_with_options(schema, vec![], &options)
+                .map_err(|e| crate::FaucetError::Sink(format!("arrow batch: {e}")))?;
+            return Ok(Self { batch });
+        }
         Ok(Self {
             batch: crate::columnar::values_to_record_batch(page.records(), schema)?,
         })
@@ -332,6 +342,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn governed_page_passthrough_refuses_without_clearance() {
         let refused = GovernedPage::passthrough(vec![json!({"id": 1})], None).unwrap_err();
@@ -343,6 +354,7 @@ mod tests {
         assert_eq!(ok.records(), &[json!({"id": 1})]);
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn governed_page_passthrough_allows_empty_without_clearance() {
         assert!(GovernedPage::passthrough(vec![], None).unwrap().is_empty());

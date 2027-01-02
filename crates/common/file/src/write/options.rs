@@ -217,11 +217,12 @@ pub fn validate_parquet(p: &ParquetOptions) -> Result<(), FaucetError> {
         }
         if let ParquetType::Decimal { precision, scale } = f.data_type
             && (!(1..=38).contains(&precision)
-                || i16::from(scale).unsigned_abs() > u16::from(precision))
+                || scale < 0
+                || i16::from(scale) > i16::from(precision))
         {
             return Err(FaucetError::Config(format!(
                 "`parquet.schema` column '{}': decimal precision must be 1–38 and \
-                 the scale no larger than the precision",
+                 the scale between 0 and the precision",
                 f.name
             )));
         }
@@ -293,6 +294,17 @@ mod tests {
             },
         )]);
         assert!(validate_parquet(&p).is_err());
+        // A negative scale is refused at load (GAP5-L3); 0 and the precision pass.
+        for (scale, ok) in [(-2, false), (0, true), (3, true)] {
+            p.schema = Some(vec![col(
+                "d",
+                ParquetType::Decimal {
+                    precision: 3,
+                    scale,
+                },
+            )]);
+            assert_eq!(validate_parquet(&p).is_ok(), ok, "scale {scale}");
+        }
         p.schema = Some(vec![col("a", ParquetType::Int64)]);
         validate_parquet(&p).unwrap();
     }

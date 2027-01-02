@@ -11,7 +11,7 @@ pub mod sink;
 
 pub use faucet_core::{AuthSpec, FaucetError, SharedAuthProvider, Sink};
 
-pub use config::{HttpBatchMode, HttpSinkAuth, HttpSinkConfig};
+pub use config::{HttpBatchMode, HttpSinkAuth, HttpSinkConfig, MAX_HTTP_CONCURRENCY};
 pub use sink::HttpSink;
 
 /// The connector's static descriptor (RFC 0013): its capabilities, answered from config alone.

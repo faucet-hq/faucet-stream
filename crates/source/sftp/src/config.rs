@@ -301,5 +301,20 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
+impl SftpSourceConfig {
+    /// Checks that need no connection: the batch size, `max_listed_entries`
+    /// and the Parquet read options.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        if self.max_listed_entries == 0 {
+            return Err(faucet_core::FaucetError::Config(
+                "SFTP source: max_listed_entries must be at least 1".into(),
+            ));
+        }
+        self.parquet.validate()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

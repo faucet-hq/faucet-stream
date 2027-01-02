@@ -4,6 +4,7 @@
 //! RS256 assertion, which the token endpoint exchanges for an access token.
 //! The token is cached and refreshed single-flight, like the other providers.
 
+use crate::flight::Flight;
 use async_trait::async_trait;
 use faucet_core::http::Client;
 use faucet_core::{AuthProvider, Credential, FaucetError};
@@ -68,6 +69,7 @@ pub struct GoogleServiceAccountProvider {
     subject: Option<String>,
     expiry_ratio: f64,
     state: Mutex<CachedToken>,
+    flight: Flight,
 }
 
 // Hand-written: the signing key and cached token must never be printed.
@@ -153,6 +155,7 @@ impl GoogleServiceAccountProvider {
             subject,
             expiry_ratio: crate::parse_expiry_ratio(config)?,
             state: Mutex::new(CachedToken::default()),
+            flight: Flight::default(),
         })
     }
 
@@ -186,10 +189,9 @@ impl GoogleServiceAccountProvider {
             })
             .await?;
         if !reply.is_success() {
-            let status = reply.status;
-            let body = reply.text();
+            let failure = reply.failure_text("google_service_account token request failed");
             return Err(FaucetError::Auth(format!(
-                "google_service_account token request failed (HTTP {status}): {body} \
+                "{failure} \
                  (service account {}, subject {}, scopes {})",
                 self.client_email,
                 self.subject.as_deref().unwrap_or("none"),
@@ -210,21 +212,33 @@ impl GoogleServiceAccountProvider {
 #[async_trait]
 impl AuthProvider for GoogleServiceAccountProvider {
     async fn credential(&self) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         if let Some(tok) = state.valid() {
             return Ok(Credential::Bearer(tok.to_string()));
         }
-        Ok(Credential::Bearer(self.refresh(&mut state).await?))
+        if let Some(e) = self.flight.failed_since(&ticket, "google_service_account") {
+            return Err(e);
+        }
+        Ok(Credential::Bearer(
+            self.flight.run(self.refresh(&mut state)).await?,
+        ))
     }
 
     async fn invalidate(&self, stale: &Credential) -> Result<Credential, FaucetError> {
+        let ticket = self.flight.ticket();
         let mut state = self.state.lock().await;
         if let (Some(cur), Credential::Bearer(stale_tok)) = (state.valid(), stale)
             && cur != stale_tok
         {
             return Ok(Credential::Bearer(cur.to_string()));
         }
-        Ok(Credential::Bearer(self.refresh(&mut state).await?))
+        if let Some(e) = self.flight.failed_since(&ticket, "google_service_account") {
+            return Err(e);
+        }
+        Ok(Credential::Bearer(
+            self.flight.run(self.refresh(&mut state)).await?,
+        ))
     }
 
     fn provider_name(&self) -> &'static str {

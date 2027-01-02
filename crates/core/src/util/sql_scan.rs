@@ -113,12 +113,26 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
+/// Work a scan may waste on constructs that never terminate, relative to the
+/// text length. An unterminated literal or comment is a syntax error for the
+/// database (it consumes the rest of the text), so how the remainder is
+/// labelled cannot change whether the query runs; the bound keeps the scan
+/// linear on text made of thousands of false openers. Eight full failed walks
+/// are allowed before it engages, so no realistic query reaches it.
+const WASTE_FACTOR: usize = 8;
+const WASTE_SLACK: usize = 4096;
+
 /// Split `q` into spans that cover it exactly, in order.
 pub fn scan(q: &str, lex: Lex) -> Vec<(Range<usize>, Kind)> {
     let b = q.as_bytes();
     let mut spans: Vec<(Range<usize>, Kind)> = Vec::new();
     let mut code_start = 0usize;
     let mut i = 0usize;
+    let mut wasted = 0usize;
+    let budget = b
+        .len()
+        .saturating_mul(WASTE_FACTOR)
+        .saturating_add(WASTE_SLACK);
     let push = |spans: &mut Vec<(Range<usize>, Kind)>,
                 code_start: &mut usize,
                 r: Range<usize>,
@@ -181,7 +195,7 @@ pub fn scan(q: &str, lex: Lex) -> Vec<(Range<usize>, Kind)> {
                 bracketed(b, i).map(|e| (e, Kind::Ident))
             }
             b'$' if lex.dollar_strings() && (i == 0 || !is_ident_byte(b[i - 1])) => {
-                dollar_quoted(q, i).map(|e| (e, Kind::Literal))
+                dollar_quoted(q, i, &mut wasted).map(|e| (e, Kind::Literal))
             }
             _ => None,
         };
@@ -190,7 +204,28 @@ pub fn scan(q: &str, lex: Lex) -> Vec<(Range<usize>, Kind)> {
                 push(&mut spans, &mut code_start, i..end, kind);
                 i = end;
             }
-            None => i += 1,
+            None => {
+                // An opener that walked to the end of the text without
+                // finding its close wasted that walk.
+                let walked = match c {
+                    b'/' if b.get(i + 1) == Some(&b'*') => true,
+                    b'\'' | b'"' => true,
+                    b'`' => lex.backtick_ident(),
+                    b'[' => matches!(lex, Lex::Mssql | Lex::Sqlite),
+                    _ => false,
+                };
+                if walked {
+                    wasted = wasted.saturating_add(b.len() - i);
+                }
+                if wasted > budget {
+                    tracing::debug!(
+                        bytes = b.len(),
+                        "sql_scan: work budget reached, remainder treated as code"
+                    );
+                    break;
+                }
+                i += 1;
+            }
         }
     }
     if code_start < b.len() {
@@ -307,7 +342,7 @@ fn bracketed(b: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn dollar_quoted(q: &str, start: usize) -> Option<usize> {
+fn dollar_quoted(q: &str, start: usize, wasted: &mut usize) -> Option<usize> {
     let b = q.as_bytes();
     let mut j = start + 1;
     while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
@@ -317,7 +352,11 @@ fn dollar_quoted(q: &str, start: usize) -> Option<usize> {
         return None;
     }
     let tag = &q[start..=j];
-    q[j + 1..].find(tag).map(|p| j + 1 + p + tag.len())
+    let end = q[j + 1..].find(tag).map(|p| j + 1 + p + tag.len());
+    if end.is_none() {
+        *wasted = wasted.saturating_add(q.len() - j);
+    }
+    end
 }
 
 /// `q` with every literal, quoted identifier and comment blanked to spaces

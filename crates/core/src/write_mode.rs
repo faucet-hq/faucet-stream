@@ -568,6 +568,72 @@ impl Collisions {
     fn clear(&mut self) {
         self.weak.clear();
     }
+
+    /// [`Collisions::collides`] over the identities in `scratch`, without
+    /// building owned strings.
+    fn collides_buffered(&self, typed: &str, scratch: &WeakScratch) -> bool {
+        [scratch.exact(), scratch.approx()]
+            .into_iter()
+            .any(|w| self.weak.get(w).is_some_and(|t| t != typed))
+    }
+
+    /// [`Collisions::insert`] over the identities in `scratch`; copies a
+    /// string only when it is new.
+    fn insert_buffered(&mut self, typed: &str, scratch: &WeakScratch) {
+        for w in [scratch.exact(), scratch.approx()] {
+            if !self.weak.contains_key(w) {
+                self.weak.insert(w.to_owned(), typed.to_owned());
+            }
+        }
+    }
+}
+
+/// The two strings of [`weak_key_identity_with`], written into buffers that
+/// live across the rows of a page (the approximate one carries its `~`).
+#[derive(Default)]
+struct WeakScratch {
+    exact: Vec<u8>,
+    approx: Vec<u8>,
+    components: Vec<(String, String)>,
+}
+
+impl WeakScratch {
+    fn fill(&mut self, key: &KeyTuple, fold: TextFold) {
+        self.components.clear();
+        self.components
+            .extend(key.0.iter().map(|(_, v)| weak_component(v, fold)));
+        self.exact.clear();
+        self.approx.clear();
+        self.approx.push(b'~');
+        Self::array(
+            &mut self.exact,
+            self.components.iter().map(|c| c.0.as_str()),
+        );
+        Self::array(
+            &mut self.approx,
+            self.components.iter().map(|c| c.1.as_str()),
+        );
+    }
+
+    /// `serde_json::to_string` of a `Vec<String>`: `["a","b"]`, JSON-escaped.
+    fn array<'s>(out: &mut Vec<u8>, items: impl Iterator<Item = &'s str>) {
+        out.push(b'[');
+        for (i, item) in items.enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, item).expect("a string serializes");
+        }
+        out.push(b']');
+    }
+
+    fn exact(&self) -> &str {
+        std::str::from_utf8(&self.exact).expect("JSON text is UTF-8")
+    }
+
+    fn approx(&self) -> &str {
+        std::str::from_utf8(&self.approx).expect("JSON text is UTF-8")
+    }
 }
 
 /// Whether any two keys of a keyed page differ in JSON type or spelling yet
@@ -754,6 +820,11 @@ fn plan_ordered_by<'a>(
     let mut run_start: Option<usize> = None;
     let mut run_is_delete = false;
     let mut seen = Collisions::default();
+    let mut scratch = WeakScratch::default();
+    // Distinct integers of at most 2^53 in magnitude have distinct exact and
+    // `f64` folds, so no two typed-different keys can collide: the weak
+    // identities (most of the per-row cost) are not needed.
+    let exact_ints = keys_are_exact_integers(page, &spec.key);
     let flush = |start: usize, end: usize, plans: &mut Vec<WritePlanRef<'a>>| {
         let mut plan = plan_writes_by(&page[start..end], spec, &identity);
         plan.failed.clear();
@@ -769,8 +840,13 @@ fn plan_ordered_by<'a>(
             WriteMode::Append | WriteMode::Overwrite => false,
         };
         let typed = identity(&key);
-        let identities = weak_key_identity_with(&key, fold);
-        let collides = seen.collides(&typed, &identities);
+        // The weak identities are written into reused buffers: the collision
+        // check borrows them, and only an insert copies them out.
+        let has_identities = !exact_ints;
+        if has_identities {
+            scratch.fill(&key, fold);
+        }
+        let collides = has_identities && seen.collides_buffered(&typed, &scratch);
         match run_start {
             Some(start) if is_delete != run_is_delete || collides => {
                 flush(start, i, &mut plans);
@@ -781,12 +857,36 @@ fn plan_ordered_by<'a>(
             None => run_start = Some(i),
         }
         run_is_delete = is_delete;
-        seen.insert(&typed, identities);
+        if has_identities {
+            seen.insert_buffered(&typed, &scratch);
+        }
     }
     if let Some(start) = run_start {
         flush(start, page.len(), &mut plans);
     }
     plans
+}
+
+/// Whether every readable key component of the page is an integer that an
+/// `f64` holds exactly (|n| <= 2^53). Rows with a missing or null key column
+/// are skipped, as the planner skips them.
+fn keys_are_exact_integers(page: &[Value], key: &[String]) -> bool {
+    const LIMIT: i128 = 1 << 53;
+    !key.is_empty()
+        && page.iter().all(|rec| {
+            let Some(obj) = rec.as_object() else {
+                return true;
+            };
+            key.iter().all(|col| match obj.get(col) {
+                None | Some(Value::Null) => true,
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| n.as_u64().map(i128::from))
+                    .is_some_and(|v| v.abs() <= LIMIT),
+                Some(_) => false,
+            })
+        })
 }
 
 /// The rows of a keyed page whose key cannot be read, with the reason —
@@ -913,6 +1013,189 @@ pub fn key_to_filter(k: &KeyTuple) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic generator for the differential tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+            &of[(self.next() as usize) % of.len()]
+        }
+    }
+
+    fn sample_key_value(g: &mut Lcg) -> Value {
+        let texts = [
+            "a",
+            "A",
+            "a ",
+            "Ab",
+            "\u{e9}",
+            "e",
+            "01",
+            "1",
+            "1.0",
+            " 1 ",
+            "true",
+            "T",
+            "no",
+            "2024-01-02",
+            "2024-01-02 00:00:00",
+            "2024-01-02T00:00:00Z",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "q\"uote",
+            "back\\slash",
+            "",
+        ];
+        match g.next() % 6 {
+            0 => json!(g.next() % 5),
+            1 => json!((g.next() % 5) as f64 + 0.5),
+            2 => json!(g.next().is_multiple_of(2)),
+            3 => Value::String(g.pick(&texts).to_string()),
+            4 => json!(9_007_199_254_740_993i64 + (g.next() % 3) as i64),
+            _ => json!({"k": g.next() % 2}),
+        }
+    }
+
+    /// `plan_ordered_by` as it was before the weak identities went through
+    /// reusable buffers: the oracle for the differential test.
+    fn reference_ordered<'a>(
+        page: &'a [Value],
+        spec: &WriteSpec,
+        fold: TextFold,
+    ) -> Vec<WritePlanRef<'a>> {
+        let mut plans = Vec::new();
+        let mut run_start: Option<usize> = None;
+        let mut run_is_delete = false;
+        let mut seen = Collisions::default();
+        let exact_ints = keys_are_exact_integers(page, &spec.key);
+        for (i, rec) in page.iter().enumerate() {
+            let Ok(key) = extract_key(rec, &spec.key) else {
+                continue;
+            };
+            let is_delete = match spec.write_mode {
+                WriteMode::Delete => true,
+                WriteMode::Upsert => is_delete_marked(rec, spec.delete_marker.as_ref()),
+                WriteMode::Append | WriteMode::Overwrite => false,
+            };
+            let typed = typed_identity(&key);
+            let identities = if exact_ints {
+                Vec::new()
+            } else {
+                weak_key_identity_with(&key, fold)
+            };
+            let collides = seen.collides(&typed, &identities);
+            match run_start {
+                Some(start) if is_delete != run_is_delete || collides => {
+                    let mut plan = plan_writes_by(&page[start..i], spec, typed_identity);
+                    plan.failed.clear();
+                    plans.push(plan);
+                    run_start = Some(i);
+                    seen.clear();
+                }
+                Some(_) => {}
+                None => run_start = Some(i),
+            }
+            run_is_delete = is_delete;
+            seen.insert(&typed, identities);
+        }
+        if let Some(start) = run_start {
+            let mut plan = plan_writes_by(&page[start..], spec, typed_identity);
+            plan.failed.clear();
+            plans.push(plan);
+        }
+        plans
+    }
+
+    /// CORE-PIPE-L13: the buffered weak identities are the strings
+    /// `weak_key_identity_with` builds, and the ordered planner plans every
+    /// generated page exactly as the allocating version did.
+    #[test]
+    fn buffered_weak_identities_match_the_allocating_ones() {
+        let mut g = Lcg(7);
+        let mut scratch = WeakScratch::default();
+        for round in 0..400 {
+            let width = 1 + (round % 3);
+            let key_cols: Vec<String> = (0..width).map(|i| format!("k{i}")).collect();
+            let spec = WriteSpec {
+                write_mode: WriteMode::Upsert,
+                key: key_cols.clone(),
+                delete_marker: Some(DeleteMarker {
+                    field: "op".into(),
+                    values: vec!["d".into()],
+                }),
+                ..Default::default()
+            };
+            let page: Vec<Value> = (0..30)
+                .map(|_| {
+                    let mut o = Map::new();
+                    for c in &key_cols {
+                        if !g.next().is_multiple_of(20) {
+                            o.insert(c.clone(), sample_key_value(&mut g));
+                        }
+                    }
+                    if g.next().is_multiple_of(4) {
+                        o.insert("op".into(), json!("d"));
+                    }
+                    Value::Object(o)
+                })
+                .collect();
+            for fold in [text_fold_ascii_ci as TextFold, text_fold_exact] {
+                for rec in &page {
+                    if let Ok(key) = extract_key(rec, &spec.key) {
+                        scratch.fill(&key, fold);
+                        let old = weak_key_identity_with(&key, fold);
+                        assert_eq!(scratch.exact(), old[0]);
+                        assert_eq!(scratch.approx(), old[1]);
+                    }
+                }
+                let new = plan_ordered_by(&page, &spec, typed_identity, fold);
+                let old = reference_ordered(&page, &spec, fold);
+                assert_eq!(format!("{new:?}"), format!("{old:?}"), "round {round}");
+            }
+        }
+    }
+
+    /// CORE-PIPE-L13: the integer fast path applies only where no two distinct
+    /// keys can fold together, and it plans exactly what the general path does.
+    #[test]
+    fn the_integer_key_fast_path_is_exact_and_bounded() {
+        let key = vec!["id".to_owned()];
+        let page = |ids: &[i64]| -> Vec<Value> { ids.iter().map(|i| json!({ "id": i })).collect() };
+        assert!(keys_are_exact_integers(&page(&[1, -5, 1 << 53]), &key));
+        assert!(!keys_are_exact_integers(&page(&[(1 << 53) + 1]), &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": "1"})], &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": 1.5})], &key));
+        assert!(!keys_are_exact_integers(&[json!({"id": true})], &key));
+        // A missing key column is skipped, as the planner skips the row.
+        assert!(keys_are_exact_integers(
+            &[json!({"id": 1}), json!({"x": 1})],
+            &key
+        ));
+        let spec = WriteSpec {
+            write_mode: WriteMode::Upsert,
+            key: key.clone(),
+            delete_marker: Some(DeleteMarker {
+                field: "op".into(),
+                values: vec!["d".into()],
+            }),
+            ..Default::default()
+        };
+        let rows = vec![
+            json!({"id": 1, "v": 1}),
+            json!({"id": 1, "op": "d"}),
+            json!({"id": 2, "v": 2}),
+        ];
+        let plans = plan_writes_typed_ordered_borrowed(&rows, &spec);
+        // Page order is kept: upsert 1, delete 1, upsert 2.
+        assert_eq!(plans.len(), 3, "{plans:?}");
+        assert_eq!(plans[1].deletes.len(), 1);
+    }
 
     /// The plan as it was built when every row was cloned as it was read.
     fn reference_plan(page: &[Value], spec: &WriteSpec) -> WritePlan {

@@ -423,21 +423,94 @@ fn names_open_file(_file: &std::fs::File, _path: &Path) -> Result<bool, FaucetEr
     Ok(true)
 }
 
-async fn open_lock_file(path: &Path) -> Result<std::fs::File, FaucetError> {
-    Ok(tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
+/// The mode a NEW state file gets (CORE-PIPE-L1). A state directory faucet
+/// created is 0700, so its files are 0600; a directory somebody else set up
+/// (group-readable, shared) keeps the umask's say, as before.
+#[cfg(unix)]
+fn new_file_mode(dir: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(dir) {
+        Ok(m) if m.mode() & 0o077 == 0 => 0o600,
+        _ => 0o666,
+    }
+}
+
+/// Open a state file for writing without following a symlink at its last
+/// component. `exclusive` creates it new (the unguessable temp file);
+/// otherwise an existing file is reused and a new one gets `mode`.
+#[cfg(unix)]
+fn open_state_file(
+    path: &Path,
+    exclusive: bool,
+    truncate: bool,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = std::fs::OpenOptions::new();
+    options
         .write(true)
-        .open(path)
-        .await
-        .map_err(|e| {
-            FaucetError::State(format!(
-                "failed to create state lock {}: {e}",
-                path.display()
-            ))
-        })?
-        .into_std()
-        .await)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(truncate);
+    }
+    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_state_file(
+    path: &Path,
+    exclusive: bool,
+    truncate: bool,
+    _mode: u32,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(truncate);
+    }
+    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn new_file_mode(_dir: &Path) -> u32 {
+    0o666
+}
+
+#[cfg(unix)]
+fn is_symlink_refusal(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_symlink_refusal(_e: &std::io::Error) -> bool {
+    false
+}
+
+/// `e` as a state error, naming a refused symlink plainly.
+fn state_open_error(what: &str, path: &Path, e: &std::io::Error) -> FaucetError {
+    if is_symlink_refusal(e) {
+        return FaucetError::State(format!(
+            "failed to {what} {}: refusing to follow a symlink",
+            path.display()
+        ));
+    }
+    FaucetError::State(format!("failed to {what} {}: {e}", path.display()))
+}
+
+async fn open_lock_file(path: &Path) -> Result<std::fs::File, FaucetError> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mode = owned.parent().map_or(0o666, new_file_mode);
+        open_state_file(&owned, false, false, mode)
+            .map_err(|e| state_open_error("create state lock", &owned, &e))
+    })
+    .await
+    .map_err(|e| FaucetError::State(format!("state lock open failed: {e}")))?
 }
 
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
@@ -1017,6 +1090,20 @@ impl FileIdentity {
     }
 }
 
+/// Write an entry's bytes to its (already created) temp file.
+fn write_temp_bytes(
+    out: &mut impl std::io::Write,
+    bytes: &[u8],
+    tmp: &Path,
+) -> Result<(), FaucetError> {
+    out.write_all(bytes).map_err(|e| {
+        FaucetError::State(format!(
+            "failed to write temp state file {}: {e}",
+            tmp.display()
+        ))
+    })
+}
+
 /// One `put`, done in a single blocking step: sidecar when needed, temp
 /// file, fsync, rename, directory fsync.
 struct EntryWrite {
@@ -1046,20 +1133,13 @@ impl EntryWrite {
     }
 
     fn write_entry(&self) -> Result<(), FaucetError> {
-        use std::io::Write as _;
         let tmp = &self.tmp_path;
-        let mut file = std::fs::File::create(tmp).map_err(|e| {
-            FaucetError::State(format!(
-                "failed to create temp state file {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        file.write_all(&self.bytes).map_err(|e| {
-            FaucetError::State(format!(
-                "failed to write temp state file {}: {e}",
-                tmp.display()
-            ))
-        })?;
+        // An existing entry keeps its mode (an operator's group-readable
+        // file stays so); a new one follows `new_file_mode`.
+        let mode = entry_mode(&self.final_path, &self.root);
+        let mut file = open_state_file(tmp, true, false, mode)
+            .map_err(|e| state_open_error("create temp state file", tmp, &e))?;
+        write_temp_bytes(&mut file, &self.bytes, tmp)?;
         file.sync_all().map_err(|e| {
             FaucetError::State(format!(
                 "failed to fsync temp state file {}: {e}",
@@ -1103,7 +1183,14 @@ impl EntryWrite {
                 .map_err(|e| err("fsync", e))?;
         } else {
             use std::io::Write as _;
-            let mut file = std::fs::File::create(path).map_err(|e| err("write", e))?;
+            let mode = path.parent().map_or(0o666, new_file_mode);
+            let mut file = open_state_file(path, false, true, mode).map_err(|e| {
+                if is_symlink_refusal(&e) {
+                    state_open_error("write state key file", path, &e)
+                } else {
+                    err("write", e)
+                }
+            })?;
             file.write_all(key).map_err(|e| err("write", e))?;
             file.sync_all().map_err(|e| err("fsync", e))?;
         }
@@ -1121,8 +1208,50 @@ impl EntryWrite {
     }
 }
 
+/// The mode of the entry at `final_path` when it exists, else a new file's.
+fn entry_mode(final_path: &Path, root: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(final_path)
+            && m.is_file()
+        {
+            return m.mode() & 0o777;
+        }
+    }
+    new_file_mode(root)
+}
+
+/// Create the state directory. Directories created here are 0700; an existing
+/// directory and its ancestors are never changed, and one that other users
+/// can write to is warned about (their writes could replace bookmarks).
+fn create_state_dir(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        let existed = root.is_dir();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
+        if existed
+            && let Ok(m) = std::fs::metadata(root)
+            && m.mode() & 0o022 != 0
+            && m.mode() & 0o1000 == 0
+        {
+            tracing::warn!(
+                dir = %root.display(),
+                "the state directory is writable by other users; bookmarks can be replaced"
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(root)
+}
+
 fn ensure_durable_root(root: &Path) -> Result<(), FaucetError> {
-    std::fs::create_dir_all(root).map_err(|e| {
+    create_state_dir(root).map_err(|e| {
         FaucetError::State(format!(
             "failed to create state dir {}: {e}",
             root.display()
@@ -1195,9 +1324,21 @@ async fn write_synced(path: &std::path::Path, bytes: &[u8]) -> Result<(), Faucet
             path.display()
         ))
     };
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| err("write", e))?;
+    let owned = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        let mode = owned.parent().map_or(0o666, new_file_mode);
+        open_state_file(&owned, false, true, mode)
+    })
+    .await
+    .map_err(|e| FaucetError::State(format!("state key file open failed: {e}")))?
+    .map_err(|e| {
+        if is_symlink_refusal(&e) {
+            state_open_error("write state key file", path, &e)
+        } else {
+            err("write", e)
+        }
+    })?;
+    let mut file = tokio::fs::File::from_std(file);
     file.write_all(bytes).await.map_err(|e| err("write", e))?;
     file.sync_all().await.map_err(|e| err("fsync", e))
 }
@@ -1462,13 +1603,22 @@ mod tests {
         assert!(err.contains("failed to open state dir"), "{err}");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn an_entry_write_that_cannot_write_its_bytes_says_so() {
-        let dir = TempDir::new().unwrap();
-        let full = entry_write(dir.path(), dir.path().join("k.json"), "/dev/full".into());
-        let err = full.write_entry().unwrap_err().to_string();
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("No space left on device"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = write_temp_bytes(&mut Full, b"{}", Path::new("k.tmp"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("failed to write temp state file"), "{err}");
+        assert!(err.contains("No space left"), "{err}");
     }
 
     #[test]
@@ -1580,6 +1730,49 @@ mod tests {
         assert!(!file.compare_and_put("k", Some(&b), &b).await.unwrap());
         assert!(file.compare_and_put("k", Some(&a), &b).await.unwrap());
         assert_eq!(file.get("k").await.unwrap(), Some(b));
+    }
+
+    /// CORE-PIPE-L1: a directory the store creates is 0700 and its files 0600;
+    /// an existing entry keeps the mode it has; a planted symlink at a
+    /// predictable path is refused and its target left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_files_are_private_and_symlinks_are_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("fresh/state");
+        let store = FileStateStore::new(&root);
+        store.put("tenant::pipeline/row", &json!(1)).await.unwrap();
+        assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                assert_eq!(
+                    entry.metadata().unwrap().mode() & 0o777,
+                    0o600,
+                    "{:?}",
+                    entry.path()
+                );
+            }
+        }
+        // An existing shared entry keeps its mode across a rewrite.
+        let shared = tempfile::tempdir().unwrap();
+        let store = FileStateStore::new(shared.path());
+        store.put("k", &json!(1)).await.unwrap();
+        let entry = store.path_for("k");
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o644)).unwrap();
+        store.put("k", &json!(2)).await.unwrap();
+        assert_eq!(std::fs::metadata(&entry).unwrap().mode() & 0o777, 0o644);
+        // A symlink planted at the lock path is not followed.
+        let victim = shared.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        symlink(&victim, shared.path().join("other.json.lock")).unwrap();
+        let err = store
+            .compare_and_put("other", None, &json!(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 
     #[tokio::test]

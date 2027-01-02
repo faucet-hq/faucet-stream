@@ -491,7 +491,20 @@ pub fn dlq_append_config(sink: &ConnectorSpec, context: &str) -> CliResult<Value
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
+        // One of them does not exist yet: compare the normalised spellings
+        // (`./x`, `x//y`, `x/../y`, absolute and relative forms of one path).
+        _ => {
+            let key = |p: &Path| {
+                crate::registry::sink_destination_key(
+                    "file",
+                    &serde_json::json!({ "path": p.to_string_lossy() }),
+                )
+            };
+            match (key(a), key(b)) {
+                (Some(ka), Some(kb)) => ka == kb,
+                _ => a == b,
+            }
+        }
     }
 }
 

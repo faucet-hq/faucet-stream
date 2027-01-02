@@ -27,13 +27,73 @@ struct AppState {
     hold: bool,
     /// Most requests held at once (`0` = no cap).
     max_held: usize,
+    max_body_bytes: usize,
     /// Wakes the page stream when a request is held.
     arrived: Notify,
     /// Cancelled when the page stream ends or is dropped, so every request
     /// still held is answered `503` instead of waiting for its client to time
     /// out (connection tasks outlive the stream).
     abort: CancellationToken,
+    /// Bodies being read for a request that can only be authenticated after
+    /// the body has arrived (HMAC signatures); bounds pre-auth buffering.
+    pre_auth: tokio::sync::Semaphore,
+    /// Pre-auth body reads now open per peer address, so one sender cannot
+    /// hold the shared permits above.
+    pre_auth_peers: std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
 }
+
+/// Longest a request body may take to arrive.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Concurrent signed-body reads allowed before authentication.
+const PRE_AUTH_BODIES: usize = 64;
+/// Of those, the most one peer address may hold at once.
+const PRE_AUTH_PER_PEER: usize = 4;
+/// Longest a body may take to arrive before its signature can be checked
+/// (shorter than [`BODY_READ_TIMEOUT`]: the sender is not yet authenticated).
+const PRE_AUTH_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One open pre-auth body read of a peer; released on drop.
+struct PeerSlot<'a> {
+    peers: &'a std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
+    peer: Option<crate::serve::Peer>,
+}
+
+impl<'a> PeerSlot<'a> {
+    /// `None` when the peer already holds [`PRE_AUTH_PER_PEER`] reads. A
+    /// request with no known peer is not counted.
+    fn take(
+        peers: &'a std::sync::Mutex<HashMap<crate::serve::Peer, usize>>,
+        peer: Option<crate::serve::Peer>,
+    ) -> Option<Self> {
+        if let Some(p) = peer {
+            let mut map = peers.lock().unwrap_or_else(|e| e.into_inner());
+            let n = map.entry(p).or_insert(0);
+            if *n >= PRE_AUTH_PER_PEER {
+                return None;
+            }
+            *n += 1;
+        }
+        Some(Self { peers, peer })
+    }
+}
+
+impl Drop for PeerSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.peer {
+            let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = map.get_mut(&p) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&p);
+                }
+            }
+        }
+    }
+}
+/// The replay cache is swept at most this often ...
+const SEEN_SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// ... or when it has grown by this many entries since the last sweep.
+const SEEN_SWEEP_LEN: usize = 10_000;
 
 /// Stored payloads plus the closed flag, under one lock so a payload is either
 /// stored before the window closes or refused with a retryable status.
@@ -55,6 +115,21 @@ struct Inbox {
     /// Signatures of stored timestamped requests, so a byte-identical resend
     /// inside the tolerance window is not stored twice.
     seen: HashMap<String, Seen>,
+    /// When `seen` was last swept, and its size then.
+    swept_at: Option<Instant>,
+    swept_len: usize,
+}
+
+impl Inbox {
+    /// Whether the replay cache is due a sweep. A swept-late entry is only
+    /// kept slightly longer; the signature check itself rejects a timestamp
+    /// older than the tolerance, so a replay cannot slip in.
+    fn sweep_due(&self, now: Instant) -> bool {
+        self.seen.len() >= self.swept_len.saturating_add(SEEN_SWEEP_LEN)
+            || self
+                .swept_at
+                .is_none_or(|t| now.duration_since(t) >= SEEN_SWEEP_EVERY)
+    }
 }
 
 /// A held request: its record, and the channel its `200` is sent on once the
@@ -96,8 +171,11 @@ impl WebhookDriver {
             signature: self.config.signature.clone(),
             hold,
             max_held: self.config.max_held,
+            max_body_bytes: self.config.max_body_bytes,
             arrived: Notify::new(),
             abort: CancellationToken::new(),
+            pre_auth: tokio::sync::Semaphore::new(PRE_AUTH_BODIES),
+            pre_auth_peers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -184,13 +262,9 @@ impl WebhookDriver {
         );
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut server = tokio::spawn(
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stop_rx.await;
-                })
-                .into_future(),
-        );
+        let mut server = tokio::spawn(crate::serve::serve(listener, app, async {
+            let _ = stop_rx.await;
+        }));
         #[allow(clippy::disallowed_methods)] // the collection window, not a backend wait
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(self.config.timeout_secs));
         let done_notified = state.done.notified();
@@ -330,10 +404,12 @@ fn decide_payload(current_len: usize, max_payloads: Option<usize>) -> PayloadDec
 /// Axum handler for incoming webhook POST requests.
 async fn webhook_handler(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let (parts, req_body) = req.into_parts();
+    let peer = parts.extensions.get::<crate::serve::Peer>().copied();
+    let headers = parts.headers;
     // Optional shared-secret check: accept either the raw token or
     // `Bearer <token>` in the Authorization header (#78/#26).
     if let Some(expected) = &state.auth_token {
@@ -344,12 +420,52 @@ async fn webhook_handler(
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // A signed request whose timestamp is already outside the tolerance is
+    // refused before its body is read.
+    if let Some(sig) = state
+        .signature
+        .as_ref()
+        .filter(|s| s.timestamp_header.is_some())
+    {
+        match signed_request_key(sig, &headers, now) {
+            Some((_, ts, oldest)) if ts >= oldest => {}
+            _ => return StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+    // Only a signature can be checked after the body; everything else was
+    // authenticated above (or is open), so only signed reads are bounded.
+    let pre_auth = state.signature.is_some() && state.auth_token.is_none();
+    let (_permit, _slot) = if pre_auth {
+        let Some(slot) = PeerSlot::take(&state.pre_auth_peers, peer) else {
+            return retry_later();
+        };
+        match state.pre_auth.try_acquire() {
+            Ok(p) => (Some(p), Some(slot)),
+            Err(_) => return retry_later(),
+        }
+    } else {
+        (None, None)
+    };
+    let max_body = state.max_body_bytes;
+    let read_timeout = if pre_auth {
+        PRE_AUTH_BODY_TIMEOUT
+    } else {
+        BODY_READ_TIMEOUT
+    };
+    let body =
+        match tokio::time::timeout(read_timeout, axum::body::to_bytes(req_body, max_body)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        };
+    drop(_permit);
+    drop(_slot);
     let mut replay_key: Option<(String, u64, u64)> = None;
     if let Some(sig) = &state.signature {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         if !signature_ok(sig, &headers, &body, now) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
@@ -370,7 +486,12 @@ async fn webhook_handler(
     let mut inbox = state.inbox.lock().await;
     if let Some((key, _, cutoff)) = &replay_key {
         // A key whose page is still being written stays until it commits.
-        inbox.seen.retain(|_, s| s.ts >= *cutoff || !s.committed);
+        let at = Instant::now();
+        if inbox.sweep_due(at) {
+            inbox.seen.retain(|_, s| s.ts >= *cutoff || !s.committed);
+            inbox.swept_at = Some(at);
+            inbox.swept_len = inbox.seen.len();
+        }
         match inbox.seen.get(key) {
             // The same signed request was already stored: acknowledge it again.
             Some(s) if s.committed => return StatusCode::OK.into_response(),
@@ -514,13 +635,9 @@ impl Session {
             "webhook server listening; each POST is answered once its page is written"
         );
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stop_rx.await;
-                })
-                .into_future(),
-        );
+        let server = tokio::spawn(crate::serve::serve(listener, app, async {
+            let _ = stop_rx.await;
+        }));
         Ok(Self {
             state,
             stop: Some(stop_tx),

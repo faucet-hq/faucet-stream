@@ -173,6 +173,61 @@ fn rows(n: usize) -> Vec<Value> {
 }
 
 #[test]
+fn json_len_equals_the_serialized_length_for_every_shape() {
+    let mut corpus = vec![
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(0),
+        json!(-7),
+        json!(i64::MIN),
+        json!(i64::MAX),
+        json!(u64::MAX),
+        json!(-0.0),
+        json!(1e300),
+        json!(0.1),
+        json!(1.5e-7),
+        json!(""),
+        json!("plain"),
+        json!("quote\" back\\ nl\n cr\r tab\t bs\u{8} ff\u{c} nul\u{0} us\u{1f} del\u{7f}"),
+        json!("caf\u{e9} \u{4e2d}\u{6587} \u{1f600}"),
+        json!([]),
+        json!({}),
+        json!([[], {}, [[]], {"": ""}]),
+        json!({"a\"b": [1, 2.5, "x"], "\u{e9}": {"k": null}}),
+    ];
+    // Deterministic pseudo-random values.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..1000 {
+        let mut items = Vec::new();
+        for _ in 0..(next() % 5) {
+            let leaf = match next() % 6 {
+                0 => json!(next() as i64),
+                1 => json!(next()),
+                2 => json!((next() % 100_000) as f64 / 7.0),
+                3 => json!(
+                    char::from_u32((next() % 0x800) as u32 + 1)
+                        .map_or(String::new(), |c| c.to_string())
+                ),
+                4 => json!(null),
+                _ => json!(next() % 2 == 0),
+            };
+            items.push(leaf);
+        }
+        corpus.push(json!({"k": items, "n": {"x": next() % 10}}));
+    }
+    for v in &corpus {
+        assert_eq!(json_len(v), serde_json::to_vec(v).unwrap().len(), "{v}");
+    }
+}
+
+#[test]
 fn estimate_is_the_json_length_plus_a_newline() {
     let old = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len()) + 1;
     for v in [
@@ -2439,6 +2494,29 @@ fn appending_to_a_headerless_csv_file_is_refused() {
     assert!(s.validate_for(&t).is_ok());
 }
 
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn neutralize_formulas_prefixes_headers_and_text_cells_of_the_streamed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
+    s.opts.csv.neutralize_formulas = true;
+    let w = local(dir.path(), "f.csv", s);
+    w.write_rows(&[json!({"=name": "=1+1", "n": -5, "d": "-12.5", "t": "@x"})])
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    let text = std::fs::read_to_string(dir.path().join("f.csv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let cell = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
+    assert!(header.contains(&"'=name"), "{header:?}");
+    assert_eq!(cell("'=name"), "'=1+1");
+    assert_eq!(cell("n"), "-5");
+    assert_eq!(cell("d"), "-12.5");
+    assert_eq!(cell("t"), "'@x");
+}
+
 #[cfg(all(feature = "file-format-csv", feature = "encryption"))]
 #[tokio::test]
 async fn an_encrypted_headerless_csv_keeps_its_column_order_after_a_flush() {
@@ -3148,7 +3226,10 @@ async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
     let manifest = marker.render(None, name).unwrap();
     std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();
     let err = open().begin_overwrite().await.unwrap_err();
-    assert!(matches!(err, FaucetError::Sink(e) if e.contains("cannot be shown")));
+    assert!(
+        matches!(&err, FaucetError::Sink(e) if e.contains("cannot be shown")),
+        "{err}"
+    );
     assert_eq!(
         std::fs::read_to_string(area.join(COMMIT_MARKER)).unwrap(),
         manifest
@@ -3868,4 +3949,60 @@ async fn local_writers_keep_their_scratch_apart() {
         backend.swap_runs().await.unwrap().is_empty(),
         "scratch directories are not swap areas"
     );
+}
+
+fn odd_overwrite(dir: &Path) -> FileWriter {
+    let mut s = per_flush();
+    s.write_mode = FileWriteMode::Overwrite;
+    local(dir, "out/odd name-{part}.jsonl", s)
+}
+
+/// An earlier release named this output's swap area by a lossy tag. A commit
+/// it left half done there, whose files are this template's own, is finished
+/// by the next begin.
+#[tokio::test]
+async fn a_begin_finishes_a_commit_an_earlier_release_left_under_its_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let w = odd_overwrite(dir.path());
+    let legacy = out.join(w.template().legacy_swap_dir_name());
+    assert_ne!(legacy, out.join(w.template().swap_dir_name()));
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("odd name-00001.jsonl"), "{\"old\":1}\n").unwrap();
+    std::fs::write(
+        legacy.join(COMMIT_MARKER),
+        marker_text(5, 2 * COMMIT_LEASE.as_secs(), &["odd name-00001.jsonl"]),
+    )
+    .unwrap();
+    w.begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("odd name-00001.jsonl")).unwrap(),
+        "{\"old\":1}\n",
+        "the half-done commit was finished"
+    );
+    assert!(!legacy.join(COMMIT_MARKER).exists());
+}
+
+/// The lossy old name can be shared with another output of the directory. A
+/// marker there whose files are not this template's is never adopted: it is
+/// left alone, and this run goes on.
+#[tokio::test]
+async fn a_commit_under_the_old_name_that_is_not_this_outputs_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let w = odd_overwrite(dir.path());
+    let legacy = out.join(w.template().legacy_swap_dir_name());
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("unrelated.jsonl"), "other\n").unwrap();
+    let marker = marker_text(5, 2 * COMMIT_LEASE.as_secs(), &["unrelated.jsonl"]);
+    std::fs::write(legacy.join(COMMIT_MARKER), &marker).unwrap();
+    w.begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(legacy.join(COMMIT_MARKER)).unwrap(),
+        marker,
+        "another output's commit is not touched"
+    );
+    assert!(legacy.join("unrelated.jsonl").exists());
+    assert!(!out.join("unrelated.jsonl").exists());
+    assert!(!out.join("odd name-00001.jsonl").exists());
 }

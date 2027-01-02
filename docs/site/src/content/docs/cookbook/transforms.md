@@ -40,7 +40,7 @@ transform <name>` lists every key.
 | `unpivot` | Reshape wide columns or a map field into long key/value rows (1→N) | `id_fields`, `key_name`, `value_name`, `columns?` \| `from?`, `drop_nulls?` |
 | `lookup` | Enrich records by joining an inline / JSONL reference table | `values` \| `jsonl`, `on: {record, ref}`, `add: {out: ref_col}`, `on_missing?` |
 | `tree_flatten` | Flatten a recursive report tree / matrix (nested `Rows`) into one row per leaf (1→N) | `children`, `columns: {from, header?, value}` or `groups: [{from, header, header_label?, value?}]`, `root?`, `leaf?`, `ancestors?`, `path_as?` |
-| `cross_join` | Cartesian product of two or more sibling array fields → one row per combination (1→N) | `arrays`, `prefix?`, `keep_parent?`, `on_empty?`, `drop_arrays?`, `max_product?` |
+| `cross_join` | Cartesian product of two or more sibling array fields → one row per combination (1→N) | `arrays`, `prefix?`, `keep_parent?`, `on_empty?`, `drop_arrays?`, `max_product?`, `max_page_rows?` |
 | `zip_columns` | Zip a columnar payload (`{columns, rows}`, or several header + cell-array groups such as a `runReport` response) into one object per row (1→N) | `rows_path`, `columns_path` or `groups: [{from, header, header_label?, value?}]` |
 | `sql` | Run DuckDB SQL over the whole page; records are the `batch` relation | `query`, `relations?`, `memory_limit?`, `threads?` · page-level (sees the whole batch) · needs `transform-sql` feature · [cookbook](/faucet-stream/cookbook/sql-transform/) |
 | `wasm` | Run a user-provided sandboxed `.wasm` module over each record | `module`, `function?`, `memory_limit_mb?`, `fuel_limit?`, `on_error?`, `reload_on_change?` · per-record · needs `transform-wasm` feature · [cookbook](/faucet-stream/cookbook/wasm-transforms/) |
@@ -569,6 +569,10 @@ Needs the `transform-json-encode` feature.
     value_name: value
 ```
 
+`key_name` and `value_name` must differ from each other and from every
+`id_fields` entry (each would overwrite the other's column), and a config that
+reuses a name is refused at load.
+
 `unpivot` reshapes each record into **N rows** — one per selected column
 (wide form) or per entry of the `from` object (map form) — carrying
 `id_fields` onto each. Output rows contain only `id_fields` plus the
@@ -684,9 +688,10 @@ that is present but not an array fails the record. This is a different shape fro
 (one array → N rows) and `unpivot` (wide → long), and the last per-record
 reshape that otherwise forced a connector (e.g. `ukg_pro`) onto the DuckDB SQL
 transform. An empty crossed array yields zero rows (`skip`) or a null-filled row
-(`one_row`). `max_product` caps the output rows for both a single record and
-the entire input page. A page that would cross the cap fails before reaching the
-sink. Reduce the source batch size or increase the cap for larger pages. Column-lineage is opaque (structure-changing). Needs the
+(`one_row`). `max_product` caps the output rows of a single record;
+`max_page_rows` (default 100,000) caps the rows of the entire input page. A page
+that would cross a cap fails before reaching the sink. Reduce the source batch
+size or raise the cap for larger pages. Column-lineage is opaque (structure-changing). Needs the
 `transform-cross-join` feature.
 
 ## Ordering rules of thumb

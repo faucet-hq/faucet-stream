@@ -130,8 +130,12 @@ impl OtelConfig {
         }
         // resolve_endpoint() always yields a value; validate the effective URL.
         let ep = self.resolve_endpoint();
-        url::Url::parse(&ep)
-            .map_err(|e| format!("otel.endpoint is not a valid URL ({ep}): {e}"))?;
+        url::Url::parse(&ep).map_err(|e| {
+            format!(
+                "otel.endpoint is not a valid URL ({}): {e}",
+                crate::util::redact_uri_credentials(&ep)
+            )
+        })?;
         Ok(())
     }
 }

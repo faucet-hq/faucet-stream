@@ -383,7 +383,10 @@ pub struct RestStreamConfig {
     pub response_format: ResponseFormat,
     /// CSV field delimiter byte (default `,`). Used only when
     /// `response_format: csv`.
-    #[serde(default = "default_csv_delimiter")]
+    #[serde(
+        default = "default_csv_delimiter",
+        deserialize_with = "faucet_core::config::byte_char::deserialize"
+    )]
     pub csv_delimiter: u8,
     /// Whether the first CSV row is a header row supplying field names
     /// (default `true`). When `false`, fields are named `column_0`, `column_1`, …
@@ -393,7 +396,10 @@ pub struct RestStreamConfig {
     /// something else — without this knob a `'`-quoted export parsed as literal
     /// quote characters inside every field (#670 L29). `response_format: csv`
     /// and the `parse: csv` decode step both honour it.
-    #[serde(default = "default_csv_quote")]
+    #[serde(
+        default = "default_csv_quote",
+        deserialize_with = "faucet_core::config::byte_char::deserialize"
+    )]
     pub csv_quote: u8,
     /// CSV fields equal to any of these strings decode as JSON `null` instead
     /// of a string (default: none). Some bulk-export APIs write a
@@ -880,6 +886,30 @@ impl RestStreamConfig {
         // Static custom headers: reject an invalid header name/value at load
         // time rather than panicking on the first request (#539).
         build_header_map(&self.headers)?;
+        if self.timeout == Some(std::time::Duration::ZERO) {
+            return Err(faucet_core::FaucetError::Config(
+                "rest: timeout must be at least 1 second (null for no limit); 0 expires every request at once"
+                    .into(),
+            ));
+        }
+        faucet_core::http::validate_credential_hosts(&self.trusted_hosts)
+            .map_err(|e| faucet_core::FaucetError::Config(format!("rest: trusted_hosts: {e}")))?;
+        match &self.pagination {
+            PaginationStyle::Offset { limit: 0, .. }
+            | PaginationStyle::OffsetInBody { limit: 0, .. } => {
+                return Err(faucet_core::FaucetError::Config(
+                    "rest: offset pagination requires limit > 0; a zero limit reads no rows \
+                     and ends the run green"
+                        .into(),
+                ));
+            }
+            PaginationStyle::RecordFieldCursor { page_size: 0, .. } => {
+                return Err(faucet_core::FaucetError::Config(
+                    "rest: record_field_cursor pagination requires page_size > 0".into(),
+                ));
+            }
+            _ => {}
+        }
         crate::decode::validate_steps(&self.decode)?;
         if let Some(key) = &self.replication_key {
             ReplicationKey::parse(key)
@@ -1644,6 +1674,7 @@ mod tests {
             template: "${bookmark}".to_owned(),
             format: BindFormat::Raw,
             advance_from: None,
+            encode_path: true,
             path: None,
             value_type: Default::default(),
         }
@@ -2266,5 +2297,68 @@ mod tests {
         let mut c = RestStreamConfig::new("https://api.example.com", "/search").pagination(style);
         c.record_ancestors = Some(HashMap::from([("o".to_string(), "id".to_string())]));
         assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod api_l_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_timeout_is_refused_at_load() {
+        let cfg: RestStreamConfig =
+            serde_json::from_value(serde_json::json!({"base_url": "http://x", "timeout": 0}))
+                .unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("timeout"));
+    }
+
+    #[test]
+    fn a_zero_page_limit_is_refused_at_load() {
+        for pagination in [
+            serde_json::json!({"type": "Offset", "offset_param": "o", "limit_param": "l", "limit": 0}),
+            serde_json::json!({"type": "OffsetInBody", "offset_field": "o", "limit_field": "l", "limit": 0}),
+            serde_json::json!({"type": "RecordFieldCursor", "field": "id", "param": "after", "page_size": 0}),
+        ] {
+            let cfg: RestStreamConfig = serde_json::from_value(serde_json::json!({
+                "base_url": "http://x", "pagination": pagination,
+            }))
+            .unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("> 0"), "{err}");
+        }
+        let ok: RestStreamConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://x",
+            "pagination": {"type": "Offset", "offset_param": "o", "limit_param": "l", "limit": 10},
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod api_l_trusted_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_that_can_never_match_is_refused_at_load() {
+        for bad in ["files.example.com/v1", "*.example.com:8443", "user@host"] {
+            let cfg: RestStreamConfig = serde_json::from_value(
+                serde_json::json!({"base_url": "http://x", "trusted_hosts": [bad]}),
+            )
+            .unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("can never match"), "{err}");
+            // An entry holding `@` may carry credentials: it is never echoed.
+            if bad.contains('@') {
+                assert!(!err.contains(bad), "{err}");
+            } else {
+                assert!(err.contains(bad), "{err}");
+            }
+        }
+        let ok: RestStreamConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://x", "trusted_hosts": ["files.example.com", "*.cdn.example.com", "https://a.b:8443"],
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
     }
 }

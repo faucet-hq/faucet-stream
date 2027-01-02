@@ -107,9 +107,7 @@ impl RedisSource {
     /// is opened lazily on first use, so construction stays synchronous and does
     /// no I/O; it fails only on an invalid config (an out-of-range `batch_size`).
     pub fn new(config: RedisSourceConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
-        config.tls.validate("redis source")?;
-        faucet_common_redis::validate_request_timeout("redis source", config.request_timeout_secs)?;
+        config.validate()?;
         Ok(Self {
             config,
             conn: std::panic::AssertUnwindSafe(tokio::sync::OnceCell::new()),

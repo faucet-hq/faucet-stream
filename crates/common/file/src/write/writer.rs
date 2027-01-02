@@ -1425,7 +1425,77 @@ impl FileWriter {
         result
     }
 
+    /// Report (once per call, best effort) swap areas an earlier release left
+    /// under this template's old lossy name. They are not recovered here.
+    async fn warn_legacy_swap_areas(&self) {
+        match self.backend.legacy_swap_areas().await {
+            Ok(found) if !found.is_empty() => {
+                let shown: Vec<&str> = found.iter().take(5).map(String::as_str).collect();
+                tracing::warn!(
+                    areas = %shown.join(", "),
+                    "found overwrite swap area(s) from an earlier release under the old name; \
+                     they are not recovered automatically (this may also be the area of another \
+                     output whose template differs only in unsafe characters). A successful \
+                     overwrite run replaces the whole output; delete them after checking"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "listing legacy swap areas failed"),
+        }
+    }
+
+    /// Finish an overwrite commit an earlier release left half done under its
+    /// old swap-area name, when it provably belongs to this output.
+    ///
+    /// The earlier release named the area by a lossy tag, so another output of
+    /// the same directory can share it. A commit marker there is adopted only
+    /// when it parses and every file it names is one of this template's files
+    /// (a zero-file marker proves nothing); any other marker is left alone
+    /// with a warning (it is another output's, whose own writer recovers it).
+    /// Recovery runs under the lock held on both names, and a failure stops
+    /// this run before it changes anything.
+    async fn adopt_legacy_commits(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let Some(view) = self.backend.legacy_view() else {
+            return Ok(());
+        };
+        let legacy = Self::new(self.settings.clone(), self.template.clone(), view)?;
+        legacy.set_call_context(self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let census = match legacy.commit_census().await {
+            Ok(census) => census,
+            Err(e) => {
+                tracing::warn!(
+                    output = %self.lock_label(),
+                    error = %e,
+                    "found overwrite commit metadata under the earlier release's swap-area name                      that does not belong to this output's files; it is left alone (it may be                      another output's, which recovers it itself)"
+                );
+                return Ok(());
+            }
+        };
+        if census.markers.is_empty() {
+            return Ok(());
+        }
+        if census
+            .markers
+            .iter()
+            .any(|entry| entry.marker.names.is_empty())
+        {
+            tracing::warn!(
+                output = %self.lock_label(),
+                "found a zero-file overwrite commit under the earlier release's swap-area name; \
+                 it cannot be tied to this output and is left alone"
+            );
+            return Ok(());
+        }
+        tracing::warn!(
+            output = %self.lock_label(),
+            "finishing an overwrite commit an earlier release left half done"
+        );
+        legacy.recover(census, g).await.map(|_| ())
+    }
+
     async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        self.warn_legacy_swap_areas().await;
+        self.adopt_legacy_commits(g).await?;
         let census = self.commit_census().await?;
         if census.completed_token(self.overwrite_run.get().map(String::as_str)) {
             self.cleanup_completed(&census, g).await?;
@@ -2525,8 +2595,63 @@ impl std::io::Write for ByteCount {
 }
 
 fn estimate(v: &Value) -> usize {
-    let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, v).map_or(0, |()| count.0) + 1
+    json_len(v) + 1
+}
+
+/// The exact length of `v` as serde_json writes it, computed by walking the
+/// value: no allocation and no second serializer pass. Only a float leaf is
+/// measured by the real serializer (its shortest round-trip text has no
+/// closed-form length), so the result equals `serde_json::to_vec(v).len()`.
+fn json_len(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i64_len(i)
+            } else if let Some(u) = n.as_u64() {
+                digits(u)
+            } else {
+                let mut count = ByteCount(0);
+                serde_json::to_writer(&mut count, n).map_or(0, |()| count.0)
+            }
+        }
+        Value::String(s) => str_len(s),
+        Value::Array(a) => 2 + a.iter().map(json_len).sum::<usize>() + a.len().saturating_sub(1),
+        Value::Object(m) => {
+            2 + m
+                .iter()
+                .map(|(k, v)| str_len(k) + 1 + json_len(v))
+                .sum::<usize>()
+                + m.len().saturating_sub(1)
+        }
+    }
+}
+
+fn digits(mut n: u64) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn i64_len(i: i64) -> usize {
+    digits(i.unsigned_abs()) + usize::from(i < 0)
+}
+
+/// A JSON string with its quotes, escaped as serde_json writes it.
+fn str_len(s: &str) -> usize {
+    2 + s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum::<usize>()
 }
 
 #[cfg(test)]

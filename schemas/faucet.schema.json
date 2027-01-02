@@ -3337,6 +3337,17 @@
             }
           ]
         },
+        "exact_strings": {
+          "description": "Accept a JSON string holding an exact decimal or big integer (how\nexact `DECIMAL` / `NUMERIC` / 64-bit-overflow columns are rendered) for\na `number` or `integer` field, and apply `min` / `max` to it exactly.\n`integer`/`number` fields only. Default `false`: a string breaches the\ndeclared type.",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
+        },
         "description": {
           "description": "Column description (documentation metadata; carried into exports).",
           "anyOf": [
@@ -9937,7 +9948,7 @@
           ]
         },
         "heartbeat_interval": {
-          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,\nand then it must be greater than 0.",
           "default": 30,
           "anyOf": [
             {
@@ -9993,7 +10004,7 @@
                       ]
                     },
                     "timeout_secs": {
-                      "description": "Timeout of one POST, in seconds. Default 10.",
+                      "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                       "default": 10,
                       "anyOf": [
                         {
@@ -10165,7 +10176,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Timeout of one POST, in seconds. Default 10.",
+                          "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -12324,6 +12335,14 @@
             "string",
             "null"
           ]
+        },
+        "encode_path": {
+          "description": "`into: path` only: percent-encode the bookmark text before it is placed\nin the URL path (default `true`), so a value holding `/`, `?` or `#`\ncannot address another resource. `false` substitutes it as written.",
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true
         }
       },
       "additionalProperties": true
@@ -13623,20 +13642,24 @@
         "has_next_page_path": {
           "description": "JSONPath to the `hasNextPage` boolean in the response.",
           "type": "string",
+          "default": "$.data.*.pageInfo.hasNextPage",
           "x-faucet-format": "jsonpath"
         },
         "cursor_path": {
           "description": "JSONPath to the `endCursor` string in the response.",
           "type": "string",
+          "default": "$.data.*.pageInfo.endCursor",
           "x-faucet-format": "jsonpath"
         },
         "cursor_variable": {
           "description": "Name of the cursor variable in the GraphQL query (default: `\"after\"`).",
-          "type": "string"
+          "type": "string",
+          "default": "after"
         },
         "page_size_variable": {
           "description": "Name of the page size variable (default: `\"first\"`).\n\nThe per-page record count itself comes from\n[`GraphqlStreamConfig::batch_size`] — the variable named here is the\nGraphQL variable that the `batch_size` value is injected into on each\nrequest. The plain `batch_size = 0` sentinel omits the variable so the\nupstream uses its own default page size.",
-          "type": "string"
+          "type": "string",
+          "default": "first"
         }
       }
     },
@@ -15632,6 +15655,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/source_sftp__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -15712,6 +15742,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/source_sftp__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -15915,6 +15952,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/source_file__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -15995,6 +16039,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/source_file__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -16317,6 +16368,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/source_s3__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -16397,6 +16455,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/source_s3__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -17535,6 +17600,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/source_azure-blob__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -17615,6 +17687,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/source_azure-blob__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -18643,7 +18722,7 @@
       "description": "What the source does when a single message fails to decode.",
       "oneOf": [
         {
-          "description": "Drop the message and continue (logs a warning).",
+          "description": "Drop a message whose own bytes cannot be decoded and continue (logs a\nwarning). A schema-registry or other infrastructure failure still fails\nthe run: skipping it would move the bookmark past healthy messages.",
           "type": "string",
           "const": "skip"
         },
@@ -20349,6 +20428,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/source_gcs__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -20429,6 +20515,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/source_gcs__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -22965,6 +23058,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/sink_sftp__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -23045,6 +23145,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/sink_sftp__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -23679,6 +23786,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/sink_s3__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -23759,6 +23873,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/sink_s3__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -25530,6 +25651,26 @@
         }
       ]
     },
+    "sink_stdout__EscapeControl": {
+      "description": "When control characters in CSV and TSV text cells are written as visible\nescapes (`\\x1b`, `\\u{85}`) instead of raw bytes.",
+      "oneOf": [
+        {
+          "description": "Escape only when the destination stream is a terminal, where a raw\nescape sequence in data is executed as a command (default). Piped and\nredirected bytes are unchanged.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Always escape.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Never escape.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
     "sink_parquet__ParquetDestination": {
       "description": "Where the sink writes Parquet files.",
       "oneOf": [
@@ -25916,6 +26057,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/sink_file__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -25996,6 +26144,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/sink_file__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -26617,6 +26772,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/sink_gcs__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -26697,6 +26859,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/sink_gcs__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -28121,6 +28290,13 @@
           "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
           "$ref": "#/$defs/sink_azure-blob__CsvUnknownField",
           "default": "widen"
+        },
+        "neutralize_formulas": {
+          "description": "Write only. Prefix a header or text cell that starts with `=`, `+`,\n`-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening\nthe file does not run it as a formula. Numbers, booleans and strings\nthat are plain numbers (`-12.5`) are left alone. Off by default: a\nwriter copies values faithfully, and this changes the written text.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true,
@@ -28201,6 +28377,13 @@
           "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
           "$ref": "#/$defs/sink_azure-blob__AvroCodec",
           "default": "null"
+        },
+        "allow_truncation": {
+          "description": "Sink only. Allow a timestamp or time value with digits finer than the\nschema's unit (`12:00:00.123456` into `time-millis`) to be rounded down\nto that unit. Off by default: such a value is refused, because the\nwritten file would silently differ from the record. Pre-epoch values\nround down either way.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -30307,6 +30490,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_graphql__AuthSpec"
@@ -30699,7 +30885,6 @@
                     {
                       "additionalProperties": true,
                       "title": "XmlStreamConfig",
-                      "description": "Configuration for the XML source.",
                       "type": "object",
                       "properties": {
                         "base_url": {
@@ -30728,6 +30913,7 @@
                         },
                         "method": {
                           "description": "HTTP method (GET or POST for SOAP).",
+                          "default": "GET",
                           "anyOf": [
                             {
                               "type": "string"
@@ -30739,6 +30925,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_xml__AuthSpec"
@@ -31466,6 +31655,21 @@
                               ],
                               "format": "uint64",
                               "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "idempotent": {
+                          "description": "Declares the unary RPC safe to run twice. Defaults to `false`: every\nunary call dials its own connection, so a failure never leaves it\nunknown whether the server saw the request. When `true`, one connection\nper endpoint is kept and reused across calls (saves the TCP/TLS\nhandshake of each call in a fan-out), and a reused connection that\nfails `UNAVAILABLE` (for example one the server closed while idle) is\nredialled and the call sent once more. Set it only when the method has\nno side effects or tolerates a repeat. Server-streaming calls always\ndial their own connection.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -38610,7 +38814,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -38628,7 +38832,7 @@
                           ]
                         },
                         "connect_timeout_secs": {
-                          "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                          "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -41052,6 +41256,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/source_elasticsearch__AuthSpec"
@@ -47456,6 +47663,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_graphql__AuthSpec"
@@ -47848,7 +48058,6 @@
                         {
                           "additionalProperties": true,
                           "title": "XmlStreamConfig",
-                          "description": "Configuration for the XML source.",
                           "type": "object",
                           "properties": {
                             "base_url": {
@@ -47877,6 +48086,7 @@
                             },
                             "method": {
                               "description": "HTTP method (GET or POST for SOAP).",
+                              "default": "GET",
                               "anyOf": [
                                 {
                                   "type": "string"
@@ -47888,6 +48098,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_xml__AuthSpec"
@@ -48615,6 +48828,21 @@
                                   ],
                                   "format": "uint64",
                                   "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "idempotent": {
+                              "description": "Declares the unary RPC safe to run twice. Defaults to `false`: every\nunary call dials its own connection, so a failure never leaves it\nunknown whether the server saw the request. When `true`, one connection\nper endpoint is kept and reused across calls (saves the TCP/TLS\nhandshake of each call in a fan-out), and a reused connection that\nfails `UNAVAILABLE` (for example one the server closed while idle) is\nredialled and the call sent once more. Set it only when the method has\nno side effects or tolerates a repeat. Server-streaming calls always\ndial their own connection.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -55759,7 +55987,7 @@
                               ]
                             },
                             "timeout_secs": {
-                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -55777,7 +56005,7 @@
                               ]
                             },
                             "connect_timeout_secs": {
-                              "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                              "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                               "default": 10,
                               "anyOf": [
                                 {
@@ -58201,6 +58429,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/source_elasticsearch__AuthSpec"
@@ -69403,6 +69634,9 @@
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                          "default": {
+                            "type": "none"
+                          },
                           "anyOf": [
                             {
                               "$ref": "#/$defs/sink_elasticsearch__AuthSpec"
@@ -71228,6 +71462,18 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "escape_control": {
+                          "description": "Write control characters (ESC, C1, BEL, NUL, ...) in CSV and TSV text\ncells as visible escapes. `auto` escapes only when writing to a\nterminal, so a record cannot inject terminal commands while piped\noutput keeps its exact bytes. Tab, newline and carriage return keep\ntheir layout handling. JSON formats always escape controls.",
+                          "default": "auto",
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/sink_stdout__EscapeControl"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -73788,7 +74034,7 @@
                           ]
                         },
                         "timeout_secs": {
-                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                          "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -73806,7 +74052,7 @@
                           ]
                         },
                         "connect_timeout_secs": {
-                          "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                          "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                           "default": 10,
                           "anyOf": [
                             {
@@ -81322,6 +81568,9 @@
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+                              "default": {
+                                "type": "none"
+                              },
                               "anyOf": [
                                 {
                                   "$ref": "#/$defs/sink_elasticsearch__AuthSpec"
@@ -83147,6 +83396,18 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "escape_control": {
+                              "description": "Write control characters (ESC, C1, BEL, NUL, ...) in CSV and TSV text\ncells as visible escapes. `auto` escapes only when writing to a\nterminal, so a record cannot inject terminal commands while piped\noutput keeps its exact bytes. Tab, newline and carriage return keep\ntheir layout handling. JSON formats always escape controls.",
+                              "default": "auto",
+                              "anyOf": [
+                                {
+                                  "$ref": "#/$defs/sink_stdout__EscapeControl"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -85707,7 +85968,7 @@
                               ]
                             },
                             "timeout_secs": {
-                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+                              "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body. `0` is refused.",
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -85725,7 +85986,7 @@
                               ]
                             },
                             "connect_timeout_secs": {
-                              "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+                              "description": "Seconds to wait for a connection to the storage endpoint, at least 1. Defaults to 10.",
                               "default": 10,
                               "anyOf": [
                                 {
@@ -92737,7 +92998,7 @@
           ]
         },
         "heartbeat_interval": {
-          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+          "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`,\nand then it must be greater than 0.",
           "default": 30,
           "anyOf": [
             {
@@ -92789,7 +93050,7 @@
                       ]
                     },
                     "timeout_secs": {
-                      "description": "Timeout of one POST, in seconds. Default 10.",
+                      "description": "Timeout of one POST, in seconds. Default 10; must be greater than 0.",
                       "default": 10,
                       "anyOf": [
                         {

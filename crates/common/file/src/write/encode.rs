@@ -1191,6 +1191,9 @@ pub(crate) struct CsvState {
     delimiter: u8,
     quote: u8,
     has_headers: bool,
+    /// `csv.neutralize_formulas`: headers and text cells written from records
+    /// are made safe to open in a spreadsheet.
+    neutralize: bool,
     warned: std::collections::HashSet<String>,
     narrowest: usize,
 }
@@ -1226,6 +1229,7 @@ impl CsvState {
             delimiter,
             quote,
             has_headers,
+            neutralize: ctx.opts.csv.neutralize_formulas,
             warned: Default::default(),
             narrowest: usize::MAX,
         };
@@ -1370,7 +1374,7 @@ impl CsvState {
             row.clear();
             row.extend(self.header.iter().map(|h| {
                 r.get(h)
-                    .map(faucet_core::file_format::cell_str)
+                    .map(|v| faucet_core::file_format::csv::cell_text(v, self.neutralize))
                     .unwrap_or_default()
             }));
             self.body
@@ -1398,7 +1402,16 @@ impl CsvState {
                 .delimiter(self.delimiter)
                 .quote(self.quote)
                 .from_writer(Vec::new());
-            w.write_record(&self.header).map_err(|e| csv_err(tmp, e))?;
+            if self.neutralize {
+                w.write_record(
+                    self.header
+                        .iter()
+                        .map(|h| faucet_core::file_format::csv::formula_safe(h).into_owned()),
+                )
+            } else {
+                w.write_record(&self.header)
+            }
+            .map_err(|e| csv_err(tmp, e))?;
             let line = w
                 .into_inner()
                 .map_err(|e| FaucetError::Sink(format!("file sink: csv header: {e}")))?;

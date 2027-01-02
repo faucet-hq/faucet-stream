@@ -53,12 +53,7 @@ async fn forbid_attach(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Er
 impl SqliteSource {
     /// Create a new SQLite source. Establishes a connection pool.
     pub async fn new(config: SqliteSourceConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
-        faucet_core::config::validate_pool_size(
-            "sqlite",
-            "max_connections",
-            config.max_connections,
-        )?;
+        config.validate()?;
 
         let confine = config.sandbox;
         let pool = SqlitePoolOptions::new()

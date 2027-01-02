@@ -148,20 +148,20 @@ async fn fetch_oauth2_token_inner_with_client(
 ) -> Result<(String, Option<u64>), FaucetError> {
     use super::token_endpoint::{TOKEN_MAX_ATTEMPTS, is_transient_token_status, token_backoff};
     let scope = scopes.join(" ");
+    let mut form = vec![
+        ("grant_type", "client_credentials"),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+    ];
+    // An empty `scope=` is not "no scope" to every server: send it only when set.
+    if !scope.is_empty() {
+        form.push(("scope", &scope));
+    }
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
         let last = attempt >= TOKEN_MAX_ATTEMPTS;
-        let sent = client
-            .post(token_url)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", client_id),
-                ("client_secret", client_secret),
-                ("scope", &scope),
-            ])
-            .send()
-            .await;
+        let sent = client.post(token_url).form(&form).send().await;
         let resp = match sent {
             Ok(r) => r,
             Err(e) if !last && (e.is_timeout() || e.is_connect()) => {
@@ -186,7 +186,8 @@ async fn fetch_oauth2_token_inner_with_client(
                 "OAuth2 token request failed (HTTP {status}): {body}"
             )));
         }
-        let token_resp: TokenResponse = resp.json().await?;
+        let token_resp: TokenResponse =
+            faucet_core::http::read_json_limited(resp, Some(super::TOKEN_REPLY_MAX_BYTES)).await?;
         return Ok((token_resp.access_token, token_resp.expires_in));
     }
 }
@@ -219,6 +220,28 @@ mod tests {
             .await
             .expect("token fetch should succeed");
         assert_eq!(token, "abc123");
+    }
+
+    #[tokio::test]
+    async fn no_scope_is_sent_when_none_is_configured() {
+        struct NoScope;
+        impl wiremock::Match for NoScope {
+            fn matches(&self, r: &wiremock::Request) -> bool {
+                !String::from_utf8_lossy(&r.body).contains("scope")
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(NoScope)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "t", "expires_in": 60})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("{}/token", server.uri());
+        assert_eq!(fetch_oauth2_token(&url, "id", "s", &[]).await.unwrap(), "t");
     }
 
     #[tokio::test]

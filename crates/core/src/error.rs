@@ -263,8 +263,12 @@ impl FaucetError {
         match self {
             // reqwest errors: connection timeouts, DNS failures, etc. are retriable.
             FaucetError::Http(e) => {
+                // A request that could not be built, or that the redirect
+                // policy refused, fails the same way on every attempt.
+                if e.is_builder() || e.is_redirect() {
+                    false
                 // If it's a status error that leaked through, check the code.
-                if let Some(status) = e.status() {
+                } else if let Some(status) = e.status() {
                     status.is_server_error()
                 } else {
                     // Connection errors, timeouts, etc.
@@ -286,6 +290,35 @@ impl FaucetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_retriable` keeps the results it has always had (the resilience
+    /// classifier is a separate, narrower rule); pinned per case.
+    #[test]
+    fn is_retriable_results_are_pinned() {
+        let status = |code: u16| {
+            let response: reqwest::Response = axum::http::Response::builder()
+                .status(code)
+                .body("")
+                .unwrap()
+                .into();
+            FaucetError::Http(response.error_for_status().unwrap_err())
+        };
+        // A status carried by a reqwest error: only 5xx retries (a 429 that
+        // leaked through as a reqwest error does not).
+        assert!(status(503).is_retriable());
+        assert!(!status(429).is_retriable());
+        assert!(!status(404).is_retriable());
+        for (code, expected) in [(500, true), (429, true), (404, false), (400, false)] {
+            let e = FaucetError::HttpStatus {
+                status: code,
+                url: String::new(),
+                body: String::new(),
+            };
+            assert_eq!(e.is_retriable(), expected, "{code}");
+        }
+        assert!(FaucetError::RateLimited(std::time::Duration::from_secs(1)).is_retriable());
+        assert!(!FaucetError::Config("x".into()).is_retriable());
+    }
 
     #[test]
     fn rows_unaccounted_message_reads_as_one_sentence() {
@@ -537,5 +570,23 @@ mod tests {
         let s = err.to_string();
         assert!(s.contains("5"));
         assert!(s.contains("Circuit open"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // a raw client only to make a builder error
+mod builder_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_cannot_be_built_is_not_retriable() {
+        let e = reqwest::Client::new()
+            .get("http://a b/")
+            .build()
+            .unwrap_err();
+        assert!(e.is_builder());
+        let err = FaucetError::Http(e);
+        assert!(!err.is_retriable());
+        assert!(crate::resilience::classify(&err).is_none());
     }
 }

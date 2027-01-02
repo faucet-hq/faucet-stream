@@ -12,6 +12,7 @@ Reach for it when the destination speaks HTTP but isn't one of the first-class w
 ## Feature highlights
 
 - **Two batch modes** — `Individual` (one POST per record, sent concurrently up to a `concurrency` cap) and `Array` (records packed into a JSON-array body, re-chunked by `batch_size`).
+- **Validated at load** — `url` must be non-empty, `batch_size` at most 1,000,000, `concurrency` between 1 and 1,024 (`MAX_HTTP_CONCURRENCY`), and `timeout` / `connect_timeout` at least 1 second (or `null` for no limit); `HttpSink::try_new` applies the same checks.
 - **Concurrent sends** — `Individual` mode drives a `FuturesUnordered` with at most `concurrency` requests in flight, refilling as each completes (no up-front permit acquisition, no deadlock).
 - **Four auth methods** — `none`, `bearer`, `basic`, and `custom` headers — all on the project-wide `{ type, config }` wire shape. Tokens/passwords are masked (`***`) in `Debug` output.
 - **Shared auth providers** — point `auth` at a `{ ref: <name> }` in the CLI's top-level `auth:` catalog to share one OAuth2 token (with single-flight refresh) across many sinks.

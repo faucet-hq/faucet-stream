@@ -6,6 +6,7 @@
 //! collects incoming POST payloads, and returns them as records.
 
 pub mod config;
+mod serve;
 pub mod stream;
 
 pub use faucet_core::{FaucetError, Source};

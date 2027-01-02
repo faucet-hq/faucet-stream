@@ -1473,6 +1473,11 @@
             "string",
             "null"
           ]
+        },
+        "encode_path": {
+          "description": "`into: path` only: percent-encode the bookmark text before it is placed\nin the URL path (default `true`), so a value holding `/`, `?` or `#`\ncannot address another resource. `false` substitutes it as written.",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false

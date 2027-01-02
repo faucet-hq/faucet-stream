@@ -36,6 +36,8 @@ pub struct CompiledField {
     pub max: Option<f64>,
     pub min_length: Option<usize>,
     pub max_length: Option<usize>,
+    /// Accept exact-decimal / big-integer strings for a numeric field.
+    pub exact_strings: bool,
 }
 
 fn config_err(msg: impl Into<String>) -> FaucetError {
@@ -58,6 +60,30 @@ pub(crate) fn type_matches(value: &Value, ty: ContractFieldType) -> bool {
         ContractFieldType::Boolean => value.is_boolean(),
         ContractFieldType::Object => value.is_object(),
         ContractFieldType::Array => value.is_array(),
+    }
+}
+
+/// [`type_matches`] plus, when `exact` is set, a string holding an exact
+/// decimal (or, for `integer`, an exact integer).
+pub(crate) fn type_matches_with(value: &Value, ty: ContractFieldType, exact: bool) -> bool {
+    if type_matches(value, ty) {
+        return true;
+    }
+    if !exact {
+        return false;
+    }
+    let Value::String(s) = value else {
+        return false;
+    };
+    if !crate::drift::is_numeric_text(s) {
+        return false;
+    }
+    match ty {
+        ContractFieldType::Number => true,
+        ContractFieldType::Integer => {
+            crate::replication::Decimal::parse(s).is_some_and(|d| d.is_integral())
+        }
+        _ => false,
     }
 }
 
@@ -129,6 +155,12 @@ fn compile_field(f: &FieldContract) -> Result<CompiledField, FaucetError> {
             f.name, f.field_type
         )));
     }
+    if f.exact_strings && !is_numeric {
+        return Err(config_err(format!(
+            "field '{}': `exact_strings` applies only to integer/number fields, not {}",
+            f.name, f.field_type
+        )));
+    }
     if let (Some(lo), Some(hi)) = (f.min, f.max)
         && lo > hi
     {
@@ -167,7 +199,7 @@ fn compile_field(f: &FieldContract) -> Result<CompiledField, FaucetError> {
                     f.name
                 )));
             }
-            if !type_matches(v, f.field_type) {
+            if !type_matches_with(v, f.field_type, f.exact_strings) {
                 return Err(config_err(format!(
                     "field '{}': enum value {v} does not match declared type {}",
                     f.name, f.field_type
@@ -187,6 +219,7 @@ fn compile_field(f: &FieldContract) -> Result<CompiledField, FaucetError> {
         max: f.max,
         min_length: f.min_length,
         max_length: f.max_length,
+        exact_strings: f.exact_strings,
     })
 }
 

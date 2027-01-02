@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "XmlStreamConfig",
-  "description": "Configuration for the XML source.",
   "type": "object",
   "properties": {
     "base_url": {
@@ -16,11 +15,15 @@
     },
     "method": {
       "description": "HTTP method (GET or POST for SOAP).",
-      "type": "string"
+      "type": "string",
+      "default": "GET"
     },
     "auth": {
       "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
-      "$ref": "#/$defs/AuthSpec"
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
     },
     "body": {
       "description": "Optional request body (e.g. a raw SOAP envelope). Mutually exclusive\nwith [`SoapConfig::body_inner`] when a [`soap`](Self::soap) block is set.",
@@ -137,9 +140,7 @@
   "additionalProperties": false,
   "required": [
     "base_url",
-    "path",
-    "method",
-    "auth"
+    "path"
   ],
   "$defs": {
     "AuthSpec": {

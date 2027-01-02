@@ -21,7 +21,7 @@ csv = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "fs"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "fs"] }
 serde_json.workspace = true
 faucet-conformance.workspace = true
 schemars.workspace = true

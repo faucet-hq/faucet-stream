@@ -8,7 +8,8 @@ use faucet_core::Value;
 use serde_json::{Map, json};
 
 /// Fold `page` (an `infer_schema` object) into `current`. Returns whether
-/// `current` changed.
+/// `current` changed. Widening is recursive: a new key inside a nested object,
+/// or a new element type inside an array, widens the schema too.
 pub fn widen(current: &mut Value, page: &Value) -> bool {
     let empty = Map::new();
     let page_props = page
@@ -22,6 +23,12 @@ pub fn widen(current: &mut Value, page: &Value) -> bool {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
         .expect("properties object ensured above");
+    widen_object(props, page_props)
+}
+
+/// Fold an object's `page_props` into `props` (new key -> added nullable, key
+/// missing from the page -> nullable, shared key -> types and nested shape).
+fn widen_object(props: &mut Map<String, Value>, page_props: &Map<String, Value>) -> bool {
     let mut changed = false;
     for (key, schema) in page_props {
         match props.get_mut(key) {
@@ -35,12 +42,51 @@ pub fn widen(current: &mut Value, page: &Value) -> bool {
                 for t in types(schema) {
                     changed |= add_type(existing, &t);
                 }
+                changed |= widen_nested(existing, schema);
             }
         }
     }
     for (key, existing) in props.iter_mut() {
         if !page_props.contains_key(key) {
             changed |= add_type(existing, "null");
+        }
+    }
+    changed
+}
+
+/// Fold the nested shape (`properties` of an object, `items` of an array) of
+/// `page` into `existing`, when `existing` admits that type.
+fn widen_nested(existing: &mut Value, page: &Value) -> bool {
+    let kinds = types(existing);
+    let mut changed = false;
+    if kinds.iter().any(|t| t == "object")
+        && let Some(page_props) = page.get("properties").and_then(Value::as_object)
+        && let Some(obj) = existing.as_object_mut()
+    {
+        let props = obj
+            .entry("properties")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(props) = props.as_object_mut() {
+            changed |= widen_object(props, page_props);
+        }
+    }
+    if kinds.iter().any(|t| t == "array")
+        && let Some(page_items) = page.get("items")
+        && page_items.is_object()
+        && let Some(obj) = existing.as_object_mut()
+    {
+        match obj.get_mut("items") {
+            None => {
+                obj.insert("items".into(), page_items.clone());
+                changed = true;
+            }
+            Some(items) if items.is_object() => {
+                for t in types(page_items) {
+                    changed |= add_type(items, &t);
+                }
+                changed |= widen_nested(items, page_items);
+            }
+            Some(_) => {}
         }
     }
     changed
@@ -85,6 +131,58 @@ fn add_type(schema: &mut Value, t: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_nested_key_widens_the_schema() {
+        let mut cur = json!({"type": "object", "properties": {
+            "addr": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}}
+        }});
+        let page = json!({"type": "object", "properties": {
+            "addr": {"type": "object", "properties": {
+                "city": {"type": "string"}, "zip": {"type": "string"}
+            }}
+        }});
+        assert!(widen(&mut cur, &page));
+        assert_eq!(
+            cur["properties"]["addr"]["properties"]["zip"]["type"],
+            json!(["string", "null"])
+        );
+        assert!(!widen(&mut cur, &page));
+    }
+
+    #[test]
+    fn a_new_array_element_type_widens_items_and_a_missing_nested_key_turns_nullable() {
+        let mut cur = json!({"type": "object", "properties": {
+            "tags": {"type": "array", "items": {"type": "integer"}},
+            "addr": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }});
+        let page = json!({"type": "object", "properties": {
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "addr": {"type": "object", "properties": {}}
+        }});
+        assert!(widen(&mut cur, &page));
+        assert_eq!(
+            cur["properties"]["tags"]["items"]["type"],
+            json!(["integer", "string"])
+        );
+        assert_eq!(
+            cur["properties"]["addr"]["properties"]["city"]["type"],
+            json!(["string", "null"])
+        );
+        assert!(!widen(&mut cur, &page));
+    }
+
+    #[test]
+    fn an_array_of_objects_gaining_a_key_widens() {
+        let mut cur = json!({"type": "object", "properties": {
+            "rows": {"type": "array", "items": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+        }});
+        let page = json!({"type": "object", "properties": {
+            "rows": {"type": "array", "items": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "string"}}}}
+        }});
+        assert!(widen(&mut cur, &page));
+        assert!(cur["properties"]["rows"]["items"]["properties"]["b"].is_object());
+    }
+
     use super::*;
 
     #[test]

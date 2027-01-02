@@ -913,6 +913,12 @@ pub const CAP_IDEM_REQUEST_DIGEST: &str = "idem_request_digest";
 /// A sharded parent run carries the `started_at` its shards measure their
 /// timeout and duration budget from (#1190, SERVE-CORE-M3).
 pub const CAP_SHARD_START: &str = "shard_start";
+/// A member keeps a feed store's undelivered-bytes counter when it appends
+/// (#1190, MSG-L5). A store may answer the undelivered-bytes limit from the
+/// counter only while every live member advertises this; an older member
+/// appends without it (which the counter detects, the gate only avoids the
+/// churn).
+pub const CAP_FEED_BYTES_COUNTER: &str = "feed_bytes_counter";
 /// The prefix of the capability naming a member's tzdata release
 /// (`tzdata:2026f`, #1116). Not in [`INSTANCE_CAPABILITIES`]: its value is
 /// the build's, added by [`instance_capabilities`].
@@ -958,6 +964,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_TRIGGER_KEYS_V2,
     CAP_DATASET_EVENTS,
     CAP_TRIGGER_STATE_V2,
+    CAP_FEED_BYTES_COUNTER,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];

@@ -16,7 +16,7 @@ use crate::policy::BuildPolicy;
 use faucet_core::{Capabilities, ConnectorDescriptor, FaucetError, Sink, Source};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// A factory that builds a [`Source`] trait object from its JSON/YAML config
@@ -296,9 +296,17 @@ impl PluginRegistry {
         if !self.errors.is_empty() {
             return Err(RegistryError::Config(self.errors.join("; ")));
         }
-        GLOBAL_REGISTRY
-            .set(self)
-            .map_err(|_| RegistryError::Config("connector registry already installed".to_owned()))
+        if SERVED_EMPTY.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "connector registry read before install: connectors resolved earlier saw no \
+                 plugins"
+            );
+        }
+        GLOBAL_REGISTRY.set(self).map_err(|_| {
+            RegistryError::Config(
+                "connector registry already installed by an earlier call to install()".to_owned(),
+            )
+        })
     }
 
     fn custom_source_descriptions(&self) -> Vec<(&'static str, &'static str)> {
@@ -347,8 +355,19 @@ static GLOBAL_REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
 /// The process-global custom-connector registry, or an empty one if none was
 /// installed (the default `faucet` binary registers no customs).
 fn global() -> &'static PluginRegistry {
-    GLOBAL_REGISTRY.get_or_init(PluginRegistry::default)
+    // A read never initialises the lock: a registry that was read before
+    // `install` must not freeze as empty and make `install` fail.
+    static EMPTY: std::sync::LazyLock<PluginRegistry> =
+        std::sync::LazyLock::new(PluginRegistry::default);
+    GLOBAL_REGISTRY.get().unwrap_or_else(|| {
+        SERVED_EMPTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        &EMPTY
+    })
 }
+
+/// Set when `global()` answered with the empty registry because none was
+/// installed yet.
+static SERVED_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The custom connectors registered without a [`ConnectorDescriptor`]
 /// (`source:<name>` / `sink:<name>`), sorted. Their capabilities cannot be
@@ -529,9 +548,7 @@ async fn build_source_inner(
     // config can reach a run without passing through validate (serve
     // submission, a template trigger, `run --from-env`), and a silently-ignored
     // key is the failure this gate exists to stop (#654 H9).
-    if let Ok(schema) = source_schema(kind) {
-        reject_unknown_config_keys("source", kind, kind, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("source", kind, kind, &config)?;
     let auth_ref = auth_catalog::auth_ref(&config);
     match kind {
         #[cfg(feature = "source-rest")]
@@ -939,9 +956,7 @@ async fn build_sink_inner(
         reject_unknown_config_keys("sink", kind, kind, &config, &(entry.schema)())?;
         return (entry.factory)(config);
     }
-    if let Ok(schema) = sink_schema(kind) {
-        reject_unknown_config_keys("sink", kind, kind, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("sink", kind, kind, &config)?;
     let auth_ref = auth_catalog::auth_ref(&config);
     match kind {
         #[cfg(feature = "sink-bigquery")]
@@ -1127,7 +1142,7 @@ async fn build_sink_inner(
         #[cfg(feature = "sink-http")]
         "http" => {
             let cfg = decode::<faucet_sink_http::HttpSinkConfig>("sink", "http", config)?;
-            let mut s = faucet_sink_http::HttpSink::new(cfg);
+            let mut s = faucet_sink_http::HttpSink::try_new(cfg)?;
             if let Some(name) = &auth_ref {
                 s = s.with_auth_provider(auth_catalog::resolve(auth, name)?);
             }
@@ -1391,6 +1406,83 @@ pub fn sink_shared_destination(kind: &str, cfg: &Value) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// [`sink_shared_destination`] as a comparison key: a local `file:` destination
+/// is normalised (joined to the working directory, `.` / empty / `..` segments
+/// resolved lexically, the longest existing prefix canonicalised so symlinks
+/// and case folding agree), so `out/a.jsonl`, `./out/a.jsonl`, `out//a.jsonl`
+/// and the absolute spelling of one file compare equal. Remote destinations are
+/// unchanged. Not detected: hard links, bind mounts, a symlink created after the
+/// check, and names that do not exist yet on case-insensitive volumes.
+pub fn sink_destination_key(kind: &str, cfg: &Value) -> Option<String> {
+    let shared = sink_shared_destination(kind, cfg)?;
+    Some(match shared.strip_prefix("file:") {
+        Some(path) => format!("file:{}", normalize_local_destination(path)),
+        None => shared,
+    })
+}
+
+/// Normalise a local destination path for comparison (see
+/// [`sink_destination_key`]). A path holding a template (`${..}` or `{part}`)
+/// is compared as written past its first template segment.
+fn normalize_local_destination(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let joined: PathBuf = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return path.to_owned(),
+        }
+    };
+    let mut stack: Vec<String> = Vec::new();
+    let mut rooted = false;
+    for component in joined.components() {
+        match component {
+            Component::Prefix(p) => stack.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+        }
+    }
+    // Canonicalise the longest prefix that exists and holds no template.
+    let templated = stack
+        .iter()
+        .position(|s| s.contains("${") || s.contains('{'));
+    let plain = templated.unwrap_or(stack.len());
+    let mut base = if rooted {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    let mut canon_len = 0;
+    for n in (0..=plain).rev() {
+        let candidate: PathBuf = base.join(stack[..n].iter().collect::<PathBuf>());
+        if let Ok(real) = std::fs::canonicalize(&candidate) {
+            base = real;
+            canon_len = n;
+            break;
+        }
+    }
+    if canon_len == 0 {
+        base = if rooted {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+    }
+    let mut out = base.to_string_lossy().into_owned();
+    for segment in &stack[canon_len..] {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    out
 }
 
 /// A sink-config patch that gives one row of a fan-out its own destination,
@@ -2009,7 +2101,17 @@ fn reject_unknown_config_keys(
     let Some((unknown, hint)) = unknown_config_keys(config, schema) else {
         return Ok(());
     };
-    Err(RegistryError::InvalidConnectorConfig {
+    Err(unknown_keys_error(role, kind, name, &unknown, &hint))
+}
+
+fn unknown_keys_error(
+    role: &'static str,
+    kind: &str,
+    name: &str,
+    unknown: &str,
+    hint: &str,
+) -> RegistryError {
+    RegistryError::InvalidConnectorConfig {
         kind: if role == "source" { "source" } else { "sink" },
         name: name.to_owned(),
         message: format!(
@@ -2018,7 +2120,68 @@ fn reject_unknown_config_keys(
              set while doing nothing — run `faucet schema {role} {kind}` for the full list."
         ),
         path: None,
-    })
+    }
+}
+
+/// The unknown-key gate for a built-in kind. Its declared keys are a pure
+/// function of the compiled crates, so they are walked out of the schema once
+/// per process (PLATFORM-L5) instead of on every build and validate; the answer
+/// is the one [`reject_unknown_config_keys`] gives over the same schema. A kind
+/// whose schema cannot be read, declares a catch-all or declares no keys is not
+/// checked, as before (and is not remembered).
+fn reject_unknown_builtin_keys(
+    role: &'static str,
+    kind: &str,
+    name: &str,
+    config: &Value,
+) -> RegistryResult<()> {
+    let Some(known) = builtin_known_keys(role, kind) else {
+        return Ok(());
+    };
+    let Some(given) = config.as_object() else {
+        return Ok(());
+    };
+    match unknown_keys_against(given, &known) {
+        Some((unknown, hint)) => Err(unknown_keys_error(role, kind, name, &unknown, &hint)),
+        None => Ok(()),
+    }
+}
+
+/// The keys a built-in kind's schema declares, remembered per (role, kind);
+/// `None` when the gate does not apply to it (also remembered: the schema
+/// cannot change). A schema that cannot be read is not remembered.
+fn builtin_known_keys(role: &'static str, kind: &str) -> Option<Arc<BTreeSet<String>>> {
+    use std::sync::{LazyLock, Mutex};
+    type Cache = Mutex<HashMap<(&'static str, String), Option<Arc<BTreeSet<String>>>>>;
+    static CACHE: LazyLock<Cache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.get(&(role, kind.to_owned()))
+    {
+        return hit.clone();
+    }
+    let schema = if role == "source" {
+        source_schema(kind)
+    } else {
+        sink_schema(kind)
+    }
+    .ok()?;
+    let known = schema_known_keys(&schema).map(Arc::new);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .entry((role, kind.to_owned()))
+            .or_insert_with(|| known.clone());
+    }
+    known
+}
+
+/// Every top-level key `schema` declares; `None` when it declares a catch-all
+/// or no key at all (the gate then does not apply).
+fn schema_known_keys(schema: &Value) -> Option<BTreeSet<String>> {
+    let mut known = BTreeSet::new();
+    if !collect_schema_keys(schema, schema, &mut known, 0) || known.is_empty() {
+        return None;
+    }
+    Some(known)
 }
 
 /// Keys of `config` its JSON Schema does not declare, rendered as a
@@ -2026,10 +2189,14 @@ fn reject_unknown_config_keys(
 /// or the schema declares a catch-all.
 pub fn unknown_config_keys(config: &Value, schema: &Value) -> Option<(String, String)> {
     let given = config.as_object()?;
-    let mut known = BTreeSet::new();
-    if !collect_schema_keys(schema, schema, &mut known, 0) || known.is_empty() {
-        return None;
-    }
+    let known = schema_known_keys(schema)?;
+    unknown_keys_against(given, &known)
+}
+
+fn unknown_keys_against(
+    given: &serde_json::Map<String, Value>,
+    known: &BTreeSet<String>,
+) -> Option<(String, String)> {
     let unknown: Vec<&str> = given
         .keys()
         .map(String::as_str)
@@ -2185,11 +2352,38 @@ pub fn apply_concurrency_override(
     let knob = CONCURRENCY_KNOBS
         .into_iter()
         .find(|k| declared.contains_key(*k))?;
+    let requested = n;
+    let n = n.min(MAX_CONCURRENCY_OVERRIDE);
+    if n != requested {
+        tracing::warn!(
+            knob,
+            requested,
+            applied = n,
+            "concurrency override above the ceiling; clamped"
+        );
+    }
     config.as_object_mut()?.insert(
         knob.to_string(),
         Value::Number(serde_json::Number::from(n as u64)),
     );
     Some(knob)
+}
+
+/// The most a run-level concurrency override may set one connector's knob to.
+pub const MAX_CONCURRENCY_OVERRIDE: usize = 256;
+
+/// Why `n` is not an acceptable run-level concurrency override (callers that can
+/// refuse use this before overriding; [`apply_concurrency_override`] clamps).
+pub fn concurrency_override_problem(n: usize) -> Option<String> {
+    if n == 0 {
+        Some("concurrency must be greater than 0".to_owned())
+    } else if n > MAX_CONCURRENCY_OVERRIDE {
+        Some(format!(
+            "concurrency must be at most {MAX_CONCURRENCY_OVERRIDE}"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Apply [`apply_concurrency_override`] to a **source** config, resolving the
@@ -2288,9 +2482,7 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
         reject_unknown_config_keys("source", kind, name, &config, &(entry.schema)())?;
         return (entry.factory)(config).map(|_| ());
     }
-    if let Ok(schema) = source_schema(kind) {
-        reject_unknown_config_keys("source", kind, name, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("source", kind, name, &config)?;
     match kind {
         #[cfg(feature = "source-rest")]
         "rest" => {
@@ -2310,7 +2502,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             c.validate()
         }),
         #[cfg(feature = "source-grpc")]
-        "grpc" => check::<faucet_source_grpc::GrpcStreamConfig>("grpc", name, config),
+        "grpc" => {
+            check_with::<faucet_source_grpc::GrpcStreamConfig, _, _>("grpc", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-postgres")]
         "postgres" => check_with::<faucet_source_postgres::PostgresSourceConfig, _, _>(
             "postgres",
@@ -2338,7 +2534,12 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             })
         }
         #[cfg(feature = "source-sqlite")]
-        "sqlite" => check::<faucet_source_sqlite::SqliteSourceConfig>("sqlite", name, config),
+        "sqlite" => check_with::<faucet_source_sqlite::SqliteSourceConfig, _, _>(
+            "sqlite",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-duckdb")]
         "duckdb" => check_with::<faucet_source_duckdb::DuckdbSourceConfig, _, _>(
             "duckdb",
@@ -2364,7 +2565,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-sftp")]
-        "sftp" => check::<faucet_source_sftp::SftpSourceConfig>("sftp", name, config),
+        "sftp" => {
+            check_with::<faucet_source_sftp::SftpSourceConfig, _, _>("sftp", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-file")]
         "file" => {
             check_with::<faucet_source_file::FileSourceConfig, _, _>("file", name, config, |c| {
@@ -2372,9 +2577,16 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             })
         }
         #[cfg(feature = "source-s3")]
-        "s3" => check::<faucet_source_s3::S3SourceConfig>("s3", name, config),
+        "s3" => check_with::<faucet_source_s3::S3SourceConfig, _, _>("s3", name, config, |c| {
+            c.validate()
+        }),
         #[cfg(feature = "source-mongodb")]
-        "mongodb" => check::<faucet_source_mongodb::MongoSourceConfig>("mongodb", name, config),
+        "mongodb" => check_with::<faucet_source_mongodb::MongoSourceConfig, _, _>(
+            "mongodb",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-mongodb-cdc")]
         "mongodb-cdc" => check_with::<faucet_source_mongodb_cdc::MongoCdcSourceConfig, _, _>(
             "mongodb-cdc",
@@ -2390,7 +2602,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-redis")]
-        "redis" => check::<faucet_source_redis::RedisSourceConfig>("redis", name, config),
+        "redis" => {
+            check_with::<faucet_source_redis::RedisSourceConfig, _, _>("redis", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-webhook")]
         "webhook" => check_with::<faucet_source_webhook::WebhookSourceConfig, _, _>(
             "webhook",
@@ -2447,7 +2663,12 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-parquet")]
-        "parquet" => check::<faucet_source_parquet::ParquetSourceConfig>("parquet", name, config),
+        "parquet" => check_with::<faucet_source_parquet::ParquetSourceConfig, _, _>(
+            "parquet",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-delta")]
         "delta" => {
             check_with::<faucet_source_delta::DeltaSourceConfig, _, _>("delta", name, config, |c| {
@@ -2717,9 +2938,7 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
         reject_unknown_config_keys("sink", kind, name, &config, &(entry.schema)())?;
         return (entry.factory)(config).map(|_| ());
     }
-    if let Ok(schema) = sink_schema(kind) {
-        reject_unknown_config_keys("sink", kind, name, &config, &schema)?;
-    }
+    reject_unknown_builtin_keys("sink", kind, name, &config)?;
     match kind {
         #[cfg(feature = "sink-bigquery")]
         "bigquery" => check_with::<faucet_sink_bigquery::BigQuerySinkConfig, _, _>(
@@ -2742,7 +2961,12 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             })
         }
         #[cfg(feature = "sink-postgres")]
-        "postgres" => check::<faucet_sink_postgres::PostgresSinkConfig>("postgres", name, config),
+        "postgres" => check_with::<faucet_sink_postgres::PostgresSinkConfig, _, _>(
+            "postgres",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "sink-jsonl")]
         "jsonl" => check::<faucet_sink_jsonl::JsonlSinkConfig>("jsonl", name, config),
         #[cfg(feature = "sink-snowflake")]
@@ -2750,7 +2974,11 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             check::<faucet_sink_snowflake::SnowflakeSinkConfig>("snowflake", name, config)
         }
         #[cfg(feature = "sink-mysql")]
-        "mysql" => check::<faucet_sink_mysql::MysqlSinkConfig>("mysql", name, config),
+        "mysql" => {
+            check_with::<faucet_sink_mysql::MysqlSinkConfig, _, _>("mysql", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-mssql")]
         "mssql" => {
             check_with::<faucet_sink_mssql::MssqlSinkConfig, _, _>("mssql", name, config, |c| {
@@ -2758,9 +2986,17 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             })
         }
         #[cfg(feature = "sink-sqlite")]
-        "sqlite" => check::<faucet_sink_sqlite::SqliteSinkConfig>("sqlite", name, config),
+        "sqlite" => {
+            check_with::<faucet_sink_sqlite::SqliteSinkConfig, _, _>("sqlite", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-duckdb")]
-        "duckdb" => check::<faucet_sink_duckdb::DuckdbSinkConfig>("duckdb", name, config),
+        "duckdb" => {
+            check_with::<faucet_sink_duckdb::DuckdbSinkConfig, _, _>("duckdb", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-sqs")]
         "sqs" => check_with::<faucet_sink_sqs::SqsSinkConfig, _, _>("sqs", name, config, |c| {
             c.validate()
@@ -2791,16 +3027,25 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             check_with::<faucet_sink_s3::S3SinkConfig, _, _>("s3", name, config, |c| c.validate())
         }
         #[cfg(feature = "sink-mongodb")]
-        "mongodb" => check::<faucet_sink_mongodb::MongoSinkConfig>("mongodb", name, config),
+        "mongodb" => {
+            check_with::<faucet_sink_mongodb::MongoSinkConfig, _, _>("mongodb", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-redis")]
-        "redis" => check::<faucet_sink_redis::RedisSinkConfig>("redis", name, config),
+        "redis" => {
+            check_with::<faucet_sink_redis::RedisSinkConfig, _, _>("redis", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-csv")]
         "csv" => check::<faucet_sink_csv::CsvSinkConfig>("csv", name, config),
         #[cfg(feature = "sink-elasticsearch")]
-        "elasticsearch" => check::<faucet_sink_elasticsearch::ElasticsearchSinkConfig>(
+        "elasticsearch" => check_with::<faucet_sink_elasticsearch::ElasticsearchSinkConfig, _, _>(
             "elasticsearch",
             name,
             config,
+            |c| c.validate(),
         ),
         #[cfg(feature = "sink-kafka")]
         "kafka" => {
@@ -2823,7 +3068,9 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             |c| c.validate(),
         ),
         #[cfg(feature = "sink-http")]
-        "http" => check::<faucet_sink_http::HttpSinkConfig>("http", name, config),
+        "http" => check_with::<faucet_sink_http::HttpSinkConfig, _, _>("http", name, config, |c| {
+            c.validate()
+        }),
         #[cfg(feature = "sink-stdout")]
         "stdout" => check::<faucet_sink_stdout::StdoutSinkConfig>("stdout", name, config),
         #[cfg(feature = "sink-parquet")]
@@ -2896,6 +3143,36 @@ pub fn source_schema(kind: &str) -> RegistryResult<Value> {
     if let Some(entry) = global().sources.get(kind) {
         return Ok((entry.schema)());
     }
+    builtin_schema("source", kind, source_schema_uncached)
+}
+
+/// The schema of a built-in kind, generated once per process. A built-in
+/// schema is a pure function of the compiled crates, so it cannot change; a
+/// plugin's is the plugin's own closure and is never cached. Only a success is
+/// remembered, and a poisoned lock just recomputes.
+fn builtin_schema(
+    role: &'static str,
+    kind: &str,
+    generate: fn(&str) -> RegistryResult<Value>,
+) -> RegistryResult<Value> {
+    use std::sync::{LazyLock, Mutex};
+    type Cache = Mutex<HashMap<(&'static str, String), Value>>;
+    static CACHE: LazyLock<Cache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.get(&(role, kind.to_owned()))
+    {
+        return Ok(hit.clone());
+    }
+    let schema = generate(kind)?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .entry((role, kind.to_owned()))
+            .or_insert_with(|| schema.clone());
+    }
+    Ok(schema)
+}
+
+fn source_schema_uncached(kind: &str) -> RegistryResult<Value> {
     match kind {
         #[cfg(feature = "source-rest")]
         "rest" => Ok(schema::<faucet_source_rest::RestStreamConfig>()),
@@ -3006,6 +3283,10 @@ pub fn sink_schema(kind: &str) -> RegistryResult<Value> {
     if let Some(entry) = global().sinks.get(kind) {
         return Ok((entry.schema)());
     }
+    builtin_schema("sink", kind, sink_schema_uncached)
+}
+
+fn sink_schema_uncached(kind: &str) -> RegistryResult<Value> {
     match kind {
         #[cfg(feature = "sink-bigquery")]
         "bigquery" => Ok(schema::<faucet_sink_bigquery::BigQuerySinkConfig>()),
@@ -3481,6 +3762,63 @@ fn unknown(name: &str, kind: &'static str, available: Vec<&'static str>) -> Regi
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// PLATFORM-L17: spellings of one local file compare equal.
+    #[test]
+    fn local_destinations_compare_by_the_file_they_name() {
+        let key = |path: &str| sink_destination_key("file", &json!({ "path": path })).unwrap();
+        let a = key("out/a.jsonl");
+        assert_eq!(a, key("./out/a.jsonl"));
+        assert_eq!(a, key("out//a.jsonl"));
+        assert_eq!(a, key("out/x/../a.jsonl"));
+        let abs = std::env::current_dir().unwrap().join("out/a.jsonl");
+        assert_eq!(a, key(&abs.to_string_lossy()));
+        assert_ne!(a, key("out/b.jsonl"));
+        // A templated name stays distinct per template.
+        assert_ne!(key("out/${row}.jsonl"), key("out/b.jsonl"));
+        // Remote destinations are unchanged.
+        assert_eq!(
+            sink_destination_key("s3", &json!({"bucket": "b", "path": "k"})).unwrap(),
+            "s3://b/k"
+        );
+    }
+
+    /// PLATFORM-L10: a run-level override is clamped, and callers that can
+    /// refuse are told why.
+    #[test]
+    fn the_concurrency_override_is_clamped_and_checkable() {
+        let schema = json!({"properties": {"max_connections": {}}});
+        let mut cfg = json!({});
+        assert_eq!(
+            apply_concurrency_override(&schema, &mut cfg, 1_000_000),
+            Some("max_connections")
+        );
+        assert_eq!(
+            cfg["max_connections"],
+            json!(MAX_CONCURRENCY_OVERRIDE as u64)
+        );
+        apply_concurrency_override(&schema, &mut cfg, 8);
+        assert_eq!(cfg["max_connections"], json!(8));
+        assert!(concurrency_override_problem(0).is_some());
+        assert!(concurrency_override_problem(257).is_some());
+        assert!(concurrency_override_problem(256).is_none());
+    }
+
+    /// PLATFORM-L16: reading the registry before `install` does not freeze it.
+    #[test]
+    fn a_read_before_install_does_not_make_install_fail() {
+        // `global()` is process-wide, so this only checks that a read leaves the
+        // lock uninitialised (another test may already have installed one).
+        let before = GLOBAL_REGISTRY.get().is_some();
+        let _ = global();
+        assert_eq!(GLOBAL_REGISTRY.get().is_some(), before);
+    }
+}
 
 #[cfg(test)]
 mod truncating_tests {
