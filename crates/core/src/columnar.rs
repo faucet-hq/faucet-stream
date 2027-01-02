@@ -348,12 +348,15 @@ pub fn values_to_record_batch(
     schema: SchemaRef,
 ) -> Result<RecordBatch, FaucetError> {
     check_integral(records, &schema)?;
-    let rehexed = binary_values_for_arrow_json(records, &schema)?;
-    let records = rehexed.as_deref().unwrap_or(records);
+    let rehexed = binary_values_cow(records, &schema)?;
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
         .build_decoder()
         .map_err(|e| te("decoder build", e))?;
-    decoder.serialize(records).map_err(|e| te("encode", e))?;
+    match &rehexed {
+        Some(cows) => decoder.serialize(cows.as_slice()),
+        None => decoder.serialize(records),
+    }
+    .map_err(|e| te("encode", e))?;
     let mut batches = Vec::new();
     while let Some(b) = decoder.flush().map_err(|e| te("flush", e))? {
         batches.push(b);
@@ -400,17 +403,34 @@ pub fn convert_page_or_rows<E>(
             failed: Vec::new(),
         });
     }
-    let mut good = Vec::with_capacity(records.len());
+    // The whole page failed. Bisect to the rows that fail alone: a range that
+    // converts is good as a whole, so one bad row costs about 2 log n
+    // conversions, not one per row.
     let mut failed = Vec::new();
-    for (i, record) in records.iter().enumerate() {
-        match convert(std::slice::from_ref(record)) {
-            Ok(_) => good.push(record.clone()),
-            Err(e) => failed.push((i, e)),
+    let mut good: Vec<&Value> = Vec::with_capacity(records.len());
+    let mut ranges = vec![(0, records.len())];
+    // Depth-first, lowest range first, so `failed` and `good` stay ascending.
+    while let Some((lo, hi)) = ranges.pop() {
+        let range = &records[lo..hi];
+        if hi - lo == 1 {
+            match convert(range) {
+                Ok(_) => good.push(&records[lo]),
+                Err(e) => failed.push((lo, e)),
+            }
+            continue;
         }
+        if hi - lo < records.len() && convert(range).is_ok() {
+            good.extend(range);
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        ranges.push((mid, hi));
+        ranges.push((lo, mid));
     }
     let batch = if good.is_empty() {
         None
     } else {
+        let good: Vec<Value> = good.into_iter().cloned().collect();
         Some(convert(&good)?)
     };
     Ok(ConvertedRows { batch, failed })
@@ -487,7 +507,36 @@ pub fn binary_values_for_arrow_json(
     records: &[Value],
     schema: &Schema,
 ) -> Result<Option<Vec<Value>>, FaucetError> {
+    Ok(binary_values_cow(records, schema)?
+        .map(|cows| cows.into_iter().map(std::borrow::Cow::into_owned).collect()))
+}
+
+/// Whether `rewrite` (below) would touch `value` against `dt`: a string in a
+/// binary position, at any depth.
+fn touches_binary(value: &Value, dt: &DataType) -> bool {
+    match (value, dt) {
+        (Value::String(_), dt) => !dt.is_nested() && holds_binary(dt),
+        (Value::Object(map), DataType::Struct(fields)) => fields.iter().any(|f| {
+            map.get(f.name())
+                .is_some_and(|v| touches_binary(v, f.data_type()))
+        }),
+        (
+            Value::Array(items),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _),
+        ) => items.iter().any(|i| touches_binary(i, f.data_type())),
+        _ => false,
+    }
+}
+
+/// [`binary_values_for_arrow_json`] copy-on-write: a record holding no string
+/// in a binary position stays borrowed, so a page with no binary values
+/// clones nothing. `None` when `schema` has no binary column.
+pub fn binary_values_cow<'a>(
+    records: &'a [Value],
+    schema: &Schema,
+) -> Result<Option<Vec<std::borrow::Cow<'a, Value>>>, FaucetError> {
     use base64::Engine as _;
+    use std::borrow::Cow;
     fn rewrite(value: &mut Value, dt: &DataType, path: FieldPath<'_>) -> Result<(), FaucetError> {
         match (value, dt) {
             (Value::String(s), DataType::FixedSizeBinary(16)) if uuid_hex(s).is_some() => {
@@ -535,14 +584,28 @@ pub fn binary_values_for_arrow_json(
     if fields.is_empty() {
         return Ok(None);
     }
-    let mut out = records.to_vec();
-    for record in &mut out {
-        let Value::Object(map) = record else { continue };
-        for f in &fields {
-            if let Some(v) = map.get_mut(f.name()) {
-                rewrite(v, f.data_type(), FieldPath::Root(f.name()))?;
+    let mut out: Vec<Cow<'a, Value>> = Vec::with_capacity(records.len());
+    for record in records {
+        let needs = match record {
+            Value::Object(map) => fields.iter().any(|f| {
+                map.get(f.name())
+                    .is_some_and(|v| touches_binary(v, f.data_type()))
+            }),
+            _ => false,
+        };
+        if !needs {
+            out.push(Cow::Borrowed(record));
+            continue;
+        }
+        let mut owned = record.clone();
+        if let Value::Object(map) = &mut owned {
+            for f in &fields {
+                if let Some(v) = map.get_mut(f.name()) {
+                    rewrite(v, f.data_type(), FieldPath::Root(f.name()))?;
+                }
             }
         }
+        out.push(Cow::Owned(owned));
     }
     Ok(Some(out))
 }
@@ -1766,6 +1829,97 @@ mod perf_1100_tests {
         })
         .unwrap_err();
         assert_eq!(e, "too large");
+    }
+
+    /// The per-row loop `convert_page_or_rows` replaced: the oracle.
+    fn failed_rows_one_by_one(
+        records: &[Value],
+        convert: impl Fn(&[Value]) -> Result<RecordBatch, String>,
+    ) -> Vec<usize> {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| convert(std::slice::from_ref(r)).is_err())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn bisecting_finds_exactly_the_rows_a_per_row_loop_finds() {
+        let s = schema(vec![Field::new("n", DataType::Int64, true)]);
+        let convert =
+            |rows: &[Value]| values_to_record_batch(rows, s.clone()).map_err(|e| e.to_string());
+        // Bad rows (a fractional number for an integer column) at assorted
+        // places: none next to each other, adjacent, first, last, all.
+        let layouts: [&[usize]; 7] = [
+            &[0],
+            &[9],
+            &[4],
+            &[1, 2],
+            &[0, 9],
+            &[3, 5, 6, 8],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        ];
+        for bad in layouts {
+            let records: Vec<Value> = (0..10)
+                .map(|i| {
+                    if bad.contains(&i) {
+                        json!({"n": 0.5})
+                    } else {
+                        json!({"n": i})
+                    }
+                })
+                .collect();
+            let got = convert_page_or_rows(&records, convert).unwrap();
+            let failed: Vec<usize> = got.failed.iter().map(|(i, _)| *i).collect();
+            assert_eq!(failed, failed_rows_one_by_one(&records, convert), "{bad:?}");
+            let kept = records.len() - bad.len();
+            assert_eq!(got.batch.map_or(0, |b| b.num_rows()), kept, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn one_bad_row_in_a_large_page_costs_about_two_log_n_conversions() {
+        let s = schema(vec![Field::new("n", DataType::Int64, true)]);
+        let mut records: Vec<Value> = (0..10_000).map(|i| json!({"n": i})).collect();
+        records[7_321] = json!({"n": 0.5});
+        let calls = Cell::new(0usize);
+        let got = convert_page_or_rows(&records, |rows| {
+            calls.set(calls.get() + 1);
+            values_to_record_batch(rows, s.clone()).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(got.failed.len(), 1);
+        assert_eq!(got.failed[0].0, 7_321);
+        assert_eq!(got.batch.unwrap().num_rows(), 9_999);
+        assert!(calls.get() <= 2 * 14 + 2, "{} conversions", calls.get());
+    }
+
+    #[test]
+    fn binary_values_cow_borrows_what_it_need_not_rewrite() {
+        let s = schema(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("b", DataType::Binary, true),
+        ]);
+        let records = vec![
+            json!({"id": 1}),
+            json!({"id": 2, "b": "AQI="}),
+            json!({"id": 3, "b": null}),
+        ];
+        let cows = binary_values_cow(&records, &s).unwrap().unwrap();
+        assert!(matches!(cows[0], std::borrow::Cow::Borrowed(_)));
+        assert_eq!(*cows[1], json!({"id": 2, "b": "0102"}));
+        assert!(matches!(cows[1], std::borrow::Cow::Owned(_)));
+        assert!(matches!(cows[2], std::borrow::Cow::Borrowed(_)));
+        // The owned form the public function returns is the same page.
+        let owned = binary_values_for_arrow_json(&records, &s).unwrap().unwrap();
+        assert_eq!(
+            owned,
+            cows.iter().map(|c| c.as_ref().clone()).collect::<Vec<_>>()
+        );
+        // No binary column: nothing to rewrite.
+        let plain = schema(vec![Field::new("id", DataType::Int64, true)]);
+        assert!(binary_values_cow(&records, &plain).unwrap().is_none());
     }
 
     #[test]
