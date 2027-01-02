@@ -1444,8 +1444,58 @@ impl FileWriter {
         }
     }
 
+    /// Finish an overwrite commit an earlier release left half done under its
+    /// old swap-area name, when it provably belongs to this output.
+    ///
+    /// The earlier release named the area by a lossy tag, so another output of
+    /// the same directory can share it. A commit marker there is adopted only
+    /// when it parses and every file it names is one of this template's files
+    /// (a zero-file marker proves nothing); any other marker is left alone
+    /// with a warning (it is another output's, whose own writer recovers it).
+    /// Recovery runs under the lock held on both names, and a failure stops
+    /// this run before it changes anything.
+    async fn adopt_legacy_commits(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let Some(view) = self.backend.legacy_view() else {
+            return Ok(());
+        };
+        let legacy = Self::new(self.settings.clone(), self.template.clone(), view)?;
+        legacy.set_call_context(self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let census = match legacy.commit_census().await {
+            Ok(census) => census,
+            Err(e) => {
+                tracing::warn!(
+                    output = %self.lock_label(),
+                    error = %e,
+                    "found overwrite commit metadata under the earlier release's swap-area name                      that does not belong to this output's files; it is left alone (it may be                      another output's, which recovers it itself)"
+                );
+                return Ok(());
+            }
+        };
+        if census.markers.is_empty() {
+            return Ok(());
+        }
+        if census
+            .markers
+            .iter()
+            .any(|entry| entry.marker.names.is_empty())
+        {
+            tracing::warn!(
+                output = %self.lock_label(),
+                "found a zero-file overwrite commit under the earlier release's swap-area name; \
+                 it cannot be tied to this output and is left alone"
+            );
+            return Ok(());
+        }
+        tracing::warn!(
+            output = %self.lock_label(),
+            "finishing an overwrite commit an earlier release left half done"
+        );
+        legacy.recover(census, g).await.map(|_| ())
+    }
+
     async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
         self.warn_legacy_swap_areas().await;
+        self.adopt_legacy_commits(g).await?;
         let census = self.commit_census().await?;
         if census.completed_token(self.overwrite_run.get().map(String::as_str)) {
             self.cleanup_completed(&census, g).await?;

@@ -244,6 +244,43 @@ impl NameTemplate {
             .collect()
     }
 
+    /// [`swap_dir_name`](Self::swap_dir_name), or the name an earlier release
+    /// used ([`legacy_swap_dir_name`](Self::legacy_swap_dir_name)) when `legacy`.
+    pub(crate) fn swap_dir_name_in(&self, legacy: bool) -> String {
+        if legacy {
+            self.legacy_swap_dir_name()
+        } else {
+            self.swap_dir_name()
+        }
+    }
+
+    /// [`commit_ledger_dir_name`](Self::commit_ledger_dir_name) in the current
+    /// or the legacy (`legacy`) naming.
+    pub(crate) fn commit_ledger_dir_name_in(&self, legacy: bool) -> String {
+        format!("{}{COMMIT_LEDGER_SUFFIX}", self.swap_dir_name_in(legacy))
+    }
+
+    /// [`swap_run_dir_name`](Self::swap_run_dir_name) in the current or the
+    /// legacy (`legacy`) naming.
+    pub(crate) fn swap_run_dir_name_in(&self, run: Option<&str>, legacy: bool) -> String {
+        match run {
+            Some(token) => format!(
+                "{}{SWAP_RUN_SEPARATOR}{token}",
+                self.swap_dir_name_in(legacy)
+            ),
+            None => self.swap_dir_name_in(legacy),
+        }
+    }
+
+    /// [`swap_run_token`](Self::swap_run_token) in the current or the legacy
+    /// (`legacy`) naming.
+    pub(crate) fn swap_run_token_in(&self, name: &str, legacy: bool) -> Option<String> {
+        let token = name
+            .strip_prefix(&self.swap_dir_name_in(legacy))?
+            .strip_prefix(SWAP_RUN_SEPARATOR)?;
+        faucet_core::idempotency::is_overwrite_run_token(token).then(|| token.to_string())
+    }
+
     /// The directory holding this template's overwrite commit ledger
     /// (`<swap_dir_name>.commits`), beside the swap areas. Never a swap
     /// area itself: no run token follows the name.

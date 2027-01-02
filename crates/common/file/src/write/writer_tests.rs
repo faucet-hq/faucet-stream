@@ -3226,7 +3226,10 @@ async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
     let manifest = marker.render(None, name).unwrap();
     std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();
     let err = open().begin_overwrite().await.unwrap_err();
-    assert!(matches!(err, FaucetError::Sink(e) if e.contains("cannot be shown")));
+    assert!(
+        matches!(&err, FaucetError::Sink(e) if e.contains("cannot be shown")),
+        "{err}"
+    );
     assert_eq!(
         std::fs::read_to_string(area.join(COMMIT_MARKER)).unwrap(),
         manifest
@@ -3946,4 +3949,60 @@ async fn local_writers_keep_their_scratch_apart() {
         backend.swap_runs().await.unwrap().is_empty(),
         "scratch directories are not swap areas"
     );
+}
+
+fn odd_overwrite(dir: &Path) -> FileWriter {
+    let mut s = per_flush();
+    s.write_mode = FileWriteMode::Overwrite;
+    local(dir, "out/odd name-{part}.jsonl", s)
+}
+
+/// An earlier release named this output's swap area by a lossy tag. A commit
+/// it left half done there, whose files are this template's own, is finished
+/// by the next begin.
+#[tokio::test]
+async fn a_begin_finishes_a_commit_an_earlier_release_left_under_its_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let w = odd_overwrite(dir.path());
+    let legacy = out.join(w.template().legacy_swap_dir_name());
+    assert_ne!(legacy, out.join(w.template().swap_dir_name()));
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("odd name-00001.jsonl"), "{\"old\":1}\n").unwrap();
+    std::fs::write(
+        legacy.join(COMMIT_MARKER),
+        marker_text(5, 2 * COMMIT_LEASE.as_secs(), &["odd name-00001.jsonl"]),
+    )
+    .unwrap();
+    w.begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("odd name-00001.jsonl")).unwrap(),
+        "{\"old\":1}\n",
+        "the half-done commit was finished"
+    );
+    assert!(!legacy.join(COMMIT_MARKER).exists());
+}
+
+/// The lossy old name can be shared with another output of the directory. A
+/// marker there whose files are not this template's is never adopted: it is
+/// left alone, and this run goes on.
+#[tokio::test]
+async fn a_commit_under_the_old_name_that_is_not_this_outputs_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let w = odd_overwrite(dir.path());
+    let legacy = out.join(w.template().legacy_swap_dir_name());
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("unrelated.jsonl"), "other\n").unwrap();
+    let marker = marker_text(5, 2 * COMMIT_LEASE.as_secs(), &["unrelated.jsonl"]);
+    std::fs::write(legacy.join(COMMIT_MARKER), &marker).unwrap();
+    w.begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(legacy.join(COMMIT_MARKER)).unwrap(),
+        marker,
+        "another output's commit is not touched"
+    );
+    assert!(legacy.join("unrelated.jsonl").exists());
+    assert!(!out.join("unrelated.jsonl").exists());
+    assert!(!out.join("odd name-00001.jsonl").exists());
 }

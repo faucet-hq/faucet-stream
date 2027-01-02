@@ -253,6 +253,9 @@ pub struct RemoteBackend {
     in_flight: tokio::sync::Mutex<Uploads>,
     seq: std::sync::atomic::AtomicU64,
     scrubbed: tokio::sync::Mutex<[bool; 2]>,
+    /// This backend is the view of the output under its earlier release's
+    /// names (see [`StorageBackend::legacy_view`]).
+    legacy_names: bool,
 }
 
 const SCRATCH_PREFIX: &str = "faucet-remote-";
@@ -318,6 +321,7 @@ impl RemoteBackend {
             in_flight: tokio::sync::Mutex::new(Uploads::default()),
             seq: std::sync::atomic::AtomicU64::new(0),
             scrubbed: tokio::sync::Mutex::new([false; 2]),
+            legacy_names: false,
         })
     }
 
@@ -433,7 +437,11 @@ impl RemoteBackend {
 
     /// The swap prefix of overwrite run `run` (the untokened one without).
     fn run_prefix(&self, run: Option<&str>) -> String {
-        format!("{}{}/", self.base, self.template.swap_run_dir_name(run))
+        format!(
+            "{}{}/",
+            self.base,
+            self.template.swap_run_dir_name_in(run, self.legacy_names)
+        )
     }
 
     /// The key of this output's overwrite commit ledger.
@@ -441,14 +449,18 @@ impl RemoteBackend {
         format!(
             "{}{}/{}",
             self.base,
-            self.template.commit_ledger_dir_name(),
+            self.template.commit_ledger_dir_name_in(self.legacy_names),
             super::layout::COMMIT_LEDGER_FILE
         )
     }
 
     /// The key prefix of this output's side files (lock, claims, ledger).
     fn side_prefix(&self) -> String {
-        format!("{}{}/", self.base, self.template.commit_ledger_dir_name())
+        format!(
+            "{}{}/",
+            self.base,
+            self.template.commit_ledger_dir_name_in(self.legacy_names)
+        )
     }
 
     /// List the direct children of the swap prefix `prefix` as names.
@@ -616,7 +628,7 @@ impl StorageBackend for RemoteBackend {
         let prefix = format!(
             "{}{}{}",
             self.base,
-            self.template.swap_dir_name(),
+            self.template.swap_dir_name_in(self.legacy_names),
             super::layout::SWAP_RUN_SEPARATOR
         );
         Ok(self
@@ -626,14 +638,35 @@ impl StorageBackend for RemoteBackend {
             .iter()
             .filter_map(|dir| {
                 dir.strip_prefix(&self.base)
-                    .and_then(|name| self.template.swap_run_token(name))
+                    .and_then(|name| self.template.swap_run_token_in(name, self.legacy_names))
             })
             .collect())
     }
 
+    fn legacy_view(&self) -> Option<Arc<dyn StorageBackend>> {
+        if self.legacy_names
+            || self.template.legacy_swap_dir_name() == self.template.swap_dir_name()
+        {
+            return None;
+        }
+        // A view of the same store under the old names. It owns a scratch
+        // directory of its own, so it is built only here.
+        let mut view = Self::new(
+            self.client.clone(),
+            self.base.clone(),
+            &self.template,
+            self.scratch.path().parent(),
+        )
+        .map_err(|e| tracing::warn!(error = %e, "could not open the legacy view of the output"))
+        .ok()?;
+        view.legacy_names = true;
+        view.swap = format!("{}{}/", self.base, self.template.legacy_swap_dir_name());
+        Some(Arc::new(view))
+    }
+
     async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
         let legacy = self.template.legacy_swap_dir_name();
-        if legacy == self.template.swap_dir_name() {
+        if self.legacy_names || legacy == self.template.swap_dir_name() {
             return Ok(Vec::new());
         }
         let prefix = format!("{}{legacy}", self.base);

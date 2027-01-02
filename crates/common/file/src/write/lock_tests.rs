@@ -568,3 +568,57 @@ async fn cancelling_context_fences_a_held_guard_and_dropped_lost_guard_keeps_loc
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_ne!(mem.text(&format!("{LOCKS}{}", lock_name(1))), RELEASED);
 }
+
+fn odd() -> NameTemplate {
+    NameTemplate {
+        name: "x y-{part}.jsonl".into(),
+    }
+}
+
+/// A writer of the release that named the swap area by a lossy tag holds the
+/// lock under that name; this release's writer of the same output waits for
+/// it, and then holds both.
+#[tokio::test]
+async fn an_older_releases_lock_excludes_this_releases_writer() {
+    let mem = Arc::new(Mem::default());
+    let new: Arc<dyn StorageBackend> =
+        Arc::new(RemoteBackend::new(mem.clone(), "a/", &odd(), None).unwrap());
+    let old = new.legacy_view().expect("the name changed");
+    let theirs = held_guard(take(&old, "old release", Duration::from_secs(1)).await);
+    assert!(
+        matches!(
+            take(&new, "new release", Duration::from_millis(150)).await,
+            Acquired::Busy
+        ),
+        "the older writer's lock blocks this one"
+    );
+    theirs.release().await;
+    let ours = held_guard(take(&new, "new release", Duration::from_secs(1)).await);
+    let legacy_dir = format!("a/{}/", odd().commit_ledger_dir_name_in(true));
+    let current_dir = format!("a/{}/", odd().commit_ledger_dir_name_in(false));
+    let keys = mem.keys();
+    assert!(
+        keys.iter()
+            .any(|k| k.starts_with(&format!("{legacy_dir}lock-")))
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.starts_with(&format!("{current_dir}lock-")))
+    );
+    // While held, the older writer cannot take its lock.
+    assert!(matches!(
+        take(&old, "old release", Duration::from_millis(150)).await,
+        Acquired::Busy
+    ));
+    ours.release().await;
+    assert!(matches!(
+        take(&old, "old release", Duration::from_secs(1)).await,
+        Acquired::Held(_)
+    ));
+}
+
+#[test]
+fn a_safe_name_has_no_legacy_view() {
+    let b = LocalBackend::new("", &template(), false);
+    assert!(b.legacy_view().is_none());
+}

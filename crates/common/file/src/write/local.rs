@@ -33,6 +33,9 @@ pub struct LocalBackend {
     /// coordinates through the lease lock's side files alone, as remote
     /// backends do.
     fence_unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This backend is the view of the output under its earlier release's
+    /// names (see [`StorageBackend::legacy_view`]).
+    legacy_names: bool,
 }
 
 /// The scratch directory one writer builds destination files in, beside the
@@ -103,6 +106,7 @@ impl LocalBackend {
             template: template.clone(),
             create_dirs,
             fence_unavailable: std::sync::Arc::default(),
+            legacy_names: false,
         }
     }
 
@@ -123,7 +127,8 @@ impl LocalBackend {
     }
 
     fn side_dir(&self) -> PathBuf {
-        self.dir.join(self.template.commit_ledger_dir_name())
+        self.dir
+            .join(self.template.commit_ledger_dir_name_in(self.legacy_names))
     }
 
     /// The destination directory.
@@ -140,7 +145,9 @@ impl LocalBackend {
         if let Some(token) = run {
             faucet_core::idempotency::check_overwrite_run_token(token)?;
         }
-        Ok(self.dir.join(self.template.swap_run_dir_name(run)))
+        Ok(self
+            .dir
+            .join(self.template.swap_run_dir_name_in(run, self.legacy_names)))
     }
 
     fn area(&self, area: Area) -> &Path {
@@ -161,7 +168,12 @@ impl LocalBackend {
         #[cfg(unix)]
         if let Some(fence) = ExecutionFence::current() {
             let dir = self.dir.clone();
-            let lock_path = self.side_dir().join(EXECUTION_FENCE_FILE);
+            // The fence is this output's current one, whichever names the
+            // backend (a legacy view included) reads its files under.
+            let lock_path = self
+                .dir
+                .join(self.template.commit_ledger_dir_name())
+                .join(EXECUTION_FENCE_FILE);
             return fs(move || {
                 fence.check_family(&dir, &lock_path)?;
                 let result = f();
@@ -745,7 +757,10 @@ impl StorageBackend for LocalBackend {
 
     fn join_overwrite_run(&self, token: &str) -> Result<(), FaucetError> {
         faucet_core::idempotency::check_overwrite_run_token(token)?;
-        let dir = self.dir.join(self.template.swap_run_dir_name(Some(token)));
+        let dir = self.dir.join(
+            self.template
+                .swap_run_dir_name_in(Some(token), self.legacy_names),
+        );
         if self.run_swap.get_or_init(|| dir.clone()) != &dir {
             return Err(FaucetError::Config(
                 "file sink: already joined another overwrite run".into(),
@@ -754,9 +769,22 @@ impl StorageBackend for LocalBackend {
         Ok(())
     }
 
+    fn legacy_view(&self) -> Option<std::sync::Arc<dyn StorageBackend>> {
+        if self.legacy_names
+            || self.template.legacy_swap_dir_name() == self.template.swap_dir_name()
+        {
+            return None;
+        }
+        let mut view = self.clone();
+        view.legacy_names = true;
+        view.swap = self.dir.join(self.template.legacy_swap_dir_name());
+        view.run_swap = std::sync::OnceLock::new();
+        Some(std::sync::Arc::new(view))
+    }
+
     async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
         let legacy = self.template.legacy_swap_dir_name();
-        if legacy == self.template.swap_dir_name() {
+        if self.legacy_names || legacy == self.template.swap_dir_name() {
             return Ok(Vec::new());
         }
         let dir = self.dir.clone();
@@ -783,6 +811,7 @@ impl StorageBackend for LocalBackend {
     async fn swap_runs(&self) -> Result<Vec<String>, FaucetError> {
         let dir = self.dir.clone();
         let template = self.template.clone();
+        let legacy = self.legacy_names;
         self.fs(move || {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
@@ -793,7 +822,9 @@ impl StorageBackend for LocalBackend {
             for entry in entries {
                 let entry = entry.map_err(|e| io_err("listing", &dir, e))?;
                 let name = entry.file_name();
-                let Some(token) = name.to_str().and_then(|name| template.swap_run_token(name))
+                let Some(token) = name
+                    .to_str()
+                    .and_then(|name| template.swap_run_token_in(name, legacy))
                 else {
                     continue;
                 };
