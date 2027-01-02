@@ -1090,6 +1090,20 @@ impl FileIdentity {
     }
 }
 
+/// Write an entry's bytes to its (already created) temp file.
+fn write_temp_bytes(
+    out: &mut impl std::io::Write,
+    bytes: &[u8],
+    tmp: &Path,
+) -> Result<(), FaucetError> {
+    out.write_all(bytes).map_err(|e| {
+        FaucetError::State(format!(
+            "failed to write temp state file {}: {e}",
+            tmp.display()
+        ))
+    })
+}
+
 /// One `put`, done in a single blocking step: sidecar when needed, temp
 /// file, fsync, rename, directory fsync.
 struct EntryWrite {
@@ -1119,19 +1133,13 @@ impl EntryWrite {
     }
 
     fn write_entry(&self) -> Result<(), FaucetError> {
-        use std::io::Write as _;
         let tmp = &self.tmp_path;
         // An existing entry keeps its mode (an operator's group-readable
         // file stays so); a new one follows `new_file_mode`.
         let mode = entry_mode(&self.final_path, &self.root);
         let mut file = open_state_file(tmp, true, false, mode)
             .map_err(|e| state_open_error("create temp state file", tmp, &e))?;
-        file.write_all(&self.bytes).map_err(|e| {
-            FaucetError::State(format!(
-                "failed to write temp state file {}: {e}",
-                tmp.display()
-            ))
-        })?;
+        write_temp_bytes(&mut file, &self.bytes, tmp)?;
         file.sync_all().map_err(|e| {
             FaucetError::State(format!(
                 "failed to fsync temp state file {}: {e}",
@@ -1595,13 +1603,22 @@ mod tests {
         assert!(err.contains("failed to open state dir"), "{err}");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn an_entry_write_that_cannot_write_its_bytes_says_so() {
-        let dir = TempDir::new().unwrap();
-        let full = entry_write(dir.path(), dir.path().join("k.json"), "/dev/full".into());
-        let err = full.write_entry().unwrap_err().to_string();
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("No space left on device"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = write_temp_bytes(&mut Full, b"{}", Path::new("k.tmp"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("failed to write temp state file"), "{err}");
+        assert!(err.contains("No space left"), "{err}");
     }
 
     #[test]

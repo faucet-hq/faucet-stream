@@ -41,7 +41,7 @@ impl std::fmt::Debug for GraphqlAuth {
 /// Most GraphQL APIs use the Relay cursor specification with
 /// `pageInfo { hasNextPage, endCursor }`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct GraphqlPagination {
     /// JSONPath to the `hasNextPage` boolean in the response.
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
@@ -170,10 +170,26 @@ pub enum GraphqlPaginationSpec {
     Offset(GraphqlOffsetPagination),
 }
 
+/// Keys of a cursor pagination block that no field reads.
+fn unknown_cursor_keys(m: &serde_json::Map<String, Value>) -> Vec<String> {
+    const KNOWN: [&str; 4] = [
+        "has_next_page_path",
+        "cursor_path",
+        "cursor_variable",
+        "page_size_variable",
+    ];
+    m.keys()
+        .filter(|k| !KNOWN.contains(&k.as_str()))
+        .cloned()
+        .collect()
+}
+
 impl<'de> Deserialize<'de> for GraphqlPaginationSpec {
     /// `type: Offset` selects offset paging; `type: Cursor` or no `type` is the
     /// Relay cursor block (every field defaulted, so `{}` works); any other
-    /// `type`, or an unknown key, is an error that names it.
+    /// `type` is an error that names it. An unknown key in a cursor block is kept
+    /// loading (the schema stays open for existing configs) and logged as a
+    /// warning that names it.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
         let mut v = serde_json::Value::deserialize(d)?;
@@ -192,6 +208,14 @@ impl<'de> Deserialize<'de> for GraphqlPaginationSpec {
             None | Some("Cursor") => {
                 if let Some(m) = v.as_object_mut() {
                     m.remove("type");
+                    let unknown = unknown_cursor_keys(m);
+                    if !unknown.is_empty() {
+                        tracing::warn!(
+                            keys = %unknown.join(", "),
+                            "graphql pagination: ignoring unknown key(s); a misspelt \
+                             setting silently keeps its default"
+                        );
+                    }
                 }
                 serde_json::from_value(v)
                     .map(Self::Cursor)
@@ -876,6 +900,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_block_with_an_unknown_key_still_loads() {
+        let spec: GraphqlPaginationSpec =
+            serde_json::from_str(r#"{"cursor_variable": "c", "cursro_path": "$.x"}"#).unwrap();
+        match spec {
+            GraphqlPaginationSpec::Cursor(c) => assert_eq!(c.cursor_variable, "c"),
+            other => panic!("expected cursor, got {other:?}"),
+        }
+        let m = serde_json::json!({"cursor_path": "a", "cursro_path": "b"});
+        assert_eq!(
+            unknown_cursor_keys(m.as_object().unwrap()),
+            vec!["cursro_path".to_string()]
+        );
+    }
+
+    #[test]
     fn offset_pagination_rejects_unknown_field() {
         let json = r#"{
             "type": "Offset",
@@ -1122,13 +1161,15 @@ mod api_l_pagination_tests {
     }
 
     #[test]
-    fn a_typo_fails_at_load_instead_of_paging_wrong() {
+    fn a_mistyped_type_fails_at_load_and_an_unknown_key_only_warns() {
         let err = spec(json!({"type": "Offest"})).unwrap_err().to_string();
         assert!(err.contains("Offest"), "{err}");
-        let err = spec(json!({"cursor_varable": "x"}))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cursor_varable"), "{err}");
+        // An existing config with an unknown key keeps loading (the schema is
+        // not closed); the deserializer logs a warning naming the key.
+        assert!(matches!(
+            spec(json!({"cursor_varable": "x"})).unwrap(),
+            GraphqlPaginationSpec::Cursor(_)
+        ));
     }
 
     #[test]

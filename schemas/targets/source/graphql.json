@@ -294,8 +294,7 @@
           "type": "string",
           "default": "first"
         }
-      },
-      "additionalProperties": false
+      }
     },
     "GraphqlOffsetPagination": {
       "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by the rows each page returned. A page\nidentical to the previous one fails the run unless `allow_repeated_pages`\nis set.",
