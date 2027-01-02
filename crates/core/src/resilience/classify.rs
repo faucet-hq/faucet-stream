@@ -63,7 +63,7 @@ impl RetryClassSet {
 }
 
 impl Default for RetryClassSet {
-    /// All four classes — reproduces today's `FaucetError::is_retriable`.
+    /// All four classes — the classes the policy retries by default.
     fn default() -> Self {
         RetryClassSet([true; 4])
     }
@@ -80,8 +80,9 @@ impl FromIterator<RetryClass> for RetryClassSet {
 }
 
 /// Map a [`FaucetError`] to its [`RetryClass`], or `None` if it is not a
-/// transient failure. The single source of truth for retriability — both the
-/// policy runner and `FaucetError::is_retriable` defer to this.
+/// transient failure. The resilience policy runner classifies through this;
+/// `FaucetError::is_retriable` keeps its own, wider rule (a reqwest error with
+/// no status is retriable, whatever its kind).
 pub fn classify(err: &FaucetError) -> Option<RetryClass> {
     match err {
         FaucetError::HttpStatus { status, .. } if *status == 429 => Some(RetryClass::RateLimited),

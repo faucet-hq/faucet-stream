@@ -383,7 +383,7 @@ impl ClientBuilder {
             match CredentialHost::check(h.as_ref()) {
                 Ok(host) => self.credential_hosts.push(host),
                 Err(reason) => tracing::warn!(
-                    entry = h.as_ref(),
+                    entry = %shown_credential_host(h.as_ref()),
                     reason,
                     "credential host ignored: it can never match"
                 ),
@@ -1382,6 +1382,17 @@ fn redirect_request(
     Some(next)
 }
 
+/// A credential-host entry as it may be shown or logged: an entry that carries
+/// userinfo (`user:secret@host`) is never echoed, any other is passed through
+/// the URI redactor.
+fn shown_credential_host(entry: &str) -> String {
+    if entry.contains('@') {
+        "<entry with userinfo omitted>".to_string()
+    } else {
+        crate::util::redact_uri_credentials(entry)
+    }
+}
+
 /// Refuse a credential-host list holding an entry that could never match
 /// (a path, a port on a wildcard, ...): the builder drops such entries, so the
 /// credentials are then stripped on a redirect with no hint why.
@@ -1394,7 +1405,8 @@ where
         let entry = entry.as_ref();
         CredentialHost::check(entry).map_err(|reason| {
             FaucetError::Config(format!(
-                "credential host `{entry}` can never match: {reason}"
+                "credential host `{}` can never match: {reason}",
+                shown_credential_host(entry)
             ))
         })?;
     }
@@ -3426,5 +3438,12 @@ mod credential_host_reason_tests {
         assert!(CredentialHost::check("*.a.b").is_ok());
         assert!(validate_credential_hosts(["a.b", "*.c.d"]).is_ok());
         assert!(validate_credential_hosts(["a.b/x"]).is_err());
+        let shown = validate_credential_hosts(["user:s3cret@host.example/p"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("user:"),
+            "{shown}"
+        );
     }
 }

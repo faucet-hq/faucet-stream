@@ -290,14 +290,42 @@ impl TokenSet {
     }
 }
 
+/// The single keys of a MongoDB extended-JSON *type wrapper*: a value of that
+/// type, not an operator (`{"$oid": "..."}` is how an ObjectId is written).
+/// `$code`, `$regularExpression` and `$symbol` are deliberately absent: they
+/// carry code or a pattern.
+const EXTENDED_JSON_TYPES: [&str; 11] = [
+    "$oid",
+    "$date",
+    "$numberLong",
+    "$numberInt",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$timestamp",
+    "$minKey",
+    "$maxKey",
+];
+
 /// Whether `value` is, or contains at any depth, an object with a
 /// `$`-prefixed key: what a document database reads as an operator when the
-/// value is spliced into a query filter.
+/// value is spliced into a query filter. A single-key extended-JSON type
+/// wrapper (`{"$oid": ...}`, `{"$date": ...}`, `{"$numberLong": ...}`, ...) is
+/// a typed value, not an operator, so an ObjectId or a date from a parent row
+/// may feed a child filter; what is inside the wrapper is still checked.
 pub fn reads_as_query_operator(value: &Value) -> bool {
     match value {
-        Value::Object(m) => m
-            .iter()
-            .any(|(k, v)| k.starts_with('$') || reads_as_query_operator(v)),
+        Value::Object(m) => {
+            if m.len() == 1
+                && let Some((k, v)) = m.iter().next()
+                && EXTENDED_JSON_TYPES.contains(&k.as_str())
+            {
+                return reads_as_query_operator(v);
+            }
+            m.iter()
+                .any(|(k, v)| k.starts_with('$') || reads_as_query_operator(v))
+        }
         Value::Array(a) => a.iter().any(reads_as_query_operator),
         _ => false,
     }

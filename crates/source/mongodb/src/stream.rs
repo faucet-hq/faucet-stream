@@ -911,6 +911,30 @@ mod operator_injection_tests {
     }
 
     #[test]
+    fn extended_json_type_wrappers_from_a_parent_row_are_values_not_operators() {
+        let filter = Some(json!({"owner": "{customers._id}"}));
+        for typed in [
+            json!({"$oid": "507f1f77bcf86cd799439011"}),
+            json!({"$date": "2024-01-01T00:00:00Z"}),
+            json!({"$date": {"$numberLong": "1704067200000"}}),
+            json!({"$numberDecimal": "1.5"}),
+        ] {
+            let ok =
+                substitute_optional_value(&filter, &ctx("customers._id", typed.clone())).unwrap();
+            assert_eq!(ok, Some(json!({"owner": typed})));
+        }
+        // An operator hidden inside a wrapper, or a wrapper with extra keys,
+        // is still refused.
+        for bad in [
+            json!({"$oid": {"$ne": null}}),
+            json!({"$oid": "507f1f77bcf86cd799439011", "$ne": 1}),
+            json!({"$code": "this.a"}),
+        ] {
+            assert!(substitute_optional_value(&filter, &ctx("customers._id", bad)).is_err());
+        }
+    }
+
+    #[test]
     fn a_key_that_becomes_an_operator_is_refused_but_a_configured_one_is_kept() {
         let bad = Some(json!({"{k}": 1}));
         assert!(substitute_optional_value(&bad, &ctx("k", json!("$where"))).is_err());

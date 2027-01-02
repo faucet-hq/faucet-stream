@@ -278,16 +278,26 @@ fn max_in_dominant_class<'a>(values: impl Iterator<Item = &'a Value>) -> Option<
         counts[*c as usize] += 1;
     }
     let present = counts.iter().filter(|n| **n > 0).count();
-    // Most common class; a tie goes to the lowest class.
+    // A cursor kind (number, timestamp) outranks other text: a few malformed
+    // or empty values must not take the bookmark from the real cursor values
+    // by being more numerous. Within the chosen group the most common class
+    // wins; a tie goes to the lowest class.
+    let structured = counts
+        .iter()
+        .enumerate()
+        .any(|(i, n)| *n > 0 && is_cursor_class(class_of(i)));
     let dominant = counts
         .iter()
         .enumerate()
+        .filter(|(i, n)| **n > 0 && (!structured || is_cursor_class(class_of(*i))))
         .rev()
         .max_by_key(|(_, n)| **n)
         .map(|(i, _)| i)?;
     if present > 1 {
         tracing::warn!(
-            "incremental replication: the replication_key holds values of more than one kind              (numbers, timestamps, other text); the bookmark follows the most common kind and              the rest are re-read every run"
+            "incremental replication: the replication_key holds values of more than one kind \
+             (numbers, timestamps, other text); the bookmark follows the cursor kind and \
+             the rest are re-read every run"
         );
     }
     values
@@ -297,9 +307,37 @@ fn max_in_dominant_class<'a>(values: impl Iterator<Item = &'a Value>) -> Option<
         .max_by(|a, b| json_compare(a, b))
 }
 
-/// Return the larger of two replication values using the same ordering as
-/// [`max_replication_value`] (see [`json_gt`]; falling back to `a` on a tie).
+/// Whether a kind is one a cursor is normally made of (a number, or a
+/// timestamp) rather than free text, a flag, or a container.
+fn is_cursor_class(c: Class) -> bool {
+    matches!(c, Class::Numeric | Class::Zoned | Class::Naive)
+}
+
+fn class_of(i: usize) -> Class {
+    match i {
+        0 => Class::Null,
+        1 => Class::Bool,
+        2 => Class::Numeric,
+        3 => Class::Zoned,
+        4 => Class::Naive,
+        5 => Class::Text,
+        6 => Class::Array,
+        _ => Class::Object,
+    }
+}
+
+/// Return the larger of two replication values of one kind (see [`json_gt`]),
+/// falling back to `a` on a tie. Two values of different kinds are not
+/// comparable as cursors: the one of the cursor kind (number, timestamp) is
+/// kept over free text, and between two such kinds the lower one, so a single
+/// malformed value on a later page never takes the running bookmark and the
+/// result does not depend on page order.
 pub fn max_value(a: Value, b: Value) -> Value {
+    let (ca, cb) = (classify(&a), classify(&b));
+    if ca != cb {
+        let key = |c: Class| (!is_cursor_class(c), c);
+        return if key(cb) < key(ca) { b } else { a };
+    }
     match json_compare(&a, &b) {
         Ordering::Less => b,
         _ => a,
@@ -826,7 +864,9 @@ fn default_encode_path() -> bool {
 
 /// Percent-encode a bookmark for one URL path segment: unreserved characters,
 /// `:` and `+` stay, and an existing `%XX` escape is kept rather than encoded
-/// again.
+/// again, except an escape of `.`, `/` or `\` (`%2e`, `%2f`, `%5c`, any case):
+/// many servers decode those back to a dot segment or a separator, so the `%`
+/// is encoded and the text reaches the server literally.
 fn encode_path_value(text: &str) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     const KEEP: &AsciiSet = &NON_ALPHANUMERIC
@@ -847,7 +887,15 @@ fn encode_path_value(text: &str) -> String {
             && bytes[i + 2].is_ascii_hexdigit()
         {
             out.extend(utf8_percent_encode(&text[start..i], KEEP));
-            out.push_str(&text[i..i + 3]);
+            if matches!(
+                text[i + 1..i + 3].to_ascii_lowercase().as_str(),
+                "2e" | "2f" | "5c"
+            ) {
+                out.push_str("%25");
+                out.push_str(&text[i + 1..i + 3]);
+            } else {
+                out.push_str(&text[i..i + 3]);
+            }
             i += 3;
             start = i;
         } else {
@@ -1259,10 +1307,39 @@ mod tests {
     }
 
     #[test]
-    fn test_max_value_returns_a_on_type_mismatch() {
-        // String outranks Number in the total type-rank ordering, so the
-        // larger (a) is returned.
-        assert_eq!(max_value(json!("string"), json!(5)), json!("string"));
+    fn test_max_value_keeps_the_cursor_kind_on_type_mismatch() {
+        // Free text is not a cursor kind: it never takes the bookmark from a
+        // number, whichever side it is on.
+        assert_eq!(max_value(json!("string"), json!(5)), json!(5));
+        assert_eq!(max_value(json!(5), json!("string")), json!(5));
+    }
+
+    #[test]
+    fn junk_rows_never_take_the_bookmark_by_number_or_by_page_order() {
+        let ts = |d: &str| json!({"t": format!("2024-01-0{d}T00:00:00Z")});
+        let junk = json!({"t": ""});
+        // More junk than timestamps on one page.
+        let page = vec![
+            ts("1"),
+            junk.clone(),
+            junk.clone(),
+            ts("2"),
+            junk.clone(),
+            junk.clone(),
+        ];
+        assert_eq!(
+            max_replication_value(&page, "t"),
+            Some(&json!("2024-01-02T00:00:00Z"))
+        );
+        // A junk page after a timestamp page, and before it.
+        let a = json!("2024-01-02T00:00:00Z");
+        assert_eq!(max_value(a.clone(), json!("")), a);
+        assert_eq!(max_value(json!(""), a.clone()), a);
+        // Two cursor kinds pick the same one in either order.
+        assert_eq!(
+            max_value(json!("2024-01-02T00:00:00Z"), json!("2024-01-03T00:00:00")),
+            max_value(json!("2024-01-03T00:00:00"), json!("2024-01-02T00:00:00Z")),
+        );
     }
 
     #[test]
@@ -1530,7 +1607,12 @@ mod tests {
             b.render_path(&json!("2024-01-01T00:00:00+05:30")).unwrap(),
             "v2024-01-01T00:00:00+05:30"
         );
-        assert_eq!(b.render_path(&json!("a%2Fb")).unwrap(), "va%2Fb");
+        assert_eq!(b.render_path(&json!("a%41b")).unwrap(), "va%41b");
+        // An escape of `.`, `/` or `\` would be decoded by many servers back
+        // to a dot segment or separator: it reaches the server literally.
+        assert_eq!(b.render_path(&json!("a%2Fb")).unwrap(), "va%252Fb");
+        assert_eq!(b.render_path(&json!("%2e%2E")).unwrap(), "v%252e%252E");
+        assert_eq!(b.render_path(&json!("x%5Cy")).unwrap(), "vx%255Cy");
         assert_eq!(b.render_path(&json!("100%")).unwrap(), "v100%25");
         assert!(b.render_path(&json!("..")).is_err());
         assert!(b.render_path(&json!(".")).is_err());

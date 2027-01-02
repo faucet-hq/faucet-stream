@@ -1467,8 +1467,24 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                             // A failed swap leaves the staging copy behind:
                             // discard it now rather than leaving it to the
                             // abandoned-staging sweep (CORE-PIPE-L6). The commit
-                            // error is the one returned.
-                            if let Err(abort) = wrapped_sink.abort_overwrite().await {
+                            // error is the one returned. A commit whose outcome
+                            // is unknown (a timeout, a cut connection) may still
+                            // land, so its staging is left for the sweep that the
+                            // next run's begin does: dropping it now could race
+                            // the swap that is still in flight.
+                            let outcome_unknown = matches!(
+                                e,
+                                FaucetError::Timeout { .. }
+                                    | FaucetError::OutcomeUnknown { .. }
+                                    | FaucetError::Cancelled { .. }
+                            );
+                            if outcome_unknown {
+                                tracing::warn!(
+                                    error = %e,
+                                    "overwrite commit failed with an unknown outcome; the \
+                                     staging copy is left for the next run to recover"
+                                );
+                            } else if let Err(abort) = wrapped_sink.abort_overwrite().await {
                                 tracing::warn!(
                                     error = %abort,
                                     "failed to discard overwrite staging after a failed commit; \
@@ -3590,45 +3606,68 @@ mod tests {
         assert_eq!(*written.lock().unwrap(), 0, "nothing is written");
     }
 
+    struct CommitFails(Arc<std::sync::Mutex<Vec<String>>>, fn() -> FaucetError);
+    #[async_trait]
+    impl Sink for CommitFails {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            Ok(records.len())
+        }
+        fn is_overwrite(&self) -> bool {
+            true
+        }
+        fn supported_write_modes(&self) -> &'static [crate::write_mode::WriteMode] {
+            &[
+                crate::write_mode::WriteMode::Append,
+                crate::write_mode::WriteMode::Overwrite,
+            ]
+        }
+        async fn begin_overwrite(&self) -> Result<(), FaucetError> {
+            Ok(())
+        }
+        async fn commit_overwrite(&self) -> Result<(), FaucetError> {
+            self.0.lock().unwrap().push("commit".into());
+            Err((self.1)())
+        }
+        async fn abort_overwrite(&self) -> Result<(), FaucetError> {
+            self.0.lock().unwrap().push("abort".into());
+            Ok(())
+        }
+    }
     /// CORE-PIPE-L6: a swap that fails leaves staging behind, so the run
     /// discards it and still returns the commit error.
     #[tokio::test]
     async fn a_failed_overwrite_commit_discards_staging() {
-        struct CommitFails(Arc<std::sync::Mutex<Vec<String>>>);
-        #[async_trait]
-        impl Sink for CommitFails {
-            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
-                Ok(records.len())
-            }
-            fn is_overwrite(&self) -> bool {
-                true
-            }
-            fn supported_write_modes(&self) -> &'static [crate::write_mode::WriteMode] {
-                &[
-                    crate::write_mode::WriteMode::Append,
-                    crate::write_mode::WriteMode::Overwrite,
-                ]
-            }
-            async fn begin_overwrite(&self) -> Result<(), FaucetError> {
-                Ok(())
-            }
-            async fn commit_overwrite(&self) -> Result<(), FaucetError> {
-                self.0.lock().unwrap().push("commit".into());
-                Err(FaucetError::Sink("swap failed".into()))
-            }
-            async fn abort_overwrite(&self) -> Result<(), FaucetError> {
-                self.0.lock().unwrap().push("abort".into());
-                Ok(())
-            }
-        }
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let source = MockSource(vec![json!({"id": 1})]);
-        let err = Pipeline::new(&source, &CommitFails(events.clone()))
-            .run()
-            .await
-            .unwrap_err();
+        let err = Pipeline::new(
+            &source,
+            &CommitFails(events.clone(), || FaucetError::Sink("swap failed".into())),
+        )
+        .run()
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("swap failed"), "{err}");
         assert_eq!(*events.lock().unwrap(), vec!["commit", "abort"]);
+    }
+
+    /// A commit with an unknown outcome may still land: its staging is left
+    /// for the next run's recovery instead of being dropped under it.
+    #[tokio::test]
+    async fn an_overwrite_commit_with_an_unknown_outcome_keeps_staging() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = MockSource(vec![json!({"id": 1})]);
+        let err = Pipeline::new(
+            &source,
+            &CommitFails(events.clone(), || FaucetError::OutcomeUnknown {
+                operation: "swap".into(),
+                message: "connection reset".into(),
+            }),
+        )
+        .run()
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::OutcomeUnknown { .. }), "{err}");
+        assert_eq!(*events.lock().unwrap(), vec!["commit"]);
     }
 
     #[tokio::test]

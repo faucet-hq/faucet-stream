@@ -260,17 +260,65 @@ impl FaucetError {
     /// - Client errors (4xx except 429)
     /// - JSON parse / JSONPath / auth / transform errors
     pub fn is_retriable(&self) -> bool {
-        // One rule, shared with the resilience policy: a request that could
-        // not be built or that the redirect policy refused fails on every
-        // attempt; statusless transport errors, timeouts, 5xx and 429 are
-        // transient.
-        crate::resilience::classify(self).is_some()
+        match self {
+            // reqwest errors: connection timeouts, DNS failures, etc. are retriable.
+            FaucetError::Http(e) => {
+                // A request that could not be built, or that the redirect
+                // policy refused, fails the same way on every attempt.
+                if e.is_builder() || e.is_redirect() {
+                    false
+                // If it's a status error that leaked through, check the code.
+                } else if let Some(status) = e.status() {
+                    status.is_server_error()
+                } else {
+                    // Connection errors, timeouts, etc.
+                    true
+                }
+            }
+            // 5xx are retriable; 429 (Too Many Requests) is too — sources that
+            // surface a rate-limit as a plain HttpStatus rather than the
+            // dedicated RateLimited variant (XML, GraphQL) would otherwise abort
+            // on the first 429 (audit #146 H3).
+            FaucetError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
+            FaucetError::RateLimited(_) => true,
+            FaucetError::Timeout { .. } => true,
+            _ => false,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_retriable` keeps the results it has always had (the resilience
+    /// classifier is a separate, narrower rule); pinned per case.
+    #[test]
+    fn is_retriable_results_are_pinned() {
+        let status = |code: u16| {
+            let response: reqwest::Response = axum::http::Response::builder()
+                .status(code)
+                .body("")
+                .unwrap()
+                .into();
+            FaucetError::Http(response.error_for_status().unwrap_err())
+        };
+        // A status carried by a reqwest error: only 5xx retries (a 429 that
+        // leaked through as a reqwest error does not).
+        assert!(status(503).is_retriable());
+        assert!(!status(429).is_retriable());
+        assert!(!status(404).is_retriable());
+        for (code, expected) in [(500, true), (429, true), (404, false), (400, false)] {
+            let e = FaucetError::HttpStatus {
+                status: code,
+                url: String::new(),
+                body: String::new(),
+            };
+            assert_eq!(e.is_retriable(), expected, "{code}");
+        }
+        assert!(FaucetError::RateLimited(std::time::Duration::from_secs(1)).is_retriable());
+        assert!(!FaucetError::Config("x".into()).is_retriable());
+    }
 
     #[test]
     fn rows_unaccounted_message_reads_as_one_sentence() {
