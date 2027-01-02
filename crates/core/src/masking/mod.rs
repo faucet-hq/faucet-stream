@@ -57,7 +57,7 @@ impl CompiledMasking {
 
     pub(crate) fn matches_string_rewrite(&self, name: &str, value: &Value) -> bool {
         !value.is_null()
-            && first_match(value, name, self).is_some_and(|(rule, _)| match &rule.action {
+            && first_match(value, name, self, None).is_some_and(|(rule, _)| match &rule.action {
                 MaskAction::Redact { mask } => mask.is_string(),
                 _ => true,
             })
@@ -77,8 +77,9 @@ pub fn apply_masking(records: Vec<Value>, masking: &CompiledMasking) -> MaskingO
         records: Vec::with_capacity(records.len()),
         hits: Vec::new(),
     };
+    let mut memo = NameMemo::default();
     for mut rec in records {
-        mask_node(&mut rec, "", masking, &mut out.hits);
+        mask_node(&mut rec, "", masking, &mut out.hits, &mut memo);
         out.records.push(rec);
     }
     out
@@ -86,12 +87,18 @@ pub fn apply_masking(records: Vec<Value>, masking: &CompiledMasking) -> MaskingO
 
 /// Recursively mask `node`, addressed by `path`. Returns nothing; mutates in
 /// place and appends any hits.
-fn mask_node(node: &mut Value, path: &str, m: &CompiledMasking, hits: &mut Vec<MaskHit>) {
+fn mask_node(
+    node: &mut Value,
+    path: &str,
+    m: &CompiledMasking,
+    hits: &mut Vec<MaskHit>,
+    memo: &mut NameMemo,
+) {
     if node.is_null() {
         return;
     }
     // 1. Does a rule match this node as a whole?
-    if let Some((rule, detector)) = first_match(node, path, m) {
+    if let Some((rule, detector)) = first_match(node, path, m, Some(memo)) {
         match &rule.action {
             MaskAction::Redact { mask } => {
                 *node = mask.clone();
@@ -118,18 +125,18 @@ fn mask_node(node: &mut Value, path: &str, m: &CompiledMasking, hits: &mut Vec<M
             for (k, v) in map.iter_mut() {
                 // No name rule → the path is never read, so build none.
                 if m.needs_paths {
-                    mask_node(v, &child_path(path, k), m, hits);
+                    mask_node(v, &child_path(path, k), m, hits, memo);
                 } else {
-                    mask_node(v, UNTRACKED_PATH, m, hits);
+                    mask_node(v, UNTRACKED_PATH, m, hits, memo);
                 }
             }
         }
         Value::Array(items) => {
             for (i, v) in items.iter_mut().enumerate() {
                 if m.needs_paths {
-                    mask_node(v, &child_path(path, &i.to_string()), m, hits);
+                    mask_node(v, &child_path(path, &i.to_string()), m, hits, memo);
                 } else {
-                    mask_node(v, UNTRACKED_PATH, m, hits);
+                    mask_node(v, UNTRACKED_PATH, m, hits, memo);
                 }
             }
         }
@@ -166,35 +173,67 @@ fn mask_leaves(
     }
 }
 
+/// Which rule, if any, is the first whose *name* matches each dot-path seen
+/// on one page. A name match is a pure function of the path, so it is decided
+/// once per distinct path instead of once per value (CORE-DATA-L19). Bounded:
+/// past the cap a path is decided each time, as before.
+#[derive(Default)]
+struct NameMemo {
+    by_path: std::collections::HashMap<Box<str>, Option<usize>>,
+}
+
+/// Distinct paths remembered per page.
+const NAME_MEMO_CAP: usize = 4096;
+
+/// The index of the first rule whose name matches `path`: its field pattern
+/// over the dot-path, or its explicit field list. The empty root path never
+/// matches a name rule.
+fn name_rule(path: &str, m: &CompiledMasking) -> Option<usize> {
+    if path.is_empty() {
+        return None;
+    }
+    m.rules.iter().position(|rule| {
+        rule.field_pattern.as_ref().is_some_and(|re| re.is_match(path))
+            || rule.fields.contains(path)
+    })
+}
+
 /// Find the first rule that matches `node` at `path`. Returns the rule and, if
 /// the match was value-based, the detector that fired.
+///
+/// Rules are tried in declared order, each by name and then by value detector.
+/// So the winner is the first rule *before* the first name match whose
+/// detector fires, else the first name match itself.
 fn first_match<'a>(
     node: &Value,
     path: &str,
     m: &'a CompiledMasking,
+    memo: Option<&mut NameMemo>,
 ) -> Option<(&'a CompiledRule, Option<&'static str>)> {
-    for rule in &m.rules {
-        // Name-based: field pattern over the dot-path, or explicit field list.
-        // The empty root path never matches a name rule.
-        if !path.is_empty() {
-            if let Some(re) = &rule.field_pattern
-                && re.is_match(path)
-            {
-                return Some((rule, None));
+    let named = match memo {
+        Some(memo) if m.needs_paths => match memo.by_path.get(path) {
+            Some(found) => *found,
+            None => {
+                let found = name_rule(path, m);
+                if memo.by_path.len() < NAME_MEMO_CAP {
+                    memo.by_path.insert(path.into(), found);
+                }
+                found
             }
-            if rule.fields.contains(path) {
-                return Some((rule, None));
-            }
-        }
-        // Value-based: strings through every detector, numbers through the
-        // card detector only.
+        },
+        _ => name_rule(path, m),
+    };
+    let before = named.unwrap_or(m.rules.len());
+    // Value-based: strings through every detector, numbers through the card
+    // detector only.
+    for rule in &m.rules[..before] {
         if let Some(det) = rule.value_detector
             && detect::detects_value(det, node)
         {
             return Some((rule, Some(detector_label(det))));
         }
     }
-    None
+    named.map(|i| (&m.rules[i], None))
 }
 
 fn apply_scalar_action(action: &MaskAction, value: &str, hasher: &hash::Hasher) -> String {
@@ -530,6 +569,100 @@ mod tests {
         );
         assert_eq!(out.hits.len(), 1);
         assert_eq!(out.hits[0].action, "hash");
+    }
+
+    /// The per-value scan `first_match` replaced: the oracle.
+    fn first_match_by_scan<'a>(
+        node: &Value,
+        path: &str,
+        m: &'a CompiledMasking,
+    ) -> Option<(&'a CompiledRule, Option<&'static str>)> {
+        for rule in &m.rules {
+            if !path.is_empty() {
+                if let Some(re) = &rule.field_pattern
+                    && re.is_match(path)
+                {
+                    return Some((rule, None));
+                }
+                if rule.fields.contains(path) {
+                    return Some((rule, None));
+                }
+            }
+            if let Some(det) = rule.value_detector
+                && detect::detects_value(det, node)
+            {
+                return Some((rule, Some(detector_label(det))));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_memoised_rule_choice_equals_the_per_value_scan() {
+        // Rule orders that interleave name rules and detectors, with overlaps.
+        let sets = [
+            json!([
+                {"match": {"value_detector": "email"}, "action": {"type": "redact"}},
+                {"match": {"field_pattern": "mail"}, "action": {"type": "hash"}},
+                {"match": {"fields": ["user.ssn"]}, "action": {"type": "hash"}},
+                {"match": {"value_detector": "ssn"}, "action": {"type": "redact"}}
+            ]),
+            json!([
+                {"match": {"field_pattern": "^a\\."}, "action": {"type": "hash"}},
+                {"match": {"value_detector": "email"}, "action": {"type": "redact"}},
+                {"match": {"fields": ["a.b", "c"]}, "action": {"type": "hash"}},
+                {"match": {"field_pattern": "b$"}, "action": {"type": "redact"}}
+            ]),
+            json!([
+                {"match": {"value_detector": "ipv4"}, "action": {"type": "redact"}},
+                {"match": {"value_detector": "email"}, "action": {"type": "redact"}}
+            ]),
+            json!([{"match": {"fields": ["x"]}, "action": {"type": "redact"}}]),
+        ];
+        let paths = ["", "mail", "user.ssn", "a.b", "a.c", "c", "x", "b", "user.mail", "*"];
+        let values = [
+            json!("a@b.com"),
+            json!("123-45-6789"),
+            json!("10.0.0.1"),
+            json!("plain"),
+            json!(42),
+            json!(true),
+            json!({"k": 1}),
+            json!(["a@b.com"]),
+        ];
+        for rules in sets {
+            let m = compile(json!({"key": "k", "rules": rules}));
+            let mut memo = NameMemo::default();
+            for path in paths {
+                for value in &values {
+                    // Twice: the second answer comes from the memo.
+                    for _ in 0..2 {
+                        let got = first_match(value, path, &m, Some(&mut memo));
+                        let want = first_match_by_scan(value, path, &m);
+                        assert_eq!(
+                            got.map(|(r, d)| (r.label.clone(), d)),
+                            want.map(|(r, d)| (r.label.clone(), d)),
+                            "{path:?} {value}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_memo_stops_growing_at_its_cap_and_still_answers() {
+        let m = compile(json!({
+            "key": "k",
+            "rules": [{"match": {"field_pattern": "^f[0-9]*7$"}, "action": {"type": "redact"}}]
+        }));
+        let mut memo = NameMemo::default();
+        for i in 0..(NAME_MEMO_CAP + 500) {
+            let path = format!("f{i}");
+            let got = first_match(&json!("v"), &path, &m, Some(&mut memo)).is_some();
+            assert_eq!(got, i % 10 == 7, "{path}");
+        }
+        assert_eq!(memo.by_path.len(), NAME_MEMO_CAP);
     }
 
     #[test]
