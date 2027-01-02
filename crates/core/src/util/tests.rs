@@ -1027,3 +1027,26 @@ fn a_realistic_query_never_reaches_the_work_budget() {
     assert!(spans.iter().any(|(_, k)| *k == Kind::Comment));
     assert_eq!(spans.iter().filter(|(_, k)| *k == Kind::Literal).count(), 2);
 }
+
+#[test]
+fn a_token_set_reports_repeats_and_values_fingerprint_matches_records() {
+    use serde_json::json;
+    let mut set = super::TokenSet::default();
+    assert!(set.is_empty());
+    assert!(set.insert("a").unwrap());
+    assert!(set.insert("b").unwrap());
+    assert!(!set.insert("a").unwrap());
+    assert!(set.contains("b") && !set.contains("c"));
+    assert_eq!(set.len(), 2);
+    assert_eq!(super::TokenSet::digest("a"), super::TokenSet::digest("a"));
+    assert_ne!(super::TokenSet::digest("a"), super::TokenSet::digest("b"));
+    let rows = vec![json!({"a": 1}), json!([1, 2]), json!("x")];
+    assert_eq!(
+        super::records_fingerprint(&rows),
+        super::values_fingerprint(&rows)
+    );
+    assert_ne!(
+        super::values_fingerprint(&rows[..1]),
+        super::values_fingerprint(&rows[1..])
+    );
+}

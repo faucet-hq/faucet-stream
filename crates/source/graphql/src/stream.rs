@@ -1204,19 +1204,16 @@ fn upstream_rows(body: &Value, path: &str) -> Result<UpstreamRows, FaucetError> 
     let hits = body
         .query(path)
         .map_err(|e| FaucetError::JsonPath(format!("graphql: rows_path '{path}': {e}")))?;
-    let rows: Vec<Value> = match hits.as_slice() {
+    // The borrowed hits are counted and hashed in place: no copy of the rows.
+    let rows: Vec<&Value> = match hits.as_slice() {
         [] => Vec::new(),
-        [Value::Array(a)] => a.clone(),
+        [Value::Array(a)] => a.iter().collect(),
         [Value::Null] => Vec::new(),
-        many => many
-            .iter()
-            .filter(|v| !v.is_null())
-            .map(|v| (*v).clone())
-            .collect(),
+        many => many.iter().copied().filter(|v| !v.is_null()).collect(),
     };
     Ok(UpstreamRows {
         count: rows.len(),
-        fingerprint: page_fingerprint(&rows),
+        fingerprint: faucet_core::util::values_fingerprint(rows),
     })
 }
 

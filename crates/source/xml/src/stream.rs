@@ -523,8 +523,7 @@ impl XmlDriver {
             let mut prev_fingerprint: Option<u64> = None;
             let mut seen_fingerprints: std::collections::HashSet<u64> =
                 std::collections::HashSet::new();
-            let mut seen_tokens: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut seen_tokens = faucet_core::util::TokenSet::default();
             let mut fault_logged = false;
             // Body-cursor pagination (#544): the token for the next request;
             // `None` on the first page → the configured body/soap is sent.
@@ -581,7 +580,7 @@ impl XmlDriver {
                             Some(t)
                                 if !t.trim().is_empty() && token.as_deref() != Some(t.as_str()) =>
                             {
-                                if !seen_tokens.insert(t.clone()) {
+                                if !seen_tokens.insert(&t)? {
                                     cycled = true;
                                 }
                                 token = Some(t);

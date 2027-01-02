@@ -216,12 +216,78 @@ pub fn hash_value<H: std::hash::Hasher>(value: &Value, hasher: &mut H) {
 /// Content fingerprint of a page's records, for pagination loop guards. It is
 /// compared within one run only and never stored.
 pub fn records_fingerprint(records: &[Value]) -> u64 {
+    values_fingerprint(records)
+}
+
+/// [`records_fingerprint`] over any sequence of borrowed values, so a caller
+/// holding references (query hits) hashes them without copying the values.
+pub fn values_fingerprint<'a>(values: impl IntoIterator<Item = &'a Value>) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for r in records {
-        hash_value(r, &mut hasher);
+    for v in values {
+        hash_value(v, &mut hasher);
     }
     hasher.finish()
+}
+
+/// The most distinct tokens a [`TokenSet`] remembers.
+pub const MAX_SEEN_TOKENS: usize = 10_000_000;
+
+/// The cursors, links and locators a pagination pass has followed, kept as
+/// 128-bit digests (two independently seeded SipHash passes) so a long opaque
+/// token costs 16 bytes, not its length. A digest collision (odds 2^-128 per
+/// pair) reads as a repeat and fails the pass; it can never skip a page.
+/// Compared within one run only and never stored.
+#[derive(Debug, Clone, Default)]
+pub struct TokenSet {
+    seen: std::collections::HashSet<u128>,
+}
+
+impl TokenSet {
+    /// The 128-bit digest of `token`.
+    pub fn digest(token: &str) -> u128 {
+        use std::hash::Hasher;
+        let pass = |seed: u8| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            h.write_u8(seed);
+            h.write(token.as_bytes());
+            h.finish()
+        };
+        (u128::from(pass(1)) << 64) | u128::from(pass(2))
+    }
+
+    /// Record `token`: `Ok(true)` when it is new, `Ok(false)` when an earlier
+    /// call saw it. Past [`MAX_SEEN_TOKENS`] distinct tokens it fails rather
+    /// than forget one, which would hide a cycle.
+    pub fn insert(&mut self, token: &str) -> Result<bool, FaucetError> {
+        let digest = Self::digest(token);
+        if self.seen.contains(&digest) {
+            return Ok(false);
+        }
+        if self.seen.len() >= MAX_SEEN_TOKENS {
+            return Err(FaucetError::Source(format!(
+                "a paginated read followed more than {MAX_SEEN_TOKENS} distinct cursors or \
+                 links; failing rather than forgetting one, which would hide a cycle"
+            )));
+        }
+        self.seen.insert(digest);
+        Ok(true)
+    }
+
+    /// Whether `token` was recorded.
+    pub fn contains(&self, token: &str) -> bool {
+        self.seen.contains(&Self::digest(token))
+    }
+
+    /// How many distinct tokens are recorded.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether nothing is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 /// Whether `value` is, or contains at any depth, an object with a

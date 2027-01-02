@@ -262,7 +262,12 @@ pub struct PaginationState {
     /// a repeat of **any** earlier value, not just the previous one, so a
     /// server cycling A→B→A cannot paginate forever.
     #[doc(hidden)]
+    /// No longer read: cursors are tracked as digests in `seen_digests`. Kept
+    /// because retyping or removing a public field is a breaking change.
     pub seen_tokens: std::collections::HashSet<String>,
+    /// [`Self::seen_tokens`] as 128-bit digests.
+    #[doc(hidden)]
+    pub seen_digests: faucet_core::util::TokenSet,
     /// Every page fingerprint the content-stagnation guards have seen this
     /// pass (same reason as [`Self::seen_tokens`]).
     #[doc(hidden)]
@@ -314,8 +319,12 @@ impl PaginationState {
         if Some(t) == self.previous_token.as_ref() || Some(t.as_str()) == current_url {
             return TokenSeen::Adjacent;
         }
-        if self.seen_tokens.insert(t.clone()) {
-            return TokenSeen::New;
+        match self.seen_digests.insert(t) {
+            Ok(true) => return TokenSeen::New,
+            Ok(false) => {}
+            // Past the cap the pass cannot tell a repeat from a new token, so
+            // it fails like a cycle rather than forgetting one.
+            Err(e) => tracing::error!("{e}"),
         }
         self.cycle = true;
         TokenSeen::Earlier
@@ -324,7 +333,7 @@ impl PaginationState {
     /// Seed the pass with a cursor stored by an earlier run, so a server that
     /// echoes it back ends the pass instead of re-reading its page.
     pub(crate) fn seed_cursor(&mut self, cursor: String) {
-        self.seen_tokens.insert(cursor.clone());
+        let _ = self.seen_digests.insert(&cursor);
         self.previous_token = Some(cursor.clone());
         self.next_token = Some(cursor);
         self.next_token_value = None;
@@ -346,7 +355,7 @@ impl PaginationState {
             .get(crate::url_util::REQUEST_URL_HEADER)
             .and_then(|v| v.to_str().ok())?
             .to_owned();
-        self.seen_tokens.insert(url.clone());
+        let _ = self.seen_digests.insert(&url);
         Some(url)
     }
 
@@ -1021,11 +1030,11 @@ pub(crate) fn rows_fingerprint(body: &Value, path: &str) -> Result<u64, FaucetEr
     let hits = body
         .query(path)
         .map_err(|e| FaucetError::JsonPath(format!("rows_path '{path}': {e}")))?;
-    let rows: Vec<Value> = match hits.as_slice() {
-        [Value::Array(a)] => a.clone(),
-        many => many.iter().map(|v| (*v).clone()).collect(),
-    };
-    Ok(records_fingerprint(&rows))
+    // Hash the borrowed hits: the same bytes as fingerprinting a copy.
+    Ok(match hits.as_slice() {
+        [Value::Array(a)] => faucet_core::util::values_fingerprint(a),
+        many => faucet_core::util::values_fingerprint(many.iter().copied()),
+    })
 }
 
 /// The numeric total at `path`, or `None` (with a warning when non-numeric).
