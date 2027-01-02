@@ -328,6 +328,29 @@ impl StdoutDriver {
             }
         }
         let mut written_this_call = 0usize;
+        if !self.config.flush_per_record {
+            // One write per page instead of one blocking-pool hop per record.
+            // A write that fails part way fails the whole page, as it did.
+            let rows = encoded.len();
+            let mut page = Vec::with_capacity(encoded.iter().map(Vec::len).sum());
+            for bytes in encoded {
+                page.extend_from_slice(&bytes);
+            }
+            match state.writer.write_all(&page).await {
+                Ok(()) => {
+                    state.written += rows;
+                    return Ok((rows, failed));
+                }
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    state.closed = true;
+                    tracing::info!(
+                        "stdout consumer closed the pipe; failing the page so it is not checkpointed"
+                    );
+                    return Err(consumer_closed());
+                }
+                Err(e) => return Err(FaucetError::Sink(format!("write failed: {e}"))),
+            }
+        }
         for bytes in encoded {
             let mut wrote = state.writer.write_all(&bytes).await;
             if wrote.is_ok() && self.config.flush_per_record {
@@ -419,6 +442,9 @@ mod tests {
         }
         fn flushes(&self) -> usize {
             self.inner.lock().unwrap().flushes
+        }
+        fn writes(&self) -> usize {
+            self.inner.lock().unwrap().writes
         }
         fn as_str(&self) -> String {
             String::from_utf8(self.captured()).unwrap()
@@ -660,9 +686,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_pipe_fails_the_write_with_consumer_closed() {
-        // Writer accepts 1 write then errors with BrokenPipe.
+        // Writer accepts 1 write then errors with BrokenPipe. The per-record
+        // mode writes each record separately, so the second one fails.
         let capture = CaptureWriter::fail_after(1);
-        let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(capture.clone()));
+        let sink = StdoutSink::with_writer(
+            StdoutSinkConfig::new().flush_per_record(true),
+            Box::new(capture.clone()),
+        );
         let err = sink
             .write_batch(&[json!({"id": 1}), json!({"id": 2}), json!({"id": 3})])
             .await
@@ -672,6 +702,24 @@ mod tests {
             "{err:?}"
         );
         assert!(!err.is_retriable());
+    }
+
+    #[tokio::test]
+    async fn a_page_is_one_write_unless_each_record_is_flushed() {
+        let (sink, capture) = sink_with(StdoutSinkConfig::new());
+        let rows = [json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
+        assert_eq!(sink.write_batch(&rows).await.unwrap(), 3);
+        assert_eq!(capture.writes(), 1, "one write for the page");
+        assert_eq!(capture.as_str(), "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n");
+        let (each, capture) = sink_with(StdoutSinkConfig::new().flush_per_record(true));
+        assert_eq!(each.write_batch(&rows).await.unwrap(), 3);
+        assert_eq!(capture.writes(), 3);
+        assert_eq!(capture.flushes(), 3);
+        // A closed pipe fails the whole page and is sticky.
+        let closed = CaptureWriter::fail_after(0);
+        let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(closed));
+        let err = sink.write_batch(&rows).await.unwrap_err();
+        assert!(matches!(err, FaucetError::ConsumerClosed { .. }), "{err:?}");
     }
 
     #[tokio::test]
