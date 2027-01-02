@@ -652,3 +652,68 @@ async fn scoped_overwrite_rollback_covers_only_the_window() {
         ]
     );
 }
+
+/// CORE-DATA-L14: a journal an earlier release created stamps `recorded_at`
+/// with `now()` in the session's zone; the next journaled write switches the
+/// default to UTC once, and rows already journaled keep their stamps.
+#[tokio::test]
+async fn an_old_journal_switches_its_clock_default_to_utc_and_keeps_old_stamps() {
+    let (_c, url) = start_postgres().await;
+    exec(&url, CREATE_USERS).await;
+    // A zone far from UTC, so a session-zone default would be visibly wrong.
+    exec(&url, "ALTER DATABASE postgres SET TIMEZONE TO 'Pacific/Kiritimati'").await;
+    let sink = PostgresSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[user(1, "a", "r1")]).await.unwrap();
+    // Become the old release's journal: the session-zone default, and a row
+    // journaled under it.
+    exec(
+        &url,
+        "ALTER TABLE _faucet_run_journal ALTER COLUMN recorded_at SET DEFAULT now()",
+    )
+    .await;
+    exec(
+        &url,
+        "UPDATE _faucet_run_journal SET recorded_at = TIMESTAMP '2020-01-01 10:00:00'",
+    )
+    .await;
+    let default_of = |url: String| async move {
+        let pool = sqlx::PgPool::connect(&url).await.expect("pool");
+        let d: String = sqlx::query_scalar(
+            "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+             WHERE adrelid = '_faucet_run_journal'::regclass",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("default");
+        pool.close().await;
+        d
+    };
+    assert!(!default_of(url.clone()).await.to_uppercase().contains("UTC"));
+
+    let sink = PostgresSink::new(upsert_config(&url, "r2")).await.unwrap();
+    sink.write_batch(&[user(2, "b", "r2")]).await.unwrap();
+    assert!(default_of(url.clone()).await.to_uppercase().contains("UTC"));
+    assert_eq!(
+        scalar(
+            &url,
+            "SELECT count(*) FROM _faucet_run_journal \
+             WHERE recorded_at = TIMESTAMP '2020-01-01 10:00:00'"
+        )
+        .await,
+        1,
+        "the row journaled before the switch keeps its stamp"
+    );
+    assert_eq!(
+        scalar(
+            &url,
+            "SELECT count(*) FROM _faucet_run_journal WHERE run_id = 'r2' \
+             AND abs(extract(epoch FROM (recorded_at - (now() AT TIME ZONE 'UTC')))) < 120"
+        )
+        .await,
+        1,
+        "the new entry is stamped in UTC, not the session's zone"
+    );
+    // A second write finds the default already switched and leaves it alone.
+    sink.write_batch(&[user(3, "c", "r2")]).await.unwrap();
+    assert!(default_of(url).await.to_uppercase().contains("UTC"));
+}
