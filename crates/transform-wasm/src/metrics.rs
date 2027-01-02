@@ -4,33 +4,75 @@
 
 use metrics::{counter, gauge, histogram};
 
-/// One transform invocation with its terminal outcome (`ok` / `filter` /
-/// `error`). `filter` is the module returning the drop sentinel.
-pub(crate) fn invocation(module: &str, outcome: &'static str) {
-    counter!(
-        "faucet_wasm_invocations_total",
-        "module" => module.to_string(),
-        "outcome" => outcome,
-    )
-    .increment(1);
+/// The per-record metrics of one page. The duration histogram handle is
+/// resolved once, and the counters are tallied in plain integers and flushed
+/// when the page ends (also on an early `Err` return), so a record costs no
+/// registry lookup or label allocation. Names, labels and units are unchanged.
+pub(crate) struct PageMetrics {
+    module: String,
+    duration: metrics::Histogram,
+    fuel: u64,
+    ok: u64,
+    filter: u64,
+    error: u64,
 }
 
-/// Wall-clock duration of one `transform` call (seconds).
-pub(crate) fn invocation_duration(module: &str, secs: f64) {
-    histogram!(
-        "faucet_wasm_invocation_duration_seconds",
-        "module" => module.to_string(),
-    )
-    .record(secs);
+impl PageMetrics {
+    pub(crate) fn new(module: &str) -> Self {
+        Self {
+            module: module.to_string(),
+            duration: histogram!(
+                "faucet_wasm_invocation_duration_seconds",
+                "module" => module.to_string(),
+            ),
+            fuel: 0,
+            ok: 0,
+            filter: 0,
+            error: 0,
+        }
+    }
+
+    /// Wall-clock duration of one `transform` call (seconds).
+    pub(crate) fn duration(&self, secs: f64) {
+        self.duration.record(secs);
+    }
+
+    /// Fuel consumed by one `transform` call.
+    pub(crate) fn fuel(&mut self, fuel: u64) {
+        self.fuel = self.fuel.saturating_add(fuel);
+    }
+
+    /// One invocation with its terminal outcome (`ok` / `filter` / `error`).
+    /// `filter` is the module returning the drop sentinel.
+    pub(crate) fn outcome(&mut self, outcome: &'static str) {
+        match outcome {
+            "ok" => self.ok += 1,
+            "filter" => self.filter += 1,
+            _ => self.error += 1,
+        }
+    }
 }
 
-/// Fuel consumed by one `transform` call.
-pub(crate) fn fuel_consumed(module: &str, fuel: u64) {
-    counter!(
-        "faucet_wasm_fuel_consumed_total",
-        "module" => module.to_string(),
-    )
-    .increment(fuel);
+impl Drop for PageMetrics {
+    fn drop(&mut self) {
+        for (outcome, n) in [("ok", self.ok), ("filter", self.filter), ("error", self.error)] {
+            if n > 0 {
+                counter!(
+                    "faucet_wasm_invocations_total",
+                    "module" => self.module.clone(),
+                    "outcome" => outcome,
+                )
+                .increment(n);
+            }
+        }
+        if self.fuel > 0 {
+            counter!(
+                "faucet_wasm_fuel_consumed_total",
+                "module" => self.module.clone(),
+            )
+            .increment(self.fuel);
+        }
+    }
 }
 
 /// Peak linear-memory size observed for the page's instance (bytes).

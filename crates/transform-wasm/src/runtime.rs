@@ -131,6 +131,7 @@ fn execute_page(
     check_cancel(cancel.as_ref())?;
     let mut inst = inst?;
     let mut peak_memory = 0u64;
+    let mut pm = metrics::PageMetrics::new(module_label);
 
     let mut out = Vec::with_capacity(records.len());
     let mut output_bytes = 0;
@@ -149,8 +150,8 @@ fn execute_page(
         let result = inst.run(&input);
         check_cancel(cancel.as_ref())?;
         let result = result?;
-        metrics::invocation_duration(module_label, start.elapsed().as_secs_f64());
-        metrics::fuel_consumed(module_label, result.fuel_consumed);
+        pm.duration(start.elapsed().as_secs_f64());
+        pm.fuel(result.fuel_consumed);
 
         let err_msg: String = match result.outcome {
             Outcome::Emit(bytes) => {
@@ -171,7 +172,7 @@ fn execute_page(
                     }
                     Ok(v) => {
                         output_bytes = total;
-                        metrics::invocation(module_label, "ok");
+                        pm.outcome("ok");
                         out.push(v);
                         continue;
                     }
@@ -179,35 +180,50 @@ fn execute_page(
                 }
             }
             Outcome::Drop => {
-                metrics::invocation(module_label, "filter");
+                pm.outcome("filter");
                 continue;
             }
             Outcome::Error(msg) => msg,
         };
 
         // Error path — apply the on_error policy.
-        metrics::invocation(module_label, "error");
+        pm.outcome("error");
         match on_error {
             WasmOnError::Fail => return Err(FaucetError::Transform(err_msg)),
-            WasmOnError::Skip => tracing::warn!(
-                target: "faucet::transform::wasm",
-                module = %module_label,
-                error = %err_msg,
-                "dropping record after wasm error (on_error: skip)"
-            ),
+            WasmOnError::Skip => {
+                if eng.error_warns.admit() {
+                    tracing::warn!(
+                        target: "faucet::transform::wasm",
+                        module = %module_label,
+                        error = %err_msg,
+                        "dropping record after wasm error (on_error: skip)"
+                    );
+                }
+            }
             WasmOnError::Passthrough => {
                 output_bytes = admit_output(output_bytes, input.len(), output_limit)?;
-                tracing::warn!(
-                    target: "faucet::transform::wasm",
-                    module = %module_label,
-                    error = %err_msg,
-                    "passing record through unchanged after wasm error (on_error: passthrough)"
-                );
+                if eng.error_warns.admit() {
+                    tracing::warn!(
+                        target: "faucet::transform::wasm",
+                        module = %module_label,
+                        error = %err_msg,
+                        "passing record through unchanged after wasm error (on_error: passthrough)"
+                    );
+                }
                 out.push(rec);
             }
         }
     }
     metrics::memory_bytes(module_label, peak_memory.max(inst.peak_memory()));
+    if let Some(suppressed) = eng.error_warns.report() {
+        tracing::warn!(
+            target: "faucet::transform::wasm",
+            module = %module_label,
+            suppressed,
+            "wasm error warnings exceeded their budget; further ones this run are suppressed \
+             (the error metric still counts each)"
+        );
+    }
     if let Some(dropped) = eng.logs.report() {
         tracing::warn!(
             target: "faucet::transform::wasm",
