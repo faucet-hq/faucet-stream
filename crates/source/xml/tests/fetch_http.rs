@@ -636,14 +636,14 @@ async fn a_large_page_is_parsed_off_the_worker_with_the_same_records_and_errors(
     assert_eq!(records.len(), n);
     assert_eq!(records[n - 1]["id"], (n - 1).to_string());
 
-    let inline = faucet_source_xml::convert::stream_extract_checked(
-        cut,
-        Some("root.item"),
-        |_| {},
-    )
-    .unwrap_err()
-    .to_string();
+    let inline = faucet_source_xml::convert::stream_extract_checked(cut, Some("root.item"), |_| {})
+        .unwrap_err()
+        .to_string();
     let config = XmlStreamConfig::new(server.uri(), "/cut.xml").records_element_path("root.item");
-    let err = XmlStream::new(config).fetch_all().await.unwrap_err().to_string();
+    let err = XmlStream::new(config)
+        .fetch_all()
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains(&inline), "{err} vs {inline}");
 }

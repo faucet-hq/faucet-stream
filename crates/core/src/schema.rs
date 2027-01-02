@@ -378,7 +378,6 @@ mod tests {
             })
         }
 
-
         fn infer_value_schema(v: &Value) -> Value {
             match v {
                 Value::Null => json!({"type": "null"}),
@@ -459,7 +458,9 @@ mod tests {
 
             if has_object {
                 let props = match (a_obj, b_obj) {
-                    (true, true) => merge_properties(extract_properties(&a), extract_properties(&b)),
+                    (true, true) => {
+                        merge_properties(extract_properties(&a), extract_properties(&b))
+                    }
                     (true, false) => extract_properties(&a),
                     (false, true) => extract_properties(&b),
                     (false, false) => Map::new(),
@@ -569,8 +570,6 @@ mod tests {
                 Value::Array(types.into_iter().map(Value::String).collect())
             }
         }
-
-
     }
 
     /// Deterministic generator for the differential test.
@@ -647,19 +646,41 @@ mod tests {
     fn inference_equals_the_original_on_known_hard_shapes() {
         let pages = [
             vec![json!({"a": 1}), json!({"a": 2.5}), json!({"a": 3})],
-            vec![json!({"a": 1}), json!({"a": "x"}), json!({"a": 2.5}), json!({"a": null})],
-            vec![json!({"a": null}), json!({"a": {"b": 1}}), json!({"a": {"c": "x"}})],
-            vec![json!({"a": {"b": 1}}), json!({"a": null}), json!({"a": "s"})],
-            vec![json!({"a": [1, 2]}), json!({"a": []}), json!({"a": ["x"]}), json!({"a": 7})],
+            vec![
+                json!({"a": 1}),
+                json!({"a": "x"}),
+                json!({"a": 2.5}),
+                json!({"a": null}),
+            ],
+            vec![
+                json!({"a": null}),
+                json!({"a": {"b": 1}}),
+                json!({"a": {"c": "x"}}),
+            ],
+            vec![
+                json!({"a": {"b": 1}}),
+                json!({"a": null}),
+                json!({"a": "s"}),
+            ],
+            vec![
+                json!({"a": [1, 2]}),
+                json!({"a": []}),
+                json!({"a": ["x"]}),
+                json!({"a": 7}),
+            ],
             vec![json!({"a": [[1], ["x", null]]}), json!({"a": [[]]})],
             vec![json!({"a": 1, "b": true}), json!({"b": false}), json!({})],
             vec![json!({"a": 18446744073709551615u64}), json!({"a": -1})],
-            vec![json!({"a": {"x": {"y": [1, {"z": null}]}}}), json!({"a": {"x": {"y": [2.5]}}})],
+            vec![
+                json!({"a": {"x": {"y": [1, {"z": null}]}}}),
+                json!({"a": {"x": {"y": [2.5]}}}),
+            ],
             vec![json!(1), json!("x")],
             vec![],
         ];
         for page in &pages {
-            let objects: Vec<&Map<String, Value>> = page.iter().filter_map(Value::as_object).collect();
+            let objects: Vec<&Map<String, Value>> =
+                page.iter().filter_map(Value::as_object).collect();
             assert_eq!(
                 infer_schema(page),
                 reference::infer_schema_of_objects(&objects),

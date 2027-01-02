@@ -328,7 +328,9 @@ fn child_key_exact_or_local<'a>(value: &'a Value, seg: &str) -> Option<&'a str> 
         return Some(k.as_str());
     }
     let local = local_name(seg);
-    map.keys().find(|k| local_name(k) == local).map(String::as_str)
+    map.keys()
+        .find(|k| local_name(k) == local)
+        .map(String::as_str)
 }
 
 /// [`extract_at_path_by_local`] where each segment matches its element exactly or, when
@@ -519,8 +521,19 @@ mod tests {
             r#"<e/>"#,
         ];
         let paths = [
-            "a", "a.b", "a.b.c", "a.b.c.d", "root.a", "root.a.v", "Envelope.Body.R",
-            "Envelope.Body.R.item", "R", "R.item", "Envelope.Body.Fault", "nope", "e",
+            "a",
+            "a.b",
+            "a.b.c",
+            "a.b.c.d",
+            "root.a",
+            "root.a.v",
+            "Envelope.Body.R",
+            "Envelope.Body.R.item",
+            "R",
+            "R.item",
+            "Envelope.Body.Fault",
+            "nope",
+            "e",
         ];
         for xml in docs {
             let doc = xml_to_json(xml).unwrap();
@@ -548,7 +561,10 @@ mod tests {
         }
         // A non-object document.
         let scalar = serde_json::json!("text");
-        assert_eq!(extract_at_path_owned(scalar.clone(), "a"), extract_at_path(&scalar, "a"));
+        assert_eq!(
+            extract_at_path_owned(scalar.clone(), "a"),
+            extract_at_path(&scalar, "a")
+        );
     }
 
     #[test]

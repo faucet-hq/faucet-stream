@@ -909,8 +909,14 @@ fn planned_documents_are_borrowed_unless_the_marker_is_stripped() {
     let docs: Vec<Option<&Cow<'_, Value>>> = plan.actions.iter().map(|a| a.doc.as_ref()).collect();
     // id 1: the last write won and it carried the marker, so it is a copy.
     assert!(matches!(docs[0], Some(Cow::Owned(_))));
-    assert_eq!(docs[0].unwrap().as_ref(), &strip_marker(page[1].clone(), spec.delete_marker.as_ref()));
-    assert_eq!(docs[1].unwrap().as_ref(), &strip_marker(page[2].clone(), spec.delete_marker.as_ref()));
+    assert_eq!(
+        docs[0].unwrap().as_ref(),
+        &strip_marker(page[1].clone(), spec.delete_marker.as_ref())
+    );
+    assert_eq!(
+        docs[1].unwrap().as_ref(),
+        &strip_marker(page[2].clone(), spec.delete_marker.as_ref())
+    );
     assert!(docs[2].is_none());
     // A row with no marker field is the page's own row.
     assert!(matches!(docs[3], Some(Cow::Borrowed(_))));
@@ -921,7 +927,11 @@ fn planned_documents_are_borrowed_unless_the_marker_is_stripped() {
             let last = a.origins.last().copied().unwrap();
             assert_eq!(
                 serde_json::to_string(doc.as_ref()).unwrap(),
-                serde_json::to_string(&strip_marker(page[last].clone(), spec.delete_marker.as_ref())).unwrap(),
+                serde_json::to_string(&strip_marker(
+                    page[last].clone(),
+                    spec.delete_marker.as_ref()
+                ))
+                .unwrap(),
                 "action for id {rows}"
             );
         }

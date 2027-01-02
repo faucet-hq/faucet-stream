@@ -386,7 +386,9 @@ async fn large_json_and_jsonl_bodies_parse_off_the_worker_with_the_same_result()
     let got = RestStream::new(c).unwrap().fetch_all().await.unwrap();
     assert_eq!(got, rows);
 
-    let inline = faucet_core::fidelity::from_slice(&broken).unwrap_err().to_string();
+    let inline = faucet_core::fidelity::from_slice(&broken)
+        .unwrap_err()
+        .to_string();
     let err = RestStream::new(cfg(&server, "/broken.json"))
         .unwrap()
         .fetch_all()

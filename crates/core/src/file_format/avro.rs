@@ -1770,7 +1770,10 @@ mod tests {
                 }
             }
             let ok = root_to_json_owned(datum.clone(), &schema, &names, mode).unwrap();
-            assert_eq!(ok["m"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "m", "z"]);
+            assert_eq!(
+                ok["m"].as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["a", "m", "z"]
+            );
         }
         // A non-record root is wrapped the same way.
         let long = Schema::Long;

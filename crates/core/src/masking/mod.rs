@@ -820,7 +820,13 @@ mod tests {
             json!([{"match": {"fields": ["x", "tags"]}, "action": {"type": "tokenize"}}]),
         ];
         let strings = [
-            "a@b.com", "123-45-6789", "10.0.0.1", "plain", "+14155552671", "4111111111111111", "",
+            "a@b.com",
+            "123-45-6789",
+            "10.0.0.1",
+            "plain",
+            "+14155552671",
+            "4111111111111111",
+            "",
         ];
         let mut state = 0x1234_5678_9ABC_DEFu64;
         let mut next = move || {
@@ -830,18 +836,27 @@ mod tests {
             (state >> 33) as usize
         };
         fn build(next: &mut dyn FnMut() -> usize, depth: usize, strings: &[&str]) -> Value {
-            let names = ["mail", "email", "a", "b", "c", "x", "tags", "user", "ssn", "phones", "ip"];
+            let names = [
+                "mail", "email", "a", "b", "c", "x", "tags", "user", "ssn", "phones", "ip",
+            ];
             match next() % if depth >= 3 { 6 } else { 8 } {
                 0 => Value::Null,
                 1 => json!(next() % 2 == 0),
                 2 => json!(next() as u64 % 10_000),
                 3 => json!(4111111111111111u64),
                 4 | 5 => json!(strings[next() % strings.len()]),
-                6 => Value::Array((0..next() % 4).map(|_| build(next, depth + 1, strings)).collect()),
+                6 => Value::Array(
+                    (0..next() % 4)
+                        .map(|_| build(next, depth + 1, strings))
+                        .collect(),
+                ),
                 _ => {
                     let mut m = serde_json::Map::new();
                     for _ in 0..1 + next() % 4 {
-                        m.insert(names[next() % names.len()].to_owned(), build(next, depth + 1, strings));
+                        m.insert(
+                            names[next() % names.len()].to_owned(),
+                            build(next, depth + 1, strings),
+                        );
                     }
                     Value::Object(m)
                 }
@@ -851,7 +866,9 @@ mod tests {
         for rules in &policies {
             let m = compile(json!({"key": "k", "rules": rules}));
             for _ in 0..300 {
-                let page: Vec<Value> = (0..1 + next() % 6).map(|_| build(&mut next, 0, &strings)).collect();
+                let page: Vec<Value> = (0..1 + next() % 6)
+                    .map(|_| build(&mut next, 0, &strings))
+                    .collect();
                 let old = reference::apply_masking(page.clone(), &m);
                 let listed = apply_masking(page.clone(), &m);
                 assert_eq!(listed.records, old.records, "{page:?}");
@@ -863,18 +880,24 @@ mod tests {
                 let mut want: std::collections::BTreeMap<(String, &str, Option<&str>), u64> =
                     std::collections::BTreeMap::new();
                 for h in &old.hits {
-                    *want.entry((h.rule.clone(), h.action, h.detector)).or_default() += 1;
+                    *want
+                        .entry((h.rule.clone(), h.action, h.detector))
+                        .or_default() += 1;
                 }
                 let mut got: std::collections::BTreeMap<(String, &str, Option<&str>), u64> =
                     std::collections::BTreeMap::new();
                 for c in &counted.counts {
                     assert!(c.count > 0);
-                    *got.entry((c.rule.to_string(), c.action, c.detector)).or_default() += c.count;
+                    *got.entry((c.rule.to_string(), c.action, c.detector))
+                        .or_default() += c.count;
                 }
                 assert_eq!(got, want, "{page:?}");
             }
         }
-        assert!(total_hits > 500, "the corpus must mask something: {total_hits}");
+        assert!(
+            total_hits > 500,
+            "the corpus must mask something: {total_hits}"
+        );
     }
 
     #[test]

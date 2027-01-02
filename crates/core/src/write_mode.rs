@@ -605,8 +605,14 @@ impl WeakScratch {
         self.exact.clear();
         self.approx.clear();
         self.approx.push(b'~');
-        Self::array(&mut self.exact, self.components.iter().map(|c| c.0.as_str()));
-        Self::array(&mut self.approx, self.components.iter().map(|c| c.1.as_str()));
+        Self::array(
+            &mut self.exact,
+            self.components.iter().map(|c| c.0.as_str()),
+        );
+        Self::array(
+            &mut self.approx,
+            self.components.iter().map(|c| c.1.as_str()),
+        );
     }
 
     /// `serde_json::to_string` of a `Vec<String>`: `["a","b"]`, JSON-escaped.
@@ -1025,9 +1031,26 @@ mod tests {
 
     fn sample_key_value(g: &mut Lcg) -> Value {
         let texts = [
-            "a", "A", "a ", "Ab", "\u{e9}", "e", "01", "1", "1.0", " 1 ", "true", "T", "no",
-            "2024-01-02", "2024-01-02 00:00:00", "2024-01-02T00:00:00Z",
-            "550e8400-e29b-41d4-a716-446655440000", "q\"uote", "back\\slash", "",
+            "a",
+            "A",
+            "a ",
+            "Ab",
+            "\u{e9}",
+            "e",
+            "01",
+            "1",
+            "1.0",
+            " 1 ",
+            "true",
+            "T",
+            "no",
+            "2024-01-02",
+            "2024-01-02 00:00:00",
+            "2024-01-02T00:00:00Z",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "q\"uote",
+            "back\\slash",
+            "",
         ];
         match g.next() % 6 {
             0 => json!(g.next() % 5),

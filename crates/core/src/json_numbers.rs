@@ -109,7 +109,13 @@ impl<'a> Normal<'a> {
         let exp = exp.checked_sub(frac.len() as i64)?;
         let (int, frac) = (int.as_bytes(), frac.as_bytes());
         let total = int.len() + frac.len();
-        let digit = |i: usize| if i < int.len() { int[i] } else { frac[i - int.len()] };
+        let digit = |i: usize| {
+            if i < int.len() {
+                int[i]
+            } else {
+                frac[i - int.len()]
+            }
+        };
         let mut lead = 0;
         while lead < total && digit(lead) == b'0' {
             lead += 1;
@@ -353,7 +359,9 @@ mod tests {
             (state >> 33) as usize
         };
         let digits = |n: &mut dyn FnMut() -> usize, len: usize| -> String {
-            (0..len).map(|_| char::from(b'0' + (n() % 10) as u8)).collect()
+            (0..len)
+                .map(|_| char::from(b'0' + (n() % 10) as u8))
+                .collect()
         };
         let mut checked = 0;
         for _ in 0..60_000 {
@@ -399,9 +407,24 @@ mod tests {
         }
         assert_eq!(checked, 60_000);
         for t in [
-            "", "-", ".", "1.", ".5", "1e", "1e+", "0e5", "-0.0", "-0e-3", "00.100", "1E400",
-            "9007199254740993", "9007199254740993.0", "0.1000000000000000055511151231257827",
-            "1.7976931348623157e308", "5e-324", "4.9e-324",
+            "",
+            "-",
+            ".",
+            "1.",
+            ".5",
+            "1e",
+            "1e+",
+            "0e5",
+            "-0.0",
+            "-0e-3",
+            "00.100",
+            "1E400",
+            "9007199254740993",
+            "9007199254740993.0",
+            "0.1000000000000000055511151231257827",
+            "1.7976931348623157e308",
+            "5e-324",
+            "4.9e-324",
         ] {
             assert_eq!(is_exact(t), is_exact_reference(t), "{t:?}");
         }

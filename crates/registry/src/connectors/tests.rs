@@ -1662,8 +1662,8 @@ fn the_remembered_key_gate_equals_the_schema_walk_for_every_builtin_kind() {
                 let want = reject_unknown_config_keys(role, kind, "row", &config, &schema)
                     .map_err(|e| e.to_string());
                 for _ in 0..2 {
-                    let got =
-                        reject_unknown_builtin_keys(role, kind, "row", &config).map_err(|e| e.to_string());
+                    let got = reject_unknown_builtin_keys(role, kind, "row", &config)
+                        .map_err(|e| e.to_string());
                     assert_eq!(got, want, "{role} {kind} {config}");
                 }
             }

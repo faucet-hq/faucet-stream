@@ -107,9 +107,9 @@ impl Relative {
         let Some(query) = &self.query else {
             return Ok(vec![node.clone()]);
         };
-        let compiled = self
-            .compiled
-            .get_or_init(|| jsonpath_rust::parser::parse_json_path(query).map_err(|e| format!("{e}")));
+        let compiled = self.compiled.get_or_init(|| {
+            jsonpath_rust::parser::parse_json_path(query).map_err(|e| format!("{e}"))
+        });
         let compiled = compiled
             .as_ref()
             .map_err(|e| FaucetError::JsonPath(e.clone()))?;
@@ -255,8 +255,12 @@ mod tests {
             {"id": "c", "items": [{"n": 3}]}
         ], "empty": []});
         let leafs = [
-            "$.data[*]", "$.data[*].items[*]", "$.data[*].items[?@.n > 1]",
-            "$.data[*].meta", "$.data[*].tags[*]", "$.data[*].missing",
+            "$.data[*]",
+            "$.data[*].items[*]",
+            "$.data[*].items[?@.n > 1]",
+            "$.data[*].meta",
+            "$.data[*].tags[*]",
+            "$.data[*].missing",
         ];
         let rels: [&[(&str, &str)]; 5] = [
             &[],
@@ -286,8 +290,16 @@ mod tests {
         let new = extract_with_ancestors(&body, "$.data[*].id", &bad).unwrap_err();
         let old = reference_extract(&body, "$.data[*].id", &bad).unwrap_err();
         assert_eq!(new.to_string(), old.to_string());
-        assert!(extract_with_ancestors(&body, "$.empty[*].id", &bad).unwrap().is_empty());
-        assert!(reference_extract(&body, "$.empty[*].id", &bad).unwrap().is_empty());
+        assert!(
+            extract_with_ancestors(&body, "$.empty[*].id", &bad)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reference_extract(&body, "$.empty[*].id", &bad)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

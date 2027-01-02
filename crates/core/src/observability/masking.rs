@@ -73,7 +73,10 @@ fn masking_span(records: &[Value], masking: &CompiledMasking, labels: &Labels) -
     )
 }
 
-fn emit<'a>(labels: &Labels, series: impl Iterator<Item = (&'a str, &'static str, &'static str, u64)>) {
+fn emit<'a>(
+    labels: &Labels,
+    series: impl Iterator<Item = (&'a str, &'static str, &'static str, u64)>,
+) {
     for (rule, action, detector, n) in series {
         counter!(
             "faucet_masking_fields_total",

@@ -654,10 +654,23 @@ mod tests {
             "price": {"type": "number"}}});
         let pages = [
             vec![json!({"id": 1, "name": "a"}), json!({"id": 2, "name": "b"})],
-            vec![json!({"ID": 1, "NAME": "a", "amount": 1.5}), json!({"Id": 2})],
-            vec![json!({"id": 1, "ID": "x", "extra": {"k": [1, 2]}}), json!(5), json!("s")],
-            vec![json!({"tags": ["a"], "Tags": [1], "price": "12.50"}), json!({"PRICE": 3})],
-            vec![json!({"name": null, "Name": "b"}), json!({"n2": {"a": {"b": 1}}})],
+            vec![
+                json!({"ID": 1, "NAME": "a", "amount": 1.5}),
+                json!({"Id": 2}),
+            ],
+            vec![
+                json!({"id": 1, "ID": "x", "extra": {"k": [1, 2]}}),
+                json!(5),
+                json!("s"),
+            ],
+            vec![
+                json!({"tags": ["a"], "Tags": [1], "price": "12.50"}),
+                json!({"PRICE": 3}),
+            ],
+            vec![
+                json!({"name": null, "Name": "b"}),
+                json!({"n2": {"a": {"b": 1}}}),
+            ],
             vec![],
             vec![json!([1, 2]), json!(null)],
         ];
