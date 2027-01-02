@@ -7,6 +7,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.2.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-sqs-v1.2.2...faucet-common-sqs-v1.2.3) - 2027-01-02
+
+### Bug Fixes
+
+- CDC, API and messaging connector reliability (#1168 batch 5)
+
 ## [1.2.2](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-sqs-v1.2.1...faucet-common-sqs-v1.2.2) - 2026-11-12
 
 ### Bug Fixes

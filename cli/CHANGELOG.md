@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.20.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-cli-v1.19.0...faucet-cli-v1.20.0) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+- Review follow-ups to the batch 6 observability fixes ([#1168](https://github.com/faucet-hq/faucet-stream/pull/1168)) ([#1181](https://github.com/faucet-hq/faucet-stream/pull/1181))
+- Observability, operator tooling and distribution reliability (#1168 batch 6)
+- CDC, API and messaging connector reliability (#1168 batch 5)
+- Address batch 4 SQL, warehouse and document connector findings
+- Address batch 3 serve, control plane and console findings
+- Address batch 2 runtime and state reliability findings
+- *(reliability)* Address 82 Batch 1 audit findings
+- *(security)* Harden callbacks, MCP input and docs dependencies ([#1166](https://github.com/faucet-hq/faucet-stream/pull/1166))
+
+### Features
+
+- *(sql)* Opt-in columnar (Arrow) reads for SQL sources, shipped where measured faster ([#1193](https://github.com/faucet-hq/faucet-stream/pull/1193))
+- *(serve)* Dataset_updated trigger — run a pipeline when the datasets it reads get new writes ([#1188](https://github.com/faucet-hq/faucet-stream/pull/1188))
+
+### Dependencies
+
+- Bumped with: faucet-auth 1.5.3 → 1.5.4, faucet-common-azure 1.2.6 → 1.2.7, faucet-common-bigquery 1.3.2 → 1.3.3, faucet-common-clickhouse 1.2.4 → 1.2.5, faucet-common-databricks 1.1.5 → 1.1.6, faucet-common-delta 1.3.4 → 1.3.5, faucet-common-elasticsearch 1.2.3 → 1.2.4, faucet-common-feed 1.0.0 → 1.0.1, faucet-common-file 1.2.0 → 1.2.1, faucet-common-iceberg 1.2.3 → 1.2.4, faucet-common-kafka 1.3.3 → 1.3.4, faucet-common-kinesis 1.2.2 → 1.2.3, faucet-common-mssql 1.3.3 → 1.3.4, faucet-common-nats 1.2.5 → 1.2.6, faucet-common-oracle 1.2.2 → 1.2.3, faucet-common-pubsub 1.3.2 → 1.3.3, faucet-common-redis 1.0.2 → 1.0.3, faucet-common-redshift 1.2.5 → 1.2.6, faucet-common-s3 1.0.4 → 1.0.5, faucet-common-sftp 2.0.1 → 2.0.2, faucet-common-singer 1.1.4 → 1.1.5, faucet-common-snowflake 1.3.3 → 1.3.4, faucet-common-spanner 1.2.5 → 1.2.6, faucet-common-sql 1.1.3 → 1.1.4, faucet-common-sqs 1.2.2 → 1.2.3, faucet-core 1.18.0 → 1.19.0, faucet-lineage 2.5.0 → 2.5.1, faucet-registry 1.1.0 → 1.2.0, faucet-sink-azure-blob 1.2.6 → 1.2.7, faucet-sink-bigquery 1.10.3 → 1.10.4, faucet-sink-clickhouse 1.4.3 → 1.4.4, faucet-sink-csv 1.6.2 → 1.6.3, faucet-sink-databricks 1.2.3 → 1.2.4, faucet-sink-delta 1.4.4 → 1.4.5, faucet-sink-duckdb 1.4.2 → 1.4.3, faucet-sink-dynamodb 1.2.3 → 1.2.4, faucet-sink-elasticsearch 1.8.3 → 1.8.4, faucet-sink-file 1.2.0 → 1.2.1, faucet-sink-gcs 1.6.3 → 1.6.4, faucet-sink-http 1.6.3 → 1.6.4, faucet-sink-iceberg 1.7.3 → 1.7.4, faucet-sink-jsonl 1.6.2 → 1.6.3, faucet-sink-kafka 1.7.3 → 1.7.4, faucet-sink-kinesis 1.3.3 → 1.3.4, faucet-sink-mongodb 1.9.3 → 1.9.4, faucet-sink-mssql 1.8.3 → 1.8.4, faucet-sink-mysql 1.10.3 → 1.10.4, faucet-sink-nats 1.2.4 → 1.2.5, faucet-sink-oracle 1.2.3 → 1.2.4, faucet-sink-parquet 1.6.3 → 1.6.4, faucet-sink-postgres 1.10.3 → 1.10.4, faucet-sink-pubsub 1.3.3 → 1.3.4, faucet-sink-rabbitmq 1.1.4 → 1.1.5, faucet-sink-redis 1.6.3 → 1.6.4, faucet-sink-redshift 1.4.3 → 1.4.4, faucet-sink-s3 1.7.3 → 1.7.4, faucet-sink-sftp 1.2.5 → 1.2.6, faucet-sink-singer 1.1.4 → 1.1.5, faucet-sink-snowflake 1.8.3 → 1.8.4, faucet-sink-spanner 1.4.3 → 1.4.4, faucet-sink-sqlite 1.10.3 → 1.10.4, faucet-sink-sqs 1.3.3 → 1.3.4, faucet-sink-stdout 1.6.2 → 1.6.3, faucet-source-azure-blob 1.2.6 → 1.2.7, faucet-source-bigquery 1.7.3 → 1.7.4, faucet-source-clickhouse 1.2.5 → 1.3.0, faucet-source-csv 1.7.3 → 1.7.4, faucet-source-databricks 1.3.5 → 1.3.6, faucet-source-delta 1.4.5 → 1.4.6, faucet-source-duckdb 1.4.3 → 1.5.0, faucet-source-dynamodb 1.2.3 → 1.2.4, faucet-source-elasticsearch 1.7.3 → 1.7.4, faucet-source-feed 1.0.0 → 1.0.1, faucet-source-file 1.2.2 → 1.2.3, faucet-source-gcs 1.9.3 → 1.9.4, faucet-source-graphql 1.8.3 → 1.8.4, faucet-source-grpc 1.6.3 → 1.6.4, faucet-source-iceberg 1.2.3 → 1.2.4, faucet-source-kafka 1.6.3 → 1.6.4, faucet-source-kinesis 1.3.3 → 1.3.4, faucet-source-mongodb 1.8.3 → 1.8.4, faucet-source-mongodb-cdc 1.5.3 → 1.5.4, faucet-source-mssql 1.7.3 → 1.8.0, faucet-source-mssql-cdc 1.2.5 → 1.2.6, faucet-source-mysql 1.9.3 → 1.10.0, faucet-source-mysql-cdc 1.5.3 → 1.5.4, faucet-source-nats 1.2.4 → 1.2.5, faucet-source-oracle 1.2.3 → 1.2.4, faucet-source-oracle-cdc 1.2.3 → 1.2.4, faucet-source-parquet 1.7.3 → 1.7.4, faucet-source-postgres 1.11.0 → 1.12.0, faucet-source-postgres-cdc 1.6.3 → 1.6.4, faucet-source-pubsub 1.3.3 → 1.3.4, faucet-source-rabbitmq 1.1.4 → 1.1.5, faucet-source-redis 1.6.2 → 1.6.3, faucet-source-redshift 1.3.3 → 1.3.4, faucet-source-rest 1.9.3 → 1.9.4, faucet-source-s3 1.11.3 → 1.11.4, faucet-source-sftp 1.3.5 → 1.3.6, faucet-source-singer 1.3.4 → 1.3.5, faucet-source-snowflake 1.6.3 → 1.6.4, faucet-source-spanner 1.3.5 → 1.4.0, faucet-source-sqlite 1.9.3 → 1.9.4, faucet-source-sqs 1.3.3 → 1.3.4, faucet-source-webhook 1.5.0 → 1.5.1, faucet-source-websocket 1.4.3 → 1.4.4, faucet-source-xml 1.9.3 → 1.9.4, faucet-state-postgres 1.5.3 → 1.5.4, faucet-state-redis 1.3.2 → 1.3.3, faucet-transform-sql 1.5.3 → 1.5.4, faucet-transform-wasm 1.2.3 → 1.2.4
+
 ## [1.19.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-cli-v1.18.2...faucet-cli-v1.19.0) - 2026-12-21
 
 ### Bug Fixes

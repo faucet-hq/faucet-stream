@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.3.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-delta-v1.3.4...faucet-common-delta-v1.3.5) - 2027-01-02
+
+### Bug Fixes
+
+- Address batch 4 SQL, warehouse and document connector findings
+- *(reliability)* Address 82 Batch 1 audit findings
+
 ## [1.3.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-delta-v1.3.3...faucet-common-delta-v1.3.4) - 2026-11-12
 
 ### Bug Fixes

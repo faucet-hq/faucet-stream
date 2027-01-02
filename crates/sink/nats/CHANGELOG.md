@@ -7,6 +7,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.2.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-sink-nats-v1.2.4...faucet-sink-nats-v1.2.5) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- CDC, API and messaging connector reliability (#1168 batch 5)
+
 ## [1.2.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-sink-nats-v1.2.3...faucet-sink-nats-v1.2.4) - 2026-12-21
 
 ### Bug Fixes

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.5.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-transform-sql-v1.5.3...faucet-transform-sql-v1.5.4) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Address batch 2 runtime and state reliability findings
+
 ## [1.5.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-transform-sql-v1.5.2...faucet-transform-sql-v1.5.3) - 2026-12-21
 
 ### Bug Fixes

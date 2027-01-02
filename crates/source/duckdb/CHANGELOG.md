@@ -7,6 +7,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.5.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-duckdb-v1.4.3...faucet-source-duckdb-v1.5.0) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- Address batch 4 SQL, warehouse and document connector findings
+
+### Features
+
+- *(sql)* Opt-in columnar (Arrow) reads for SQL sources, shipped where measured faster ([#1193](https://github.com/faucet-hq/faucet-stream/pull/1193))
+
 ## [1.4.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-duckdb-v1.4.2...faucet-source-duckdb-v1.4.3) - 2026-12-21
 
 ### Bug Fixes

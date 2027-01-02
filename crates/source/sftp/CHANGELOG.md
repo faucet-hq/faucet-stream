@@ -7,6 +7,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.3.6](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-sftp-v1.3.5...faucet-source-sftp-v1.3.6) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part C — messaging, files, API sources, core and platform ([#1196](https://github.com/faucet-hq/faucet-stream/pull/1196))
+- Address batch 4 SQL, warehouse and document connector findings
+- *(reliability)* Address 82 Batch 1 audit findings
+
 ## [1.3.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-sftp-v1.3.4...faucet-source-sftp-v1.3.5) - 2026-12-21
 
 ### Bug Fixes

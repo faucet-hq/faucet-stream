@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.2.6](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-spanner-v1.2.5...faucet-common-spanner-v1.2.6) - 2027-01-02
+
+### Bug Fixes
+
+- Address batch 4 SQL, warehouse and document connector findings
+
 ## [1.2.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-spanner-v1.2.4...faucet-common-spanner-v1.2.5) - 2026-12-21
 
 ### Bug Fixes

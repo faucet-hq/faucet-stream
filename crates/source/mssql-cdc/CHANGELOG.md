@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.2.6](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-mssql-cdc-v1.2.5...faucet-source-mssql-cdc-v1.2.6) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part B — SQL sources and sinks, warehouses, CDC and the columnar path ([#1195](https://github.com/faucet-hq/faucet-stream/pull/1195))
+- CDC, API and messaging connector reliability (#1168 batch 5)
+- *(reliability)* Address 82 Batch 1 audit findings
+
 ## [1.2.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-source-mssql-cdc-v1.2.4...faucet-source-mssql-cdc-v1.2.5) - 2026-12-21
 
 ### Bug Fixes

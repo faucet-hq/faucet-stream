@@ -7,6 +7,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.2.6](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-nats-v1.2.5...faucet-common-nats-v1.2.6) - 2027-01-02
+
+### Bug Fixes
+
+- Audit #1190 part A — connector and core correctness, serve core, history, automation and dataset triggers ([#1194](https://github.com/faucet-hq/faucet-stream/pull/1194))
+
+### CI & Build
+
+- Bump the cargo group across 2 directories with 64 updates ([#1187](https://github.com/faucet-hq/faucet-stream/pull/1187))
+
 ## [1.2.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-nats-v1.2.4...faucet-common-nats-v1.2.5) - 2026-12-21
 
 ### Bug Fixes
