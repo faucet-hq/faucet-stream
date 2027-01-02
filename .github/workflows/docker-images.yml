@@ -470,6 +470,16 @@ jobs:
         if: github.event_name == 'release' || inputs.push
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # `helm registry login` keeps its credentials in Helm's own registry
+      # config, which cosign does not read: without this the signature push to
+      # GHCR is unauthenticated, after the chart was already pushed.
+      - name: Log cosign in to GHCR
+        if: github.event_name == 'release' || inputs.push
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$REGISTRY_TOKEN" | cosign login "${REGISTRY}" -u "$ACTOR" --password-stdin
+
       - name: Sign the chart
         if: github.event_name == 'release' || inputs.push
         run: cosign sign --yes "${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts/faucet-stream@${CHART_DIGEST}"
