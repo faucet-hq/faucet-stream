@@ -382,6 +382,9 @@ pub fn datum_from_json_with(
         .map_err(|e| FaucetError::Sink(format!("json->avro: {e}")))
 }
 
+/// The borrowing form; the decoder now converts by value, and this stays as the
+/// reference the tests compare it with.
+#[cfg(test)]
 fn root_to_json(v: &Av, schema: &Schema, names: &Names, mode: Mode) -> Result<Value, FaucetError> {
     let mut stack = Vec::new();
     let resolved = resolve(schema, names)?;

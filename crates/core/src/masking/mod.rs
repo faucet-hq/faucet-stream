@@ -828,7 +828,7 @@ mod tests {
             "4111111111111111",
             "",
         ];
-        let mut state = 0x1234_5678_9ABC_DEFu64;
+        let mut state = 0x0123_4567_89AB_CDEF_u64;
         let mut next = move || {
             state = state
                 .wrapping_mul(6364136223846793005)
@@ -841,7 +841,7 @@ mod tests {
             ];
             match next() % if depth >= 3 { 6 } else { 8 } {
                 0 => Value::Null,
-                1 => json!(next() % 2 == 0),
+                1 => json!(next().is_multiple_of(2)),
                 2 => json!(next() as u64 % 10_000),
                 3 => json!(4111111111111111u64),
                 4 | 5 => json!(strings[next() % strings.len()]),

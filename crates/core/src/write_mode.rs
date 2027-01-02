@@ -1055,7 +1055,7 @@ mod tests {
         match g.next() % 6 {
             0 => json!(g.next() % 5),
             1 => json!((g.next() % 5) as f64 + 0.5),
-            2 => json!(g.next() % 2 == 0),
+            2 => json!(g.next().is_multiple_of(2)),
             3 => Value::String(g.pick(&texts).to_string()),
             4 => json!(9_007_199_254_740_993i64 + (g.next() % 3) as i64),
             _ => json!({"k": g.next() % 2}),
@@ -1092,7 +1092,7 @@ mod tests {
             let collides = seen.collides(&typed, &identities);
             match run_start {
                 Some(start) if is_delete != run_is_delete || collides => {
-                    let mut plan = plan_writes_by(&page[start..i], spec, &typed_identity);
+                    let mut plan = plan_writes_by(&page[start..i], spec, typed_identity);
                     plan.failed.clear();
                     plans.push(plan);
                     run_start = Some(i);
@@ -1105,7 +1105,7 @@ mod tests {
             seen.insert(&typed, identities);
         }
         if let Some(start) = run_start {
-            let mut plan = plan_writes_by(&page[start..], spec, &typed_identity);
+            let mut plan = plan_writes_by(&page[start..], spec, typed_identity);
             plan.failed.clear();
             plans.push(plan);
         }
@@ -1135,11 +1135,11 @@ mod tests {
                 .map(|_| {
                     let mut o = Map::new();
                     for c in &key_cols {
-                        if g.next() % 20 != 0 {
+                        if !g.next().is_multiple_of(20) {
                             o.insert(c.clone(), sample_key_value(&mut g));
                         }
                     }
-                    if g.next() % 4 == 0 {
+                    if g.next().is_multiple_of(4) {
                         o.insert("op".into(), json!("d"));
                     }
                     Value::Object(o)

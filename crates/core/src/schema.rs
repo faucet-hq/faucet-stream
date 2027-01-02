@@ -588,7 +588,7 @@ mod tests {
         let kinds = if depth >= 3 { 6 } else { 8 };
         match g.next() % kinds {
             0 => Value::Null,
-            1 => json!(g.next() % 2 == 0),
+            1 => json!(g.next().is_multiple_of(2)),
             2 => json!((g.next() % 1000) as i64 - 500),
             3 => json!((g.next() % 1000) as f64 / 7.0),
             4 => json!(format!("s{}", g.next() % 50)),
@@ -623,7 +623,7 @@ mod tests {
                     _ => {
                         let mut m = Map::new();
                         for _ in 0..1 + g.next() % 6 {
-                            if g.next() % 5 != 0 {
+                            if !g.next().is_multiple_of(5) {
                                 m.insert(format!("f{}", g.next() % 7), random_value(&mut g, 0));
                             }
                         }
