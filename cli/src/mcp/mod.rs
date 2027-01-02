@@ -554,7 +554,12 @@ where
             // Each cancelled run gets `grace` to stop at a page boundary and
             // flush (a Parquet footer, an S3 multipart); its answer is sent
             // before the session returns instead of dropping it mid-write.
-            match tokio::time::timeout(grace + std::time::Duration::from_secs(1), drain(&mut inflight, writer)).await {
+            match tokio::time::timeout(
+                grace + std::time::Duration::from_secs(1),
+                drain(&mut inflight, writer),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => Ok(()),
             }
@@ -887,6 +892,7 @@ mod tests {
     /// `notifications/cancelled`: the cancelled run answers, its slot frees and
     /// the request that was waiting (a ping) is answered (E-C-3).
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // the test gives the runs real time to take their slots
     async fn a_cancel_is_read_while_every_slot_is_busy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -919,7 +925,10 @@ mod tests {
                     "jsonrpc": "2.0", "id": id, "method": "tools/call",
                     "params": { "name": "run_pipeline", "arguments": { "config": config } }
                 });
-                client_write.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+                client_write
+                    .write_all(format!("{call}\n").as_bytes())
+                    .await
+                    .unwrap();
             }
             // The ping waits for a slot; none is free.
             client_write
@@ -944,7 +953,11 @@ mod tests {
                     ids.push(v["id"].as_i64().unwrap());
                 }
             }
-            assert_eq!(ids, vec![3, 99], "the cancelled run answers, then the waiting ping");
+            assert_eq!(
+                ids,
+                vec![3, 99],
+                "the cancelled run answers, then the waiting ping"
+            );
             drop(client_write);
             drop(client_read);
         };
