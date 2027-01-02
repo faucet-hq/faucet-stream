@@ -158,11 +158,15 @@ impl CompiledZipColumns {
         if !self.groups.is_empty() {
             return self.apply_groups(rec);
         }
-        let columns = self.column_names(rec)?;
+        // Rows first: a record with none yields none, with no column list needed.
         let rows = row_candidates(
             &extract_records(rec, Some(&self.rows_path))?,
             &self.rows_path,
         );
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let columns = self.column_names(rec)?;
         let mut out = Vec::with_capacity(rows.len());
         for (i, row) in rows.into_iter().enumerate() {
             let Value::Array(values) = row else {
@@ -196,8 +200,9 @@ impl CompiledZipColumns {
                 Value::String(s) => names.push(s),
                 other => {
                     return Err(FaucetError::Transform(format!(
-                        "zip_columns: column name at `{}` is not a string: {other}",
-                        self.columns_path
+                        "zip_columns: column name at `{}` is not a string (got {})",
+                        self.columns_path,
+                        crate::util::describe_value(&other)
                     )));
                 }
             }
@@ -299,8 +304,10 @@ impl CompiledGroup {
                 Some(Value::String(s)) => names.push(s),
                 _ => {
                     return Err(FaucetError::Transform(format!(
-                        "zip_columns: group '{}': header at `{}` is not a string: {h}",
-                        self.from, self.header
+                        "zip_columns: group '{}': header at `{}` is not a string (got {})",
+                        self.from,
+                        self.header,
+                        crate::util::describe_value(&h)
                     )));
                 }
             }
@@ -454,6 +461,20 @@ mod tests {
     fn non_string_column_name_errors() {
         let rec = json!({"columns": [{"name": 7}], "rows": [[1]]});
         assert!(spec().apply(&rec).is_err());
+    }
+
+    /// G-CORE-B-L5, GAP8-L1: no rows means no records even with no column list,
+    /// and a bad column cell is described, never quoted.
+    #[test]
+    fn a_record_without_rows_needs_no_columns_and_errors_do_not_quote_data() {
+        assert!(spec().apply(&json!({})).unwrap().is_empty());
+        assert!(spec().apply(&json!({"rows": []})).unwrap().is_empty());
+        assert!(spec().apply(&json!({"rows": [[1]]})).is_err());
+        let err = spec()
+            .apply(&json!({"columns": [{"name": {"x": "secret-token"}}], "rows": [[1]]}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret-token"), "{err}");
     }
 
     #[test]

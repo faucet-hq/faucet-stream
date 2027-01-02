@@ -2416,15 +2416,7 @@ fn cast_value(v: &Value, target: CastType) -> Result<Value, String> {
 /// Names a value's kind (and a string's length) without quoting it, for error text.
 #[cfg(any(feature = "transform-cast", feature = "transform-lookup"))]
 fn describe_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => format!("a string of {} characters", s.chars().count()),
-        Value::Number(n) if n.is_i64() || n.is_u64() => "an integer".to_owned(),
-        Value::Number(_) => "a number".to_owned(),
-        Value::Bool(_) => "a boolean".to_owned(),
-        Value::Null => "null".to_owned(),
-        Value::Array(_) => "an array".to_owned(),
-        Value::Object(_) => "an object".to_owned(),
-    }
+    crate::util::describe_value(v)
 }
 
 #[cfg(feature = "transform-cast")]
