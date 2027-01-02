@@ -217,7 +217,39 @@ fn record_to_object(
 /// mid-page widens the file instead of losing the field. A record missing a
 /// column writes an empty cell.
 pub fn encode(records: &[Value], delimiter: u8, has_headers: bool) -> Result<Vec<u8>, FaucetError> {
-    encode_rows(records, delimiter, b'"', has_headers)
+    encode_rows(records, delimiter, b'"', has_headers, false)
+}
+
+/// Whether `text` is a plain number (`-12.5`, `+3`, `1e5`): written as is even
+/// under `neutralize_formulas`, so a negative amount is not corrupted.
+fn is_plain_number(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        && text.parse::<f64>().is_ok()
+}
+
+/// `text` made safe to open in a spreadsheet: one starting with `=`, `+`, `-`,
+/// `@`, a tab or a carriage return gets a leading `'` so it is shown as text,
+/// not run as a formula. A plain number is left alone.
+pub fn formula_safe(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.as_bytes().first() {
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r') if !is_plain_number(text) => {
+            std::borrow::Cow::Owned(format!("'{text}"))
+        }
+        _ => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// A cell's text, neutralised when `neutralize` is set. Only a JSON string is
+/// ever prefixed: numbers, booleans and nested values are not text the writer
+/// chose.
+pub fn cell_text(value: &Value, neutralize: bool) -> std::borrow::Cow<'_, str> {
+    match value {
+        Value::String(s) if neutralize => formula_safe(s),
+        other => super::cell_str(other),
+    }
 }
 
 /// [`encode`] with the full dialect in `opts`.
@@ -227,6 +259,7 @@ pub fn encode_with(records: &[Value], opts: &CsvOptions) -> Result<Vec<u8>, Fauc
         opts.delimiter_byte()?,
         opts.quote_byte()?,
         opts.has_headers,
+        opts.neutralize_formulas,
     )
 }
 
@@ -235,6 +268,7 @@ fn encode_rows(
     delimiter: u8,
     quote: u8,
     has_headers: bool,
+    neutralize: bool,
 ) -> Result<Vec<u8>, FaucetError> {
     let delimiter = super::csv_dialect_byte("delimiter", delimiter)?;
     let quote = super::csv_dialect_byte("quote", quote)?;
@@ -245,8 +279,12 @@ fn encode_rows(
         .quote(quote)
         .from_writer(Vec::new());
     if has_headers && !headers.is_empty() {
-        wtr.write_record(&headers)
-            .map_err(|e| FaucetError::Sink(format!("csv: writing header: {e}")))?;
+        if neutralize {
+            wtr.write_record(headers.iter().map(|h| formula_safe(h).into_owned()))
+        } else {
+            wtr.write_record(&headers)
+        }
+        .map_err(|e| FaucetError::Sink(format!("csv: writing header: {e}")))?;
     }
     let mut row = Vec::with_capacity(headers.len());
     for r in records {
@@ -254,7 +292,7 @@ fn encode_rows(
         row.extend(
             headers
                 .iter()
-                .map(|h| r.get(h).map(super::cell_str).unwrap_or_default()),
+                .map(|h| r.get(h).map(|v| cell_text(v, neutralize)).unwrap_or_default()),
         );
         wtr.write_record(row.iter().map(|c| c.as_bytes()))
             .map_err(|e| FaucetError::Sink(format!("csv: writing row: {e}")))?;
@@ -268,9 +306,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formula_cells_are_prefixed_only_when_asked_and_numbers_are_left_alone() {
+        let recs = vec![json!({
+            "=h": "=1+1", "b": "@SUM(A1)", "c": "\tx", "d": "-12.5", "e": -5, "f": "-",
+            "g": "plain", "h": "+1+1", "i": true
+        })];
+        let off = String::from_utf8(encode(&recs, b',', true).unwrap()).unwrap();
+        assert!(off.contains("=1+1") && !off.contains("'="), "{off}");
+        let opts = CsvOptions {
+            neutralize_formulas: true,
+            ..CsvOptions::default()
+        };
+        let on = String::from_utf8(encode_with(&recs, &opts).unwrap()).unwrap();
+        let mut rdr = ::csv::ReaderBuilder::new().from_reader(on.as_bytes());
+        let header: Vec<String> = rdr.headers().unwrap().iter().map(String::from).collect();
+        let row: Vec<String> = rdr.records().next().unwrap().unwrap().iter().map(String::from).collect();
+        let cell = |name: &str| row[header.iter().position(|h| h == name).unwrap()].clone();
+        assert!(header.contains(&"'=h".to_string()), "{header:?}");
+        assert_eq!(cell("'=h"), "'=1+1");
+        assert_eq!(cell("b"), "'@SUM(A1)");
+        assert_eq!(cell("c"), "'\tx");
+        assert_eq!(cell("d"), "-12.5", "a plain number is not a formula");
+        assert_eq!(cell("e"), "-5");
+        assert_eq!(cell("f"), "'-");
+        assert_eq!(cell("g"), "plain");
+        assert_eq!(cell("h"), "'+1+1");
+        assert_eq!(cell("i"), "true");
+    }
+
+    #[test]
     fn a_non_object_record_is_refused_not_written_as_an_empty_row() {
         let recs = vec![serde_json::json!({"a": 1}), serde_json::json!("b")];
-        let err = encode_rows(&recs, b',', b'"', true)
+        let err = encode_rows(&recs, b',', b'"', true, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("record 1 is not a JSON object"), "{err}");

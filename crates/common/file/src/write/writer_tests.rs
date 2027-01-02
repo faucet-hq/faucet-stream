@@ -2494,6 +2494,29 @@ fn appending_to_a_headerless_csv_file_is_refused() {
     assert!(s.validate_for(&t).is_ok());
 }
 
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn neutralize_formulas_prefixes_headers_and_text_cells_of_the_streamed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
+    s.opts.csv.neutralize_formulas = true;
+    let w = local(dir.path(), "f.csv", s);
+    w.write_rows(&[json!({"=name": "=1+1", "n": -5, "d": "-12.5", "t": "@x"})])
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    let text = std::fs::read_to_string(dir.path().join("f.csv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let cell = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
+    assert!(header.contains(&"'=name"), "{header:?}");
+    assert_eq!(cell("'=name"), "'=1+1");
+    assert_eq!(cell("n"), "-5");
+    assert_eq!(cell("d"), "-12.5");
+    assert_eq!(cell("t"), "'@x");
+}
+
 #[cfg(all(feature = "file-format-csv", feature = "encryption"))]
 #[tokio::test]
 async fn an_encrypted_headerless_csv_keeps_its_column_order_after_a_flush() {

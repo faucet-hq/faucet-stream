@@ -234,6 +234,13 @@ pub struct CsvOptions {
     /// union of every record's fields, so it only affects the `file` sink.
     #[serde(default)]
     pub on_unknown_field: CsvUnknownField,
+    /// Write only. Prefix a header or text cell that starts with `=`, `+`,
+    /// `-`, `@`, a tab or a carriage return with `'`, so a spreadsheet opening
+    /// the file does not run it as a formula. Numbers, booleans and strings
+    /// that are plain numbers (`-12.5`) are left alone. Off by default: a
+    /// writer copies values faithfully, and this changes the written text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neutralize_formulas: bool,
 }
 
 /// What a CSV writer does with a field that is not in the header.
@@ -263,6 +270,7 @@ impl Default for CsvOptions {
             flexible: None,
             null_values: Vec::new(),
             on_unknown_field: CsvUnknownField::Widen,
+            neutralize_formulas: false,
         }
     }
 }
