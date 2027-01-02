@@ -340,6 +340,32 @@ impl<'a> Registry<'a> {
     }
 }
 
+tokio::task_local! {
+    /// Set while a cleanup or read path expands a config that was stored by an
+    /// earlier release: the `state.config` unknown-key check then warns instead
+    /// of refusing (#1190 CLI-RUN-M1, review round 1 E-C-2).
+    static LENIENT_KEYS: bool;
+}
+
+fn key_check_is_lenient() -> bool {
+    LENIENT_KEYS.try_with(|v| *v).unwrap_or(false)
+}
+
+/// Run `f` with the `state.config` unknown-key check downgraded to a WARN.
+/// For the paths that must keep working on a config an earlier release stored
+/// (`state show|reset|set`, `rollback`, a run claimed from the history): the
+/// typo was ignored before, and refusing it there would leave an operator
+/// unable to reset or roll back. `validate`, `template register` and serve
+/// submission keep refusing (they call [`expand`] directly).
+pub fn lenient_keys<R>(f: impl FnOnce() -> R) -> R {
+    LENIENT_KEYS.sync_scope(true, f)
+}
+
+/// [`lenient_keys`] for an async load.
+pub async fn lenient_keys_async<F: std::future::Future>(f: F) -> F::Output {
+    LENIENT_KEYS.scope(true, f).await
+}
+
 /// Expand `cfg` into a topologically valid list of nodes. Roots come first,
 /// then children in BFS order.
 pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
@@ -372,7 +398,16 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         .iter()
         .chain(cfg.matrix.iter().filter_map(|r| r.state.as_ref()))
     {
-        crate::state::check_config_keys(st)?;
+        if let Err(e) = crate::state::check_config_keys(st) {
+            if !key_check_is_lenient() {
+                return Err(e);
+            }
+            tracing::warn!(
+                error = %e,
+                "a stored config names a state.config key the backend does not declare; it is \
+                 ignored here (validate, register and submit refuse it)"
+            );
+        }
     }
 
     // Implicit single-row case: empty matrix → run pipeline once with no merge.
@@ -3076,6 +3111,26 @@ mod tests {
 
     fn cfg(yaml: &str) -> PipelineConfig {
         parse_with_extension(yaml, "yaml").unwrap()
+    }
+
+    const TYPO_STATE: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: in.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n  state: { type: file, config: { path: ./s, encripton: { key: k } } }\n";
+
+    #[test]
+    fn a_state_config_typo_is_refused_by_expand_and_only_warned_on_the_lenient_paths() {
+        let c = cfg(TYPO_STATE);
+        let err = expand(&c).unwrap_err().to_string();
+        assert!(err.contains("state.config: unknown key"), "{err}");
+        // The cleanup and read paths keep working on a config stored earlier.
+        assert_eq!(lenient_keys(|| expand(&c)).unwrap().len(), 1);
+        // The scope ends with the closure: a later expand refuses again.
+        assert!(expand(&c).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_lenient_scope_covers_an_async_load() {
+        let c = cfg(TYPO_STATE);
+        let nodes = lenient_keys_async(async { expand(&c) }).await.unwrap();
+        assert_eq!(nodes.len(), 1);
     }
 
     #[test]

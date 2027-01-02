@@ -106,7 +106,9 @@ impl PipelineTarget {
             });
         }
         let mut rows = Vec::new();
-        for node in expand(cfg)? {
+        // `state show|reset|set` and `status` read configs an earlier release
+        // may have stored with an ignored `state.config` typo: warn, never refuse.
+        for node in crate::expand::lenient_keys(|| expand(cfg))? {
             let (role, parent) = match &node.role {
                 NodeRole::Root => (RowRole::Root, None),
                 NodeRole::Child { parent_id, .. } => (RowRole::Child, Some(parent_id.clone())),
@@ -305,6 +307,18 @@ mod tests {
 
     fn parse(text: &str) -> PipelineConfig {
         PipelineConfig::from_text(text, Path::new("t.yaml")).unwrap()
+    }
+
+    #[test]
+    fn a_state_config_typo_does_not_stop_state_show_or_reset() {
+        let cfg = parse(
+            "version: 1\nname: orders\npipeline:\n  source: { type: csv, config: { path: in.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n  state: { type: file, config: { path: ./s, encripton: { key: k } } }\n",
+        );
+        // `validate`, `register` and submit refuse the typo; this path reads a
+        // config an earlier release stored, so it resolves and warns.
+        assert!(crate::expand::expand(&cfg).is_err());
+        let t = PipelineTarget::resolve(&cfg, "orders").unwrap();
+        assert_eq!(t.rows.len(), 1);
     }
 
     #[test]
