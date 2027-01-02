@@ -42,7 +42,7 @@ pub fn from_records(records: &[RunRecord]) -> (Vec<HistoryRun>, Vec<ActiveRun>) 
     (runs, active)
 }
 
-/// How many pages of the server's run history `faucet status` scans for one
+/// How many pages `faucet status` reads of each of the two queries for one
 /// pipeline's runs.
 const MAX_PAGES: usize = 50;
 
@@ -70,18 +70,66 @@ pub async fn read_scoped(
     pipeline: &str,
     tenant: Option<&str>,
 ) -> Result<(Vec<HistoryRun>, Vec<ActiveRun>), String> {
-    // Page through the server's runs (newest first) until this pipeline's
-    // recent history is collected: on a busy server its runs can sit far
-    // behind other pipelines' (#789 CLI-167).
+    // Both ways a run belongs to the pipeline are pushed into the store
+    // (G-CLI-OTHER-B-L7): the `pipeline` label the server sets on submit, and
+    // the run name for records without that label. A busy server's other
+    // pipelines' runs are never read, and paging stops as soon as this
+    // pipeline's recent history is collected.
+    let by_label = crate::serve::history::labels::LabelFilter {
+        key: crate::serve::runner::LABEL_PIPELINE.to_string(),
+        value: Some(pipeline.to_string()),
+    };
+    let mut mine = collect(
+        store,
+        ListFilter {
+            labels: vec![by_label],
+            ..scope(tenant)
+        },
+        pipeline,
+    )
+    .await?;
+    let named = collect(
+        store,
+        ListFilter {
+            name: Some(pipeline.to_string()),
+            ..scope(tenant)
+        },
+        pipeline,
+    )
+    .await?;
+    let seen: std::collections::HashSet<String> = mine.iter().map(|r| r.run_id.clone()).collect();
+    mine.extend(named.into_iter().filter(|r| !seen.contains(&r.run_id)));
+    mine.sort_by(|a, b| {
+        b.submitted_at
+            .cmp(&a.submitted_at)
+            .then_with(|| b.run_id.cmp(&a.run_id))
+    });
+    mine.truncate(HISTORY_LIMIT);
+    Ok(from_records(&mine))
+}
+
+fn scope(tenant: Option<&str>) -> ListFilter {
+    ListFilter {
+        limit: HISTORY_LIMIT,
+        tenant: tenant.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// Page through `filter`'s runs (newest first), keeping those that belong to
+/// `pipeline`, until `HISTORY_LIMIT` are collected or the pages run out.
+async fn collect(
+    store: &dyn RunHistory,
+    filter: ListFilter,
+    pipeline: &str,
+) -> Result<Vec<RunRecord>, String> {
     let mut mine: Vec<RunRecord> = Vec::new();
     let mut cursor = None;
     for _ in 0..MAX_PAGES {
         let page = store
             .list(&ListFilter {
-                limit: HISTORY_LIMIT,
-                tenant: tenant.map(str::to_string),
                 cursor: cursor.take(),
-                ..Default::default()
+                ..filter.clone()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -91,8 +139,7 @@ pub async fn read_scoped(
             _ => break,
         }
     }
-    mine.truncate(HISTORY_LIMIT);
-    Ok(from_records(&mine))
+    Ok(mine)
 }
 
 #[cfg(test)]
@@ -156,6 +203,43 @@ mod tests {
         }
         let (runs, _) = read(&store, "p").await.unwrap();
         assert_eq!(runs.len(), 1, "{runs:?}");
+    }
+
+    /// G-CLI-OTHER-B-L7: labelled runs, unlabelled runs named after the
+    /// pipeline and a same-named run labelled for another pipeline are sorted
+    /// out by the store filters; the result is newest first and deduplicated.
+    #[tokio::test]
+    async fn finds_labelled_and_named_runs_and_not_another_pipelines() {
+        let store =
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(3600));
+        let base = Utc::now() - chrono::Duration::hours(1);
+        let mk = |id: &str, name: &str, label: Option<&str>, at: i64| {
+            let mut r = RunRecord::queued(
+                id.into(),
+                Some(name.into()),
+                Default::default(),
+                None,
+                base + chrono::Duration::seconds(at),
+            );
+            if let Some(l) = label {
+                r.labels.insert("pipeline".into(), l.into());
+            }
+            r.status = RunStatus::Completed;
+            r.invocations = vec![inv("a", None, None)];
+            r
+        };
+        for r in [
+            mk("labelled", "run-1", Some("p"), 1),
+            mk("both", "p", Some("p"), 2),
+            mk("named", "p", None, 3),
+            mk("renamed-away", "p", Some("other"), 4),
+            mk("elsewhere", "x", Some("other"), 5),
+        ] {
+            store.upsert(&r).await.unwrap();
+        }
+        let (runs, _) = read(&store, "p").await.unwrap();
+        let ids: Vec<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["named", "both", "labelled"]);
     }
 
     #[test]

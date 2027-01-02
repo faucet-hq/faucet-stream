@@ -94,6 +94,7 @@ pub mod template_tests;
 #[cfg(feature = "templates")]
 pub mod templates;
 pub mod tenant_tokens;
+pub mod term;
 pub mod topology;
 pub mod transforms;
 #[cfg(feature = "cli-tui")]
@@ -450,7 +451,19 @@ pub async fn run_from_yaml_str_selected(
     yaml: &str,
     selection: Option<&select::SelectionRequest>,
 ) -> CliResult<executor::RunSummary> {
-    let result = Box::pin(run_yaml_str(yaml, selection)).await;
+    run_from_yaml_str_cancellable(yaml, selection, None).await
+}
+
+/// [`run_from_yaml_str_selected`] that stops at the next page boundary, and
+/// flushes, when `cancel` fires (the flush-completing cancellation `faucet
+/// serve` uses), so a stopped stdio MCP run leaves committed output rather
+/// than a dropped future (#1190 MCP-L12).
+pub async fn run_from_yaml_str_cancellable(
+    yaml: &str,
+    selection: Option<&select::SelectionRequest>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+) -> CliResult<executor::RunSummary> {
+    let result = Box::pin(run_yaml_str(yaml, selection, cancel)).await;
     #[cfg(feature = "notify")]
     notify::flush(notify::queue::FLUSH_TIMEOUT).await;
     result
@@ -459,6 +472,7 @@ pub async fn run_from_yaml_str_selected(
 async fn run_yaml_str(
     yaml: &str,
     selection: Option<&select::SelectionRequest>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> CliResult<executor::RunSummary> {
     // The same load a YAML file goes through.
     let cfg = config::PipelineConfig::from_text_async_with(
@@ -490,6 +504,7 @@ async fn run_yaml_str(
             topology::TopologyRunOptions {
                 budget: crate::budget::effective_budget(cfg.budget.as_ref(), None)
                     .map_err(CliError::Config)?,
+                cancel,
                 ..Default::default()
             },
         )
@@ -518,7 +533,7 @@ async fn run_yaml_str(
             shard: None,
             auth,
             clock: chrono::Utc::now().fixed_offset(),
-            cancel: None,
+            cancel,
             resilience,
             sla: cfg.sla.clone(),
             reconcile: cfg.reconcile.clone(),

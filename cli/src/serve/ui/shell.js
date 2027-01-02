@@ -125,7 +125,7 @@ export function setCrumbs(parts) {
   el.innerHTML = v(join(parts.map((p, i) => {
     const label = typeof p === "string" ? p : p.label;
     if (i === n - 1) return html`<b title="${label}">${label}</b>`;
-    return p.href ? html`<a href="${p.href}">${label}</a><span class="faint">/</span>` : html`${label}<span class="faint">/</span>`;
+    return p.href ? html`<a class="crumb-parent" href="${p.href}">${label}</a><span class="faint crumb-parent">/</span>` : html`<span class="crumb-parent">${label}</span><span class="faint crumb-parent">/</span>`;
   }), " "));
   const last = parts[n - 1];
   document.title = `${typeof last === "string" ? last : last.label} · faucet console`;
@@ -158,40 +158,42 @@ function setBadge(key, n, { hot = false } = {}) {
 
 let badgeTimer = null;
 let badgeAt = 0;
-/** Sidebar counts: active runs, pending changes, schedules, feeds, datasets, templates, tenants.
- *  One cheap request each; a failure hides its badge. */
+let badgeBusy = false;
+let badgeDirty = false;
+/** Sidebar counts: active runs, pending changes, schedules, feeds, datasets,
+ *  templates, tenants. One `GET /v1/nav/counts`; a count the server leaves
+ *  `null` (not allowed, not built in, failed) hides its badge. Nothing is asked
+ *  while the tab is hidden, and one timer re-arms after each read. */
 export function refreshBadges(force = false) {
+  if (document.visibilityState !== "visible") return;
   if (!force && Date.now() - badgeAt < 5000) return;
+  // A forced refresh (a tenant switch) that arrives while a read is in
+  // flight runs once more when it ends, so the old tenant's counts do not
+  // stay for a poll interval.
+  if (badgeBusy) { if (force) badgeDirty = true; return; }
   badgeAt = Date.now();
   clearTimeout(badgeTimer);
-  badgeTimer = setTimeout(() => refreshBadges(true), 30000);
-  const scoped = !!(whoami() && whoami().tenant);
-  api(`/v1/runs?${withTenant(new URLSearchParams({ status: "running,sharded", limit: "1", counts: "true" }))}`)
-    .then((r) => setBadge("runs", r && r.counts ? (r.counts.running || 0) + (r.counts.sharded || 0) : (r?.runs || []).length))
-    .catch(() => setBadge("runs", 0));
-  api(`/v1/changes/counts?${withTenant(new URLSearchParams())}`)
-    .then((c) => setBadge("changes", c && c.counts ? c.counts.pending || 0 : 0, { hot: true }))
-    .catch(() => setBadge("changes", 0));
-  api(`/v1/schedules?${withTenant(new URLSearchParams())}`)
-    .then((s) => setBadge("schedules", s && s.available !== false ? (s.schedules || []).length : 0))
-    .catch(() => setBadge("schedules", 0));
-  const feedCount = (t) => api(`/v1/feeds${t ? `?tenant=${encodeURIComponent(t)}` : ""}`).then((f) => ((f && f.feeds) || []).length);
-  const feedScope = withTenant(new URLSearchParams()).get("tenant");
-  // An operator looking at every tenant counts each tenant's feeds too, as the Feeds page lists them.
-  Promise.all(feedScope || scoped ? [feedCount(feedScope)] : [feedCount(""), ...(tenantList() || []).slice(0, 50).map((t) => feedCount(t.id).catch(() => 0))])
-    .then((ns) => setBadge("feeds", ns.reduce((a, b) => a + b, 0)))
-    .catch(() => setBadge("feeds", 0));
-  if (scoped) return;
-  api("/v1/catalog/datasets?limit=1")
-    .then((d) => (d && d.total != null ? d : api("/v1/catalog/datasets?limit=1000")))
-    .then((d) => setBadge("datasets", d ? (d.total ?? (d.datasets || []).length) : 0))
-    .catch(() => setBadge("datasets", 0));
-  api("/v1/templates")
-    .then((t) => { const l = (t && (t.templates || t)) || []; setBadge("templates", Array.isArray(l) ? l.length : 0); })
-    .catch(() => setBadge("templates", 0));
-  const t = tenantList();
-  setBadge("tenants", t ? t.length : 0);
+  badgeBusy = true;
+  const q = withTenant(new URLSearchParams()).toString();
+  api(`/v1/nav/counts${q ? `?${q}` : ""}`)
+    .then((c) => {
+      const n = (k) => (c && Number.isFinite(c[k]) ? c[k] : 0);
+      setBadge("runs", n("runs_active"));
+      setBadge("changes", n("changes_pending"), { hot: true });
+      setBadge("schedules", n("schedules"));
+      setBadge("feeds", n("feeds"));
+      setBadge("datasets", n("datasets"));
+      setBadge("templates", n("templates"));
+      setBadge("tenants", n("tenants"));
+    })
+    .catch(() => ["runs", "changes", "schedules", "feeds", "datasets", "templates", "tenants"].forEach((k) => setBadge(k, 0)))
+    .finally(() => {
+      badgeBusy = false;
+      badgeTimer = setTimeout(() => refreshBadges(true), 30000);
+      if (badgeDirty) { badgeDirty = false; refreshBadges(true); }
+    });
 }
+document.addEventListener("visibilitychange", () => refreshBadges());
 
 let version = null;
 let ready = null;

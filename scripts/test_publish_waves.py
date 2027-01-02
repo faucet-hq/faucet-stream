@@ -20,6 +20,7 @@ crate="$3"
 echo "cargo $*" >> "$FAKE_LOG"
 case " ${FAKE_FAIL:-} " in *" $crate "*) echo "error: failed to publish: boom" >&2; exit 101 ;; esac
 case " ${FAKE_DUP:-} " in *" $crate "*) echo "error: crate version 1.0.0 is already uploaded"; exit 101 ;; esac
+case " ${FAKE_SIZE:-} " in *" $crate "*) echo "   Packaged 3 files, 429.3KiB (96.4KiB compressed)"; echo "error: failed to publish: boom" >&2; exit 101 ;; esac
 echo "$crate" >> "$FAKE_INDEX_ADDED"
 exit 0
 """
@@ -114,6 +115,14 @@ echo "FAILED=${{failed[*]:-}}"
         self.assertIn("FAILED=bbb-core@1.0.0", r.stdout)
         self.assertEqual(self.added.read_text().split(), ["aaa-core", "ccc-core"])
 
+    def test_a_package_size_containing_429_is_not_a_rate_limit(self):
+        # `Packaged 3 files, 429.3KiB` matched a bare `429` and was retried as a
+        # rate limit (a 900 s wait per attempt); only a 429 status is one.
+        r = self.run_waves(["aaa-core"], FAKE_SIZE="aaa-core")
+        self.assertIn("FAILED=aaa-core@1.0.0", r.stdout)
+        self.assertNotIn("rate limited", r.stderr)
+        self.assertEqual(self.sleeps(), [], r.stdout)
+
     def test_an_upload_already_in_flight_counts_as_published_for_the_wait(self):
         crates = [f"crate-{i:02d}" for i in range(6)]
         self.on_index(*crates[1:])
@@ -144,6 +153,35 @@ echo "FAILED=${{failed[*]}}"
         text = (SCRIPT.parent.parent / ".github" / "workflows" / "release.yml").read_text()
         self.assertIn("source scripts/publish-waves.sh", text)
         self.assertNotIn("publish_one()", text)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class CustomSelectionTest(unittest.TestCase):
+    """DIST-L19: `scope=custom` is validated against the publishable crates."""
+
+    def select(self, csv, ordered="faucet-core faucet-stream faucet-sink-x"):
+        script = f'source "{SCRIPT}"\ncustom_selection "$1" "$2"'
+        result = subprocess.run([BASH, "-c", script, "_", csv, ordered], capture_output=True, text=True)
+        return result.returncode, result.stdout.strip(), result.stderr
+
+    def test_trims_drops_empties_and_keeps_the_given_order(self):
+        code, out, _ = self.select(" faucet-stream , ,faucet-core,")
+        self.assertEqual((code, out), (0, "faucet-stream faucet-core"))
+
+    def test_an_empty_list_fails_before_anything_is_bumped(self):
+        for csv in ("", " , ,"):
+            code, out, err = self.select(csv)
+            self.assertEqual(code, 1)
+            self.assertIn("at least one crate name", err)
+
+    def test_a_name_that_is_not_publishable_is_named(self):
+        code, _, err = self.select("faucet-core,nope")
+        self.assertEqual(code, 1)
+        self.assertIn("'nope' is not a publishable workspace crate", err)
+        # A prefix of a real name is not the name.
+        code, _, _ = self.select("faucet")
+        self.assertEqual(code, 1)
+
 
 
 if __name__ == "__main__":

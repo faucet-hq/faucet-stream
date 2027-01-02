@@ -135,6 +135,7 @@ async fn status_notes_the_degraded_history_and_still_computes_health() {
         row: None,
         probe: false,
         load: StateLoadArgs {
+            params: Default::default(),
             json: false,
             env_file: None,
             no_env_file: true,

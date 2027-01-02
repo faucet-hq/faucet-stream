@@ -713,6 +713,7 @@ pub fn required_permission(method: &Method, matched_path: &str) -> Option<Permis
         (&Method::GET, "/v1/runs/{id}/config") => Some(RunRead),
         // Fleet overview (#1006): aggregates of what `GET /v1/runs` lists.
         (&Method::GET, "/v1/overview") => Some(RunRead),
+        (&Method::GET, "/v1/nav/counts") => Some(RunRead),
         // The cluster's live members (#1190), moved off the anonymous `/readyz`.
         (&Method::GET, "/v1/cluster") => Some(RunRead),
         (&Method::GET, "/v1/schemas") => Some(SchemaRead),
@@ -914,6 +915,7 @@ pub fn tenant_scope_decision(
         | (_, "/v1/runs/{id}/logs")
         | (&Method::GET, "/v1/runs/{id}/config")
         | (&Method::GET, "/v1/overview")
+        | (&Method::GET, "/v1/nav/counts")
         | (&Method::GET, "/v1/schemas")
         | (&Method::GET, "/v1/schemas/{kind}/{name}")
         | (&Method::GET, "/v1/templates")
@@ -973,6 +975,7 @@ pub fn audit_action(method: &Method, matched_path: &str) -> &'static str {
         (&Method::GET, "/v1/runs/{id}/logs") => "run.logs",
         (&Method::GET, "/v1/runs/{id}/config") => "run.config",
         (&Method::GET, "/v1/overview") => "overview.get",
+        (&Method::GET, "/v1/nav/counts") => "nav.counts",
         (&Method::GET, "/v1/cluster") => "cluster.get",
         (&Method::GET, "/v1/schemas") => "schema.list",
         (&Method::GET, "/v1/schemas/{kind}/{name}") => "schema.get",

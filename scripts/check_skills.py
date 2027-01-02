@@ -227,7 +227,11 @@ def validate(cli, path):
     r = subprocess.run(
         [cli.path, "validate", "--no-secrets", "--no-env-file", str(path)], capture_output=True, text=True, env=env
     )
-    return None if r.returncode == 0 else (r.stderr or r.stdout).strip().splitlines()[-1:]
+    if r.returncode == 0:
+        return None
+    lines = (r.stderr or r.stdout).strip().splitlines()
+    # A non-zero exit is always a failure, even with no output (#1190 GAP14-L1).
+    return lines[-1] if lines else f"exit {r.returncode} with no output"
 
 
 HUB_SINK = "faucet-hq/sqlite"
@@ -345,11 +349,12 @@ def main(argv=None):
                 (emit / emit_name(rel, n)).write_text(body + "\n")
                 emitted += 1
             if cli and kind == "pipeline":
-                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-                    f.write(body)
-                checked_cfgs += 1
-                err = validate(cli, f.name)
-                if err:
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg_path = Path(tmp, "block.yaml")
+                    cfg_path.write_text(body)
+                    checked_cfgs += 1
+                    err = validate(cli, cfg_path)
+                if err is not None:
                     errors.append(f"{rel}: yaml config block #{n} fails validate: {err}")
 
     for cfg in sorted(SKILLS.glob("*/examples/**/*.yaml")):
@@ -360,7 +365,7 @@ def main(argv=None):
         if cli and "pipeline:" in cfg.read_text():
             checked_cfgs += 1
             err = validate(cli, cfg)
-            if err:
+            if err is not None:
                 errors.append(f"{rel}: fails validate: {err}")
 
     if cli:

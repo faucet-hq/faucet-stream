@@ -428,6 +428,10 @@ pub async fn list_runs(
     let mut runs = page.runs;
     for rec in &mut runs {
         redact_record(rec, &actor);
+        // A listing never carries the stored config (a clustered run's body
+        // can be megabytes, and the console polls this every few seconds):
+        // `GET /v1/runs/{id}` and `/config` give it (#1190, SERVE-API-L17).
+        rec.config_body = None;
     }
     Ok(Json(ListResponse {
         runs,
@@ -615,6 +619,32 @@ mod tests {
 
     fn global() -> AuthContext {
         AuthContext::system("test")
+    }
+
+    /// The run list leaves the stored config out; the single-run read of an
+    /// admin keeps it (#1190, SERVE-API-L17).
+    #[tokio::test]
+    async fn the_run_list_never_carries_the_stored_config() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = RunRecord::queued(
+            "r-body".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.status = RunStatus::Completed;
+        rec.config_body = Some("version: 1".into());
+        state.history().upsert(&rec).await.unwrap();
+        let Json(listed) = list_runs(State(state.clone()), Extension(global()), RawQuery(None))
+            .await
+            .unwrap();
+        assert_eq!(listed.runs.len(), 1);
+        assert!(listed.runs[0].config_body.is_none());
+        let Json(one) = get_run(State(state), Extension(global()), Path("r-body".into()))
+            .await
+            .unwrap();
+        assert_eq!(one.config_body.as_deref(), Some("version: 1"));
     }
 
     /// #956: a finished run's stored body has only tokens left, so a rollback

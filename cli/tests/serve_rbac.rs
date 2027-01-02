@@ -653,3 +653,44 @@ fn the_trio_rejects_an_empty_or_reused_token() {
         RbacConfig::from_token_trio(Some("same"), None, Some("same")).expect_err("reused token");
     assert!(err.to_string().contains("reuses a token"), "{err}");
 }
+
+/// #1190 SERVE-API-L7: a principal that hammers a route it may not use leaves
+/// one audit row per window, not one per request; every denial is still
+/// answered 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_denials_are_coalesced_into_one_audit_row() {
+    let port = free_port();
+    let _dir = spawn_rbac_server(port).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let body = serde_json::json!({ "config": "version: 1\n" });
+    for _ in 0..40 {
+        let r = client
+            .post(format!("{base}/v1/runs"))
+            .bearer_auth("viewer-tok")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+    }
+    let audit: serde_json::Value = client
+        .get(format!("{base}/v1/audit?principal=bob&limit=200"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let denied = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "run.submit" && e["result"] == "denied")
+        .count();
+    assert_eq!(
+        denied, 1,
+        "40 denials in one window leave one row: {audit:#}"
+    );
+}

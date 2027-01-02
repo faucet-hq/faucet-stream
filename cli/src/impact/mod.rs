@@ -549,27 +549,49 @@ async fn load_datasets(
     edges: &[CatalogLineageEdge],
     root: &str,
 ) -> CliResult<HashMap<String, CatalogDataset>> {
+    // One adjacency map instead of a scan of the whole edge list per visited
+    // node (CLI-CMD-L3).
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges {
+        adjacency
+            .entry(e.src_id.as_str())
+            .or_default()
+            .push(e.dst_id.as_str());
+    }
     let mut wanted: BTreeSet<String> = BTreeSet::from([root.to_string()]);
     let mut frontier = vec![root.to_string()];
     while let Some(id) = frontier.pop() {
-        for e in edges.iter().filter(|e| e.src_id == id) {
-            if wanted.insert(e.dst_id.clone()) {
-                frontier.push(e.dst_id.clone());
+        for dst in adjacency.get(id.as_str()).into_iter().flatten() {
+            if wanted.insert((*dst).to_string()) {
+                frontier.push((*dst).to_string());
             }
         }
     }
+    // Bounded concurrency: a long chain no longer costs one sequential round
+    // trip per dataset, and a large catalog cannot open an unbounded number.
+    use futures::StreamExt;
+    let fetched: Vec<CliResult<Option<(String, CatalogDataset)>>> =
+        futures::stream::iter(wanted.into_iter().map(|id| async move {
+            store
+                .catalog_get_dataset(&id)
+                .await
+                .map(|d| d.map(|d| (id, d.dataset)))
+                .map_err(|e| CliError::Config(format!("catalog read failed: {e}")))
+        }))
+        .buffer_unordered(LOAD_CONCURRENCY)
+        .collect()
+        .await;
     let mut out = HashMap::new();
-    for id in wanted {
-        if let Some(d) = store
-            .catalog_get_dataset(&id)
-            .await
-            .map_err(|e| CliError::Config(format!("catalog read failed: {e}")))?
-        {
-            out.insert(id, d.dataset);
+    for r in fetched {
+        if let Some((id, d)) = r? {
+            out.insert(id, d);
         }
     }
     Ok(out)
 }
+
+/// How many dataset reads [`load_datasets`] keeps in flight.
+const LOAD_CONCURRENCY: usize = 8;
 
 /// Whether every type in `planned` is one `current` already allows (e.g.
 /// `integer` against `integer|null`): a sample without nulls, not a change.
@@ -1628,6 +1650,55 @@ mod tests {
         let u = by("u").expect("u reads email on one of its edges");
         assert_eq!(u.columns.len(), 1);
         assert_eq!(out.iter().filter(|d| d.id == "u").count(), 1);
+    }
+
+    /// CLI-CMD-L3: a long lineage chain loads every reachable dataset (through
+    /// the adjacency map and bounded concurrent reads), and no unreachable one.
+    #[tokio::test]
+    async fn load_datasets_reads_every_reachable_dataset_of_a_long_chain() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let cols = schema(&[("id", "integer")]);
+        for i in 0..40 {
+            store
+                .catalog_record(&update(
+                    &format!("p{i}"),
+                    "row-0",
+                    &format!("file:///d{i}.jsonl"),
+                    cols.clone(),
+                    &format!("file:///d{}.jsonl", i + 1),
+                    cols.clone(),
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        // An unrelated pipeline that must not be loaded.
+        store
+            .catalog_record(&update(
+                "other",
+                "row-0",
+                "file:///x.jsonl",
+                cols.clone(),
+                "file:///y.jsonl",
+                cols.clone(),
+                None,
+            ))
+            .await
+            .unwrap();
+        let report = store.catalog_lineage_full(None, 100).await.unwrap();
+        let edges = report.edges;
+        let root = edges
+            .iter()
+            .find(|e| e.dst_uri == "file:///d10.jsonl")
+            .unwrap()
+            .dst_id
+            .clone();
+        let loaded = load_datasets(&store, &edges, &root).await.unwrap();
+        let mut uris: Vec<String> = loaded.values().map(|d| d.uri.clone()).collect();
+        uris.sort();
+        // d10 .. d40 are reachable from d10.
+        assert_eq!(loaded.len(), 31, "{uris:?}");
+        assert!(loaded.values().all(|d| d.uri != "file:///y.jsonl"));
     }
 
     #[tokio::test]

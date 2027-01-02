@@ -930,3 +930,43 @@ fn build_pipeline_config_missing_sink_errors() {
     let err = build_pipeline_config(&e).unwrap_err();
     assert!(matches!(err, CliError::MissingEnvSelector { .. }));
 }
+
+#[test]
+fn a_json_suffix_that_is_part_of_a_field_name_is_kept() {
+    // Redis-like: `parse_json` is a field, `parse` is not (#1190 CLI-RUN-L2).
+    let known: std::collections::HashSet<String> = ["parse_json", "url", "headers"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let e = env(&[
+        ("FAUCET_SOURCE_REDIS_PARSE_JSON", "true"),
+        ("FAUCET_SOURCE_REDIS_HEADERS_JSON", r#"{"a":"b"}"#),
+        ("FAUCET_SOURCE_REDIS_URL", "redis://x"),
+    ]);
+    let v = extract_scope_known(&e, "FAUCET_SOURCE_REDIS_", Some(&known), &[]).unwrap();
+    assert_eq!(
+        v,
+        json!({ "parse_json": true, "headers": { "a": "b" }, "url": "redis://x" })
+    );
+    // Without the schema the old reading stands: the suffix is the marker.
+    let v = extract_scope(&e, "FAUCET_SOURCE_REDIS_").unwrap();
+    assert_eq!(v["parse"], json!(true));
+}
+
+#[test]
+fn variables_of_a_longer_sibling_kind_are_not_a_shorter_kinds_fields() {
+    let known = ["postgres", "postgres-cdc", "mysql"];
+    assert_eq!(
+        sibling_exclusions("postgres", &known),
+        vec!["CDC_".to_string()]
+    );
+    assert!(sibling_exclusions("postgres-cdc", &known).is_empty());
+    assert!(sibling_exclusions("mysql", &known).is_empty());
+    let e = env(&[
+        ("FAUCET_SOURCE_POSTGRES_QUERY", "select 1"),
+        ("FAUCET_SOURCE_POSTGRES_CDC_SLOT", "s"),
+    ]);
+    let skip = sibling_exclusions("postgres", &known);
+    let v = extract_scope_known(&e, "FAUCET_SOURCE_POSTGRES_", None, &skip).unwrap();
+    assert_eq!(v, json!({ "query": "select 1" }));
+}

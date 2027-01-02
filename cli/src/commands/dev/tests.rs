@@ -38,6 +38,24 @@ fn diff_records_detects_add_remove_keep() {
 }
 
 #[test]
+fn diff_records_counts_duplicates_so_the_totals_add_up() {
+    let prev = vec![json!({"a": 1}), json!({"a": 1}), json!({"a": 2})];
+    let curr = vec![
+        json!({"a": 1}),
+        json!({"a": 2}),
+        json!({"a": 2}),
+        json!({"a": 2}),
+    ];
+    let d = diff_records(&prev, &curr);
+    // a=1: two before, one now (one removed, one kept); a=2: one before, three
+    // now (two added, one kept).
+    assert_eq!((d.kept, d.added.len(), d.removed.len()), (2, 2, 1));
+    assert_eq!(d.kept + d.added.len(), curr.len());
+    assert_eq!(d.kept + d.removed.len(), prev.len());
+    assert_eq!(diff_records(&curr, &curr).added.len(), 0);
+}
+
+#[test]
 fn referenced_paths_extracts_extends_and_include() {
     let dir = Path::new("/cfg");
     let text = "extends: base.yaml\npipeline:\n  source: !include src.yaml\n";

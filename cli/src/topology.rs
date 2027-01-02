@@ -1376,44 +1376,12 @@ pub async fn preview_records(
     if !cfg.matrix.is_empty() {
         return Err(CliError::MatrixAndNodesBothPresent);
     }
-    let spec = &cfg.pipeline;
-    let mut ids: Vec<&String> = spec.nodes.keys().collect();
-    ids.sort();
-
     let mut out = Vec::new();
-    for id in ids {
-        if let NodeSpec::Source {
-            template,
-            kind,
-            config,
-        } = &spec.nodes[id]
-        {
-            let (k, c) = resolve_connector(
-                &spec.sources,
-                &spec.source,
-                template.as_deref(),
-                kind.as_deref(),
-                config.as_ref(),
-                id,
-                "source",
-            )?;
-            let mut c = c;
-            crate::preview_sample::bound_batch_size(&k, &mut c, limit);
-            let source = build_source(&k, c, auth, None).await?;
-            let sample = crate::preview_sample::sample_with(
-                source.as_ref(),
-                &[],
-                limit,
-                crate::preview_sample::PREVIEW_TIMEOUT,
-                allow_side_effects,
-            )
-            .await?;
-            #[cfg(feature = "masking")]
-            let records = crate::preview_sample::mask(sample.records, spec.masking.as_ref())?;
-            #[cfg(not(feature = "masking"))]
-            let records = sample.records;
-            out.push((id.clone(), records));
-        }
+    for id in source_node_ids(cfg) {
+        out.push((
+            id.clone(),
+            preview_source_node(cfg, &id, auth, limit, allow_side_effects).await?,
+        ));
     }
     if out.is_empty() {
         return Err(CliError::InvalidTopology {
@@ -1421,6 +1389,129 @@ pub async fn preview_records(
         });
     }
     Ok(out)
+}
+
+/// The ids of a topology's `source` nodes, sorted.
+fn source_node_ids(cfg: &PipelineConfig) -> Vec<String> {
+    let mut ids: Vec<String> = cfg
+        .pipeline
+        .nodes
+        .iter()
+        .filter(|(_, n)| matches!(n, NodeSpec::Source { .. }))
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The connector kinds of a topology's `sink` nodes, resolved as the builder
+/// resolves them (a node's own `type`, else its template, else the legacy
+/// singular block).
+pub fn sink_node_kinds(cfg: &PipelineConfig) -> Vec<String> {
+    cfg.pipeline
+        .nodes
+        .values()
+        .filter(|n| matches!(n, NodeSpec::Sink { .. }))
+        .filter_map(|n| resolved_node_kind(cfg, n))
+        .collect()
+}
+
+/// One source node's bounded, masked preview sample.
+async fn preview_source_node(
+    cfg: &PipelineConfig,
+    id: &str,
+    auth: &AuthCatalog,
+    limit: usize,
+    allow_side_effects: bool,
+) -> CliResult<Vec<Value>> {
+    let spec = &cfg.pipeline;
+    let NodeSpec::Source {
+        template,
+        kind,
+        config,
+    } = &spec.nodes[id]
+    else {
+        return Err(CliError::InvalidTopology {
+            message: format!("node '{id}' is not a source"),
+        });
+    };
+    let (k, mut c) = resolve_connector(
+        &spec.sources,
+        &spec.source,
+        template.as_deref(),
+        kind.as_deref(),
+        config.as_ref(),
+        id,
+        "source",
+    )?;
+    crate::preview_sample::bound_batch_size(&k, &mut c, limit);
+    let source = build_source(&k, c, auth, None).await?;
+    let sample = crate::preview_sample::sample_with(
+        source.as_ref(),
+        &[],
+        limit,
+        crate::preview_sample::PREVIEW_TIMEOUT,
+        allow_side_effects,
+    )
+    .await?;
+    #[cfg(feature = "masking")]
+    let records = crate::preview_sample::mask(sample.records, spec.masking.as_ref())?;
+    #[cfg(not(feature = "masking"))]
+    let records = sample.records;
+    Ok(records)
+}
+
+/// The most source nodes one MCP topology preview samples.
+pub const MCP_PREVIEW_MAX_SOURCES: usize = 8;
+/// Source nodes sampled at once by an MCP topology preview.
+const MCP_PREVIEW_CONCURRENCY: usize = 4;
+/// Overall deadline of an MCP topology preview (each node also has its own
+/// `PREVIEW_TIMEOUT`).
+pub const MCP_PREVIEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A topology preview for the MCP `preview` tool, bounded in all three ways a
+/// many-source graph could otherwise exhaust a server: at most
+/// [`MCP_PREVIEW_MAX_SOURCES`] nodes (the rest are listed as `skipped`),
+/// `MCP_PREVIEW_CONCURRENCY` sampled at once, and an overall deadline
+/// (#1190 MCP-L19). Returns `(sampled, skipped)` in node-id order.
+pub async fn preview_bounded(
+    cfg: &PipelineConfig,
+    auth: &AuthCatalog,
+    limit: usize,
+    deadline: std::time::Duration,
+) -> CliResult<(Vec<(String, Vec<Value>)>, Vec<String>)> {
+    use futures::StreamExt;
+    if !cfg.matrix.is_empty() {
+        return Err(CliError::MatrixAndNodesBothPresent);
+    }
+    let mut ids = source_node_ids(cfg);
+    if ids.is_empty() {
+        return Err(CliError::InvalidTopology {
+            message: "no source nodes to preview".to_string(),
+        });
+    }
+    let skipped = ids.split_off(ids.len().min(MCP_PREVIEW_MAX_SOURCES));
+    let sampled = async {
+        futures::stream::iter(ids)
+            .map(|id| async move {
+                let records = preview_source_node(cfg, &id, auth, limit, false).await?;
+                Ok::<_, CliError>((id, records))
+            })
+            .buffered(MCP_PREVIEW_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<CliResult<Vec<_>>>()
+    };
+    let out = tokio::time::timeout(deadline, sampled)
+        .await
+        .map_err(|_| CliError::InvalidTopology {
+            message: format!(
+                "topology preview did not finish within {} s; preview fewer source nodes",
+                deadline.as_secs()
+            ),
+        })??;
+    Ok((out, skipped))
 }
 
 /// Preview topology mode: build each `source` node and print the first
@@ -1440,23 +1531,33 @@ pub async fn preview(
     Ok(())
 }
 
-/// Preview topology sources into a JSON string (for the MCP `preview` tool).
+/// Preview topology sources into a JSON string (for the MCP `preview` tool),
+/// bounded by [`preview_bounded`].
 pub async fn preview_to_string(
     cfg: &PipelineConfig,
     auth: &AuthCatalog,
     limit: usize,
 ) -> CliResult<String> {
-    let sources = preview_records(cfg, auth, limit, false).await?;
+    let (sources, skipped) = preview_bounded(cfg, auth, limit, MCP_PREVIEW_DEADLINE).await?;
+    let mut budget = crate::preview_sample::MAX_PREVIEW_BYTES;
+    let mut omitted_total = 0;
     let doc: Vec<Value> = sources
         .into_iter()
         .map(|(id, records)| {
+            let (records, omitted) = crate::preview_sample::cap_records(records, &mut budget);
+            omitted_total += omitted;
             serde_json::json!({ "node": id, "count": records.len(), "records": records })
         })
         .collect();
-    Ok(
-        serde_json::to_string_pretty(&serde_json::json!({ "sources": doc }))
-            .unwrap_or_else(|_| "[]".to_string()),
-    )
+    let mut out = serde_json::json!({ "sources": doc });
+    if omitted_total > 0 {
+        out["truncated"] = Value::Bool(true);
+        out["omitted_records"] = serde_json::json!(omitted_total);
+    }
+    if !skipped.is_empty() {
+        out["skipped"] = serde_json::json!(skipped);
+    }
+    Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".to_string()))
 }
 
 /// Build and run the topology, returning a [`RunSummary`] shaped like a matrix

@@ -106,6 +106,15 @@ impl ApprovalPolicy {
         if self.expire_secs == Some(0) {
             return Err("approvals.expire_secs must be greater than 0".into());
         }
+        if self
+            .expire_secs
+            .is_some_and(|s| s > super::MAX_APPROVAL_EXPIRY_SECS)
+        {
+            return Err(format!(
+                "approvals.expire_secs must be at most {} (ten years)",
+                super::MAX_APPROVAL_EXPIRY_SECS
+            ));
+        }
         for (i, r) in self.rules.iter().enumerate() {
             if r.min_approvers == 0 {
                 return Err(format!(
@@ -205,6 +214,17 @@ impl ApprovalPolicy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn expire_secs_has_an_upper_bound() {
+        let mut p = ApprovalPolicy::permissive();
+        p.expire_secs = Some(crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS);
+        assert!(p.validate().is_ok());
+        p.expire_secs = Some(crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS + 1);
+        assert!(p.validate().unwrap_err().contains("at most"));
+        p.expire_secs = Some(u64::MAX);
+        assert!(p.validate().is_err());
+    }
+
     use super::*;
 
     fn ctx(principal: &str, role: Role) -> AuthContext {

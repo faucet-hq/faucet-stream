@@ -195,13 +195,14 @@ def evaluate(
             if utable is not None
             else None
         )
+        hit_set = set(hit)
         rows.append(
             {
                 "file": rel,
                 "changed": len(instrumented),
                 "integration": len(hit),
                 "unit": None if unit_hit is None else len(unit_hit),
-                "missed": [ln for ln in instrumented if ln not in set(hit)],
+                "missed": [ln for ln in instrumented if ln not in hit_set],
             }
         )
     return rows

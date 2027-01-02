@@ -224,6 +224,7 @@ pub fn render_state_report(r: &StateMigrationReport) -> String {
 
 async fn run_state(args: &MigrateArgs) -> CliResult<()> {
     let load = crate::cli::StateLoadArgs {
+        params: Default::default(),
         json: args.json,
         env_file: args.env_file.clone(),
         no_env_file: args.no_env_file,
@@ -796,6 +797,7 @@ sink:\n  type: jsonl\n  config: { path: out.jsonl }\n";
         )
         .unwrap();
         let load = crate::cli::StateLoadArgs {
+            params: Default::default(),
             json: true,
             env_file: None,
             no_env_file: true,

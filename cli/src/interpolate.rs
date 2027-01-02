@@ -841,7 +841,23 @@ fn read_file_trimmed(path_str: &str) -> CliResult<String> {
             max_bytes: MAX_INTERPOLATED_FILE_BYTES,
         });
     }
-    Ok(String::from_utf8_lossy(&buf).trim_end().to_owned())
+    // A file that is not UTF-8 is refused, never repaired with U+FFFD: a
+    // credential or path that silently changed would fail later and elsewhere
+    // (#1190 CLI-RUN-L12).
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(text.trim_end().to_owned()),
+        Err(e) => Err(CliError::ReadInterpolatedFile {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the file is not valid UTF-8 ({} bytes, first invalid at byte {})",
+                    e.as_bytes().len(),
+                    e.utf8_error().valid_up_to()
+                ),
+            ),
+        }),
+    }
 }
 
 /// Walk a dotted path through a JSON value. Returns `None` if any segment
@@ -905,17 +921,31 @@ pub fn resolve_config_refs(cfg: &mut crate::config::PipelineConfig) -> CliResult
 
     // Phase 2: substitute vars inside template bodies so the snapshot taken
     // next sees fully-resolved values.
+    // A template's own `transforms:` are config locations too (#1190
+    // CLI-RUN-L13): `${vars.X}` resolves there like in `pipeline.transforms`.
     for spec in cfg.pipeline.sources.values_mut() {
         resolve_vars_only(&mut spec.config, vars_ref)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_vars_only(&mut t.config, vars_ref)?;
+        }
     }
     for spec in cfg.pipeline.sinks.values_mut() {
         resolve_vars_only(&mut spec.config, vars_ref)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_vars_only(&mut t.config, vars_ref)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.source.as_mut() {
         resolve_vars_only(&mut spec.config, vars_ref)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_vars_only(&mut t.config, vars_ref)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.sink.as_mut() {
         resolve_vars_only(&mut spec.config, vars_ref)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_vars_only(&mut t.config, vars_ref)?;
+        }
     }
 
     // Snapshot the templates *after* vars substitution.
@@ -925,15 +955,27 @@ pub fn resolve_config_refs(cfg: &mut crate::config::PipelineConfig) -> CliResult
     // ${sources/sinks.X.PATH} refs (Phase 2 only resolved ${vars.X} there).
     for spec in cfg.pipeline.sources.values_mut() {
         resolve_value_full(&mut spec.config, vars_ref, &snapshot)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_value_full(&mut t.config, vars_ref, &snapshot)?;
+        }
     }
     for spec in cfg.pipeline.sinks.values_mut() {
         resolve_value_full(&mut spec.config, vars_ref, &snapshot)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_value_full(&mut t.config, vars_ref, &snapshot)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.source.as_mut() {
         resolve_value_full(&mut spec.config, vars_ref, &snapshot)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_value_full(&mut t.config, vars_ref, &snapshot)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.sink.as_mut() {
         resolve_value_full(&mut spec.config, vars_ref, &snapshot)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            resolve_value_full(&mut t.config, vars_ref, &snapshot)?;
+        }
     }
     for t in cfg.pipeline.transforms.iter_mut() {
         resolve_value_full(&mut t.config, vars_ref, &snapshot)?;
@@ -1508,6 +1550,18 @@ mod tests {
     }
 
     #[test]
+    fn file_directive_refuses_a_file_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latin1.txt");
+        std::fs::write(&path, b"secret-\xe9-value").unwrap();
+        let err = interpolate(&format!("${{file:{}}}", path.display()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        assert!(err.contains("first invalid at byte 7"), "{err}");
+    }
+
+    #[test]
     fn file_directive_rejects_oversized_file() {
         // Regression for #78/#37: a file larger than the cap errors instead of
         // being read unboundedly into memory.
@@ -1766,6 +1820,37 @@ mod tests {
         let mut cfg = parse_with_extension(yaml, "yaml").unwrap();
         resolve_config_refs(&mut cfg).unwrap();
         cfg
+    }
+
+    #[test]
+    fn vars_resolve_inside_a_source_templates_own_transforms() {
+        let cfg = load(
+            r#"
+version: 1
+vars: { team: growth }
+pipeline:
+  sources:
+    s:
+      type: csv
+      config: { path: in.csv }
+      transforms:
+        - { type: set, config: { fields: { team: "${vars.team}" } } }
+  source:
+    type: csv
+    config: { path: in.csv }
+    transforms:
+      - { type: set, config: { fields: { team: "${vars.team}" } } }
+  sink: { type: jsonl, config: { path: out.jsonl } }
+"#,
+        );
+        let text = |t: &Option<Vec<crate::config::TransformSpec>>| {
+            t.as_ref().unwrap()[0].config["fields"]["team"].clone()
+        };
+        assert_eq!(text(&cfg.pipeline.sources["s"].transforms), json!("growth"));
+        assert_eq!(
+            text(&cfg.pipeline.source.as_ref().unwrap().transforms),
+            json!("growth")
+        );
     }
 
     #[test]

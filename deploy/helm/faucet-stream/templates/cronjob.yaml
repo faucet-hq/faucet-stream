@@ -22,6 +22,10 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: {{ .Values.cronjob.backoffLimit }}
+      {{- /* only nil and "" are unset; a numeric 0 is a value */}}
+      {{- if not (or (kindIs "invalid" .Values.cronjob.activeDeadlineSeconds) (eq (toString .Values.cronjob.activeDeadlineSeconds) "")) }}
+      activeDeadlineSeconds: {{ .Values.cronjob.activeDeadlineSeconds }}
+      {{- end }}
       template:
         metadata:
           labels:

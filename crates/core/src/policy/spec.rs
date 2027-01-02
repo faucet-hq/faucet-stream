@@ -143,12 +143,37 @@ impl RuntimeAction {
     }
 }
 
+/// Most rules one policy may hold (bounds the review diff and the evaluation).
+pub const MAX_RULES: usize = 1_000;
+/// Most classifications one policy may hold.
+pub const MAX_CLASSIFICATIONS: usize = 1_000;
+/// Most field names one classification may list.
+pub const MAX_CLASSIFICATION_FIELDS: usize = 10_000;
+
 impl PolicySpec {
     /// Fail-fast validation, surfaced at config load. A policy that does not
     /// validate is refused outright — a broken policy must fail closed.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!("unsupported policy version {}", self.version));
+        }
+        if self.rules.len() > MAX_RULES {
+            return Err(format!("a policy can hold at most {MAX_RULES} rules"));
+        }
+        if self.classifications.len() > MAX_CLASSIFICATIONS {
+            return Err(format!(
+                "a policy can hold at most {MAX_CLASSIFICATIONS} classifications"
+            ));
+        }
+        if let Some(c) = self
+            .classifications
+            .iter()
+            .find(|c| c.fields.len() > MAX_CLASSIFICATION_FIELDS)
+        {
+            return Err(format!(
+                "classification '{}': at most {MAX_CLASSIFICATION_FIELDS} fields",
+                c.label
+            ));
         }
         let mut labels = std::collections::BTreeSet::new();
         for (i, c) in self.classifications.iter().enumerate() {
@@ -293,6 +318,23 @@ mod tests {
         assert_eq!(p.rules[1].on_runtime, RuntimeAction::Quarantine);
         assert_eq!(RuntimeAction::Quarantine.as_str(), "quarantine");
         assert_eq!(mask_action_label(&MaskAction::Hash), "hash");
+    }
+
+    #[test]
+    fn a_policy_over_the_ceilings_is_refused() {
+        let mut p = valid();
+        p.rules = (0..=MAX_RULES).map(|_| p.rules[0].clone()).collect();
+        assert!(p.validate().unwrap_err().contains("rules"));
+        let mut p = valid();
+        p.classifications = (0..=MAX_CLASSIFICATIONS)
+            .map(|_| p.classifications[0].clone())
+            .collect();
+        assert!(p.validate().unwrap_err().contains("classifications"));
+        let mut p = valid();
+        p.classifications[0].fields = (0..=MAX_CLASSIFICATION_FIELDS)
+            .map(|i| format!("f{i}"))
+            .collect();
+        assert!(p.validate().unwrap_err().contains("fields"));
     }
 
     #[test]

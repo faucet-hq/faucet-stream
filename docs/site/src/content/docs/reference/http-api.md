@@ -56,7 +56,7 @@ built-in roles form a ladder:
 
 | Role | Permitted |
 |------|-----------|
-| `viewer` | read-only: `GET /v1/runs*`, `GET /v1/overview`, `GET /v1/schemas*`, `GET /v1/catalog/*`, `GET /v1/usage`, `GET`/`POST /v1/status` and `GET`/`POST /v1/mirror/{name}` for a registered `template` (without caller `params`), `GET /v1/changes*`, `GET /v1/templates*`, `GET /v1/local-outputs`, `GET /v1/tenants*` |
+| `viewer` | read-only: `GET /v1/runs*`, `GET /v1/overview`, `GET /v1/nav/counts`, `GET /v1/schemas*`, `GET /v1/catalog/*`, `GET /v1/usage`, `GET`/`POST /v1/status` and `GET`/`POST /v1/mirror/{name}` for a registered `template` (without caller `params`), `GET /v1/changes*`, `GET /v1/templates*`, `GET /v1/local-outputs`, `GET /v1/tenants*` |
 | `operator` | everything a viewer can do **plus** submit / cancel / delete runs, trigger registered pipeline templates, propose and approve / reject change requests (as far as the `approvals:` policy allows), `POST /v1/doctor`, `POST /v1/plan`, `/v1/status` and `/v1/mirror/{name}` with an inline `config` or template `params`, firing triggers, deleting local sink outputs, running for tenants and fanning templates out across them, and managing tenant connections (including hosted OAuth connect flows) |
 | `admin` | everything, including the template lifecycle (register, launch, roll back, deprecate, assign channels, delete, sync, publish), the tenant lifecycle (create, update, suspend, delete), pipeline state (`/v1/state/{pipeline}/{row}`) and `GET /v1/audit` |
 
@@ -71,6 +71,12 @@ principals:
 ```bash
 faucet serve --auth-config auth.yaml
 ```
+
+The `Bearer` scheme name is matched case-insensitively (RFC 9110). Denials of
+an authenticated principal are audited once per (principal, action) and minute:
+the row of the next window carries `detail: {"suppressed": n, "targets": [...]}`
+(up to 16 distinct run ids probed) for the denials that were counted but not written (`faucet_serve_audit_suppressed_total`), and
+at most 120 denial rows are written per minute across principals.
 
 Tokens resolve `${env:VAR}`, `${file:PATH}`, `${secret:VAR}` and secret-manager
 references (`${vault:…}`, `${aws-sm:…}`, …) when the server starts; a variable
@@ -143,7 +149,7 @@ someone does.
 | Route | viewer | operator | admin |
 |---|:--:|:--:|:--:|
 | `GET /v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/logs`, `/v1/runs/{id}/config`³ | ✓ | ✓ | ✓ |
-| `GET /v1/overview`, `GET /v1/cluster` | ✓ | ✓ | ✓ |
+| `GET /v1/overview`, `GET /v1/nav/counts`, `GET /v1/cluster` | ✓ | ✓ | ✓ |
 | `POST /v1/runs`, `DELETE /v1/runs/{id}`, `POST /v1/runs/{id}/cancel` | — | ✓ | ✓ |
 | `POST /v1/backfill` | — | ✓ | ✓ |
 | `POST /v1/verify` | — | ✓ | ✓ |
@@ -209,7 +215,10 @@ Two entries are POSTs a **read** token can reach, because they change nothing:
   caller-supplied, so a read token can ask the server to read a path on its
   filesystem. That is the same trust boundary as run logs (which carry record
   data), and the reason the control plane is not meant to face the public
-  internet.
+  internet. The request is bounded: `limit` is clamped to 1,000 samples (0 = 5),
+  sampled payloads to 4 MiB and the sampling to 60 seconds; counts stay
+  complete and `samples_truncated` says when a limit cut the sample. Every
+  inspect is audited as `dlq.inspect` (location, reason, counts; no payload).
 
 A request whose role lacks the route's required permission gets `403 forbidden`
 (and a `denied` audit record). `--auth-config` is mutually exclusive with
@@ -740,10 +749,11 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `GET` | `/v1/runs/{id}` | `200` | Get one run record |
 | `DELETE` | `/v1/runs/{id}` | `204` | Remove a terminal run from history |
 | `POST` | `/v1/runs/{id}/cancel` | `202` / `200` | Request cancel (202) or no-op if terminal (200); rows that had not started are reported skipped |
+| `GET` | `/v1/nav/counts` | `200` | The console sidebar's badge numbers in one read (`runs_active`, `changes_pending`, `schedules`, `feeds`, `datasets`, `templates`, `tenants`; `null` where the principal may not read the resource). Cached five seconds — viewer / `RunRead` |
 | `GET` | `/v1/overview` | `200` | Fleet trends over the run history for the console's Overview page (`since`, `until`, `bucket`, `pipeline`, `pool`, `label`, `tenant`, `stale_after`, `top`) — viewer / `RunRead` |
 | `GET` | `/v1/runs/{id}/config` | `200` | The run's stored config (`{format, body, redacted}`); masked below an unscoped admin; `404` when none was stored (only clustered runs store one) — `RunRead`, audit `run.config` |
 | `GET` | `/v1/runs/{id}/logs` | `200` | Stream the run's logs (`text/event-stream`), or read persisted logs with `?format=jsonl\|text` |
-| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator) |
+| `POST` | `/v1/backfill` | `202` | Submit a windowed backfill: one tracked run per window unit (operator). When a unit is refused after others were submitted (draining, history unavailable, a per-unit limit or validation), the answer is still `202` with every unit's report, the rest `not_submitted`, and `resume: true` for a refusal that can clear; re-POST the same request with `resume: true` to continue. A permanent refusal (a policy, budget or config 422) carries `resume: false`: a re-POST stops at the same unit until it is fixed |
 | `GET` | `/v1/audit` | `200` | Read the audit log — **admin only** (RBAC). Filters: `principal`, `action`, `result`, `tenant`, `since`, `until`, `limit`; page with `before=<next_before>`. Each entry's `target` names what was touched (`template:<id>@<version>`, `connection:<tenant>/<name>`, `origin:<name>`, `mcp:<tool>`); an MCP tool call is one entry per call, under the calling principal, `result: error` when the tool failed |
 | `GET` | `/v1/audit/{id}` | `200` | One audit entry; `404` once purged — **admin only** |
 | `POST` | `/v1/reload` | `200` / `422` | Hot-reload the `--default-config` merge base — **admin only** (RBAC). No-op (`reloaded:false`) if no default-config; `422` (old config kept) if the new one is invalid. A reload answers `{reloaded, path, loaded_at}`. Like startup it protects the environment variables, files and state directory the new file names from caller-submitted configs |
@@ -755,7 +765,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `DELETE` | `/v1/local-outputs/{id}` | `200` | Delete one recorded output file now (operator / `LocalOutputManage`); `404` for an unknown id |
 | `POST` | `/v1/local-outputs/cleanup` | `200` | Bulk clean: `older_than_days` \| `expired` \| `dataset_id` (optionally with `older_than_days`) \| `run_id` \| `all`, plus `dry_run` (operator / `LocalOutputManage`) |
 | `POST` | `/v1/templates` | `201` | Register a pipeline template (admin / `TemplateAdmin`) — requires the `templates` build feature |
-| `GET` | `/v1/templates` | `200` | List templates — newest version each, plus release state (viewer / `TemplateRead`) |
+| `GET` | `/v1/templates` | `200` | List templates — newest version each, plus release state (viewer / `TemplateRead`). Served from a five-second cache that a write through this server empties at once (another replica's change can take up to five seconds to show); `?view=launches&limit=N` returns the newest launches across templates |
 | `GET` | `/v1/templates/{id}` | `200` | One template version + its whole release state. `?version=stable` (default), another channel, or `?version=N` |
 | `GET` | `/v1/templates/{id}/rows` | `200` | The template's selectable rows (streams / matrix rows) with their metadata; selector params (`select`, `only`, `skip`, `tags`, `status`, `include_parents`) turn it into a dry-run resolve (`TemplateRead`, audit `template.rows`) |
 | `DELETE` | `/v1/templates/{id}` | `204` | Delete one version (`?version=<channel\|N>`) or all (admin / `TemplateAdmin`) |
@@ -796,7 +806,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `GET` | `/v1/triggers` | `200` | The `--triggers` file's triggers with live health, `last_fire`, `fired_total` / `errors_total` since start, and for a webhook its `methods`, `debounce_secs`, `dedupe_header` and accepted `content_types` (viewer / `StatusRead`; `triggers` feature) |
 | `GET` | `/healthz` | `200` | Liveness (unauthenticated) |
 | `GET` | `/v1/cluster` | `200` | The live cluster members (instance id, listen address, pools, capabilities, clock offset, running and maximum runs) for the console's Settings page — viewer / `RunRead`, not for a tenant-scoped principal |
-| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated, aggregates only: the members are read through `GET /v1/cluster`); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
+| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated, aggregates only: the members are read through `GET /v1/cluster`; the `feeds` and `triggers` lists carry opaque ids, never names, with `*_count` beside them); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
 | `GET` | `/metrics` | `200` | Prometheus exposition (unauthenticated) |
 
 ### `POST /v1/runs`
@@ -1282,7 +1292,10 @@ with the same exactly-once rules as [`faucet state`](/faucet-stream/reference/cl
 is named the same way, and its pipeline name must equal `{pipeline}`. A
 mutation answers `409` while the row's run lease is live or this server has a
 run of the pipeline in flight, unless `force`. Every call is admin-only and
-audited (`state.get` / `state.set` / `state.reset`; status as `status`).
+audited (`state.get` / `state.set` / `state.reset`; status as `status`); a set or
+reset row names its target (`state:<pipeline>/<row>`) and flags (`dry_run`,
+`force`, `kind`), never the bookmark value. `dlq.discard` and the local-output
+delete and cleanup rows likewise carry their target and a detail object.
 
 ### Mirror status
 
@@ -1408,6 +1421,11 @@ restart and cover every replica of a cluster:
   templates whose newest version's tests fail, and tenant connections that
   need re-authorization. A group is present only when its feature is built
   in and in use, with a `count` and the first 20 `items`;
+- `templates` (the `templates` build; a principal who may read templates and is not
+  tenant-scoped): `registered`, `launched`, `draft`, `failing_tests` (newest version's
+  tests failing), `ready_to_launch` (newest version passes its tests and is not the
+  launched one) and the first five of those as `ready`. Read from the registry list
+  cache, so it may be a few seconds old; the console counts nothing itself;
 - `grafana` (with `--grafana-url`): a link per section to the matching
   dashboard from `observability/grafana/`, over the same range.
 

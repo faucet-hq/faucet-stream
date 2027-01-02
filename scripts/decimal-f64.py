@@ -40,9 +40,54 @@ DECIMAL = re.compile(
 )
 
 
+TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def _module_end(text, open_brace):
+    """Index just past the `}` matching the `{` at `open_brace`, skipping
+    braces inside string literals and comments; len(text) if unbalanced."""
+    depth, i, n = 0, open_brace, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            if i < 0:
+                return n
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                return n
+            i = j + 2
+            continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
 def strip_test_module(text):
-    m = re.search(r"#\[cfg\(test\)\]\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", text)
-    return text[: m.start()] if m else text
+    """`text` without each `#[cfg(test)] mod x { .. }` (balanced), with the
+    removed lines kept blank so line numbers stay true; code after a test
+    module is still scanned."""
+    out, pos = [], 0
+    for m in TEST_MOD.finditer(text):
+        if m.start() < pos:
+            continue
+        end = _module_end(text, m.end() - 1)
+        out.append(text[pos : m.start()])
+        out.append("\n" * text.count("\n", m.start(), end))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def code_of(line):

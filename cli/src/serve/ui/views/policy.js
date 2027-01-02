@@ -120,7 +120,7 @@ export function renderPolicy(host, params) {
   let gen = 0;
   // Dry run and editor state survive tab switches (not page reloads).
   const dry = { mode: "paste", text: "", template: "", row: "", sample: false, sampleText: "", result: null, error: null, busy: false, templates: null };
-  const ed = { text: null, problems: [], preview: null, checking: false, step: "edit", reason: "", busy: false, error: null, timer: null, seq: 0 };
+  const ed = { text: null, previewOf: null, problems: [], preview: null, checking: false, step: "edit", reason: "", busy: false, error: null, timer: null, seq: 0 };
 
   function read(p) {
     // A deep link `?tenant=` moves the topbar switcher, so the page and the
@@ -172,8 +172,10 @@ export function renderPolicy(host, params) {
     // would show another filter's refusals under the current one.
     const mine = ++refusalsSeq;
     const q = new URLSearchParams({ since: new Date(Date.now() - 7 * 86400000).toISOString() });
+    // The refusals filter applies only to the server view; a tenant view is
+    // already that tenant's.
     if (st.tenant) q.set("tenant", st.tenant);
-    if (st.refTenant) q.set("tenant", st.refTenant);
+    else if (st.refTenant) q.set("tenant", st.refTenant);
     let got;
     try {
       got = await api(`/v1/policy/refusals?${q}`);
@@ -511,13 +513,15 @@ export function renderPolicy(host, params) {
 
   async function validateDraft() {
     const seq = ++ed.seq;
+    const text = ed.text;
     ed.checking = true;
     render();
     const base = layer() === "tenant" ? tenantBase(st.tenant) : "/v1/policy";
     try {
-      const p = await api(`${base}/preview`, { method: "POST", body: { policy: ed.text } });
+      const p = await api(`${base}/preview`, { method: "POST", body: { policy: text } });
       if (seq !== ed.seq) return;
       ed.preview = p;
+      ed.previewOf = text;
       ed.problems = p.problems || [];
     } catch (e) {
       if (seq !== ed.seq) return;
@@ -531,6 +535,11 @@ export function renderPolicy(host, params) {
   async function submitDraft() {
     ed.reason = L.detail.querySelector('[name="reason"]')?.value ?? ed.reason;
     if (!ed.reason.trim()) return toast("A policy change needs a reason", "bad");
+    // What is submitted must be what was checked: re-check a draft edited since.
+    if (!ed.preview || ed.previewOf !== ed.text) {
+      await validateDraft();
+      if (!ed.preview || !ed.preview.valid || ed.previewOf !== ed.text) return toast("The draft has problems; fix them before requesting the change", "bad");
+    }
     const tenantEdit = layer() === "tenant";
     const base = tenantEdit ? tenantBase(st.tenant) : "/v1/policy";
     const curVer = tenantEdit ? (tp && tp.version ? tp.version.version : null) : sp && sp.version ? sp.version.version : null;
@@ -585,8 +594,8 @@ export function renderPolicy(host, params) {
     if (t) return setQuery({ tab: t.dataset.tab === "Rules" ? "" : t.dataset.tab }, { replace: true });
     if (e.target.closest("[data-retry]")) return load();
     if (e.target.closest("[data-edit]")) return setQuery({ edit: "1" });
-    if (e.target.closest("[data-discard]")) { ed.text = null; ed.preview = null; ed.problems = []; ed.step = "edit"; return setQuery({ edit: "" }); }
-    if (e.target.closest("[data-review]") && ed.preview && ed.preview.valid) { ed.step = "review"; return render(); }
+    if (e.target.closest("[data-discard]")) { ed.text = null; ed.preview = null; ed.previewOf = null; ed.problems = []; ed.step = "edit"; return setQuery({ edit: "" }); }
+    if (e.target.closest("[data-review]") && ed.preview && ed.preview.valid && ed.previewOf === ed.text) { ed.step = "review"; return render(); }
     if (e.target.closest("[data-back]")) { ed.step = "edit"; return render(); }
     if (e.target.closest("[data-submit]")) return submitDraft();
     const m = e.target.closest("[data-dry-mode]");
@@ -605,6 +614,10 @@ export function renderPolicy(host, params) {
   L.detail.addEventListener("input", (e) => {
     if (e.target.name === "draft") {
       ed.text = e.target.value;
+      // The preview described the old text: it is stale the moment the text
+      // changes, not 450 ms later.
+      ed.preview = null;
+      ed.previewOf = null;
       clearTimeout(ed.timer);
       ed.timer = setTimeout(validateDraft, 450);
     }
@@ -627,7 +640,14 @@ export function renderPolicy(host, params) {
       const wasEdit = st.edit;
       st = { ...st, ...next };
       if (wasEdit && !st.edit) { ed.text = null; ed.preview = null; ed.problems = []; ed.step = "edit"; }
-      if (reload) { sp = null; tp = null; load(); return; }
+      if (reload) {
+        // Another layer: its refusals filter and its draft are not this one's.
+        st.refTenant = "";
+        clearTimeout(ed.timer);
+        ed.seq++;
+        Object.assign(ed, { text: null, previewOf: null, problems: [], preview: null, checking: false, step: "edit", reason: "", busy: false, error: null });
+        sp = null; tp = null; load(); return;
+      }
       render();
       if (st.tab === "Refusals" && !refusals) loadRefusals();
     },

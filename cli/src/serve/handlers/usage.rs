@@ -60,13 +60,13 @@ pub async fn list_usage(
         since: q
             .since
             .as_deref()
-            .map(parse_when)
+            .map(|s| parse_when(&s.replace(' ', "+")))
             .transpose()
             .map_err(|e| ServeError::BadConfig(format!("since: {e}")))?,
         until: q
             .until
             .as_deref()
-            .map(parse_when)
+            .map(|s| parse_when(&s.replace(' ', "+")))
             .transpose()
             .map_err(|e| ServeError::BadConfig(format!("until: {e}")))?,
         pipeline: q.pipeline,

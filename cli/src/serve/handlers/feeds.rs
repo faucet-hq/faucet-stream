@@ -709,6 +709,7 @@ pub async fn events(
             from: q.from,
             at: q.at,
             limit: q.limit,
+            payloads: false,
         },
     )
     .await

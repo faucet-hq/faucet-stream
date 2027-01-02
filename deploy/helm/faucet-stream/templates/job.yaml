@@ -111,10 +111,14 @@ metadata:
   {{- if .Values.job.helmHook }}
   annotations:
     helm.sh/hook: {{ .Values.job.helmHook }}
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
   {{- end }}
 spec:
   backoffLimit: {{ .Values.job.backoffLimit }}
+  {{- /* only nil and "" are unset; a numeric 0 is a value */}}
+  {{- if not (or (kindIs "invalid" .Values.job.activeDeadlineSeconds) (eq (toString .Values.job.activeDeadlineSeconds) "")) }}
+  activeDeadlineSeconds: {{ .Values.job.activeDeadlineSeconds }}
+  {{- end }}
   {{- /* #1168 R473: only nil and "" are unset; a numeric 0 is a value. */}}
   {{- if not (or (kindIs "invalid" .Values.job.ttlSecondsAfterFinished) (eq (toString .Values.job.ttlSecondsAfterFinished) "")) }}
   ttlSecondsAfterFinished: {{ .Values.job.ttlSecondsAfterFinished }}

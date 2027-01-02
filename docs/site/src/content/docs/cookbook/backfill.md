@@ -30,6 +30,14 @@ Your source must reference at least one scoping token — otherwise every window
 would replay identical data, and the plan is rejected with a typed error
 (`faucet validate` enforces the same whenever a `backfill:` block is present).
 
+A `${now.*}` token scopes a unit only if it changes at least once per window:
+`${now.date}` changes daily, `${now.hour}` hourly, a `strftime` token by its
+finest specifier (`%S` seconds, `%H` hours, `%d` days, `%m` months, `%Y` years).
+A source or destination scoped only by a token coarser than `--window` (hourly
+windows into `out/${now.date}.jsonl`) is refused, naming the token's
+granularity and the window, as an unscoped one is. `${backfill.*}` tokens are
+always per unit.
+
 | Token | Renders as |
 |-------|-----------|
 | `${backfill.start}` / `${backfill.end}` | Window bounds, RFC3339 (half-open: `start` inclusive, `end` exclusive) |
@@ -115,8 +123,18 @@ names it). A newer release can plan a different window for a unit in a zone
 whose rules changed: in `Africa/Casablanca`, which kept UTC from 2026-09-20,
 the 1-day unit `20260919T230000Z` ended at `2026-09-20T23:00Z` under tzdata
 2025b and ends at `2026-09-21T00:00Z` now. The progress marker therefore
-records each finished unit's end (`{"status": "done_range", "end": ...}`) and
-a unit counts as done only with the same end. A marker written by an older
+records each finished unit's window and a unit counts as done only when a finished
+window contains all of it. A marker records finished units one by one (one
+`done_range` entry each) until more than 512 have finished; past that it is
+written in a compact form, merged intervals (`done_spans: [{start, end}]`, UTC —
+contiguous units join into one, so a 10,000-unit backfill keeps a marker of a
+few hundred bytes and each unit's write stays cheap), with a `~v2` sentinel entry
+and a fingerprint of the planned unit boundaries. A marker in the compact form is
+refused by an older release (it does not know the layout), so do not resume a
+large backfill with an older binary; a small one stays readable by older releases.
+A resume whose plan differs from the fingerprint (another window, range or
+time-zone data) warns and still counts a finished interval only where it contains
+a whole window, so nothing unread is skipped. A marker written by an older
 release (`{"status": "done"}`, no end) still counts in UTC, in fixed-offset
 zones and for units outside every period where tzdata 2025b gave the zone
 another offset when its backfill identity has been verified. Other units run

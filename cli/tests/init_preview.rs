@@ -212,6 +212,28 @@ pipeline:
         .expect("preview of a valid csv root should succeed");
 }
 
+/// `${now.*}` in a source path resolves to the current instant in `preview`
+/// as it does in a run (#1190 GAP1-L4): a file named for the year is found.
+#[cfg(all(feature = "source-csv", feature = "sink-stdout"))]
+#[tokio::test]
+async fn preview_resolves_now_tokens_in_the_source_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let year = chrono::Utc::now().format("%Y").to_string();
+    std::fs::write(dir.path().join(format!("in-{year}.csv")), "id\n1\n").unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "version: 1\nname: now_preview\npipeline:\n  source:\n    type: csv\n    config:\n      path: '{}/in-${{now.year}}.csv'\n  sink:\n    type: stdout\n    config: {{}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    preview::run(preview_args(Some(cfg), 2))
+        .await
+        .expect("the ${now.year} token resolves, so the file is found");
+}
+
 #[cfg(all(
     feature = "source-csv",
     feature = "sink-stdout",

@@ -11,6 +11,7 @@
 
 pub mod connect;
 pub mod metrics;
+pub mod secrets;
 pub use crate::serve::vault;
 
 use crate::auth_catalog::AuthCatalog;
@@ -131,11 +132,31 @@ pub async fn scope(state: &ServerState, tenant: &str) -> Result<TenantScope, Ser
                 );
             }
             ConnectionStatus::Active => {
-                let (spec, hosted) = open_connection(&rt, &c)?;
-                if hosted {
-                    operator_connections.insert(c.name.clone());
+                // No vault means no connection can be used: that stays an error.
+                rt.require_vault()?;
+                // One record that cannot be opened (damaged, sealed under
+                // another key) blocks only the rows that name it (#1190
+                // SERVE-API-L25); the record is left as it is, so fixing the
+                // key heals it.
+                match open_connection(&rt, &c) {
+                    Ok((spec, hosted)) => {
+                        if hosted {
+                            operator_connections.insert(c.name.clone());
+                        }
+                        connections.insert(c.name.clone(), spec);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tenant = %tenant,
+                            connection = %c.name,
+                            "a tenant connection cannot be opened: {e}"
+                        );
+                        blocked.insert(
+                            c.name.clone(),
+                            "cannot be opened (check --vault-key / --vault-previous-key)".into(),
+                        );
+                    }
                 }
-                connections.insert(c.name.clone(), spec);
             }
         }
     }
@@ -191,26 +212,10 @@ fn open_connection(rt: &TenantsRuntime, c: &ConnectionRecord) -> Result<(Value, 
             Value::String(provider.client_secret.clone()),
         );
     }
-    register_secrets(&spec);
+    let values = collect_secret_values(&spec);
+    secrets::warn_if_over_limits(&c.tenant, &c.name, &spec);
+    secrets::hold_for_run(&c.tenant, &c.name, values);
     Ok((spec, hosted))
-}
-
-/// Whether a provider-config key holds a credential.
-fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if k.ends_with("_url") || k == "client_id" || k == "token_type" {
-        return false;
-    }
-    [
-        "secret",
-        "token",
-        "password",
-        "key",
-        "credential",
-        "assertion",
-    ]
-    .iter()
-    .any(|needle| k.contains(needle))
 }
 
 /// The shortest tenant-supplied string once registered for redaction.
@@ -219,36 +224,17 @@ fn is_secret_key(key: &str) -> bool {
 )]
 pub const MIN_TENANT_SECRET_LEN: usize = 12;
 
-/// Values under a credential-looking key that are not credentials, and would
-/// mask that word in every tenant's and admin's output if registered (the
-/// redaction set is process-wide).
-const NOT_SECRETS: &[&str] = &[
-    "http", "https", "true", "false", "null", "none", "bearer", "basic", "token", "secret",
-    "password", "default", "client", "admin", "user", "test", "oauth", "oauth2",
-];
+#[cfg(test)]
+use secrets::plausible_secret;
+use secrets::{collect_secret_values, is_secret_key};
 
-/// Whether a credential-keyed value is worth redacting: anything the
-/// registry accepts except a common word.
-fn plausible_secret(s: &str) -> bool {
-    let t = s.trim();
-    !NOT_SECRETS.iter().any(|w| t.eq_ignore_ascii_case(w))
-}
-
-/// Register every credential-looking string in a provider spec for redaction.
+/// Hold every credential-looking string in a provider spec for redaction for
+/// the life of the process (no owning connection; used where a spec is not
+/// stored, and by tests). Connections go through [`secrets::set_connection`].
 pub fn register_secrets(value: &Value) {
-    fn walk(v: &Value, secret: bool) {
-        match v {
-            Value::String(s) if secret && plausible_secret(s) => {
-                crate::secrets::registry::register_protected(s)
-            }
-            Value::Object(m) => m
-                .iter()
-                .for_each(|(k, v)| walk(v, secret || is_secret_key(k))),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, secret)),
-            _ => {}
-        }
+    for v in collect_secret_values(value) {
+        crate::secrets::registry::register_protected(&v);
     }
-    walk(value, false);
 }
 
 fn catalog_builder(state: ServerState, tenant: String, names: BTreeSet<String>) -> CatalogBuilder {
@@ -287,6 +273,11 @@ fn connection_provider(
     spec: &Value,
 ) -> Result<SharedAuthProvider, FaucetError> {
     use sha2::{Digest, Sha256};
+    // A connection deleted or replaced while this tenant had runs in flight
+    // keeps its values redacted until they are done (E-S-3).
+    if secrets::has_retired(tenant) {
+        secrets::watch_until_idle(state, tenant);
+    }
     static SHARED: std::sync::LazyLock<DashMap<String, std::sync::Weak<ReauthWatch>>> =
         std::sync::LazyLock::new(DashMap::new);
     let digest = Sha256::digest(spec.to_string().as_bytes());
@@ -560,6 +551,22 @@ pub async fn active_runs(
         .await
         .map_err(store_err)?;
     Ok(page.runs.len())
+}
+
+/// How many runs of `tenant` are queued, pending, running or sharded, for a
+/// display: one grouped count, not a listing of whole run records (#1190,
+/// SERVE-API-L12). Admission keeps [`active_runs`], which decides.
+pub async fn active_run_count(state: &ServerState, tenant: &str) -> Result<usize, ServeError> {
+    let counts = state
+        .history()
+        .count_by_status(&ListFilter {
+            status: ACTIVE_STATUSES.to_vec(),
+            tenant: Some(tenant.to_string()),
+            ..Default::default()
+        })
+        .await
+        .map_err(store_err)?;
+    Ok(usize::try_from(counts.values().sum::<u64>()).unwrap_or(usize::MAX))
 }
 
 /// Persists an `oauth2_refresh` connection's rotated refresh token back into
@@ -1010,7 +1017,7 @@ async fn mark_failed_grant(
         reason,
         "tenant connection needs re-authorization"
     );
-    metrics::refresh_connection_gauges(state).await;
+    metrics::request_connection_gauge_refresh(state);
     let mut actor = AuthContext::system("tenants");
     actor.tenant = Some(tenant.to_string());
     crate::serve::audit::write_target(
@@ -1332,12 +1339,26 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     // Everything keyed by a run goes before the run records themselves: a
     // retry after a failure here enumerates the runs again, so it still finds
     // their logs, shipping state and catalog entries (#1168 R266).
-    for id in &run_ids {
-        history
-            .delete_run_logs_through(id, u64::MAX - 1)
-            .await
-            .map_err(store_err)?;
-        history.log_ship_forget(id).await.map_err(store_err)?;
+    // Concurrency 8 over chunks of 500 runs: the same statements as a serial
+    // walk, so a crash part-way leaves what a retry enumerates again (#1190,
+    // SERVE-API-L32).
+    use futures::StreamExt as _;
+    for chunk in run_ids.chunks(DELETE_CHUNK) {
+        let done: Vec<Result<(), ServeError>> = futures::stream::iter(chunk.to_vec())
+            .map(|id| {
+                let history = history.clone();
+                async move {
+                    history
+                        .delete_run_logs_through(&id, u64::MAX - 1)
+                        .await
+                        .map_err(store_err)?;
+                    history.log_ship_forget(&id).await.map_err(store_err)
+                }
+            })
+            .buffer_unordered(DELETE_CONCURRENCY)
+            .collect()
+            .await;
+        done.into_iter().collect::<Result<Vec<_>, _>>()?;
     }
 
     let purged = history
@@ -1351,26 +1372,48 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     report.catalog_edges = purged.edges;
     report.catalog_config_snapshots = purged.config_snapshots;
 
-    for id in &run_ids {
-        if matches!(
-            history.delete(id).await.map_err(store_err)?,
-            crate::serve::history::DeleteOutcome::Deleted
-        ) {
-            report.runs += 1;
+    for chunk in run_ids.chunks(DELETE_CHUNK) {
+        let done: Vec<Result<bool, ServeError>> = futures::stream::iter(chunk.to_vec())
+            .map(|id| {
+                let history = history.clone();
+                async move {
+                    Ok(matches!(
+                        history.delete(&id).await.map_err(store_err)?,
+                        crate::serve::history::DeleteOutcome::Deleted
+                    ))
+                }
+            })
+            .buffer_unordered(DELETE_CONCURRENCY)
+            .collect()
+            .await;
+        for deleted in done {
+            if deleted? {
+                report.runs += 1;
+            }
         }
     }
 
-    let changes = history
-        .change_list(&crate::serve::changes::ChangeListFilter {
-            tenant: Some(tenant.to_string()),
-            limit: usize::MAX,
-            ..Default::default()
-        })
-        .await
-        .map_err(store_err)?;
-    for c in changes {
-        if history.change_delete(&c.id).await.map_err(store_err)? {
-            report.change_requests += 1;
+    // Change requests, 500 at a time: a deleted page is gone from the next
+    // listing, and a page that deletes nothing ends the walk.
+    loop {
+        let changes = history
+            .change_list(&crate::serve::changes::ChangeListFilter {
+                tenant: Some(tenant.to_string()),
+                limit: DELETE_CHUNK,
+                ..Default::default()
+            })
+            .await
+            .map_err(store_err)?;
+        let listed = changes.len();
+        let mut removed = 0usize;
+        for c in changes {
+            if history.change_delete(&c.id).await.map_err(store_err)? {
+                removed += 1;
+            }
+        }
+        report.change_requests += removed;
+        if removed == 0 || listed < DELETE_CHUNK {
+            break;
         }
     }
     report.policy_versions = history
@@ -1398,8 +1441,21 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     }
 
     let rt = state.tenants();
+    // One state store per distinct recorded spec, not one per key.
+    let mut stores: std::collections::HashMap<
+        Option<String>,
+        Result<Arc<dyn faucet_core::StateStore>, String>,
+    > = std::collections::HashMap::new();
     for r in history.tenant_state_refs(tenant).await.map_err(store_err)? {
-        match delete_state_key(rt.vault.as_deref(), &r).await {
+        if !stores.contains_key(&r.spec) {
+            let built = open_state_store(rt.vault.as_deref(), &r).await;
+            stores.insert(r.spec.clone(), built);
+        }
+        let outcome = match &stores[&r.spec] {
+            Ok(store) => delete_state_key(store.as_ref(), &r).await,
+            Err(why) => Err(why.clone()),
+        };
+        match outcome {
             Ok(()) => report.state_keys_deleted += 1,
             Err(why) => report
                 .state_keys_not_deleted
@@ -1408,7 +1464,8 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     }
 
     history.tenant_delete(tenant).await.map_err(store_err)?;
-    metrics::refresh_connection_gauges(state).await;
+    secrets::clear_tenant(tenant);
+    metrics::request_connection_gauge_refresh(state);
     Ok(report)
 }
 
@@ -1437,11 +1494,25 @@ async fn delete_dataset_trigger_state(
     Ok(deleted)
 }
 
-async fn delete_state_key(vault: Option<&Vault>, r: &TenantStateRef) -> Result<(), String> {
+/// The state store a recorded spec names.
+async fn open_state_store(
+    vault: Option<&Vault>,
+    r: &TenantStateRef,
+) -> Result<Arc<dyn faucet_core::StateStore>, String> {
     let spec = decode_state_spec(vault, r.spec.as_deref(), &r.tenant)?;
-    let store = crate::state::build_state_store(&spec)
+    crate::state::build_state_store(&spec)
         .await
-        .map_err(|e| format!("building its state store: {e}"))?;
+        .map_err(|e| format!("building its state store: {e}"))
+}
+
+/// Runs deleted at once, and runs per chunk, when a tenant is deleted.
+const DELETE_CONCURRENCY: usize = 8;
+const DELETE_CHUNK: usize = 500;
+
+async fn delete_state_key(
+    store: &dyn faucet_core::StateStore,
+    r: &TenantStateRef,
+) -> Result<(), String> {
     let mut keys = vec![r.key.clone()];
     let base = faucet_core::StateKey::from_rendered(r.key.as_str());
     keys.extend(
@@ -1570,6 +1641,37 @@ mod tests {
         ));
         let v = state.tenants().vault.clone().unwrap();
         (state, v)
+    }
+
+    /// #1190 SERVE-API-L25: a connection sealed under another key blocks only
+    /// the rows that name it; the tenant's other connections still open.
+    #[tokio::test]
+    async fn an_unopenable_connection_blocks_only_its_own_name() {
+        let (state, v) = state_with_vault();
+        state
+            .history()
+            .tenant_insert(&tenant("acme"))
+            .await
+            .unwrap();
+        let good = serde_json::json!({"type": "static", "config": {"token": "abcdefgh-good"}});
+        state
+            .history()
+            .connection_upsert(&conn(&v, "acme", "good", good))
+            .await
+            .unwrap();
+        let other = Vault::new("fedcba9876543210fedcba9876543210", &[]).unwrap();
+        let bad = serde_json::json!({"type": "static", "config": {"token": "abcdefgh-bad"}});
+        state
+            .history()
+            .connection_upsert(&conn(&other, "acme", "bad", bad))
+            .await
+            .unwrap();
+        let scope = scope(&state, "acme").await.expect("the tenant still loads");
+        assert!(scope.connections.contains_key("good"));
+        assert!(!scope.connections.contains_key("bad"));
+        let why = scope.blocked.get("bad").expect("the bad one is blocked");
+        assert!(why.contains("cannot be opened"), "{why}");
+        assert!(!why.contains("abcdefgh"), "no secret in the reason: {why}");
     }
 
     /// Reads a connection as it was before a concurrent reconnect.
@@ -3445,7 +3547,8 @@ mod tests {
             spec: Some(format!("plain:{spec}")),
             store: None,
         };
-        delete_state_key(None, &r).await.unwrap();
+        let opened = open_state_store(None, &r).await.unwrap();
+        delete_state_key(opened.as_ref(), &r).await.unwrap();
         for k in [
             key.to_string(),
             format!("{key}::__sla__"),
@@ -3456,6 +3559,6 @@ mod tests {
             assert_eq!(store.get(&k).await.unwrap(), None, "{k}");
         }
         let unrecorded = TenantStateRef { spec: None, ..r };
-        assert!(delete_state_key(None, &unrecorded).await.is_err());
+        assert!(open_state_store(None, &unrecorded).await.is_err());
     }
 }

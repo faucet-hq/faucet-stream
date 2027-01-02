@@ -94,6 +94,14 @@ pub struct TenantView {
     pub notifications_error: Option<String>,
 }
 
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Mark the tenant list changed: a tenant or connection write made through
+/// this process rebuilds the cached list at once.
+fn touched() {
+    WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 async fn view(state: &ServerState, mut tenant: TenantRecord) -> Result<TenantView, ServeError> {
     let (plain, notifications_error) = match tenants::open_notifications(&state.tenants(), &tenant)
     {
@@ -110,7 +118,7 @@ async fn view(state: &ServerState, mut tenant: TenantRecord) -> Result<TenantVie
         .iter()
         .map(ConnectionView::from)
         .collect();
-    let active_runs = tenants::active_runs(state, &tenant.id, 1000).await?;
+    let active_runs = tenants::active_run_count(state, &tenant.id).await?;
     Ok(TenantView {
         tenant,
         connections,
@@ -158,6 +166,15 @@ pub async fn create_tenant(
     Json(body): Json<CreateTenant>,
 ) -> Result<(StatusCode, Json<TenantView>), ServeError> {
     validate_tenant_id(&body.id).map_err(ServeError::BadConfig)?;
+    // A new id may not hold `--` (a SQL line comment): the id is placed into
+    // queries through `${tenant.id}`. Existing ids keep working everywhere
+    // but in SQL text, where the binding refuses them by name (#1190 CLI-RUN-L9).
+    if body.id.contains("--") {
+        return Err(ServeError::BadConfig(format!(
+            "tenant id '{}' must not contain `--`",
+            body.id
+        )));
+    }
     check_fields(&body.limits, &body.notifications)?;
     screen_notifications(&state, &body.notifications)?;
     let history = state.history();
@@ -177,12 +194,14 @@ pub async fn create_tenant(
     tenants::seal_notifications(&state.tenants(), &mut rec, body.notifications)?;
     // Insert only when the id is free: a concurrent create must not be
     // overwritten (#1168 R263).
+    touched();
     if !history.tenant_insert(&rec).await.map_err(store_err)? {
         return Err(ServeError::Conflict(format!(
             "tenant '{}' already exists",
             rec.id
         )));
     }
+    touched();
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &rec.id),
@@ -198,14 +217,47 @@ pub async fn create_tenant(
 pub async fn list_tenants(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
-) -> Result<Json<Vec<TenantView>>, ServeError> {
-    let mut out = Vec::new();
-    for t in state.history().tenant_list().await.map_err(store_err)? {
-        if actor.sees_tenant(Some(&t.id)) {
-            out.push(view(&state, t).await?);
-        }
-    }
-    Ok(Json(out))
+) -> Result<Json<Value>, ServeError> {
+    // Each tenant's view costs a few reads, and the console polls this every
+    // 15 s per open tab: the composed list is kept for a few seconds per
+    // scope and rebuilt at once by a write made through this process (a
+    // display read; E-P-1).
+    let scope = actor.tenant.clone().unwrap_or_else(|| "*".into());
+    let views = state
+        .caches()
+        .tenant_views
+        .get_within(
+            scope,
+            WRITES.load(std::sync::atomic::Ordering::SeqCst),
+            crate::serve::read_cache::BUILD_LIMIT,
+            || ServeError::Unavailable("the tenants could not be read in time".into()),
+            || tenant_views(&state, &actor),
+        )
+        .await?;
+    Ok(Json(views.as_ref().clone()))
+}
+
+async fn tenant_views(state: &ServerState, actor: &AuthContext) -> Result<Value, ServeError> {
+    use futures::StreamExt;
+    let visible: Vec<TenantRecord> = state
+        .history()
+        .tenant_list()
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .filter(|t| actor.sees_tenant(Some(&t.id)))
+        .collect();
+    // Each view costs a few reads: bounded concurrency, order kept (#1190, SERVE-API-L12).
+    let views: Vec<Result<TenantView, ServeError>> = futures::stream::iter(visible)
+        .map(|t| {
+            let state = state.clone();
+            async move { view(&state, t).await }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    let views = views.into_iter().collect::<Result<Vec<_>, _>>()?;
+    serde_json::to_value(views).map_err(|e| ServeError::Internal(format!("tenant list: {e}")))
 }
 
 pub async fn get_tenant(
@@ -234,6 +286,17 @@ pub struct PatchTenant {
 }
 
 pub async fn patch_tenant(
+    state: State<ServerState>,
+    actor: Extension<AuthContext>,
+    tenant: Path<String>,
+    body: Json<PatchTenant>,
+) -> Result<Json<TenantView>, ServeError> {
+    let out = patch_tenant_inner(state, actor, tenant, body).await;
+    touched();
+    out
+}
+
+async fn patch_tenant_inner(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
     Path(tenant): Path<String>,
@@ -311,7 +374,9 @@ pub async fn delete_tenant(
     Extension(actor): Extension<AuthContext>,
     Path(tenant): Path<String>,
 ) -> Result<Json<tenants::DeleteReport>, ServeError> {
+    touched();
     let report = tenants::delete_tenant(&state, &tenant).await?;
+    touched();
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &tenant),
@@ -378,8 +443,33 @@ async fn store_connection(
     )?;
     faucet_auth::build_provider(&provider)
         .map_err(|e| ServeError::BadConfig(format!("provider: {e}")))?;
-    tenants::register_secrets(&provider);
+    tenants::secrets::check_new_spec(tenant, name, &provider).map_err(|m| {
+        if m.starts_with("credential capacity") {
+            ServeError::Unavailable(m)
+        } else {
+            ServeError::Unprocessable {
+                message: m,
+                details: None,
+            }
+        }
+    })?;
     let history = state.history();
+    if must_be_new {
+        let held = history
+            .connection_list(tenant)
+            .await
+            .map_err(store_err)?
+            .len();
+        if held >= tenants::secrets::MAX_CONNECTIONS_PER_TENANT {
+            return Err(ServeError::Unprocessable {
+                message: format!(
+                    "tenant '{tenant}' already has {held} connections; the limit is {}",
+                    tenants::secrets::MAX_CONNECTIONS_PER_TENANT
+                ),
+                details: None,
+            });
+        }
+    }
     let existing = if must_be_new {
         None
     } else {
@@ -420,7 +510,16 @@ async fn store_connection(
             "tenant '{tenant}' already has a connection '{name}' (use PUT to replace it)"
         )));
     }
-    tenants::metrics::refresh_connection_gauges(state).await;
+    // The stored record now holds these values: keep them redacted (and free
+    // what a replaced record held).
+    tenants::secrets::set_connection(
+        tenant,
+        name,
+        tenants::secrets::collect_secret_values(&provider),
+    );
+    tenants::secrets::release_when_idle(state, tenant).await;
+    touched();
+    tenants::metrics::request_connection_gauge_refresh(state);
     crate::serve::audit::write_target(
         state,
         &for_tenant(actor, tenant),
@@ -495,7 +594,10 @@ pub async fn delete_connection(
     {
         return Err(ServeError::NotFound);
     }
-    tenants::metrics::refresh_connection_gauges(&state).await;
+    tenants::secrets::clear_connection(&tenant, &name);
+    tenants::secrets::release_when_idle(&state, &tenant).await;
+    touched();
+    tenants::metrics::request_connection_gauge_refresh(&state);
     crate::serve::audit::write_target(
         &state,
         &for_tenant(&actor, &tenant),
@@ -739,6 +841,7 @@ pub async fn fan_out(
     let (targets, mut results) = resolve_tenants(state, &body.tenants).await?;
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut set = tokio::task::JoinSet::new();
+    let mut names: std::collections::HashMap<tokio::task::Id, String> = Default::default();
     for tenant in targets {
         let permit = sem
             .clone()
@@ -756,7 +859,8 @@ pub async fn fan_out(
         if let Some(k) = &trigger.idempotency_key {
             trigger.idempotency_key = Some(format!("{k}:{tenant}"));
         }
-        set.spawn(async move {
+        let name = tenant.clone();
+        let handle = set.spawn(async move {
             let _permit = permit;
             let outcome = trigger_template(
                 state,
@@ -792,15 +896,42 @@ pub async fn fan_out(
                 },
             }
         });
+        names.insert(handle.id(), name);
     }
-    while let Some(r) = set.join_next().await {
-        match r {
-            Ok(res) => results.push(res),
-            Err(e) => tracing::error!(error = %e, "fan-out task panicked"),
-        }
-    }
+    collect_fanout(set, names, &mut results).await;
     results.sort_by(|a, b| a.tenant.cmp(&b.tenant));
     Ok(results)
+}
+
+/// Drain a fan-out's tasks into `results`. A task that did not finish (a
+/// panic) still yields its tenant's row: its run may or may not have been
+/// accepted, so the row says so (the per-tenant idempotency key makes a retry
+/// safe) instead of the tenant silently missing from the answer.
+async fn collect_fanout(
+    mut set: tokio::task::JoinSet<FanoutResult>,
+    names: std::collections::HashMap<tokio::task::Id, String>,
+    results: &mut Vec<FanoutResult>,
+) {
+    while let Some(r) = set.join_next_with_id().await {
+        match r {
+            Ok((_, res)) => results.push(res),
+            Err(e) => {
+                tracing::error!(error = %e, "fan-out task did not finish");
+                let tenant = names.get(&e.id()).cloned().unwrap_or_default();
+                results.push(FanoutResult {
+                    tenant,
+                    status: "failed".into(),
+                    run_id: None,
+                    change_id: None,
+                    reason: Some(
+                        "internal error: outcome unknown, the task for this tenant did not \
+                         finish; check its runs (retrying with the same idempotency key is safe)"
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
 }
 
 pub async fn fanout_template(
@@ -859,5 +990,34 @@ mod tests {
             (s.status.as_str(), s.reason.as_deref()),
             ("skipped", Some("why"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_fanout_task_still_reports_its_tenant() {
+        let mut set = tokio::task::JoinSet::new();
+        let mut names = std::collections::HashMap::new();
+        let ok = set.spawn(async { FanoutResult::skipped("good", "fine") });
+        names.insert(ok.id(), "good".to_string());
+        let bad = set.spawn(async {
+            if true {
+                panic!("boom");
+            }
+            FanoutResult::skipped("bad", "unreachable")
+        });
+        names.insert(bad.id(), "bad".to_string());
+        let mut results = Vec::new();
+        collect_fanout(set, names, &mut results).await;
+        results.sort_by(|a, b| a.tenant.cmp(&b.tenant));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].tenant, "bad");
+        assert_eq!(results[0].status, "failed");
+        assert!(
+            results[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("outcome unknown")
+        );
+        assert_eq!(results[1].tenant, "good");
     }
 }

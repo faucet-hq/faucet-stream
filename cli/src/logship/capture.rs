@@ -87,11 +87,45 @@ pub fn on_record<S>(
     }
 }
 
+/// The most a captured event formats before it is cut: twice the line cap
+/// (`logship::truncate_line`), so what the cap keeps is always formatted in
+/// full, while a multi-megabyte field costs 32 KiB, not its whole size, and the
+/// redaction pass runs over bounded text (#1190 G-CLI-OTHER-A-L5).
+const FORMAT_BUDGET: usize = 32 * 1024;
+
+/// A string that stops growing at a budget (on a character boundary) and then
+/// fails further writes, so a formatter producing more stops early.
+#[derive(Default)]
+struct BoundedString {
+    text: String,
+    full: bool,
+}
+
+impl std::fmt::Write for BoundedString {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.full {
+            return Err(std::fmt::Error);
+        }
+        let room = FORMAT_BUDGET.saturating_sub(self.text.len());
+        if s.len() <= room {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&s[..end]);
+        self.full = true;
+        Err(std::fmt::Error)
+    }
+}
+
 /// Formats an event's fields: the `message`, then the other `key=value` fields.
 #[derive(Default)]
 struct EventLineVisitor {
-    message: String,
-    fields: String,
+    message: BoundedString,
+    fields: BoundedString,
 }
 
 impl Visit for EventLineVisitor {
@@ -138,8 +172,8 @@ where
     let mut v = EventLineVisitor::default();
     event.record(&mut v);
     let meta = event.metadata();
-    let mut body = v.message;
-    body.push_str(&v.fields);
+    let mut body = v.message.text;
+    body.push_str(&v.fields.text);
     // A NUL is unstorable in a Postgres TEXT column and breaks an OTLP string.
     let body = crate::logship::no_nul(body);
     let redacted = match crate::secrets::registry::redact(&body) {
@@ -240,6 +274,40 @@ mod tests {
         fn on_event(&self, e: &Event<'_>, ctx: Context<'_, S>) {
             self.0.lock().unwrap().push(capture(e, &ctx));
         }
+    }
+
+    #[test]
+    fn a_huge_field_is_formatted_only_up_to_the_budget_on_a_char_boundary() {
+        use std::fmt::Write;
+        let mut bounded = BoundedString::default();
+        let unit = "é".repeat(10_000); // 20,000 bytes
+        assert!(write!(bounded, "{unit}").is_ok());
+        assert!(
+            write!(bounded, "{unit}").is_err(),
+            "the second write crosses the budget"
+        );
+        assert!(bounded.full);
+        assert!(bounded.text.len() <= FORMAT_BUDGET);
+        assert!(std::str::from_utf8(bounded.text.as_bytes()).is_ok());
+        assert!(
+            write!(bounded, "more").is_err(),
+            "a full string takes nothing"
+        );
+        // Captured through the layer: a 10 MiB field costs the budget, and the
+        // line cap still holds.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Grab(seen.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let huge = "x".repeat(10 * 1024 * 1024);
+            tracing::info!(payload = %huge, "big event");
+        });
+        let events = seen.lock().unwrap();
+        assert!(
+            events[0].body.len() <= crate::logship::MAX_LINE_BYTES + 64,
+            "{}",
+            events[0].body.len()
+        );
+        assert!(events[0].body.starts_with("big event payload="));
     }
 
     #[test]

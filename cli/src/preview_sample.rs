@@ -199,6 +199,27 @@ pub async fn probe_first_record(
     }
 }
 
+/// The most serialized bytes of sampled records one MCP preview returns.
+pub const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// Keep the leading records whose serialized size fits `budget` bytes (always
+/// at least none past the budget), returning them with the number cut. The
+/// budget is taken down by what was kept, so several sources can share one.
+pub fn cap_records(records: Vec<Value>, budget: &mut usize) -> (Vec<Value>, usize) {
+    let total = records.len();
+    let mut kept = Vec::with_capacity(total);
+    for record in records {
+        let size = serde_json::to_string(&record).map_or(0, |t| t.len());
+        if size > *budget {
+            break;
+        }
+        *budget -= size;
+        kept.push(record);
+    }
+    let omitted = total - kept.len();
+    (kept, omitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

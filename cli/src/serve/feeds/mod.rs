@@ -357,8 +357,12 @@ pub struct FeedBytes {
 /// How long a published [`FeedBytes`] answers for the feed.
 const BYTES_MAX_AGE: Duration = Duration::from_secs(60);
 
-/// What `/readyz` reports about feeds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub use crate::serve::opaque_id;
+
+/// What `/readyz` reports about feeds. It serializes each list as opaque ids
+/// (see [`opaque_id`]) with a `*_count` beside it; the in-process struct keeps
+/// the names for the overview and tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Readiness {
     pub started: bool,
     pub store_ok: bool,
@@ -367,12 +371,34 @@ pub struct Readiness {
     pub held: Vec<String>,
     /// Feeds whose signature secret this server cannot open: they refuse
     /// every ingest request with `503`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub secret_unreadable: Vec<String>,
     /// Feeds whose events are in another feed store than the one they name:
     /// they receive and deliver nothing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub store_moved: Vec<String>,
+}
+
+impl Serialize for Readiness {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let ids = |v: &[String]| v.iter().map(|n| opaque_id(n)).collect::<Vec<_>>();
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("started", &self.started)?;
+        m.serialize_entry("store_ok", &self.store_ok)?;
+        m.serialize_entry("feeds", &self.feeds)?;
+        m.serialize_entry("stalled", &ids(&self.stalled))?;
+        m.serialize_entry("stalled_count", &self.stalled.len())?;
+        m.serialize_entry("held", &ids(&self.held))?;
+        m.serialize_entry("held_count", &self.held.len())?;
+        if !self.secret_unreadable.is_empty() {
+            m.serialize_entry("secret_unreadable", &ids(&self.secret_unreadable))?;
+            m.serialize_entry("secret_unreadable_count", &self.secret_unreadable.len())?;
+        }
+        if !self.store_moved.is_empty() {
+            m.serialize_entry("store_moved", &ids(&self.store_moved))?;
+            m.serialize_entry("store_moved_count", &self.store_moved.len())?;
+        }
+        m.end()
+    }
 }
 
 /// The ids of a `--feeds` file feed, kept in the run history's settings so

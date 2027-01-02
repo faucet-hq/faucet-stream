@@ -1188,12 +1188,53 @@ fn rules_met_independently(kind: ChangeKind) -> bool {
     matches!(kind, ChangeKind::Schedule | ChangeKind::Feed)
 }
 
+/// Longest approval window accepted (ten years): beyond it `expires_at`
+/// arithmetic would wrap or leave chrono's range (#1190 SERVE-API-L20).
+pub const MAX_APPROVAL_EXPIRY_SECS: u64 = 315_360_000;
+
+/// `now + window`, checked; never panics.
+fn expiry_instant(
+    now: chrono::DateTime<Utc>,
+    window: std::time::Duration,
+) -> Result<chrono::DateTime<Utc>, ServeError> {
+    i64::try_from(window.as_secs())
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .and_then(|d| now.checked_add_signed(d))
+        .ok_or_else(|| ServeError::Internal("approval window out of range".into()))
+}
+
 /// Serializes every transition of one change request within this process.
-fn change_lock(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<
-        dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
-    > = std::sync::LazyLock::new(dashmap::DashMap::new);
-    LOCKS.entry(id.to_string()).or_default().clone()
+type ChangeLocks = dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>;
+
+fn change_locks() -> &'static ChangeLocks {
+    static LOCKS: std::sync::LazyLock<ChangeLocks> = std::sync::LazyLock::new(ChangeLocks::new);
+    &LOCKS
+}
+
+/// A held per-change lock. Dropping it releases the lock and removes the map
+/// entry when nobody else holds or awaits it, so the map only ever holds the
+/// changes being decided right now (#1190 SERVE-API-L8).
+struct ChangeGuard {
+    id: String,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for ChangeGuard {
+    fn drop(&mut self) {
+        // Release first: the guard owns one `Arc`, the map another. A waiter
+        // holds a third, so its entry stays.
+        self.held.take();
+        change_locks().remove_if(&self.id, |_, m| std::sync::Arc::strong_count(m) == 1);
+    }
+}
+
+async fn change_lock(id: &str) -> ChangeGuard {
+    let mutex = change_locks().entry(id.to_string()).or_default().clone();
+    ChangeGuard {
+        id: id.to_string(),
+        held: Some(mutex.lock_owned().await),
+    }
 }
 
 /// How long an `approved` request may sit unexecuted before the sweep treats
@@ -1319,7 +1360,7 @@ pub async fn create(
         rejection: None,
         created_at: now,
         updated_at: now,
-        expires_at: now + chrono::Duration::seconds(state.approval_expiry().as_secs() as i64),
+        expires_at: expiry_instant(now, state.approval_expiry())?,
         run_id: None,
         template: None,
         error: None,
@@ -1677,8 +1718,7 @@ pub async fn approve(
     id: &str,
     comment: Option<String>,
 ) -> Result<ChangeRequest, ServeError> {
-    let lock = change_lock(id);
-    let _held = lock.lock().await;
+    let _held = change_lock(id).await;
     let mut change = get(state, id).await?;
     if let Err(refusal) = approver_verdict(state, actor, &change) {
         if matches!(refusal, Refusal::Forbidden(_) | Refusal::Scope(_)) {
@@ -1745,8 +1785,7 @@ pub async fn reject(
     id: &str,
     reason: String,
 ) -> Result<ChangeRequest, ServeError> {
-    let lock = change_lock(id);
-    let _held = lock.lock().await;
+    let _held = change_lock(id).await;
     let mut change = get(state, id).await?;
     reject_verdict(state, actor, &change).map_err(Refusal::into_error)?;
     change.status = ChangeStatus::Rejected;
@@ -2287,9 +2326,7 @@ async fn execute_template_delete(
     plan: &ChangePlan,
 ) -> Result<(Option<String>, Option<TemplateOutcome>), ServeError> {
     let target = planned_version(plan, "delete");
-    let removed = state
-        .history()
-        .template_delete(&body.id, target)
+    let removed = crate::templates::store::delete(&state.history(), &body.id, target)
         .await
         .map_err(ServeError::from)?;
     if removed == 0 {
@@ -2430,12 +2467,43 @@ pub async fn counts(
     state: &ServerState,
     filter: &ChangeListFilter,
 ) -> Result<crate::serve::history::StatusCounts, ServeError> {
-    expire_due(state).await;
+    // The console polls this from every open tab. The expiry loop already
+    // sweeps every 60 seconds, so a sweep here (10,000 decoded bodies plus the
+    // approved reconcile) runs at most once per `COUNTS_SWEEP_EVERY` per
+    // history instead of once per request (#1190 SERVE-API-M2).
+    if counts_sweep_due(state) {
+        expire_due(state).await;
+    }
     state
         .history()
         .change_counts(filter)
         .await
         .map_err(store_err)
+}
+
+/// How often [`counts`] may run the expiry sweep itself.
+const COUNTS_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a [`counts`] call should sweep now: at most once per
+/// [`COUNTS_SWEEP_EVERY`] for each history (keyed by the handle, so two servers
+/// in one process do not share the budget).
+fn counts_sweep_due(state: &ServerState) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<std::collections::HashMap<usize, Instant>>> = OnceLock::new();
+    let key = std::sync::Arc::as_ptr(&state.history()) as *const () as usize;
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match last.get(&key) {
+        Some(t) if now.duration_since(*t) < COUNTS_SWEEP_EVERY => false,
+        _ => {
+            last.insert(key, now);
+            true
+        }
+    }
 }
 
 /// Expire every pending request past its window. Returns how many lapsed.
@@ -2496,8 +2564,7 @@ pub async fn reconcile_stale_approved(state: &ServerState) -> usize {
     let cutoff = Utc::now() - STALE_APPROVED;
     let mut n = 0;
     for c in approved.into_iter().filter(|c| c.updated_at <= cutoff) {
-        let lock = change_lock(&c.id);
-        let _held = lock.lock().await;
+        let _held = change_lock(&c.id).await;
         let Ok(c) = load(state, &c.id).await else {
             continue;
         };
@@ -2561,6 +2628,45 @@ pub async fn expiry_loop(
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    /// #1190 SERVE-API-M2: the counts read sweeps at most once per window per
+    /// history, and another history has its own window.
+    #[test]
+    fn the_counts_sweep_is_rate_limited_per_history() {
+        let a = crate::serve::test_support::test_state();
+        let b = crate::serve::test_support::test_state();
+        assert!(counts_sweep_due(&a));
+        assert!(!counts_sweep_due(&a));
+        assert!(counts_sweep_due(&b));
+    }
+
+    #[test]
+    fn expiry_instant_is_checked() {
+        let now = Utc::now();
+        let ok = super::expiry_instant(now, std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(ok - now, chrono::TimeDelta::seconds(60));
+        assert!(super::expiry_instant(now, std::time::Duration::from_secs(u64::MAX)).is_err());
+    }
+
+    #[tokio::test]
+    async fn change_lock_map_is_emptied_and_still_excludes() {
+        for i in 0..200 {
+            let g = super::change_lock(&format!("lk-{i}")).await;
+            drop(g);
+        }
+        assert!(
+            super::change_locks()
+                .iter()
+                .all(|e| !e.key().starts_with("lk-"))
+        );
+        let first = super::change_lock("lk-same").await;
+        let waiter = tokio::spawn(async { super::change_lock("lk-same").await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        drop(waiter.await.unwrap());
+        assert!(super::change_locks().get("lk-same").is_none());
+    }
+
     use super::*;
 
     #[test]

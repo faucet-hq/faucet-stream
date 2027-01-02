@@ -53,18 +53,17 @@ export async function renderOverview(host, params) {
     const t = withTenant(new URLSearchParams());
     const other = range === "24h" ? "7d" : "24h";
     const runSince = new Date(Date.now() - (range === "24h" ? 1 : 7) * 86400000).toISOString();
-    const [ov, ovOther, active, failed, any, changes, templates] = await Promise.all([
+    const [ov, ovOther, active, failed, any, changes] = await Promise.all([
       api(`/v1/overview?${new URLSearchParams({ ...Object.fromEntries(t), since: range, bucket: range === "24h" ? "hour" : "day" })}`).catch((e) => (e.status === 404 ? null : Promise.reject(e))),
       otherOverview(t, other),
       safe(api(`/v1/runs?${withTenant(new URLSearchParams({ status: ACTIVE, limit: "6" }))}`)),
       safe(api(`/v1/runs?${withTenant(new URLSearchParams({ status: "failed", since: runSince, limit: "5", counts: "true" }))}`)),
       safe(api(`/v1/runs?${withTenant(new URLSearchParams({ limit: "1", counts: "true" }))}`)),
       safe(api(`/v1/changes?${withTenant(new URLSearchParams({ limit: "3" }))}`)),
-      safe(api("/v1/templates")),
     ]);
     let fallback = null;
     if (!ov) fallback = await safe(api(`/v1/runs?${withTenant(new URLSearchParams({ since: runSince, limit: "500" }))}`));
-    return { ov, ovOther, active, failed, any, changes, templates, fallback, at: new Date().toISOString() };
+    return { ov, ovOther, active, failed, any, changes, fallback, at: new Date().toISOString() };
   }
   async function refresh() {
     try { data = await load(); err = null; } catch (e) { err = e; }
@@ -117,7 +116,7 @@ export async function renderOverview(host, params) {
       out.push({ tone: "warn", what: html`${lnk(datasetName(d.uri), href.dataset(d.id), false, d.uri)} stale · no success since ${fmtAge(d.last_success)}`, where: "dataset", at: d.last_success, go: btn("Open", { cls: "sm", href: href.dataset(d.id) }) });
     }
     for (const c of (a.pending_changes && a.pending_changes.items) || []) {
-      out.push({ tone: "warn", what: html`${lnk(`${c.kind.replace("_", " ")} by ${c.requester}`, href.change(c.id))} awaits approval`, where: "change", at: c.created_at, go: btn("Review", { cls: "sm", href: href.change(c.id) }) });
+      out.push({ tone: "warn", what: html`${lnk(`${c.kind.replace(/_/g, " ")} by ${c.requester}`, href.change(c.id))} awaits approval`, where: "change", at: c.created_at, go: btn("Review", { cls: "sm", href: href.change(c.id) }) });
     }
     for (const t of (a.unhealthy_triggers && a.unhealthy_triggers.items) || []) {
       out.push({ tone: "warn", what: html`${lnk(t.name, href.trigger(t.name))} ${t.kind} trigger failing · ${fmtInt(t.consecutive_failures)}×`, where: "trigger", at: null, go: btn("Open", { cls: "sm", href: href.trigger(t.name) }) });
@@ -188,7 +187,7 @@ export async function renderOverview(host, params) {
       ? html`<div class="ov-rows">${cs.slice(0, 3).map((c) => {
           const [t, s] = tone[c.status] || ["", ""];
           const votes = c.required_approvals ? `${fmtInt((c.approvals || []).length)} of ${fmtInt(c.required_approvals)} approvals` : "";
-          return row(ring(t, s), c.reason || `${c.kind.replace("_", " ")} ${c.id.slice(0, 8)}`, since(c.created_at), meta(c.status === "pending" ? "needs approval" : c.status, c.status === "pending" ? votes : c.kind.replace("_", " "), c.requester ? `by ${c.requester}` : ""), { href: href.change(c.id), id: c.id });
+          return row(ring(t, s), c.reason || `${c.kind.replace(/_/g, " ")} ${c.id.slice(0, 8)}`, since(c.created_at), meta(c.status === "pending" ? "needs approval" : c.status, c.status === "pending" ? votes : c.kind.replace(/_/g, " "), c.requester ? `by ${c.requester}` : ""), { href: href.change(c.id), id: c.id });
         })}</div>`
       : html`<div class="empty-line">No change requests. Runs and template launches that need approval wait here.</div>`;
     return card({ icon: "changes", title: "Change requests", right: lnk("Changes", href.changes()), body });
@@ -214,17 +213,14 @@ export async function renderOverview(host, params) {
   }
 
   function templates() {
-    const raw0 = data.templates;
-    const ts = (raw0 && (raw0.templates || raw0)) || [];
-    if (!Array.isArray(ts)) return "";
-    const st = (t) => t.state || {};
-    const launched = ts.filter((t) => st(t).status === "launched").length;
-    const draft = ts.filter((t) => st(t).status === "draft").length;
-    const failing = ts.filter((t) => (st(t).test_status || {})[st(t).newest] === "failing").length;
-    const ready = ts.filter((t) => st(t).status !== "deprecated" && st(t).newest && st(t).newest !== st(t).stable && (st(t).test_status || {})[st(t).newest] === "passing");
-    return card({ icon: "tpl", title: "Templates", right: lnk("Templates", href.templates()), body: ts.length ? grid(2, [
-      kv("Launched", fmtInt(launched), [draft && `${fmtInt(draft)} draft`, failing && `${fmtInt(failing)} failing tests`].filter(Boolean).join(" · ") || "none waiting"),
-      kv("Ready to launch", fmtInt(ready.length), ready.length ? join(ready.slice(0, 2).map((t) => html`${lnk(t.id, href.template(t.id))} v${st(t).newest}`), " · ") : "newest versions are live"),
+    // Counted on the server (`templates` in the overview response), so this
+    // page does not fetch every template document to show four numbers.
+    const c = data.ov && data.ov.templates;
+    if (!c) return "";
+    const ready = c.ready || [];
+    return card({ icon: "tpl", title: "Templates", right: lnk("Templates", href.templates()), body: c.registered ? grid(2, [
+      kv("Launched", fmtInt(c.launched), [c.draft && `${fmtInt(c.draft)} draft`, c.failing_tests && `${fmtInt(c.failing_tests)} failing tests`].filter(Boolean).join(" · ") || "none waiting"),
+      kv("Ready to launch", fmtInt(c.ready_to_launch), ready.length ? join(ready.slice(0, 2).map((t) => html`${lnk(t.id, href.template(t.id))} v${t.newest}`), " · ") : "newest versions are live"),
     ]) : html`<div class="empty-line">No templates registered.</div>` });
   }
 
@@ -251,8 +247,7 @@ export async function renderOverview(host, params) {
       return;
     }
     const everRan = data.any && ((data.any.runs || []).length || (data.any.counts && Object.values(data.any.counts).some(Boolean)));
-    const ts = data.templates && (data.templates.templates || data.templates);
-    const hasTemplates = Array.isArray(ts) && ts.length;
+    const hasTemplates = !!(data.ov && data.ov.templates && data.ov.templates.registered);
     const cs0 = Array.isArray(data.changes) ? data.changes : (data.changes && data.changes.changes) || [];
     const awaiting = cs0.length || ((data.ov && data.ov.attention && data.ov.attention.pending_changes && data.ov.attention.pending_changes.count) || 0);
     if (!everRan && !hasTemplates && !awaiting && !(data.ov && data.ov.freshness && data.ov.freshness.datasets)) {

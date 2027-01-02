@@ -6,11 +6,17 @@
 //! the child at a `${file:...}` fixture if you need to drive it standalone.
 
 use crate::cli::PreviewArgs;
-use crate::config::PipelineConfig;
 use crate::error::{CliError, CliResult};
+// Used only by the `sink-stdout` build's `run` (the other build refuses).
+#[cfg(feature = "sink-stdout")]
+use crate::config::PipelineConfig;
+#[cfg(feature = "sink-stdout")]
 use crate::expand::{NodeRole, expand};
+#[cfg(feature = "sink-stdout")]
 use crate::registry::build_source;
+#[cfg(feature = "sink-stdout")]
 use crate::transforms::compile_transforms;
+#[cfg(feature = "sink-stdout")]
 use faucet_core::stage::compile_stage;
 
 #[cfg(feature = "sink-stdout")]
@@ -58,6 +64,9 @@ pub async fn run(args: PreviewArgs) -> CliResult<()> {
     tracing::info!(row = %first_root.id, "previewing first root row");
 
     let mut source_cfg = first_root.source.config.clone();
+    // `${now.*}` resolves to the current instant, as it does for a run
+    // (#1190 GAP1-L4).
+    crate::executor::resolve_now_inplace(&mut source_cfg, chrono::Utc::now().fixed_offset())?;
     crate::preview_sample::bound_batch_size(&first_root.source.kind, &mut source_cfg, args.limit);
     let source = build_source(&first_root.source.kind, source_cfg, &auth, None).await?;
     let compiled = compile_transforms(&first_root.transforms)?

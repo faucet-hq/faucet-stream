@@ -15,14 +15,65 @@ use std::collections::{BTreeMap, HashMap};
 /// interpreting a trailing `_JSON` as the encoding for its value. A field
 /// supplied by more than one variable is ambiguous and is rejected.
 pub fn extract_scope(env: &HashMap<String, String>, prefix: &str) -> CliResult<Value> {
-    config_fields(env.iter().filter_map(|(key, value)| {
-        let suffix = key.strip_prefix(prefix)?;
-        (!suffix.is_empty()).then_some((key, suffix, value))
-    }))
+    extract_scope_known(env, prefix, None, &[])
+}
+
+/// [`extract_scope`] for a connector whose config fields are known:
+///
+/// - `known` (the top-level property names of the connector's schema): a
+///   trailing `_JSON` is the encoding marker only when the name without it is a
+///   field and the whole name is not; `..._PARSE_JSON` for a connector with a
+///   `parse_json` field sets that field (#1190 CLI-RUN-L2).
+/// - `skip` (upper-case remainder prefixes): variables whose remainder starts
+///   with one belong to a longer sibling kind (`POSTGRES_CDC_...` is not
+///   `postgres`'s) and are left out (#1190 CLI-RUN-L10).
+fn extract_scope_known(
+    env: &HashMap<String, String>,
+    prefix: &str,
+    known: Option<&std::collections::HashSet<String>>,
+    skip: &[String],
+) -> CliResult<Value> {
+    config_fields(
+        env.iter().filter_map(|(key, value)| {
+            let suffix = key.strip_prefix(prefix)?;
+            if suffix.is_empty() || skip.iter().any(|s| suffix.starts_with(s.as_str())) {
+                return None;
+            }
+            Some((key, suffix, value))
+        }),
+        known,
+    )
+}
+
+/// The top-level property names of a connector's config schema.
+fn schema_fields(schema: &Value) -> std::collections::HashSet<String> {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|p| p.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// `FAUCET_SOURCE_<KIND>_` variable remainders that belong to a longer sibling
+/// kind: for `postgres` with `postgres-cdc` known, `CDC_`.
+fn sibling_exclusions(kind: &str, known_kinds: &[&str]) -> Vec<String> {
+    let norm = |k: &str| k.to_ascii_uppercase().replace('-', "_");
+    let own = norm(kind);
+    known_kinds
+        .iter()
+        .map(|k| norm(k))
+        .filter_map(|other| {
+            other
+                .strip_prefix(&format!("{own}_"))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| format!("{rest}_"))
+        })
+        .collect()
 }
 
 fn config_fields<'a>(
     fields: impl IntoIterator<Item = (&'a String, &'a str, &'a String)>,
+    known: Option<&std::collections::HashSet<String>>,
 ) -> CliResult<Value> {
     let mut scoped: Vec<_> = fields.into_iter().collect();
     scoped.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -30,9 +81,18 @@ fn config_fields<'a>(
     let mut fields: BTreeMap<String, (&String, &String, bool)> = BTreeMap::new();
     for (key, suffix, value) in scoped {
         let mut field = suffix.to_ascii_lowercase();
-        let is_json = field.ends_with("_json");
+        let mut is_json = field.ends_with("_json");
         if is_json {
-            field.truncate(field.len() - "_json".len());
+            let stripped = &field[..field.len() - "_json".len()];
+            // `PARSE_JSON` names the field `parse_json` when the connector has
+            // one and has no `parse` field for it to encode.
+            let whole_is_field = known.is_some_and(|k| k.contains(field.as_str()));
+            let stripped_is_field = known.is_some_and(|k| k.contains(stripped));
+            if whole_is_field && !stripped_is_field {
+                is_json = false;
+            } else {
+                field.truncate(field.len() - "_json".len());
+            }
         }
         if let Some(&(other, _, other_is_json)) = fields.get(&field) {
             if is_json == other_is_json {
@@ -97,7 +157,11 @@ pub fn build_source(env: &HashMap<String, String>) -> CliResult<ConnectorSpec> {
         "FAUCET_SOURCE_{}_",
         kind.to_ascii_uppercase().replace('-', "_")
     );
-    let config = extract_scope(env, &prefix)?;
+    let known = crate::registry::source_schema(&kind)
+        .ok()
+        .map(|schema| schema_fields(&schema));
+    let skip = sibling_exclusions(&kind, &crate::registry::source_kinds());
+    let config = extract_scope_known(env, &prefix, known.as_ref(), &skip)?;
     Ok(ConnectorSpec {
         kind,
         config,
@@ -123,7 +187,11 @@ pub fn build_sink(env: &HashMap<String, String>) -> CliResult<ConnectorSpec> {
         "FAUCET_SINK_{}_",
         kind.to_ascii_uppercase().replace('-', "_")
     );
-    let config = extract_scope(env, &prefix)?;
+    let known = crate::registry::sink_schema(&kind)
+        .ok()
+        .map(|schema| schema_fields(&schema));
+    let skip = sibling_exclusions(&kind, &crate::registry::sink_kinds());
+    let config = extract_scope_known(env, &prefix, known.as_ref(), &skip)?;
     Ok(ConnectorSpec {
         kind,
         config,
@@ -146,7 +214,8 @@ pub fn build_state(env: &HashMap<String, String>) -> CliResult<Option<StateStore
         "FAUCET_STATE_{}_",
         kind.to_ascii_uppercase().replace('-', "_")
     );
-    let config = extract_scope(env, &prefix)?;
+    let skip = sibling_exclusions(&kind, &crate::state::available_state_kinds());
+    let config = extract_scope_known(env, &prefix, None, &skip)?;
     Ok(Some(StateStoreSpec { kind, config }))
 }
 
@@ -214,7 +283,7 @@ pub fn build_transforms(env: &HashMap<String, String>) -> CliResult<Vec<Transfor
         }
         out.push(TransformSpec {
             kind: kind.clone(),
-            config: config_fields(entry.settings)?,
+            config: config_fields(entry.settings, None)?,
         });
     }
     Ok(out)
@@ -305,7 +374,13 @@ fn build_named_catalog(
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let mut config = extract_scope(&scoped, &scope_prefix)?;
+        let known = if prefix == "FAUCET_SOURCES_" {
+            crate::registry::source_schema(&kind).ok()
+        } else {
+            crate::registry::sink_schema(&kind).ok()
+        }
+        .map(|schema| schema_fields(&schema));
+        let mut config = extract_scope_known(&scoped, &scope_prefix, known.as_ref(), &[])?;
         // Remove the `type` field — it's the selector, not a config field.
         if let Value::Object(m) = &mut config {
             m.remove("type");

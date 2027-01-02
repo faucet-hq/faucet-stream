@@ -16,6 +16,7 @@ const ROUTES_BASE: &[(&str, &str)] = &[
     ("GET", "/v1/runs/{id}/logs"),
     ("GET", "/v1/runs/{id}/config"),
     ("GET", "/v1/overview"),
+    ("GET", "/v1/nav/counts"),
     ("GET", "/v1/cluster"),
     ("GET", "/v1/schemas"),
     ("GET", "/v1/schemas/{kind}/{name}"),

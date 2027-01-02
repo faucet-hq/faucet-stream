@@ -405,7 +405,12 @@ pub(crate) async fn plan_node_sample(
         // the probe is skipped until secrets are resolved.
         let mut unresolved = std::collections::BTreeSet::new();
         crate::secrets::collect_refs(&node.sink.config, &mut unresolved);
-        let (sink, build_error) = if unresolved.is_empty() {
+        // A local database file the first run creates is not created by a
+        // probe (GAP1-L3): its schema is simply unavailable.
+        let absent = crate::registry::absent_local_sink_file(&node.sink.kind, &node.sink.config);
+        let (sink, build_error) = if absent.is_some() {
+            (None, None)
+        } else if unresolved.is_empty() {
             match crate::registry::build_sink(&node.sink.kind, node.sink.config.clone(), auth).await
             {
                 Ok(s) => (Some(s), None),
@@ -547,6 +552,12 @@ async fn load_plan_config(
     Ok((path, cfg))
 }
 
+/// Whether the plan's config still holds secret-manager directives it was not
+/// asked to resolve.
+fn holds_unresolved_secrets(args: &PlanArgs, cfg: &crate::config::PipelineConfig) -> bool {
+    !(args.resolve_secrets || args.live) && !crate::secrets::scan_config(cfg).is_empty()
+}
+
 /// Execute the `plan` subcommand.
 pub async fn run(args: PlanArgs) -> CliResult<()> {
     if args.diff {
@@ -579,7 +590,14 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
         ));
     }
     let auth = auth_catalog::build_auth_catalog(cfg.auth.as_ref())?;
-    let cfg = {
+    // A config loaded without resolving its secrets still holds `${vault:…}`
+    // text: a bound probe or a dynamic fan-out would send that text to a live
+    // backend as a credential. Such a plan stays offline (placeholder bounds),
+    // unless `--resolve-secrets` / `--live` asked for the real thing
+    // (#1190 G-CLI-CMD-L7).
+    let cfg = if holds_unresolved_secrets(&args, &cfg) {
+        crate::partition::offline(&cfg)
+    } else {
         let mut c = cfg;
         crate::partition::resolve_runtime_with(&mut c, &auth).await?;
         c
@@ -1539,6 +1557,30 @@ pipeline:
         }
         refuse_side_effecting_live_read("rest").unwrap();
         refuse_side_effecting_live_read("postgres").unwrap();
+    }
+
+    #[test]
+    fn a_plan_that_did_not_resolve_its_secrets_stays_offline() {
+        let cfg = crate::config::parse_with_extension(
+            "version: 1\npipeline:\n  source: { type: csv, config: { path: '${vault:secret/data/x#p}' } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n",
+            "yaml",
+        )
+        .unwrap();
+        let plain = crate::config::parse_with_extension(
+            "version: 1\npipeline:\n  source: { type: csv, config: { path: in.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n",
+            "yaml",
+        )
+        .unwrap();
+        let mut args = plan_args(std::path::PathBuf::from("x.yaml"), 3);
+        args.live = false;
+        args.resolve_secrets = false;
+        assert!(holds_unresolved_secrets(&args, &cfg));
+        assert!(!holds_unresolved_secrets(&args, &plain));
+        args.resolve_secrets = true;
+        assert!(!holds_unresolved_secrets(&args, &cfg));
+        args.resolve_secrets = false;
+        args.live = true;
+        assert!(!holds_unresolved_secrets(&args, &cfg));
     }
 
     fn plan_args(config: std::path::PathBuf, limit: usize) -> PlanArgs {

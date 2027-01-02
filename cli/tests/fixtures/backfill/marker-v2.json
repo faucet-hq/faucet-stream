@@ -1,0 +1,14 @@
+{
+  "descriptor": "2026-01-01|2026-12-31|1d",
+  "units": {
+    "20260110T000000Z": { "status": "failed", "error": "connection refused" },
+    "20260111T000000Z": { "status": "done" },
+    "~v2": { "status": "see_done_spans" }
+  },
+  "done_spans": [
+    { "start": "2026-01-01T00:00:00Z", "end": "2026-01-10T00:00:00Z" },
+    { "start": "2026-01-12T00:00:00Z", "end": "2026-01-20T00:00:00Z" }
+  ],
+  "span_units": 17,
+  "plan_fingerprint": "0d5f3c2b1a99887766554433221100ffeeddccbbaa99887766554433221100ab"
+}

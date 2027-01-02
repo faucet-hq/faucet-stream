@@ -149,3 +149,5 @@ pipelines can answer for all of them.
 - [`catalog.datasets`](/faucet-stream/reference/config/#catalog)
 - [`POST /v1/plan`](/faucet-stream/reference/http-api/#post-v1plan) · [`POST /v1/catalog/datasets/{id}/consumers`](/faucet-stream/reference/http-api/#get-v1catalog-data-movement-catalog)
 - [RFC 0010](https://github.com/faucet-hq/faucet-stream/blob/main/rfcs/0010-policies-and-impact.md)
+
+The downstream walk builds one adjacency map of the lineage edges and reads the reachable datasets eight at a time, so a long chain or a large catalog costs a handful of concurrent round trips, not one per dataset.

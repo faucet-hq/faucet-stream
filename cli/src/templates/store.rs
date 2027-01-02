@@ -591,9 +591,7 @@ pub async fn register_staged(
         params: declared,
         created_by: req.created_by.clone(),
     };
-    let record = store
-        .template_register(&draft)
-        .await
+    let record = crate::templates::touched(store.template_register(&draft).await)
         .map_err(|e| crate::templates::store::registry_err("template registry write", e))?;
 
     refuse_if_launched_meanwhile(
@@ -710,10 +708,12 @@ pub(crate) async fn refuse_if_launched_meanwhile(
     {
         return Ok(());
     }
-    store
-        .template_delete(&record.id, Some(record.version))
-        .await
-        .map_err(|e| crate::templates::store::registry_err("template registry write", e))?;
+    crate::templates::touched(
+        store
+            .template_delete(&record.id, Some(record.version))
+            .await,
+    )
+    .map_err(|e| crate::templates::store::registry_err("template registry write", e))?;
     Err(CliError::Config(format!(
         "template '{}' was launched while this version was being registered, and the \
          version carries no `tests:` block — register it again so it inherits the launched \
@@ -741,10 +741,12 @@ pub(crate) async fn refuse_caseless_after_launch(
     {
         return Ok(());
     }
-    store
-        .template_delete(&record.id, Some(record.version))
-        .await
-        .map_err(|e| registry_err("template registry write", e))?;
+    crate::templates::touched(
+        store
+            .template_delete(&record.id, Some(record.version))
+            .await,
+    )
+    .map_err(|e| registry_err("template registry write", e))?;
     Err(CliError::Config(format!(
         "template '{}' is launched, and this version's `tests:` block generates no cases — \
          every new version of a launched template must be tested: give the block a case, or \
@@ -855,10 +857,24 @@ pub async fn resolve_version(
     if let VersionSelector::Pinned(n) = selector {
         return Ok(n);
     }
+    let state = template_state(store, id).await?;
+    resolve_in_state(id, selector, &state)
+}
+
+/// [`resolve_version`] over a [`TemplateState`] the caller already read, so a
+/// tool that also needs the state (deprecation, launches, `is_stable`) reads
+/// it once instead of once per question (#1190 MCP-L18).
+pub fn resolve_in_state(
+    id: &str,
+    selector: VersionSelector,
+    state: &TemplateState,
+) -> CliResult<u32> {
+    if let VersionSelector::Pinned(n) = selector {
+        return Ok(n);
+    }
     let channel = selector
         .channel()
         .expect("non-pinned selector names a channel");
-    let state = template_state(store, id).await?;
     if state.versions.is_empty() {
         return Err(CliError::UnknownPipelineTemplate {
             id: id.to_string(),
@@ -867,7 +883,7 @@ pub async fn resolve_version(
     }
     state
         .derived(channel)
-        .ok_or_else(|| unresolved_channel(id, channel, &state))
+        .ok_or_else(|| unresolved_channel(id, channel, state))
 }
 
 /// The error for a selector that names a channel with nothing behind it. Phrased
@@ -926,25 +942,40 @@ fn unresolved_channel(id: &str, channel: VersionChannel, state: &TemplateState) 
 /// assembling the state per row keeps the list and detail views consistent by
 /// construction rather than by convention.
 pub async fn list_with_state(store: &TemplateStore) -> CliResult<Vec<TemplateSummary>> {
+    use futures::StreamExt;
+    /// Templates assembled at once: each needs ~8 reads, so a serial walk
+    /// costs one round trip per read per template (#1190, SERVE-API-M5).
+    const LIST_CONCURRENCY: usize = 8;
     let all = store
         .template_list()
         .await
         .map_err(|e| crate::templates::store::registry_err("template registry read", e))?;
-    let mut out = Vec::with_capacity(all.len());
-    for mut summary in all {
-        let mut state = match store.template_state(&summary.id).await {
-            Ok(state) => state,
-            Err(e) if crate::serve::history::sql::stored_number_damaged(&e) => continue,
-            Err(e) => {
-                return Err(crate::templates::store::registry_err(
-                    "template registry read",
-                    e,
-                ));
-            }
-        };
-        crate::templates::bundle::annotate(store, &summary.id, &mut state).await?;
-        summary.state = Some(state);
-        out.push(summary);
+    let assembled = futures::stream::iter(all)
+        .map(|mut summary| async move {
+            let mut state = match store.template_state(&summary.id).await {
+                Ok(state) => state,
+                Err(e) if crate::serve::history::sql::stored_number_damaged(&e) => {
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(crate::templates::store::registry_err(
+                        "template registry read",
+                        e,
+                    ));
+                }
+            };
+            crate::templates::bundle::annotate(store, &summary.id, &mut state).await?;
+            summary.state = Some(state);
+            Ok(Some(summary))
+        })
+        .buffered(LIST_CONCURRENCY)
+        .collect::<Vec<CliResult<Option<TemplateSummary>>>>()
+        .await;
+    let mut out = Vec::with_capacity(assembled.len());
+    for item in assembled {
+        if let Some(summary) = item? {
+            out.push(summary);
+        }
     }
     Ok(out)
 }
@@ -1013,10 +1044,12 @@ pub async fn promote_by(
     let action = format!("channel `{tag}`");
     let (_, claim) =
         crate::templates::bundle::require_passing(store, id, version, &action, by).await?;
-    store
-        .template_set_tag(id, tag.as_str(), version, Some(&claim))
-        .await
-        .map_err(|e| label_write_err(id, version, &action, "template channel write", e))?;
+    crate::templates::touched(
+        store
+            .template_set_tag(id, tag.as_str(), version, Some(&claim))
+            .await,
+    )
+    .map_err(|e| label_write_err(id, version, &action, "template channel write", e))?;
     Ok(version)
 }
 
@@ -1034,6 +1067,17 @@ pub struct LaunchOutcome {
     /// The launched version's test status (#856); `None` when nothing changed
     /// (the version was already live).
     pub tests: Option<crate::template_tests::VersionStatus>,
+}
+
+/// Delete a template (`version: None`) or one version. The one place a
+/// deletion is made, so every caller (HTTP, CLI, change requests) marks the
+/// registry changed and the list caches rebuild at once (E-C-6).
+pub async fn delete(
+    store: &TemplateStore,
+    id: &str,
+    version: Option<u32>,
+) -> Result<usize, crate::serve::history::HistoryError> {
+    crate::templates::touched(store.template_delete(id, version).await)
 }
 
 /// **Launch** a version: make it `stable`, so unpinned callers start using it.
@@ -1097,10 +1141,12 @@ pub async fn launch_expecting(
     let (verdict, claim) =
         crate::templates::bundle::require_passing(store, id, version, "launch", launched_by)
             .await?;
-    let seq = store
-        .template_launch_expecting(id, version, launched_by, Some(&claim), expect_stable)
-        .await
-        .map_err(|e| label_write_err(id, version, "launch", "template launch write", e))?;
+    let seq = crate::templates::touched(
+        store
+            .template_launch_expecting(id, version, launched_by, Some(&claim), expect_stable)
+            .await,
+    )
+    .map_err(|e| label_write_err(id, version, "launch", "template launch write", e))?;
     Ok(LaunchOutcome {
         version,
         replaced: before.stable,
@@ -1152,9 +1198,7 @@ pub async fn set_deprecated(
         deprecated_by: by.map(str::to_string),
         reason,
     });
-    store
-        .template_set_deprecation(id, record.as_ref())
-        .await
+    crate::templates::touched(store.template_set_deprecation(id, record.as_ref()).await)
         .map_err(|e| crate::templates::store::registry_err("template deprecation write", e))?;
     Ok(TemplateStatus::derive(state.stable.is_some(), deprecated))
 }
@@ -1176,10 +1220,12 @@ pub async fn set_version_deprecated(
         deprecated_by: by.map(str::to_string),
         reason,
     });
-    store
-        .template_set_version_deprecation(id, version, record.as_ref())
-        .await
-        .map_err(|e| crate::templates::store::registry_err("template version deprecation write", e))
+    crate::templates::touched(
+        store
+            .template_set_version_deprecation(id, version, record.as_ref())
+            .await,
+    )
+    .map_err(|e| crate::templates::store::registry_err("template version deprecation write", e))
 }
 
 /// The warning a run of `version` carries, if the template or that version is
@@ -1918,8 +1964,9 @@ pub async fn resolve_store_url(url: &str) -> CliResult<TemplateStore> {
         u if u.starts_with("sqlite:") => HistoryBackendSpec::Sqlite(u.to_string()),
         other => {
             return Err(CliError::Config(format!(
-                "template store '{other}' is not recognised — expected 'memory', \
-                 'sqlite:<path>', or a 'postgres://…' URL"
+                "template store '{}' is not recognised — expected 'memory', \
+                 'sqlite:<path>', or a 'postgres://…' URL",
+                faucet_core::util::redact_uri_credentials(other)
             )));
         }
     };
@@ -1938,6 +1985,17 @@ pub async fn resolve_store_url(url: &str) -> CliResult<TemplateStore> {
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unrecognised_store_url_is_reported_without_its_password() {
+        let err = resolve_store_url("mysql://app:hunter2-secret@db.example/x")
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("not recognised"), "{err}");
+        assert!(!err.contains("hunter2-secret"), "{err}");
+    }
 
     #[test]
     fn a_local_registration_names_the_user_when_known() {
@@ -2753,6 +2811,17 @@ pipeline:
                 .unwrap_err(),
             CliError::UnknownPipelineTemplate { .. }
         ));
+    }
+
+    /// The store function marks the registry changed, so every caller's list
+    /// cache rebuilds at once (E-C-6).
+    #[tokio::test]
+    async fn delete_marks_the_registry_changed() {
+        let s = store();
+        register(&s, req(PARAMETERIZED)).await.unwrap();
+        let before = crate::templates::generation();
+        assert_eq!(delete(&s, "tenant-sync", None).await.unwrap(), 1);
+        assert!(crate::templates::generation() > before);
     }
 
     #[tokio::test]

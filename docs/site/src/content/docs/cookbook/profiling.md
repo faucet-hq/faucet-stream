@@ -142,7 +142,7 @@ it.
 | `max_columns` | 200 | Cap on profiled columns per run (the profile records how many were skipped) |
 | `top_values` | 10 | Frequent values kept per categorical column; `0` disables |
 | `categorical_max_distinct` | 100 | Distinct estimate above which a column publishes no values |
-| `window` | 20 | Rolling baseline size (≥ `min_history`) |
+| `window` | 20 | Rolling baseline size (≥ `min_history`, at most 100) |
 | `min_history` | 5 | Baseline runs before detection starts (≥ 2) |
 | `method` | `zscore` | `zscore` \| `iqr` for the numeric metrics |
 | `sensitivity` | 3.0 / 1.5 | z-score threshold, or the IQR fence multiplier |

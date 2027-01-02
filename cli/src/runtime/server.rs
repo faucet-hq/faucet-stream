@@ -532,7 +532,9 @@ pub async fn reload(
     let principal = Principal::stored(state, AuthContext::runtime(), rec);
     let opened = crate::serve::sealed::open_body(state, &rec.run_id, body)?;
     let body = crate::serve::sealed::unseal(state, &rec.run_id, &opened).await?;
-    let loaded = load(
+    // A run stored by an earlier release may carry a `state.config` key the
+    // backend ignored; it passed submission then, so the claim warns (E-C-2).
+    let loaded = crate::expand::lenient_keys_async(load(
         state,
         &principal,
         Submission::new(&body, rec.config_format.unwrap_or_default())
@@ -541,7 +543,7 @@ pub async fn reload(
             .with_caller_fields(&rec.caller_params)
             .pinned(rec.policy_pin.as_ref())
             .delivering(rec.pipeline_name_suffix.as_deref(), rec.feed.is_some()),
-    )
+    ))
     .await?;
     check_dynamic_rows(state, &loaded, rec.dynamic_rows_digest.as_deref()).await?;
     Ok(loaded)
@@ -1764,7 +1766,7 @@ pub async fn rollback(
     // The stored body of a template run keeps its caller's param values
     // under the caller policy (#989).
     let no_params = crate::params::CallerFields::default();
-    let admitted = admit(
+    let admission = admit(
         state,
         &run_as,
         Submission::new(&config, format)
@@ -1779,8 +1781,14 @@ pub async fn rollback(
         } else {
             Gates::writing()
         },
-    )
-    .await?;
+    );
+    // A stored body may carry a `state.config` key an earlier release ignored;
+    // rolling it back must still work (E-C-2). A caller's config is refused.
+    let admitted = if stored_params {
+        crate::expand::lenient_keys_async(admission).await?
+    } else {
+        admission.await?
+    };
     let loaded = &admitted.loaded;
     loaded.require_matrix()?;
     let permit = runner::inline_permit(state)?;

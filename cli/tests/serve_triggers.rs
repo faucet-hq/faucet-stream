@@ -1572,10 +1572,12 @@ async fn webhook_trigger_that_cannot_run_reports_unhealthy_not_the_callers_error
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "hook")
+        .find(|t| t["name"] == faucet_cli::serve::opaque_id("hook").as_str())
         .unwrap()
         .clone();
+    // `/readyz` is anonymous: the trigger's name is an opaque id there.
     assert_eq!(hook["healthy"], false, "{ready}");
+    assert!(!ready.to_string().contains("\"hook\""), "{ready}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

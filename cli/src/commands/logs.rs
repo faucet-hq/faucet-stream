@@ -64,7 +64,10 @@ async fn ship(args: LogsShipArgs) -> CliResult<()> {
         .clone()
         .or_else(|| crate::env_loader::discover_config_path(&cwd));
     let cfg = match &path {
-        Some(p) => Some(PipelineConfig::from_path_async(p, profile.as_deref()).await?),
+        Some(p) => Some(
+            PipelineConfig::from_path_async_with(p, profile.as_deref(), &args.params.inputs()?)
+                .await?,
+        ),
         None => None,
     };
     let (otel, spec) = resolve(

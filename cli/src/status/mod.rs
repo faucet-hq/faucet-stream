@@ -554,6 +554,9 @@ async fn staging_status(
     })
 }
 
+/// Per-parent state reads in flight at once.
+const CHILD_READS: usize = 16;
+
 async fn children_status(
     target: &PipelineTarget,
     stores: &Stores,
@@ -580,19 +583,34 @@ async fn children_status(
     let mut any_ok = false;
     let mut any_running = false;
     let classify = target.key_classifier();
+    let mut to_read: Vec<(String, KeyKind)> = Vec::new();
     for k in keys {
         let Some(c) = classify(&k).filter(|c| c.row.as_deref() == Some(child.id.as_str())) else {
             continue;
         };
         match c.kind {
             KeyKind::Bookmark if c.sub.is_some() => out.bookmarks += 1,
+            KeyKind::Status | KeyKind::Lease => to_read.push((k, c.kind)),
+            _ => {}
+        }
+    }
+    // A wide fan-out has a status key and a lease per parent record: read
+    // them a few at a time. A read that fails fails the whole listing, for the
+    // lease as for the status (the row reports `Unknown` and the error is
+    // listed), instead of reading as "not running" (#1190 G-CLI-OTHER-B-L3).
+    use futures::StreamExt as _;
+    let values = futures::stream::iter(to_read)
+        .map(|(k, kind)| async move { store.get(&k).await.map(|v| (k, kind, v)) })
+        .buffered(CHILD_READS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for (k, kind, value) in values {
+        match kind {
             KeyKind::Status => {
-                let o = store
-                    .get(&k)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(RunOutcomes::from_value)
-                    .unwrap_or_default();
+                let o = value.map(RunOutcomes::from_value).unwrap_or_default();
                 if o.failing() {
                     out.failed += 1;
                     let f = o.last_failure.as_ref().map(from_event);
@@ -602,11 +620,7 @@ async fn children_status(
                 }
             }
             KeyKind::Lease => {
-                let live = store
-                    .get(&k)
-                    .await
-                    .ok()
-                    .flatten()
+                let live = value
                     .and_then(RunLease::from_value)
                     .is_some_and(|l| lease::is_active_key(&k, &l, now));
                 any_running |= live;
@@ -1105,20 +1119,25 @@ fn finish(mut st: RowStatus, failing: bool, inputs: &StatusInputs<'_>) -> RowSta
             Health::Ok
         }
     };
+    // A child's health worsens its parent's only when it is a problem: a child
+    // that has never run (`Warming`) is not one, and must not turn a running or
+    // healthy parent into `Warming` (#1190 G-CLI-OTHER-B-L4).
+    for c in &st.children {
+        if c.worst > health && c.worst != Health::Warming {
+            if let Some(reason) = child_reason(c.worst, &c.row, c.failed) {
+                st.reasons.push(reason);
+            }
+            health = c.worst;
+        }
+    }
+    // A run in flight shows as `Running` unless something worse is known; it is
+    // applied after the children so their problems still win.
     if st.running.is_none()
         && let Some(run) = inputs.active_runs.iter().find(|r| r.may_include(&st.row))
         && health < Health::Unknown
     {
         st.reasons.push(format!("run {run} is in flight"));
         health = Health::Running;
-    }
-    for c in &st.children {
-        if c.worst > health {
-            if let Some(reason) = child_reason(c.worst, &c.row, c.failed) {
-                st.reasons.push(reason);
-            }
-            health = c.worst;
-        }
     }
     st.health = health;
     st

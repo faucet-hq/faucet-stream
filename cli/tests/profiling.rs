@@ -313,6 +313,7 @@ async fn dry_run_and_limit_do_not_touch_the_baseline() {
 
 fn common(config: PathBuf, row: Option<&str>, json: bool) -> ProfilingConfigArgs {
     ProfilingConfigArgs {
+        params: Default::default(),
         config: Some(config),
         row: row.map(String::from),
         json,

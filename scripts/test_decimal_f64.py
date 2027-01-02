@@ -87,6 +87,24 @@ class DecimalF64Test(unittest.TestCase):
         r.write("crates/core/src/fidelity.rs", "fn t(d: Decimal) { d.to_f64(); }\n")
         self.assertEqual(r.check(), [])
 
+    def test_code_after_a_test_module_is_still_scanned(self):
+        text = textwrap.dedent(
+            """
+            #[cfg(test)]
+            mod tests {
+                fn t() { let s = "}"; } // a brace in a string
+            }
+            fn after(d: Decimal) { d.to_f64(); }
+            """
+        )
+        stripped = df.strip_test_module(text)
+        self.assertIn("fn after", stripped)
+        self.assertNotIn("fn t()", stripped)
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+        r = Repo()
+        r.write("crates/source/x/src/lib.rs", text)
+        self.assertEqual(len(r.check()), 1)
+
     def test_an_allow_entry_excuses_a_line_and_must_match(self):
         r = Repo()
         r.write("crates/source/x/src/lib.rs", "fn c(d: Decimal, n: u64) -> f64 { n as f64 }\n")

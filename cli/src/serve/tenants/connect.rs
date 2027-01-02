@@ -232,6 +232,27 @@ fn random_token() -> String {
     )
 }
 
+const STATE_CONTEXT: &str = "connect-state";
+
+/// An OAuth `state`: a random nonce and its keyed tag (`<64 hex>.<32 hex>`),
+/// so the public callback can refuse a forged value without touching the
+/// store. The tag is checked under every vault key, so a rotation keeps
+/// in-flight flows valid.
+fn signed_state(vault: &super::vault::Vault) -> String {
+    let nonce = random_token();
+    let tag = vault.tag(STATE_CONTEXT, &nonce);
+    format!("{nonce}.{tag}")
+}
+
+/// Whether `state` has the shape [`signed_state`] makes and a valid tag.
+fn state_is_genuine(vault: &super::vault::Vault, state: &str) -> bool {
+    let Some((nonce, tag)) = state.split_once('.') else {
+        return false;
+    };
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    hex(nonce, 64) && hex(tag, 32) && vault.tag_is_valid(STATE_CONTEXT, nonce, tag)
+}
+
 /// The PKCE S256 challenge for a verifier (RFC 7636 §4.2).
 pub fn pkce_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -296,7 +317,7 @@ pub async fn start(
         .map_err(ServeError::from)?;
     let base = ConnectBase::of(current.as_ref());
     let verifier = random_token();
-    let oauth_state = random_token();
+    let oauth_state = signed_state(rt.require_vault()?);
     let now = Utc::now();
     let expires_at = now + chrono::Duration::seconds(CONNECT_SESSION_TTL_SECS);
     let session = ConnectSession {
@@ -495,6 +516,20 @@ pub async fn callback(state: &ServerState, q: CallbackQuery) -> Result<String, S
     let Some(oauth_state) = q.state.as_deref().filter(|s| !s.is_empty()) else {
         return Err(ServeError::BadConfig("missing `state`".into()));
     };
+    // The callback is public: a state this server did not issue is refused
+    // before the store is touched (no database write for a forged value).
+    // A state issued before this check existed has no tag and is refused too;
+    // a flow lives ten minutes, so the user starts it again.
+    let genuine = state
+        .tenants()
+        .vault
+        .as_deref()
+        .is_some_and(|v| state_is_genuine(v, oauth_state));
+    if !genuine {
+        return Err(ServeError::BadConfig(
+            "unknown or already-used connect session; start the flow again".into(),
+        ));
+    }
     let Some(session) = state
         .history()
         .connect_session_take(oauth_state)
@@ -676,7 +711,7 @@ async fn complete(
         }
         return Err(e);
     }
-    super::metrics::refresh_connection_gauges(state).await;
+    super::metrics::request_connection_gauge_refresh(state);
     Ok(())
 }
 
@@ -1259,6 +1294,35 @@ mod tests {
     }
 
     #[test]
+    fn a_state_is_genuine_only_with_a_tag_from_a_vault_key() {
+        let v = super::super::vault::Vault::new(FLOW_VAULT_KEY, &[]).unwrap();
+        let st = signed_state(&v);
+        assert!(state_is_genuine(&v, &st));
+        // Forged shapes: no tag, a legacy bare nonce, a wrong tag, junk.
+        let (nonce, _) = st.split_once('.').unwrap();
+        assert!(!state_is_genuine(&v, nonce));
+        assert!(!state_is_genuine(
+            &v,
+            &format!("{nonce}.{}", "0".repeat(32))
+        ));
+        assert!(!state_is_genuine(&v, "x.y"));
+        assert!(!state_is_genuine(&v, ""));
+        // A rotation keeps an in-flight state valid, another key does not.
+        let rotated = super::super::vault::Vault::new(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            &[FLOW_VAULT_KEY.to_string()],
+        )
+        .unwrap();
+        assert!(state_is_genuine(&rotated, &st));
+        let other = super::super::vault::Vault::new(
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            &[],
+        )
+        .unwrap();
+        assert!(!state_is_genuine(&other, &st));
+    }
+
+    #[test]
     fn provider_files_validate() {
         let ok = ConnectProvidersFile {
             version: 1,
@@ -1501,7 +1565,7 @@ mod tests {
 
     fn flow_session(state: &ServerState, base: Option<ConnectBase>) -> ConnectSession {
         let vault = state.tenants().vault.clone().unwrap();
-        let oauth_state = random_token();
+        let oauth_state = signed_state(&vault);
         ConnectSession {
             sealed_verifier: vault
                 .seal_str_for("verifier", &format!("connect-session:{oauth_state}")),

@@ -353,6 +353,47 @@ pub fn audit_query(
     (text, binds)
 }
 
+/// `SELECT COUNT(*)` of the `policy.denied` audit rows since `since` (for
+/// `tenant` when given), all of them or only the submit-phase ones (#1190,
+/// SERVE-API-L15). It reads the phase from the stored detail text with `LIKE`
+/// (never a JSON cast, which one malformed row could abort); a row with no
+/// phase is a submit unless its principal is `runtime`, as the listing reads it.
+pub fn refusal_count_query(
+    dialect: Dialect,
+    tenant: Option<&str>,
+    since: chrono::DateTime<chrono::Utc>,
+    submit_only: bool,
+) -> (String, Vec<String>) {
+    let mark = |n: usize| match dialect {
+        Dialect::Postgres => format!("${n}"),
+        Dialect::Sqlite => "?".to_string(),
+    };
+    let mut binds = vec![fmt_ts(since)];
+    let mut sql = format!(
+        "SELECT COUNT(*) AS n FROM faucet_serve_audit a WHERE action = 'policy.denied' \
+         AND ts >= {} AND (a.target IS NULL OR a.target <> 'template params')",
+        mark(1)
+    );
+    if let Some(t) = tenant {
+        binds.push(t.to_string());
+        sql.push_str(&format!(
+            " AND a.id IN (SELECT id FROM faucet_serve_audit_tenants WHERE tenant = {})",
+            mark(2)
+        ));
+    }
+    if submit_only {
+        // A detail that is not a whole JSON object (truncated, damaged) has no
+        // readable phase, as in the in-memory reading: the principal decides.
+        // Nothing here casts, so one malformed row never aborts the count.
+        sql.push_str(
+            " AND ((COALESCE(a.detail, '') LIKE '{%}' AND a.detail LIKE '%\"phase\":\"submit\"%') \
+             OR ((COALESCE(a.detail, '') NOT LIKE '{%}' OR a.detail NOT LIKE '%\"phase\":\"%') \
+             AND principal <> 'runtime'))",
+        );
+    }
+    (sql, binds)
+}
+
 /// `%q%` for a `LIKE ... ESCAPE '\'` substring match: ASCII-lower-cased, with
 /// `%`, `_` and `\` in `q` escaped so they match themselves (#1190,
 /// SERVE-HIST-L3).
@@ -9382,6 +9423,58 @@ macro_rules! impl_sql_history {
                 rows.iter().map(sql::decode_audit_row).collect()
             }
 
+            async fn policy_refusal_counts(
+                &self,
+                tenant: Option<&str>,
+                since: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(usize, usize), $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let dialect = sql::dialect_of(&self.pool);
+                let mut counts = [0usize; 2];
+                for (slot, submit_only) in counts.iter_mut().zip([false, true]) {
+                    let (text, binds) = sql::refusal_count_query(dialect, tenant, since, submit_only);
+                    let mut query = sqlx::query(&text);
+                    for b in &binds {
+                        query = query.bind(b);
+                    }
+                    let n: i64 = query
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(backend)?
+                        .try_get("n")
+                        .map_err(backend)?;
+                    *slot = usize::try_from(n).unwrap_or(0);
+                }
+                Ok((counts[0], counts[1]))
+            }
+
+            async fn connection_status_counts(
+                &self,
+            ) -> Result<(u64, u64), $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let rows = sqlx::query(
+                    "SELECT status, COUNT(*) AS n FROM faucet_tenant_connections GROUP BY status",
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(backend)?;
+                let (mut active, mut reauth) = (0u64, 0u64);
+                for r in &rows {
+                    let status: String = r.try_get("status").map_err(backend)?;
+                    let n: i64 = r.try_get("n").map_err(backend)?;
+                    let n = u64::try_from(n).unwrap_or(0);
+                    match status.as_str() {
+                        "active" => active += n,
+                        "needs_reauth" => reauth += n,
+                        _ => {}
+                    }
+                }
+                Ok((active, reauth))
+            }
+
             async fn get_audit(
                 &self,
                 id: &str,
@@ -10329,7 +10422,8 @@ macro_rules! impl_sql_history {
                 let body: String = row.try_get("body").map_err(backend)?;
                 let mut ds: catalog::CatalogDataset =
                     sql::decode_json(&body, "catalog dataset")?;
-                catalog::apply_annotation(&mut ds, annotation);
+                catalog::apply_annotation_checked(&mut ds, annotation)
+                    .map_err($crate::serve::history::HistoryError::Rejected)?;
                 sqlx::query(&self.stmts.catalog_upsert_dataset)
                     .bind(&ds.id)
                     .bind(&ds.uri)

@@ -893,6 +893,29 @@ pub fn resolve_locator(locator: &str, hub: &Path, subdir: &str) -> CliResult<Pat
     if as_path.is_file() {
         return Ok(as_path.to_path_buf());
     }
+    resolve_catalog_id(locator, hub, subdir)
+}
+
+/// [`resolve_locator`] for an id only: a companion a test bundle names is a
+/// catalog entry, never a path, so a file of that name in the working
+/// directory is not picked up, and anything that is not `name` or
+/// `owner/name` (a `..`, an absolute path, extra separators) is refused before
+/// the hub directory is touched (#1190 G-CLI-OTHER-A-L2).
+pub fn resolve_companion(id: &str, hub: &Path, subdir: &str) -> CliResult<PathBuf> {
+    check_companion_id(id)?;
+    resolve_catalog_id(id, hub, subdir)
+}
+
+/// `name` or `owner/name`, each a hub slug.
+pub fn check_companion_id(id: &str) -> CliResult<()> {
+    let (owner, name) = spec::split_hub_id(id);
+    if let Some(owner) = owner {
+        spec::check_slug("companion owner", owner, true)?;
+    }
+    spec::check_slug("companion template", name, true)
+}
+
+fn resolve_catalog_id(locator: &str, hub: &Path, subdir: &str) -> CliResult<PathBuf> {
     let base = hub.join(subdir);
     let (owner, name) = spec::split_hub_id(locator);
     // `owner/name` → the owner directory. A bare `name` → a top-level file

@@ -1,0 +1,10 @@
+# exposeOperationalPaths: false renders only the API paths for each host.
+# expect: path: /v1
+# expect: path: /mcp
+# expect: path: /assets
+# expect: pathType: Exact
+ingress:
+  enabled: true
+  exposeOperationalPaths: false
+serve:
+  enabled: true

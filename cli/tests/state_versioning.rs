@@ -70,6 +70,7 @@ fn status_args(cfg: &Path) -> StatusArgs {
         row: None,
         probe: false,
         load: StateLoadArgs {
+            params: Default::default(),
             json: true,
             env_file: None,
             no_env_file: true,
@@ -90,6 +91,7 @@ async fn migrate_state_envelopes_migrates_and_refuses() {
 
     // `state show` reports what each row holds.
     let load = StateLoadArgs {
+        params: Default::default(),
         json: true,
         env_file: None,
         no_env_file: true,

@@ -2469,6 +2469,32 @@ pub fn refuse_server_paths(
     refuse_server_paths_with(cfg, nodes, origin, &policy)
 }
 
+/// The screens every expanded caller config meets (#1190 MCP-M4): SQL
+/// confinement, server pinning, the path / URL / command reference check, the
+/// listener screen and, for a caller body, the memory and plaintext-credential
+/// screens. `load_submission_with` and the MCP tools share it, so a config an
+/// MCP `preview` accepts is one `POST /v1/runs` would not refuse.
+pub fn screen_expanded(
+    cfg: &PipelineConfig,
+    nodes: &mut [ExpandedNode],
+    origin: BodyOrigin,
+    refs: &ReferencePolicy,
+) -> Result<(), ServeError> {
+    if origin.confines_sql() {
+        confine_sql_nodes(nodes);
+    }
+    if refs.pins_servers() {
+        pin_servers_nodes(nodes);
+    }
+    refuse_server_paths_with(cfg, nodes, origin, refs)?;
+    crate::serve::listen::screen(nodes, refs)?;
+    if matches!(origin, BodyOrigin::Caller { .. }) {
+        crate::serve::caller_limits::screen(cfg, nodes)?;
+        screen_plaintext_credentials(cfg, nodes)?;
+    }
+    Ok(())
+}
+
 /// [`refuse_server_paths`] under an explicit reference policy (#881): every
 /// path, URL and command a connector names through an annotated schema field
 /// must also be allowed by `policy`.
@@ -3855,19 +3881,7 @@ pub async fn load_submission_inputs(
         message: e.to_string(),
         details: None,
     })?;
-    if origin.confines_sql() {
-        confine_sql_nodes(&mut nodes);
-    }
-    if refs.pins_servers() {
-        pin_servers_nodes(&mut nodes);
-    }
-
-    refuse_server_paths_with(&cfg, &nodes, origin, &refs)?;
-    crate::serve::listen::screen(&nodes, &refs)?;
-    if matches!(origin, BodyOrigin::Caller { .. }) {
-        crate::serve::caller_limits::screen(&cfg, &nodes)?;
-        screen_plaintext_credentials(&cfg, &nodes)?;
-    }
+    screen_expanded(&cfg, &mut nodes, origin, &refs)?;
 
     if let Some(t) = &tenant {
         t.check_refs(&cfg, &nodes)?;

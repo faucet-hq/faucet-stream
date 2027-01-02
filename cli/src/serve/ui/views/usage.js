@@ -55,7 +55,9 @@ export async function renderUsage(host, params) {
   const read = (p) => ({
     by: p.query.get("by") || "pipeline",
     pipeline: p.query.get("pipeline") || "",
-    since: p.query.has("since") ? p.query.get("since") : daysAgo(29),
+    // `since=all` is "all time" (an empty value would vanish from the URL and
+    // come back as the default window); an absent key is the last 30 days.
+    since: !p.query.has("since") ? daysAgo(29) : p.query.get("since") === "all" ? "" : p.query.get("since"),
     until: p.query.get("until") || "",
     sort: p.query.get("sort") || "cost",
     dir: p.query.get("dir") || "desc",
@@ -158,8 +160,11 @@ export async function renderUsage(host, params) {
     if (!got.length) return "";
     // One slot per day of the window, so a quiet day shows as a gap.
     const byKey = new Map(got.map((r) => [String(r.key), r]));
-    const start = new Date(`${state.since || got[0].key}T00:00:00Z`);
+    let start = new Date(`${state.since || got[0].key}T00:00:00Z`);
     const end = new Date(`${state.until || isoDay(new Date())}T00:00:00Z`);
+    // The chart holds 92 days: a longer window shows the newest 92, so the
+    // last bar is really the newest day.
+    if ((end.getTime() - start.getTime()) / 86400000 > 91) start = new Date(end.getTime() - 91 * 86400000);
     const pts = [];
     for (let d = start; d <= end && pts.length < 92; d = new Date(d.getTime() + 86400000)) {
       const k = isoDay(d);
@@ -208,7 +213,7 @@ export async function renderUsage(host, params) {
   }
 
   function urlState() {
-    return { by: state.by !== "pipeline" ? state.by : "", pipeline: state.pipeline, since: state.since, until: state.until, sort: state.sort !== "cost" ? state.sort : "", dir: state.dir !== "desc" ? state.dir : "", tenant: state.tenant };
+    return { by: state.by !== "pipeline" ? state.by : "", pipeline: state.pipeline, since: state.since || "all", until: state.until, sort: state.sort !== "cost" ? state.sort : "", dir: state.dir !== "desc" ? state.dir : "", tenant: state.tenant };
   }
 
   function render() {
@@ -281,7 +286,7 @@ export async function renderUsage(host, params) {
     if ((e.key === "Enter" || e.key === " ") && e.target.closest("[data-by], [data-clear]")) { e.preventDefault(); e.target.click(); }
   });
   L.detail.addEventListener("change", (e) => {
-    if (e.target.name === "since" || e.target.name === "until") setQuery({ [e.target.name]: e.target.value || (e.target.name === "since" ? "" : "") });
+    if (e.target.name === "since" || e.target.name === "until") setQuery({ [e.target.name]: e.target.value || (e.target.name === "since" ? "all" : "") });
   });
   L.detail.addEventListener("submit", (e) => {
     e.preventDefault();

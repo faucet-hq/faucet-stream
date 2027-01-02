@@ -997,10 +997,11 @@ pub struct SelectionSpec {
 pub struct ExecutionSpec {
     /// Maximum concurrent pipeline invocations (root + per-parent-record
     /// child invocations all share this budget). Defaults to
-    /// `num_cpus::get().min(4)` at runtime when `None`. `0` = **no limit**
+    /// `min(cores, 8)` at runtime when `None`. `0` = **no limit**
     /// (the house `0`-sentinel, like `batch_size: 0`) — every invocation runs
-    /// in parallel; before 1.7 a `0` here clamped to fully-serial instead, so
-    /// audit any config that relied on that.
+    /// in parallel; any other value is at most 10,000. Before 1.7 a `0` here
+    /// clamped to fully-serial instead, so audit any config that relied on
+    /// that.
     #[serde(default)]
     pub max_concurrent: Option<usize>,
 
@@ -1028,6 +1029,8 @@ pub struct ExecutionSpec {
     pub max_fan_out_records: Option<u64>,
 }
 
+/// The largest accepted [`ExecutionSpec::max_concurrent`] (`0` means no limit).
+pub const MAX_CONCURRENT_CEILING: usize = 10_000;
 /// The default of [`ExecutionSpec::max_fan_out_records`].
 pub const DEFAULT_MAX_FAN_OUT_RECORDS: u64 = 1_000_000;
 /// The largest accepted [`ExecutionSpec::max_fan_out_records`].
@@ -1042,8 +1045,18 @@ impl ExecutionSpec {
             .unwrap_or(DEFAULT_MAX_FAN_OUT_RECORDS)
     }
 
-    /// Refuse a `max_fan_out_records` of `0` or above the ceiling.
+    /// Refuse a `max_concurrent` above [`MAX_CONCURRENT_CEILING`] (`0` = no
+    /// limit stays valid), and a `max_fan_out_records` of `0` or above the
+    /// ceiling.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(n) = self.max_concurrent
+            && n > MAX_CONCURRENT_CEILING
+        {
+            return Err(format!(
+                "execution.max_concurrent is {n}; the largest accepted value is \
+                 {MAX_CONCURRENT_CEILING} (use 0 for no limit)"
+            ));
+        }
         match self.max_fan_out_records {
             Some(0) => Err(
                 "execution.max_fan_out_records must be at least 1 (the cap bounds \

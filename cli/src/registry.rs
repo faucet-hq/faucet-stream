@@ -17,6 +17,39 @@ use crate::error::CliResult;
 use faucet_core::{Sink, Source};
 use serde_json::Value;
 
+/// The database file a local single-file sink would create, when it does not
+/// exist yet (GAP1-L3). Building such a sink opens the file with
+/// create-if-missing, so a read-only probe (`faucet plan`, `faucet doctor`)
+/// would leave an empty database, its WAL files and missing directories
+/// behind. The probes skip the build and say so instead; the first real run
+/// creates the file. `None` for any other sink, an in-memory database, or a
+/// file that already exists.
+pub fn absent_local_sink_file(kind: &str, config: &Value) -> Option<std::path::PathBuf> {
+    let raw = match kind {
+        "sqlite" => {
+            let url = config.get("database_url")?.as_str()?.trim();
+            let rest = url
+                .strip_prefix("sqlite://")
+                .or_else(|| url.strip_prefix("sqlite:"))?;
+            let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+            if query.split('&').any(|q| q == "mode=memory") {
+                return None;
+            }
+            path.to_string()
+        }
+        "duckdb" => {
+            let db = config.get("database")?.as_str()?.trim();
+            db.strip_prefix("duckdb://").unwrap_or(db).to_string()
+        }
+        _ => return None,
+    };
+    if raw.is_empty() || raw.starts_with(':') || raw.starts_with("file:") || raw.contains("${") {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    (!path.exists()).then_some(path)
+}
+
 /// Route the registry's secret reports into the CLI's redaction registry.
 /// Idempotent; called before every build.
 pub fn install_secret_registrar() {

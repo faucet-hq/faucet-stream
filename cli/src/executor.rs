@@ -262,7 +262,7 @@ pub struct ExecuteOptions {
     /// the submission, `invocation_id` to tell rows apart.
     pub run_id: Option<String>,
     /// Override for `execution.max_concurrent`. `None` → use the value in
-    /// `ExecutionSpec` or the default (`num_cpus::get().min(4)`, floored at 1).
+    /// `ExecutionSpec` or the default (`min(cores, 8)`, floored at 1).
     pub execution: Option<ExecutionSpec>,
     /// Run-level **connector** concurrency override (#610): how many
     /// concurrent connections/fetches this run's source and sink may use,
@@ -745,6 +745,27 @@ fn default_concurrency() -> usize {
         .clamp(1, 8)
 }
 
+/// Stop a level after its first failure under `on_error: stop`: cancel the
+/// level's token so in-flight pipelines flush at their next page boundary (a
+/// Parquet footer / S3 upload is completed rather than orphaned, #146 H16) and
+/// start the grace clock after which whatever has not stopped is aborted.
+fn trigger_stop(
+    stop_triggered: &mut bool,
+    level_cancel: &tokio_util::sync::CancellationToken,
+    stop_deadline: &mut Option<tokio::time::Instant>,
+) {
+    if *stop_triggered {
+        return;
+    }
+    *stop_triggered = true;
+    tracing::error!(
+        "on_error: stop — cancelling in-flight invocations (cooperative \
+         flush), then aborting any that don't stop within the grace window"
+    );
+    level_cancel.cancel();
+    *stop_deadline = Some(tokio::time::Instant::now() + STOP_FLUSH_GRACE);
+}
+
 /// Resolve `execution.max_concurrent` into semaphore permits.
 ///
 /// - `Some(0)` — **no limit**: every invocation runs in parallel. This is the
@@ -754,7 +775,9 @@ fn default_concurrency() -> usize {
 fn concurrency_permits(configured: Option<usize>) -> usize {
     match configured {
         Some(0) => Semaphore::MAX_PERMITS,
-        Some(n) => n,
+        // Backstop for a value that skipped load validation: a permit count
+        // above the semaphore's maximum panics.
+        Some(n) => n.min(Semaphore::MAX_PERMITS),
         None => default_concurrency(),
     }
 }
@@ -1549,6 +1572,13 @@ async fn run_expanded_unredacted(
                             err.clone(),
                             *kind,
                         ));
+                        // A group that could not begin is a failure like any
+                        // other: under `on_error: stop` the running siblings
+                        // flush at their next page boundary and the rest do
+                        // not start (#1190 CLI-RUN-L4).
+                        if matches!(on_error, OnError::Stop) {
+                            trigger_stop(&mut stop_triggered, &level_cancel, &mut stop_deadline);
+                        }
                         continue;
                     }
                     let opts2 = Arc::clone(&opts);
@@ -1667,17 +1697,8 @@ async fn run_expanded_unredacted(
                 {
                     failed_overwrite_groups.insert(*gi);
                 }
-                if matches!(on_error, OnError::Stop) && !stop_triggered {
-                    stop_triggered = true;
-                    tracing::error!(
-                        "on_error: stop — cancelling in-flight invocations (cooperative \
-                         flush), then aborting any that don't stop within the grace window"
-                    );
-                    // Cooperative first: in-flight pipelines flush at their next
-                    // page boundary so a Parquet footer / S3 upload is completed
-                    // rather than orphaned (#146 H16).
-                    level_cancel.cancel();
-                    stop_deadline = Some(tokio::time::Instant::now() + STOP_FLUSH_GRACE);
+                if matches!(on_error, OnError::Stop) {
+                    trigger_stop(&mut stop_triggered, &level_cancel, &mut stop_deadline);
                 }
             } else if level_cancel.is_cancelled() || cancel.is_cancelled() {
                 // A cooperative cancel ends the pipeline Ok at a page boundary,
@@ -1804,6 +1825,9 @@ async fn run_expanded_unredacted(
             }
         }
         for (gi, members) in members_by_group.iter().enumerate() {
+            // Whether any member lost its lease is a fact of the group: read
+            // once, not once per member (quadratic in a wide fan-out).
+            let group_lease_lost = members.iter().any(|(_, member)| member.lease_lost());
             for (index, member) in members {
                 let outcome = &mut outcomes[*index];
                 if outcome.error.is_some() {
@@ -1814,7 +1838,7 @@ async fn run_expanded_unredacted(
                     if let Some(rows) = outcome.metrics.as_mut().and_then(|m| m.rows.as_mut()) {
                         rows.confirmed = rows.accepted;
                     }
-                    if let Err(e) = member.settle_checkpoint(members).await {
+                    if let Err(e) = member.settle_checkpoint(group_lease_lost).await {
                         error = Some(format!(
                             "overwrite: destination '{}' was published but checkpoint settlement failed: {e}",
                             overwrite_groups[gi].dest,
@@ -2172,8 +2196,8 @@ impl OverwriteMember {
             || self.aliases.iter().any(|lease| lease.lost().is_cancelled())
     }
 
-    async fn settle_checkpoint(&self, members: &[(usize, Arc<Self>)]) -> CliResult<()> {
-        if members.iter().any(|(_, member)| member.lease_lost()) {
+    async fn settle_checkpoint(&self, group_lease_lost: bool) -> CliResult<()> {
+        if group_lease_lost {
             return Err(RunMarkers::lease_lost_error(&self.base));
         }
         if let Some(deferred) = self.deferred.get() {
@@ -2508,6 +2532,9 @@ async fn plan_overwrite_groups(units: &[Unit], opts: &ExecuteOptions) -> CliResu
     }
 }
 
+/// Destination probes run at once while planning overwrite groups.
+const OVERWRITE_PROBE_CONCURRENCY: usize = 4;
+
 /// An invocation, by `(row_id, parent_key)`, whose overwrite destination did
 /// not resolve, with why.
 type OverwritePlanFailure = ((String, Option<String>), CliError);
@@ -2528,6 +2555,37 @@ async fn plan_overwrite_units(
         .iter()
         .filter(|u| node_sink_is_overwrite(&u.node))
         .count();
+    // Each distinct destination asks its sink where it writes (a connect and a
+    // catalog read). A wide fan-out has hundreds of them, so the probes run a
+    // few at a time ahead of the planning loop instead of one after another
+    // inside it; the loop below reads the answers and decides exactly as
+    // before (#1190 CLI-RUN-L7).
+    if overwriting > 1 {
+        use futures::StreamExt;
+        let mut probes: Vec<(String, String, Value)> = Vec::new();
+        let mut seen = HashSet::new();
+        for unit in units {
+            if !node_sink_is_overwrite(&unit.node) {
+                continue;
+            }
+            if let Ok(cfg) = resolved_sink_destination(unit, opts) {
+                let kind = unit.node.sink.kind.clone();
+                let key = crate::destination::identity(&kind, &cfg);
+                if seen.insert(key.clone()) {
+                    probes.push((key, kind, cfg));
+                }
+            }
+        }
+        let answers: Vec<(String, Option<String>)> = futures::stream::iter(probes)
+            .map(|(key, kind, cfg)| async move {
+                let r = crate::destination::reported_identity(&kind, &cfg, &opts.auth).await;
+                (key, r)
+            })
+            .buffered(OVERWRITE_PROBE_CONCURRENCY)
+            .collect()
+            .await;
+        reported.extend(answers);
+    }
     for unit in units {
         if !node_sink_is_overwrite(&unit.node) {
             continue;
@@ -5779,6 +5837,36 @@ impl std::io::Write for SizeCount {
     }
 }
 
+/// Bytes counted against the durable handoff journal before a page is written
+/// (#1190 CLI-RUN-L11). The count stands only for rows the page actually
+/// captured: dropping the reservation (the inner write failed, so the page
+/// will be retried or dead-lettered) releases all of it, and
+/// [`keep`](Self::keep) releases what the page did not capture.
+#[derive(Debug)]
+struct Reservation<'a> {
+    held: &'a std::sync::atomic::AtomicU64,
+    reserved: u64,
+}
+
+impl Reservation<'_> {
+    /// Keep `kept` bytes counted; release the rest.
+    fn keep(mut self, kept: u64) {
+        let release = self.reserved.saturating_sub(kept);
+        if release > 0 {
+            self.held.fetch_sub(release, Ordering::Relaxed);
+        }
+        self.reserved = 0;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.held.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `execution.max_fan_out_records` for one parent invocation's capture.
 struct FanOutCap {
     limit: u64,
@@ -5830,18 +5918,17 @@ impl FanOutCap {
 impl CapturingSink {
     /// Check the fan-out cap before writing a page that would capture
     /// `incoming` more rows.
-    async fn admit(&self, records: &[Value], take: usize) -> Result<(), FaucetError> {
+    async fn admit(&self, records: &[Value], take: usize) -> Result<Reservation<'_>, FaucetError> {
+        let mut reserved = 0u64;
         if let Some(limit) = self.journal_limit {
             // The durable handoff journal is one state record written after the
             // page lands: a page that would push it past what the store takes
             // is refused here, before anything is written, so the run never
             // fails "after the data landed" for a size known in advance.
-            let mut incoming = 0u64;
-            for record in records.iter().take(take) {
-                let mut size = SizeCount(0);
-                let _ = serde_json::to_writer(&mut size, &project_record(record, &self.projection));
-                incoming = incoming.saturating_add(size.0);
-            }
+            let incoming = records
+                .iter()
+                .take(take)
+                .fold(0u64, |sum, r| sum.saturating_add(self.projected_size(r)));
             let held = self.held_bytes.fetch_add(incoming, Ordering::Relaxed);
             let total = held.saturating_add(incoming);
             if total > limit {
@@ -5858,11 +5945,32 @@ impl CapturingSink {
                     actual: total,
                 });
             }
+            reserved = incoming;
         }
-        match &self.fan_out {
-            Some(cap) => cap.admit(self.captured.lock().await.len(), take),
-            None => Ok(()),
+        let hold = Reservation {
+            held: &self.held_bytes,
+            reserved,
+        };
+        if let Some(cap) = &self.fan_out {
+            // Refusing drops `hold`, releasing the bytes just counted.
+            cap.admit(self.captured.lock().await.len(), take)?;
         }
+        Ok(hold)
+    }
+
+    /// The serialized size of the projection a child would receive of `record`.
+    fn projected_size(&self, record: &Value) -> u64 {
+        let mut size = SizeCount(0);
+        match self.projection.as_ref() {
+            // The whole record is kept: size it in place, no deep clone (E-P-6).
+            Projection::Full => {
+                let _ = serde_json::to_writer(&mut size, record);
+            }
+            projection => {
+                let _ = serde_json::to_writer(&mut size, &project_record(record, projection));
+            }
+        }
+        size.0
     }
 
     /// Bound the captured projection's serialized size by `limit` bytes.
@@ -5895,6 +6003,7 @@ impl CapturingSink {
         take: usize,
         represented: usize,
         trailing_skips: bool,
+        hold: Reservation<'_>,
     ) -> Result<(), FaucetError> {
         if represented == 0 {
             return Ok(());
@@ -5905,12 +6014,23 @@ impl CapturingSink {
                 self.inner.connector_name()
             )));
         }
+        let kept = take.min(represented);
         self.captured.lock().await.extend(
             records
                 .iter()
-                .take(take.min(represented))
+                .take(kept)
                 .map(|record| project_record(record, &self.projection)),
         );
+        // Only the captured rows stay counted against the journal.
+        let kept_bytes = if hold.reserved > 0 {
+            records
+                .iter()
+                .take(kept)
+                .fold(0u64, |sum, r| sum.saturating_add(self.projected_size(r)))
+        } else {
+            0
+        };
+        hold.keep(kept_bytes);
         Ok(())
     }
 
@@ -5920,12 +6040,14 @@ impl CapturingSink {
         records: &[Value],
         take: usize,
         report: &faucet_core::WriteReport,
+        hold: Reservation<'_>,
     ) -> Result<(), FaucetError> {
         self.capture(
             records,
             take,
             report.accepted.saturating_add(report.coalesced),
             report.skips_are_trailing(),
+            hold,
         )
         .await
     }
@@ -5967,9 +6089,9 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(records, take).await?;
+        let hold = self.admit(records, take).await?;
         let report = self.inner.write_batch_reported(records).await?;
-        self.capture_report(records, take, &report).await?;
+        self.capture_report(records, take, &report, hold).await?;
         Ok(report)
     }
 
@@ -5978,17 +6100,18 @@ impl Sink for CapturingSink {
         page: &faucet_core::governance::GovernedPage<'_>,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(page.len());
-        self.admit(page.records(), take).await?;
+        let hold = self.admit(page.records(), take).await?;
         let report = self.inner.write_governed(page).await?;
-        self.capture_report(page.records(), take, &report).await?;
+        self.capture_report(page.records(), take, &report, hold)
+            .await?;
         Ok(report)
     }
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(records, take).await?;
+        let hold = self.admit(records, take).await?;
         let written = self.inner.write_batch(records).await?;
-        self.capture(records, take, written, false).await?;
+        self.capture(records, take, written, false, hold).await?;
         Ok(written)
     }
     // The per-row path: only rows the inner sink accepted are captured for
@@ -5998,17 +6121,30 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(records, take).await?;
+        let hold = self.admit(records, take).await?;
         let outcomes = self.inner.write_batch_partial(records).await?;
-        let mut buf = self.captured.lock().await;
-        buf.extend(
-            records
+        let accepted: Vec<&Value> = records
+            .iter()
+            .zip(&outcomes)
+            .take(take)
+            .filter(|(_, o)| o.is_ok())
+            .map(|(r, _)| r)
+            .collect();
+        // Rows the sink rejected go to the DLQ and are never handed to
+        // children: they do not stay counted against the journal.
+        let kept_bytes = if hold.reserved > 0 {
+            accepted
                 .iter()
-                .zip(&outcomes)
-                .take(take)
-                .filter(|(_, o)| o.is_ok())
-                .map(|(r, _)| project_record(r, &self.projection)),
+                .fold(0u64, |sum, r| sum.saturating_add(self.projected_size(r)))
+        } else {
+            0
+        };
+        self.captured.lock().await.extend(
+            accepted
+                .into_iter()
+                .map(|r| project_record(r, &self.projection)),
         );
+        hold.keep(kept_bytes);
         Ok(outcomes)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -6019,12 +6155,12 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(records, take).await?;
+        let hold = self.admit(records, take).await?;
         let written = self
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        self.capture(records, take, written, false).await?;
+        self.capture(records, take, written, false, hold).await?;
         Ok(written)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -6035,12 +6171,12 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(records, take).await?;
+        let hold = self.admit(records, take).await?;
         let report = self
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.capture_report(records, take, &report).await?;
+        self.capture_report(records, take, &report, hold).await?;
         Ok(report)
     }
 }
@@ -7340,6 +7476,49 @@ mod tests {
                 .any(|o| o.parent_record_key.is_none() && o.error.is_none()),
             "the parent row's outcome is kept"
         );
+    }
+
+    /// `on_error: stop`: a group whose begin failed is a failure like any
+    /// other, so the next sibling does not start (it is skipped, not failed
+    /// with the same begin error) (#1190 CLI-RUN-L4).
+    #[tokio::test]
+    async fn a_failing_overwrite_begin_stops_the_level_under_on_error_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("not_a_dir"), "").unwrap();
+        let db_url = format!(
+            "sqlite:{}",
+            dir.path().join("not_a_dir").join("ow.db").display()
+        );
+        std::fs::write(dir.path().join("parents.csv"), "id\n1\n2\n").unwrap();
+        std::fs::write(dir.path().join("child_1.csv"), "id,v\n1,A\n").unwrap();
+        std::fs::write(dir.path().join("child_2.csv"), "id,v\n2,B\n").unwrap();
+        let yaml = overwrite_fanout_yaml(dir.path(), &db_url).replace(
+            "max_concurrent: 1\n",
+            "max_concurrent: 1\n  on_error: stop\n",
+        );
+        let cfg = PipelineConfig::from_text(&yaml, &dir.path().join("ow.yaml")).unwrap();
+        let mut opts = exec_opts("t");
+        opts.execution = cfg.execution.clone();
+        let summary = run_expanded(expand(&cfg).unwrap(), opts).await.unwrap();
+        let children: Vec<_> = summary
+            .invocations
+            .iter()
+            .filter(|o| o.parent_record_key.is_some())
+            .collect();
+        assert_eq!(children.len(), 2, "{summary:?}");
+        let failed = children
+            .iter()
+            .filter(|c| {
+                c.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("preparing destination"))
+            })
+            .count();
+        let skipped = children
+            .iter()
+            .filter(|c| c.error_kind == Some(InvocationErrorKind::Skipped))
+            .count();
+        assert_eq!((failed, skipped), (1, 1), "{children:?}");
     }
 
     #[tokio::test]
@@ -10708,6 +10887,34 @@ execution:
     }
 
     #[test]
+    fn max_concurrent_is_bounded_at_load_and_clamped_at_run() {
+        for (value, ok) in [
+            (0u64, true), // no limit
+            (1, true),
+            (10_000, true),
+            (10_001, false),
+            (1_000_000_000_000_000_000, false),
+        ] {
+            let yaml = format!(
+                "version: 1\npipeline:\n  source: {{ type: csv, config: {{ path: in.csv }} }}\n  \
+                 sink: {{ type: jsonl, config: {{ path: out.jsonl }} }}\nexecution:\n  \
+                 max_concurrent: {value}\n"
+            );
+            let cfg = crate::config::parse_with_extension(&yaml, "yaml").unwrap();
+            let got = expand(&cfg);
+            assert_eq!(got.is_ok(), ok, "{value}: {:?}", got.err());
+            if let Err(e) = got {
+                assert!(e.to_string().contains("max_concurrent"), "{e}");
+            }
+        }
+        // A value that skipped load validation cannot panic the semaphore.
+        assert_eq!(
+            concurrency_permits(Some(usize::MAX)),
+            Semaphore::MAX_PERMITS
+        );
+    }
+
+    #[test]
     fn max_fan_out_records_is_bounded_at_load() {
         for (value, ok) in [
             (0u64, false),
@@ -10751,6 +10958,88 @@ execution:
         );
         // The refused page is not counted: a smaller one still fits.
         sink.admit(&page, 1).await.unwrap();
+    }
+
+    /// A sink that rejects the first attempt of a page, or the odd rows of it
+    /// per row, so the handoff budget's accounting can be checked.
+    struct FlakySink {
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Sink for FlakySink {
+        fn connector_name(&self) -> &'static str {
+            "flaky"
+        }
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            if self.fail_next.swap(false, Ordering::Relaxed) {
+                return Err(FaucetError::Sink("transient".into()));
+            }
+            Ok(records.len())
+        }
+        async fn write_batch_partial(
+            &self,
+            records: &[Value],
+        ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
+            Ok(records
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if i % 2 == 1 {
+                        Err(FaucetError::Sink("rejected".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .collect())
+        }
+    }
+
+    /// The handoff journal's byte budget counts what was captured: a page
+    /// whose write failed and is retried, or rows the sink rejected, do not
+    /// trip it (#1190 CLI-RUN-L11).
+    #[tokio::test]
+    async fn the_handoff_budget_counts_only_captured_rows() {
+        let projection = Arc::new(Projection::Full);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let inner: Box<dyn Sink> = Box::new(FlakySink {
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        });
+        // Room for two pages of `{"id":N}` (8 bytes a row, 10 rows).
+        let sink =
+            CapturingSink::wrap(inner, captured.clone(), projection).with_journal_limit(Some(100));
+        let page: Vec<Value> = (0..10).map(|n| json!({ "id": n })).collect();
+        assert!(
+            sink.write_batch(&page).await.is_err(),
+            "first attempt fails"
+        );
+        assert_eq!(
+            sink.held_bytes.load(Ordering::Relaxed),
+            0,
+            "a failed write holds nothing"
+        );
+        // The retry fits, although two attempts would not (2 x 80 > 100).
+        assert_eq!(sink.write_batch(&page).await.unwrap(), 10);
+        assert_eq!(sink.held_bytes.load(Ordering::Relaxed), 80);
+        assert_eq!(captured.lock().await.len(), 10);
+
+        // Per-row path: half the rows are rejected and only the accepted
+        // half stays counted.
+        let inner: Box<dyn Sink> = Box::new(FlakySink {
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        // A page is counted in full before its write (130 leaves room for the
+        // second page's 80 on top of the 40 the first one kept).
+        let sink = CapturingSink::wrap(
+            inner,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Projection::Full),
+        )
+        .with_journal_limit(Some(130));
+        sink.write_batch_partial(&page).await.unwrap();
+        assert_eq!(sink.held_bytes.load(Ordering::Relaxed), 40);
+        sink.write_batch_partial(&page).await.unwrap();
+        assert_eq!(sink.held_bytes.load(Ordering::Relaxed), 80);
     }
 
     #[test]

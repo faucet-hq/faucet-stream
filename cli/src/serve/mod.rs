@@ -33,6 +33,7 @@ pub mod policies;
 pub mod pools;
 pub mod preview;
 pub mod rbac;
+pub mod read_cache;
 pub mod references;
 pub mod registry;
 pub mod rollback_intents;
@@ -75,4 +76,31 @@ pub struct McpServeSettings {
 pub async fn run_server(config: ServeConfig, mcp: McpServeSettings) -> CliResult<()> {
     faucet_core::libpq::set_config_only(true);
     server::serve(config, mcp).await
+}
+
+/// An opaque, stable stand-in for a name on the anonymous `/readyz`: the
+/// first 12 hex digits of its SHA-256. It lets an operator tell two entries
+/// apart across polls without the endpoint disclosing tenant, feed, delivery
+/// or trigger names (the named lists are behind the token).
+pub fn opaque_id(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(name.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod opaque_id_tests {
+    use super::opaque_id;
+
+    #[test]
+    fn an_opaque_id_is_stable_short_and_not_the_name() {
+        let a = opaque_id("acme/orders/lake");
+        assert_eq!(a, opaque_id("acme/orders/lake"));
+        assert_eq!(a.len(), 12);
+        assert!(!a.contains("acme"));
+        assert_ne!(a, opaque_id("acme/orders/other"));
+    }
 }

@@ -7,11 +7,18 @@ import { html, raw, v, ic, row, ring, sect, tabs, ibtn, empty, skelRows, skelCar
 import { layout, setQuery, patch, errorAlert, hashFor, poll, ago, sections } from "../page.js";
 import { setCrumbs } from "../shell.js";
 import { fmtInt, fmtAge, fmtCompact } from "../utils.js";
-import { formatTs, getTz } from "../tz.js";
+import { formatTs, getTz, zonedWallToUtc } from "../tz.js";
 import { href } from "../links.js";
 import { can } from "../access.js";
 
 const PAGE = 100;
+/** 00:00 of `YYYY-MM-DD` (plus `plus` days) in the display timezone, as an instant. */
+function dayStart(day, plus = 0) {
+  const [y, m, d] = day.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d + plus));
+  return zonedWallToUtc(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate(), 0, 0);
+}
+
 const FILTERS = ["principal", "action", "tenant", "since", "until"];
 const READ_ONLY = /\.(list|get|rows|lineage|status|tests)$|^plan$|^verify$|^usage\./;
 const denied = (e) => e.result === "denied";
@@ -104,8 +111,10 @@ export async function renderAudit(host, params) {
     for (const k of FILTERS) {
       if (!state[k]) continue;
       // Dates in the URL are days (YYYY-MM-DD); the API wants instants.
-      if (k === "since") p.set(k, new Date(`${state.since}T00:00:00`).toISOString());
-      else if (k === "until") p.set(k, new Date(`${state.until}T23:59:59.999`).toISOString());
+      // A day is a day in the display zone, not in the browser's: midnight to
+      // the millisecond before the next midnight there.
+      if (k === "since") p.set(k, dayStart(state.since).toISOString());
+      else if (k === "until") p.set(k, new Date(dayStart(state.until, 1).getTime() - 1).toISOString());
       else p.set(k, state[k]);
     }
     if (state.tab === "Denials") p.set("result", "denied");

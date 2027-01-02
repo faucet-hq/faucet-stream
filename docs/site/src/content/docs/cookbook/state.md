@@ -298,6 +298,9 @@ state:
   material from a secrets manager, not a human password. The `state:` block
   is covered by the secrets pass, so `${vault:…}` / `${aws-sm:…}` keys work
   and are redacted from faucet's logs.
+- **Misspelt keys are refused.** A `state.config` key the backend does not
+  declare (`encripton` for `encryption`) is an error at load, with a
+  did-you-mean hint, so a typo can never leave bookmarks unencrypted.
 - **Rotation** — move the old key into `previous_keys` and set the new `key`:
   old files stay readable and every write re-seals with the new key.
 - **Backward compatible** — plaintext bookmarks written before encryption was

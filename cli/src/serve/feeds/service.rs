@@ -965,6 +965,10 @@ pub struct EventsWindow {
     pub at: Option<DateTime<Utc>>,
     /// At most this many (default 50, at most [`MAX_EVENTS_PAGE`]).
     pub limit: Option<u64>,
+    /// Include each event's payload, read with the same store call as the
+    /// page (a sealed event's payload is still never returned). The local CLI
+    /// asks for it; the HTTP browser does not.
+    pub payloads: bool,
 }
 
 /// A page of a feed's retained events without their payloads, newest first:
@@ -983,6 +987,7 @@ pub async fn events(
         from,
         at,
         limit,
+        payloads,
     } = window;
     let tenant = scope(actor, tenant)?;
     let found = find(state, tenant.as_deref(), name).await?;
@@ -1022,7 +1027,7 @@ pub async fn events(
             .events
             .into_iter()
             .rev()
-            .map(|e| event_view(e, &head, feed, false))
+            .map(|e| event_view(e, &head, feed, payloads))
             .collect();
     }
     Ok(EventsPage {
@@ -1099,6 +1104,24 @@ pub async fn list(
         limit: Some(usize::MAX),
     };
     Ok(list_page(state, actor, tenant, &all).await?.0)
+}
+
+/// How many feeds `actor` sees for `tenant` (`None` = every tenant's and the
+/// server's for an unscoped principal), without building a view of each: a
+/// sidebar badge reads this (#1190, SERVE-API-M4).
+pub async fn count(
+    state: &ServerState,
+    actor: &AuthContext,
+    tenant: Option<&str>,
+) -> Result<usize, ServeError> {
+    let everyone = actor.tenant.is_none() && tenant.is_none();
+    let tenant = scope(actor, tenant)?;
+    Ok(listed(state)
+        .await?
+        .feeds
+        .iter()
+        .filter(|f| everyone || f.tenant() == tenant.as_deref())
+        .count())
 }
 
 /// One page of the feeds `actor` sees for `tenant`, ordered by tenant and

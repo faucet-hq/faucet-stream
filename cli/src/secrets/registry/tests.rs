@@ -508,3 +508,75 @@ fn a_secret_is_scrubbed_as_soon_as_it_is_registered_under_churn() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     churn.join().unwrap();
 }
+
+/// #1190 SERVE-API-M1: tenant-connection holds are counted and releasable, and
+/// a release never removes what the server pinned, what another registrar
+/// protected, or (it restores) what an ordinary registration displaced.
+#[test]
+#[serial]
+fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
+    for s in [
+        "hold-q7xk2m-zv9p",
+        "hold-pinned-value",
+        "hold-plain-value",
+        "hold-owned-value",
+    ] {
+        unregister(s);
+    }
+    // Two connections share a value: one release keeps it, the last drops it.
+    hold_protected("hold-q7xk2m-zv9p");
+    hold_protected("hold-q7xk2m-zv9p");
+    release_protected("hold-q7xk2m-zv9p");
+    assert!(!redact("x hold-q7xk2m-zv9p").contains("hold-q7xk2m-zv9p"));
+    release_protected("hold-q7xk2m-zv9p");
+    assert!(redact("x hold-q7xk2m-zv9p").contains("hold-q7xk2m-zv9p"));
+
+    // A pinned (server) value is never removed by a release.
+    register_pinned("hold-pinned-value");
+    hold_protected("hold-pinned-value");
+    release_protected("hold-pinned-value");
+    assert!(!redact("hold-pinned-value").contains("hold-pinned-value"));
+
+    // An ordinary registration the hold displaced is restored on release.
+    register("hold-plain-value");
+    hold_protected("hold-plain-value");
+    release_protected("hold-plain-value");
+    assert!(!redact("hold-plain-value").contains("hold-plain-value"));
+
+    // Another registrar taking ownership keeps it past the release.
+    hold_protected("hold-owned-value");
+    register_protected("hold-owned-value");
+    release_protected("hold-owned-value");
+    assert!(!redact("hold-owned-value").contains("hold-owned-value"));
+    // A release with no hold is a no-op.
+    release_protected("hold-never-held");
+    for s in [
+        "hold-q7xk2m-zv9p",
+        "hold-pinned-value",
+        "hold-plain-value",
+        "hold-owned-value",
+    ] {
+        unregister(s);
+    }
+}
+
+#[test]
+fn eviction_drops_the_oldest_forms_down_to_a_low_water_mark() {
+    let mut forms: HashMap<String, u64> = (0..=100u64).map(|i| (format!("form-{i}"), i)).collect();
+    // At the limit nothing goes.
+    let mut at_limit: HashMap<String, u64> = (0..100u64).map(|i| (format!("f{i}"), i)).collect();
+    assert!(!evict_oldest(&mut at_limit, 100));
+    assert_eq!(at_limit.len(), 100);
+    // One over: dropped down to 90% of the limit, oldest first, so the next
+    // nine registrations need no eviction (and no matcher rebuild).
+    assert!(evict_oldest(&mut forms, 100));
+    assert_eq!(forms.len(), 90);
+    assert!(!forms.contains_key("form-0"));
+    assert!(!forms.contains_key("form-10"));
+    assert!(forms.contains_key("form-11"));
+    assert!(forms.contains_key("form-100"));
+    // A small set is trimmed to the limit exactly.
+    let mut small: HashMap<String, u64> = (0..6u64).map(|i| (format!("s{i}"), i)).collect();
+    assert!(evict_oldest(&mut small, 5));
+    assert_eq!(small.len(), 5);
+}

@@ -222,3 +222,74 @@ async fn dlq_endpoints_inspect_replay_discard_with_rbac() {
     .unwrap();
     assert!(scan.envelopes.is_empty());
 }
+
+/// #1190 SERVE-API-M3 + L18 + L24: an inspect is bounded (a limit past the
+/// ceiling is clamped) and audited without payloads; a discard's audit row
+/// names its target and flags.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_is_clamped_and_inspect_and_discard_are_audited_with_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let dlq = dir.path().join("big.jsonl");
+    let lines: Vec<String> = (0..1500)
+        .map(|i| envelope("quality", json!({ "id": i })))
+        .collect();
+    std::fs::write(&dlq, lines.join("\n") + "\n").unwrap();
+    let port = free_port();
+    spawn_server(port, dir.path()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let summary: Value = client
+        .post(format!("{base}/v1/dlq/inspect"))
+        .bearer_auth("viewer-tok")
+        .json(&json!({ "location": dlq.to_str().unwrap(), "limit": 10_000_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["total_envelopes"], 1500);
+    assert_eq!(summary["sample"].as_array().unwrap().len(), 1000);
+
+    let discard = client
+        .post(format!("{base}/v1/dlq/discard"))
+        .bearer_auth("admin-tok")
+        .json(&json!({ "location": dlq.to_str().unwrap(), "reason": "quality" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(discard.status(), 200);
+
+    let audit: Value = client
+        .get(format!("{base}/v1/audit?limit=50"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = audit["entries"]
+        .as_array()
+        .or_else(|| audit.as_array())
+        .expect("audit entries");
+    let row = |action: &str| {
+        rows.iter()
+            .find(|r| r["action"] == action)
+            .unwrap_or_else(|| panic!("no {action} row in {audit}"))
+            .clone()
+    };
+    let inspect = row("dlq.inspect");
+    assert!(inspect["target"].as_str().unwrap().starts_with("dlq:"));
+    let detail: Value = serde_json::from_str(inspect["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["samples"], 1000);
+    assert!(
+        !inspect.to_string().contains("payload"),
+        "no payload: {inspect}"
+    );
+    let discarded = row("dlq.discard");
+    let detail: Value = serde_json::from_str(discarded["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["reason"], "quality");
+    assert_eq!(detail["delete"], false);
+}

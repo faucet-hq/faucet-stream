@@ -4,8 +4,8 @@ use crate::error::{CliError, CliResult};
 use crate::serve::config::ServeConfig;
 use crate::serve::handlers::state as state_h;
 use crate::serve::handlers::{
-    audit, backfill, changes, cluster_members, dlq, doctor, health, logs, overview, plan, reload,
-    runs, schemas, verify, whoami,
+    audit, backfill, changes, cluster_members, dlq, doctor, health, logs, nav, overview, plan,
+    reload, runs, schemas, verify, whoami,
 };
 use crate::serve::history::RunHistory;
 use crate::serve::state::ServerState;
@@ -57,6 +57,7 @@ pub fn build_router(
         .route("/v1/runs/{id}/logs", get(logs::stream_logs))
         .route("/v1/runs/{id}/config", get(runs::get_run_config))
         .route("/v1/overview", get(overview::overview))
+        .route("/v1/nav/counts", get(nav::nav_counts))
         .route("/v1/cluster", get(cluster_members::cluster_members))
         .route("/v1/schemas", get(schemas::list_schemas))
         .route("/v1/schemas/{kind}/{name}", get(schemas::get_schema))
@@ -216,7 +217,7 @@ pub fn build_router(
         api = api
             .route(
                 "/v1/templates",
-                post(templates::register_template).get(templates::list_templates),
+                post(templates::register_template).get(templates::templates_index),
             )
             .route(
                 "/v1/templates/{id}",

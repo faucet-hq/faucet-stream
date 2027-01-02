@@ -444,16 +444,20 @@ impl FeedSettings {
     pub fn from_args(a: &crate::cli::ServeFeedArgs) -> CliResult<Self> {
         let mut stores = std::collections::BTreeMap::new();
         for entry in &a.feed_store {
+            // The entry holds a store URL with its credentials: it is
+            // registered for redaction first and never echoed into an error
+            // (#1190 G-CLI-CMD-L4).
+            crate::secrets::registry::register_server(entry);
             let Some((name, url)) = entry.split_once('=') else {
-                return Err(CliError::Serve(format!(
-                    "--feed-store '{entry}': use NAME=sqlite:<path> or NAME=postgres://…"
-                )));
+                return Err(CliError::Serve(
+                    "--feed-store: use NAME=sqlite:<path> or NAME=postgres://…".into(),
+                ));
             };
             let (name, url) = (name.trim(), url.trim());
             if name.is_empty() || url.is_empty() {
-                return Err(CliError::Serve(format!(
-                    "--feed-store '{entry}': the name and the URL must not be empty"
-                )));
+                return Err(CliError::Serve(
+                    "--feed-store: the name and the URL must not be empty".into(),
+                ));
             }
             if name == crate::serve::history::feeds::DEFAULT_STORE {
                 return Err(CliError::Serve(
@@ -640,6 +644,12 @@ impl ServeConfig {
             return Err(CliError::Serve(
                 "--approval-expiry-secs must be greater than 0".into(),
             ));
+        }
+        if args.approval_expiry_secs > crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS {
+            return Err(CliError::Serve(format!(
+                "--approval-expiry-secs must be at most {} (ten years)",
+                crate::serve::changes::MAX_APPROVAL_EXPIRY_SECS
+            )));
         }
 
         let auth = if let Some(rbac) = token_trio {

@@ -276,7 +276,10 @@ impl RollbackReport {
 
 /// Undo `inputs.run_id` on the row that wrote it.
 pub async fn rollback(cfg: &PipelineConfig, inputs: RollbackInputs) -> CliResult<RollbackReport> {
-    let nodes = expand(&crate::partition::resolve_runtime(cfg).await?)?;
+    let resolved = crate::partition::resolve_runtime(cfg).await?;
+    // A config stored by an earlier release may name a `state.config` key the
+    // backend ignores; a rollback must still run (E-C-2).
+    let nodes = crate::expand::lenient_keys(|| expand(&resolved))?;
     let (node, store, marker) = locate(
         &nodes,
         &inputs.pipeline_name,
@@ -510,7 +513,10 @@ pub async fn resume_all(
     row: Option<&str>,
     auth: &AuthCatalog,
 ) -> CliResult<Vec<RollbackReport>> {
-    let nodes = expand(&crate::partition::resolve_runtime(cfg).await?)?;
+    let resolved = crate::partition::resolve_runtime(cfg).await?;
+    // A config stored by an earlier release may name a `state.config` key the
+    // backend ignores; a rollback must still run (E-C-2).
+    let nodes = crate::expand::lenient_keys(|| expand(&resolved))?;
     let mut reports = Vec::new();
     for node in nodes
         .iter()
@@ -1012,7 +1018,10 @@ pub async fn list(
     pipeline_name: &str,
     row: Option<&str>,
 ) -> CliResult<Vec<RunMarker>> {
-    let nodes = expand(&crate::partition::resolve_runtime(cfg).await?)?;
+    let resolved = crate::partition::resolve_runtime(cfg).await?;
+    // A config stored by an earlier release may name a `state.config` key the
+    // backend ignores; a rollback must still run (E-C-2).
+    let nodes = crate::expand::lenient_keys(|| expand(&resolved))?;
     let mut out = Vec::new();
     for node in nodes
         .iter()

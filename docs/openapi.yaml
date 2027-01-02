@@ -1770,10 +1770,10 @@ paths:
       operationId: listPolicyVersions
       security: [{ bearerAuth: [] }]
       parameters:
-        - { name: limit, in: query, required: false, schema: { type: integer, default: 100 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 100, minimum: 0, maximum: 500 } }
       responses:
         "200":
-          description: The versions.
+          description: The versions (`0` or absent means the default; larger values are clamped to 500).
           content:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/PolicyVersion" } }
@@ -2029,6 +2029,7 @@ paths:
                   descriptor: { type: string }
                   planned: { type: integer }
                   submitted: { type: integer }
+                  resume: { type: boolean, description: "Present and true when a unit was refused and the rest were not submitted: re-POST the same request with `resume: true`" }
                   units:
                     type: array
                     items:
@@ -2495,6 +2496,41 @@ paths:
                         max_concurrent: { type: integer }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /v1/nav/counts:
+    get:
+      summary: Sidebar badge counts
+      description: >
+        The console sidebar's numbers in one read (#1190): `runs_active`,
+        `changes_pending`, `schedules`, `feeds`, `datasets`, `templates`,
+        `tenants`. A value is `null` when the principal may not read that
+        resource, the feature is not built in, or its source failed. Cached for
+        five seconds per tenant scope and role. Requires `RunRead` (viewer); a
+        tenant-scoped principal gets only its own tenant's runs, changes,
+        schedules and feeds, and `null` for the server-wide counts. Not audited
+        when allowed (it is polled); a 403 denial is audited as `nav.counts`.
+      operationId: getNavCounts
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: tenant, in: query, required: false, schema: { type: string }, description: "Count only this tenant's resources; forced for a tenant-scoped principal." }
+      responses:
+        "200":
+          description: The counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs_active: { type: integer, nullable: true }
+                  changes_pending: { type: integer, nullable: true }
+                  schedules: { type: integer, nullable: true }
+                  feeds: { type: integer, nullable: true }
+                  datasets: { type: integer, nullable: true }
+                  templates: { type: integer, nullable: true }
+                  tenants: { type: integer, nullable: true }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: A tenant-scoped principal named another tenant }
   /v1/overview:
     get:
       summary: Fleet overview
@@ -3342,7 +3378,12 @@ paths:
         `stable` / `previous` / `newest`, channel pointers). Bodies are omitted —
         fetch one with `GET /v1/templates/{id}`. `?kind=` narrows to source
         templates, sink templates, or complete pipelines. Requires the
-        `TemplateRead` permission (viewer).
+        `TemplateRead` permission (viewer). The list is a display read served
+        from a five-second cache that a registry write made through this server
+        empties at once; a change made on another replica can take up to five
+        seconds to show (`GET /v1/templates/{id}` and every trigger read the
+        store directly). `?view=launches` answers `{launches: [...]}` instead:
+        the newest launch-log rows across templates.
       operationId: listTemplates
       security: [{ bearerAuth: [] }]
       parameters:
@@ -3351,6 +3392,16 @@ paths:
           required: false
           schema: { type: string, enum: [source-template, sink-template, deployment, pipeline] }
           description: Return only templates of this kind.
+        - name: view
+          in: query
+          required: false
+          schema: { type: string, enum: [launches] }
+          description: "`launches` returns the newest launches across templates (`{id, seq, version, launched_at, launched_by, ...}` each) instead of the summaries."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+          description: Rows of `?view=launches`.
       responses:
         "200":
           description: The template summaries.
@@ -4141,7 +4192,7 @@ paths:
                     items:
                       type: object
                       properties:
-                        name: { type: string }
+                        name: { type: string, description: "An opaque id (the first 12 hex digits of the SHA-256 of the trigger's name): this endpoint is anonymous. The named list is `GET /v1/triggers`." }
                         healthy: { type: boolean, description: "false when the watcher is in error backoff." }
                   feeds:
                     type: object
@@ -4151,8 +4202,14 @@ paths:
                       started: { type: boolean, description: "Whether this server runs the feed scheduler (it starts when the first feed exists)." }
                       store_ok: { type: boolean, description: "false when a feed store could not be opened or read on the last pass." }
                       feeds: { type: integer }
-                      stalled: { type: array, items: { type: string }, description: "`<feed>/<delivery>` of every stalled delivery." }
-                      held: { type: array, items: { type: string }, description: "`<feed>/<delivery>` of every held delivery." }
+                      stalled: { type: array, items: { type: string }, description: "An opaque id (first 12 hex digits of the SHA-256 of `<tenant>/<feed>/<delivery>`) of every stalled delivery; the names are behind the token on `GET /v1/feeds`." }
+                      stalled_count: { type: integer }
+                      held: { type: array, items: { type: string }, description: "Opaque ids of every held delivery (as `stalled`)." }
+                      held_count: { type: integer }
+                      secret_unreadable: { type: array, items: { type: string }, description: "Opaque ids of feeds whose signature secret cannot be opened; omitted when none." }
+                      secret_unreadable_count: { type: integer }
+                      store_moved: { type: array, items: { type: string }, description: "Opaque ids of feeds whose events are in another store; omitted when none." }
+                      store_moved_count: { type: integer }
         "503":
           description: Not ready (history degraded or queue full).
           content:
@@ -5528,6 +5585,25 @@ components:
             unhealthy_triggers: { $ref: "#/components/schemas/OverviewAttentionGroup" }
             failing_templates: { $ref: "#/components/schemas/OverviewAttentionGroup" }
             connections_needing_reauth: { $ref: "#/components/schemas/OverviewAttentionGroup" }
+        templates:
+          type: object
+          description: Template release counts for the console's Overview card; present in `templates` builds for a principal who may read templates and is not tenant-scoped. Read from the registry list cache (a display value, at most a few seconds old).
+          required: [registered, launched, draft, failing_tests, ready_to_launch, ready]
+          properties:
+            registered: { type: integer }
+            launched: { type: integer, description: Templates with a launched version. }
+            draft: { type: integer, description: Templates never launched. }
+            failing_tests: { type: integer, description: Templates whose newest version's tests are failing. }
+            ready_to_launch: { type: integer, description: Templates whose newest version passes its tests and is not the launched one. }
+            ready:
+              type: array
+              description: The first of those (at most 5).
+              items:
+                type: object
+                required: [id, newest]
+                properties:
+                  id: { type: string }
+                  newest: { type: integer }
         grafana:
           type: object
           description: Dashboard links over the same range, by section (`runs`, `reliability`, `governance`, `cost`, `serve`); present with `--grafana-url`.

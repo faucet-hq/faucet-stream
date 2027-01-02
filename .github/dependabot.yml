@@ -22,8 +22,30 @@ updates:
     # version has time to be caught upstream.
     cooldown:
       default-days: 7
+    ignore:
+      # The builder's Rust version is rust-toolchain.toml's channel: bumped by
+      # hand, both together (scripts/test_dockerfile.py, #1190 DIST-L11).
+      - dependency-name: "rust"
     commit-message:
       prefix: build
+  # The ClusterFuzzLite build image.
+  - package-ecosystem: docker
+    directory: /.clusterfuzzlite
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+  # The CI python requirements, pinned with hashes.
+  - package-ecosystem: pip
+    directory: /scripts
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
   # The Starlight docs site's npm dependencies (docs/site, #1073).
   - package-ecosystem: npm
     directory: /docs/site
@@ -47,6 +69,10 @@ updates:
       - /
       # Builds the workspace crates by path, so it tracks the same versions.
       - /fuzz
+      # Lockfile-only tools and examples outside the workspace (#1190 DIST-L7).
+      - /examples/wasm-transforms/rust
+      - /benchmarks/postgres-parquet
+      - /scripts/conformance-evidence
     schedule:
       interval: weekly
     # Wait a week before proposing a new release, so a compromised or yanked

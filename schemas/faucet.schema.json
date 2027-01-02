@@ -6958,7 +6958,7 @@
       "type": "object",
       "properties": {
         "max_concurrent": {
-          "description": "Maximum concurrent pipeline invocations (root + per-parent-record\nchild invocations all share this budget). Defaults to\n`num_cpus::get().min(4)` at runtime when `None`. `0` = **no limit**\n(the house `0`-sentinel, like `batch_size: 0`) — every invocation runs\nin parallel; before 1.7 a `0` here clamped to fully-serial instead, so\naudit any config that relied on that.",
+          "description": "Maximum concurrent pipeline invocations (root + per-parent-record\nchild invocations all share this budget). Defaults to\n`min(cores, 8)` at runtime when `None`. `0` = **no limit**\n(the house `0`-sentinel, like `batch_size: 0`) — every invocation runs\nin parallel; any other value is at most 10,000. Before 1.7 a `0` here\nclamped to fully-serial instead, so audit any config that relied on\nthat.",
           "default": null,
           "anyOf": [
             {
@@ -89728,7 +89728,7 @@
       "type": "object",
       "properties": {
         "max_concurrent": {
-          "description": "Maximum concurrent pipeline invocations (root + per-parent-record\nchild invocations all share this budget). Defaults to\n`num_cpus::get().min(4)` at runtime when `None`. `0` = **no limit**\n(the house `0`-sentinel, like `batch_size: 0`) — every invocation runs\nin parallel; before 1.7 a `0` here clamped to fully-serial instead, so\naudit any config that relied on that.",
+          "description": "Maximum concurrent pipeline invocations (root + per-parent-record\nchild invocations all share this budget). Defaults to\n`min(cores, 8)` at runtime when `None`. `0` = **no limit**\n(the house `0`-sentinel, like `batch_size: 0`) — every invocation runs\nin parallel; any other value is at most 10,000. Before 1.7 a `0` here\nclamped to fully-serial instead, so audit any config that relied on\nthat.",
           "default": null,
           "anyOf": [
             {

@@ -85,6 +85,7 @@ async fn test_command_exits_non_zero_when_delivery_fails() {
         )
         .unwrap();
     let args = |event: &str| NotifyTestArgs {
+        params: Default::default(),
         config: Some(cfg.clone()),
         event: event.into(),
         keep_open: false,

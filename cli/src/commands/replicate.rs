@@ -12,6 +12,7 @@ async fn load(
     env_file: Option<&std::path::Path>,
     no_env_file: bool,
     profile: Option<&str>,
+    params: &crate::cli::ParamArgs,
 ) -> CliResult<(PipelineConfig, std::path::PathBuf)> {
     let cwd = std::env::current_dir()?;
     let env_path = crate::env_loader::resolve_env_file(env_file, no_env_file, &cwd)?;
@@ -21,7 +22,8 @@ async fn load(
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
+    let cfg =
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &params.inputs()?).await?;
     Ok((cfg, path))
 }
 
@@ -41,6 +43,7 @@ pub async fn status(args: MirrorStatusArgs) -> CliResult<()> {
         args.env_file.as_deref(),
         args.no_env_file,
         args.profile.as_deref(),
+        &args.params,
     )
     .await?;
     let name = pipeline_name(&cfg, &path);
@@ -67,6 +70,7 @@ pub async fn run(args: ReplicateArgs) -> CliResult<()> {
         args.env_file.as_deref(),
         args.no_env_file,
         args.profile.as_deref(),
+        &args.params,
     )
     .await?;
     let spec = cfg.replication.as_ref().ok_or_else(|| {
@@ -172,6 +176,7 @@ mod tests {
 
     fn args(path: std::path::PathBuf) -> ReplicateArgs {
         ReplicateArgs {
+            params: Default::default(),
             action: None,
             config: Some(path),
             env_file: None,
@@ -290,6 +295,7 @@ mirror:
         );
         let path = write_config(&yaml);
         let status_args = |json| MirrorStatusArgs {
+            params: Default::default(),
             config: Some(path.clone()),
             json,
             env_file: None,

@@ -921,8 +921,16 @@ export async function renderDatasets(host, params) {
   renderList();
   renderDetail();
   await Promise.all([loadList(), loadDetail()]);
+  // A cheap probe first: the catalog's total and its newest `last_seen`. The
+  // whole list is fetched again only when either moved (a dataset appeared,
+  // or one was seen again); otherwise the held list stands.
+  let probe = null;
+  const probeOf = (r) => `${r && r.total != null ? r.total : ""}|${r && r.datasets && r.datasets[0] ? r.datasets[0].last_seen : ""}`;
   const stop = poll(async () => {
+    const now = probeOf(await api("/v1/catalog/datasets?limit=1").catch(() => null));
+    if (probe !== null && now === probe && all) return;
     const fresh = await fetchAllDatasets();
+    probe = now;
     all = fresh;
     listErr = null;
     renderList();

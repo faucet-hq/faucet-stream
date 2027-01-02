@@ -251,16 +251,41 @@ pub async fn read_status(cfg: &PipelineConfig, name: &str) -> CliResult<MirrorSt
         return Ok(single_status(name, &marker, position));
     }
     let state = MirrorState::from_value(marker)?;
+    // Each table's position is one `get`; read them up to 16 at a time
+    // instead of one round trip after another (GAP3-L4).
+    use futures::StreamExt;
+    async fn position_of(
+        store: &dyn StateStore,
+        table: String,
+        key: String,
+    ) -> CliResult<(String, Option<Value>)> {
+        position_at(store, &key).await.map(|p| (table, p))
+    }
+    let wanted: Vec<(String, String)> = state
+        .tables
+        .iter()
+        .map(|(table, t)| {
+            let id = if t.id.is_empty() {
+                crate::replication::tables::node_id(table)
+            } else {
+                t.id.clone()
+            };
+            (
+                table.clone(),
+                crate::executor::build_state_key(name, &id, None),
+            )
+        })
+        .collect();
+    let store_ref = store.as_ref();
+    let fetched: Vec<CliResult<(String, Option<Value>)>> = futures::stream::iter(wanted)
+        .map(|(table, key)| position_of(store_ref, table, key))
+        .buffered(16)
+        .collect()
+        .await;
     let mut positions = BTreeMap::new();
-    for (table, t) in &state.tables {
-        let id = if t.id.is_empty() {
-            crate::replication::tables::node_id(table)
-        } else {
-            t.id.clone()
-        };
-        let key = crate::executor::build_state_key(name, &id, None);
-        if let Some(p) = position_at(store.as_ref(), &key).await? {
-            positions.insert(table.clone(), p);
+    for r in fetched {
+        if let (table, Some(p)) = r? {
+            positions.insert(table, p);
         }
     }
     let lag = spec

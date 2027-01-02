@@ -165,7 +165,7 @@ fn describe_connector(kind: &str, config: &Value) -> String {
     let mut parts = Vec::new();
     for k in SAFE_DESCRIPTOR_KEYS {
         if let Some(v) = obj.get(*k) {
-            parts.push(format!("{k}={}", scalar_str(v)));
+            parts.push(format!("{k}={}", described(v)));
             if parts.len() == 2 {
                 break; // two identifying fields is plenty for a narration
             }
@@ -175,6 +175,19 @@ fn describe_connector(kind: &str, config: &Value) -> String {
         kind.to_string()
     } else {
         format!("{kind} ({})", parts.join(", "))
+    }
+}
+
+/// [`scalar_str`] with a URL's credentials and its query string (a signed
+/// URL's token lives there) removed, so narrating a connector never prints a
+/// secret a `path` / `prefix` value happened to carry (#1190 G-CLI-CMD-L3).
+fn described(v: &Value) -> String {
+    let text = faucet_core::util::redact_uri_credentials(&scalar_str(v));
+    if text.contains("://") {
+        let end = text.find(['?', '#']).unwrap_or(text.len());
+        text[..end].to_string()
+    } else {
+        text
     }
 }
 
@@ -380,6 +393,19 @@ matrix:
         assert!(d.contains("table_name=orders"), "{d}");
         assert!(!d.contains("secret"), "must not leak connection_url: {d}");
         assert!(!d.contains("hunter2"), "must not leak auth: {d}");
+    }
+
+    #[test]
+    fn a_narrated_path_loses_url_credentials_and_its_signed_query() {
+        let cfg = serde_json::json!({
+            "path": "https://user:pw-9f3@files.example/data.csv?sig=abcd1234&expires=9",
+            "prefix": "s3://bucket/x?X-Amz-Signature=deadbeef",
+        });
+        let d = describe_connector("file", &cfg);
+        for leaked in ["pw-9f3", "abcd1234", "deadbeef", "expires"] {
+            assert!(!d.contains(leaked), "{leaked} leaked: {d}");
+        }
+        assert!(d.contains("files.example/data.csv"), "{d}");
     }
 
     #[test]

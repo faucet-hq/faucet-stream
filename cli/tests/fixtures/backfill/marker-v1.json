@@ -1,0 +1,9 @@
+{
+  "descriptor": "2026-06-01|2026-06-05|1d",
+  "units": {
+    "20260601T000000Z": { "status": "done_range", "end": "2026-06-02T00:00:00Z" },
+    "20260602T000000Z": { "status": "done_range", "end": "2026-06-03T00:00:00Z" },
+    "20260603T000000Z": { "status": "failed", "error": "connection refused" },
+    "20260604T000000Z": { "status": "done" }
+  }
+}

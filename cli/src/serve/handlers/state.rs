@@ -458,6 +458,13 @@ pub async fn put_state(
     let (cfg, target, principal) = target_for(&state, &actor, &pipeline, &body.source).await?;
     refuse_active(&state, &pipeline, body.force).await?;
     let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref()).map_err(cli_to_serve)?;
+    let audit_target = format!("state:{pipeline}/{row}");
+    let audit_detail = serde_json::json!({
+        "dry_run": body.dry_run,
+        "force": body.force,
+        "kind": "bookmark",
+    })
+    .to_string();
     let req = ops::SetRequest {
         row,
         parent_key: body.parent_key,
@@ -477,7 +484,15 @@ pub async fn put_state(
         Ok(_) => "dry_run",
         Err(_) => "refused",
     };
-    crate::serve::audit::write(&state, &actor, "state.set", None, None, outcome).await;
+    crate::serve::audit::write_target_detail(
+        &state,
+        &actor,
+        "state.set",
+        audit_target,
+        audit_detail,
+        outcome,
+    )
+    .await;
     result.map(Json).map_err(cli_to_serve)
 }
 
@@ -527,6 +542,13 @@ pub async fn delete_state(
     let (cfg, target, principal) = target_for(&state, &actor, &pipeline, &source).await?;
     refuse_active(&state, &pipeline, q.force).await?;
     let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref()).map_err(cli_to_serve)?;
+    let audit_target = format!("state:{pipeline}/{row}");
+    let audit_detail = serde_json::json!({
+        "dry_run": q.dry_run,
+        "force": q.force,
+        "kind": if q.include_markers { "all" } else { "bookmark" },
+    })
+    .to_string();
     let req = ops::ResetRequest {
         row,
         parent_key: q.parent_key,
@@ -547,6 +569,14 @@ pub async fn delete_state(
         Ok(_) => "dry_run",
         Err(_) => "refused",
     };
-    crate::serve::audit::write(&state, &actor, "state.reset", None, None, outcome).await;
+    crate::serve::audit::write_target_detail(
+        &state,
+        &actor,
+        "state.reset",
+        audit_target,
+        audit_detail,
+        outcome,
+    )
+    .await;
     result.map(Json).map_err(cli_to_serve)
 }

@@ -1014,6 +1014,21 @@ async fn http_labels_need_passing_versions_and_runs_follow_labels() {
     )
     .await;
     assert_eq!(r["result"]["isError"], false, "{r}");
+    // The MCP template tools write the audit rows the HTTP handlers write
+    // (#1190 MCP-L1): count `template.test` / refused `template.launch` rows
+    // around the calls.
+    let audit_rows = |action: &'static str| async move {
+        let (_, audit) = call(
+            b,
+            "GET",
+            "admin-tok",
+            &format!("/v1/audit?action={action}"),
+            None,
+        )
+        .await;
+        audit["entries"].as_array().unwrap().len()
+    };
+    let tests_before = audit_rows("template.test").await;
     let (_, r) = call(
         b,
         "POST",
@@ -1027,6 +1042,30 @@ async fn http_labels_need_passing_versions_and_runs_follow_labels() {
     )
     .await;
     assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(
+        audit_rows("template.test").await,
+        tests_before + 1,
+        "the MCP test_template tool is audited like POST .../test"
+    );
+    let launches_before = audit_rows("template.launch").await;
+    let (_, r) = call(
+        b,
+        "POST",
+        "admin-tok",
+        "/mcp",
+        Some(mcp(
+            5,
+            "launch_template",
+            json!({ "id": "orders", "version": 1 }),
+        )),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert_eq!(
+        audit_rows("template.launch").await,
+        launches_before + 1,
+        "a launch the test gate refused is audited as refused"
+    );
 
     // A server-side test run never reads the server's own credentials.
     let (code, r) = call(

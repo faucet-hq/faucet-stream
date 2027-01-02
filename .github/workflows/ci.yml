@@ -57,6 +57,7 @@ jobs:
       ui: ${{ steps.filter.outputs.ui }}
       deploy: ${{ steps.filter.outputs.deploy }}
       docsync: ${{ steps.docsync.outputs.docsync }}
+      image: ${{ steps.docsync.outputs.image }}
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -104,6 +105,13 @@ jobs:
               - 'docs/openapi.yaml'
               - 'docs/site/src/content/docs/**'
               - 'docs/site/generated/**'
+            # What the image build reads (the docker-build job, #1190 DIST-L9).
+            image:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'scripts/**'
+              - 'deploy/**'
+              - 'rust-toolchain.toml'
       # The release-plz "chore: release" PR is auto-updated on every push to main
       # (version + changelog bumps), which would otherwise re-run the full CI on
       # it after every normal merge. Force `code=false` for that PR so all heavy
@@ -115,15 +123,64 @@ jobs:
       - id: gate
         env:
           RAW_CODE: ${{ steps.filter.outputs.code }}
-          IS_RELEASE_PR: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz') }}
+          # Only a same-repository `release-plz-<id>` branch counts, and only
+          # when scripts/release-pr-only-bumps.py proves the diff against the
+          # base is nothing but version numbers and changelogs (a manifest that
+          # gains a dependency, a lockfile that moves a registry crate, any
+          # source, workflow, script or config file runs everything; #1190
+          # DIST-L1, review round 1 E-C-1).
+          IS_RELEASE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HAS_RELEASE_CI: ${{ contains(github.event.pull_request.labels.*.name, 'release-ci') }}
         run: |
           code="$RAW_CODE"
+          IS_RELEASE_PR=false
+          if [ "$IS_RELEASE_BRANCH" = "true" ] \
+             && [ "$(python3 scripts/release-pr-only-bumps.py "$BASE_SHA" "$HEAD_SHA")" = "true" ]; then
+            IS_RELEASE_PR=true
+          fi
           if [ "$IS_RELEASE_PR" = "true" ] && [ "$HAS_RELEASE_CI" != "true" ]; then
             echo "release-plz PR without the 'release-ci' label → skipping CI. Add the label, then close and reopen the PR (or push to it) to run CI."
             code=false
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  # Builds the `core` image the way docker-images.yml does and smoke-tests it, so a
+  # Dockerfile or image-script change is caught on the PR, not at release time
+  # (#1190 DIST-L9). Runs only when the image inputs change; not a required check.
+  docker-build:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.image == 'true' }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (core, amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            SOURCES=rest,postgres,s3,csv
+            SINKS=postgres,s3,jsonl,stdout
+            ORACLE_CLIENT=false
+            CARGO_PROFILE=release-lto
+          tags: faucet-smoke:core
+          cache-from: type=gha,scope=faucet-core-amd64
+          provenance: false
+      - name: Smoke test
+        run: SMOKE_DIR="${RUNNER_TEMP}/smoke" scripts/image-smoke.sh faucet-smoke:core core amd64
 
   fmt:
     name: Format
@@ -210,7 +267,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 scripts/test_schema_breaking.py
-          TAG=$(git ls-remote --tags --refs origin 'faucet-cli-v*' | sed 's#.*refs/tags/##' | sort -V | tail -1)
+          TAG=$(git ls-remote --tags --refs origin 'faucet-cli-v*' | sed 's#.*refs/tags/##' | grep -E '^faucet-cli-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           git fetch --no-tags --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
           if [ -n "$BASE_SHA" ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
@@ -265,7 +322,7 @@ jobs:
       - name: Install PyYAML
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r scripts/requirements-ci.txt
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Test the skill and example scripts
         run: |
@@ -1419,7 +1476,7 @@ jobs:
           echo "Oracle Instant Client installed at $dir"
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4 # pinned, a deliberate bump (#1190 DIST-L8)
       # One cache for every shard (the repo's cache budget has no room for
       # one per shard), saved by the unit shard, which builds every library.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

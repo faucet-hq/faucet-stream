@@ -35,6 +35,7 @@ fn args(cfg: &Path) -> StatusArgs {
         row: None,
         probe: false,
         load: StateLoadArgs {
+            params: Default::default(),
             json: false,
             env_file: None,
             no_env_file: true,

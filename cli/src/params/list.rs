@@ -20,6 +20,13 @@ use crate::interpolate::value_to_string;
 /// The fewest items a list holds when the spec does not say: an empty list is
 /// refused, because it would run a pipeline with no rows.
 pub const DEFAULT_MIN_ITEMS: usize = 1;
+/// The largest `min_items` / `max_items` a list param may declare: a list this
+/// long is a misconfiguration, and the declared size must never be able to
+/// exhaust memory while a config is checked (#1190 CLI-CMD-M1).
+pub const MAX_LIST_ITEMS: usize = 10_000;
+/// Items in a placeholder list: one only has to be structurally valid, so its
+/// length does not follow a large `min_items`.
+pub const PLACEHOLDER_ITEMS: usize = 64;
 
 fn items_of<'a>(name: &str, p: &'a ParamSpec) -> CliResult<&'a ParamSpec> {
     p.items.as_deref().ok_or_else(|| {
@@ -117,6 +124,15 @@ pub fn validate(name: &str, p: &ParamSpec) -> CliResult<()> {
         }
     }
     let min = p.min_items.unwrap_or(DEFAULT_MIN_ITEMS);
+    for (field, value) in [("min_items", Some(min)), ("max_items", p.max_items)] {
+        if let Some(n) = value
+            && n > MAX_LIST_ITEMS
+        {
+            return Err(CliError::Config(format!(
+                "param '{name}': `{field}` is {n}; the largest accepted value is {MAX_LIST_ITEMS}"
+            )));
+        }
+    }
     if let Some(max) = p.max_items {
         if max == 0 {
             return Err(CliError::Config(format!(
@@ -393,7 +409,8 @@ pub fn placeholder(p: &ParamSpec) -> Value {
     let want = 2.min(max);
     let n = distinct_capacity(items, want)
         .max(p.min_items.unwrap_or(1))
-        .min(max.max(1));
+        .min(max.max(1))
+        .min(PLACEHOLDER_ITEMS);
     Value::Array(
         (0..n)
             .map(|i| match items.kind {
@@ -646,6 +663,33 @@ mod tests {
             err.contains("`max_items` applies to a `type: list`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_list_declaring_an_enormous_size_is_refused_and_its_placeholder_stays_small() {
+        for (yaml, field) in [
+            (
+                "type: list\nmin_items: 2000000000\nitems: { type: string }\n",
+                "min_items",
+            ),
+            (
+                "type: list\nmax_items: 2000000000\nitems: { type: string }\n",
+                "max_items",
+            ),
+        ] {
+            let err = validate("p", &list(yaml)).unwrap_err().to_string();
+            assert!(err.contains(field) && err.contains("10000"), "{err}");
+        }
+        assert!(
+            validate(
+                "p",
+                &list("type: list\nmin_items: 10000\nmax_items: 10000\nitems: { type: string }\n")
+            )
+            .is_ok()
+        );
+        // The placeholder of a large (allowed) min_items is not that long.
+        let p = list("type: list\nmin_items: 9000\nitems: { type: string }\n");
+        assert_eq!(placeholder(&p).as_array().unwrap().len(), PLACEHOLDER_ITEMS);
     }
 
     #[test]

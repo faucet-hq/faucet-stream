@@ -215,15 +215,27 @@ run_pg_scenarios() {
   log "Starting Postgres ($PG_IMAGE) for Scenarios B & C"
   docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=postgres \
-    -p 55432:5432 "$PG_IMAGE" >/dev/null || { echo "postgres container failed to start" >&2; return 1; }
-  # Wait for readiness.
-  for _ in $(seq 1 30); do
-    docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break
+    -p 127.0.0.1:55432:5432 "$PG_IMAGE" >/dev/null || { echo "postgres container failed to start" >&2; return 1; }
+  # Wait for readiness over TCP (the image's init phase answers on the unix
+  # socket only, then restarts): two consecutive successes, or give up.
+  local ok=0 ready=0
+  for _ in $(seq 1 60); do
+    if docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+      ok=$((ok + 1))
+    else
+      ok=0
+    fi
+    if [ "$ok" -ge 2 ]; then ready=1; break; fi
     sleep 1
   done
+  if [ "$ready" != 1 ]; then
+    echo "postgres did not become ready over TCP within 60s — Scenarios B & C skipped" >&2
+    docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
+    return 1
+  fi
 
   log "Loading $DATA_CSV into Postgres (bench) + creating bench_dest"
-  pg_psql <<'SQL'
+  if ! pg_psql <<'SQL'
 DROP TABLE IF EXISTS bench, bench_dest;
 CREATE TABLE bench (id bigint, first_name text, country text, amount double precision,
                     created_at timestamptz, active boolean, attributes jsonb);
@@ -232,6 +244,11 @@ CREATE TABLE bench (id bigint, first_name text, country text, amount double prec
 CREATE TABLE bench_dest (id bigint, first_name text, country text, amount double precision,
                          created_at text, active boolean, attributes jsonb);
 SQL
+  then
+    echo "creating the benchmark tables failed" >&2
+    docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
+    return 1
+  fi
   docker exec -i "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
     -c "\copy bench FROM STDIN WITH (FORMAT csv, HEADER true)" < "$DATA_CSV" \
     || { echo "COPY into bench failed" >&2; docker rm -f "$PG_CONTAINER" >/dev/null 2>&1; return 1; }

@@ -173,8 +173,9 @@ fn parse_url(url: &str) -> CliResult<HistoryBackendSpec> {
         }
         u if u.starts_with("sqlite:") => Ok(HistoryBackendSpec::Sqlite(u.to_string())),
         other => Err(CliError::Config(format!(
-            "catalog.url '{other}' is not recognised — expected 'memory', 'sqlite:<path>', \
-             or a 'postgres://…' URL"
+            "catalog.url '{}' is not recognised — expected 'memory', 'sqlite:<path>', \
+             or a 'postgres://…' URL",
+            faucet_core::util::redact_uri_credentials(other)
         ))),
     }
 }
@@ -286,6 +287,15 @@ pub async fn record_config_snapshot(handle: &CatalogHandle, snapshot: &ConfigSna
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrecognised_catalog_url_is_reported_without_its_password() {
+        let err = parse_url("mysql://app:hunter2-secret@db.example/x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not recognised"), "{err}");
+        assert!(!err.contains("hunter2-secret"), "{err}");
+    }
 
     #[tokio::test]
     async fn connect_memory_and_reject_unknown_scheme() {

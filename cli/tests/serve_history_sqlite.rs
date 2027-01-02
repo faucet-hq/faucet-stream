@@ -4846,3 +4846,134 @@ async fn a_claim_stored_before_request_digests_still_reads() {
         Some("run-old")
     );
 }
+
+/// The refusal counts a policy page shows are counted in SQL and equal what
+/// listing the rows would give (#1190, SERVE-API-L15): template-parameter
+/// refusals are left out, a row with no phase is a submit unless its
+/// principal is `runtime`, and a malformed detail never aborts the count.
+/// A damaged `detail` has no readable phase: the count reads it as the
+/// in-memory listing does (the principal decides) and never aborts (E-C-9).
+#[tokio::test]
+async fn a_truncated_refusal_detail_is_read_by_its_principal() {
+    use faucet_cli::serve::history::AuditEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "refusals-damaged.db").await;
+    let now = Utc::now();
+    let entry = |n: u32, principal: &str, detail: &str| AuditEntry {
+        id: format!("00000000-0000-7000-8000-{n:012}"),
+        timestamp: now - ChronoDuration::minutes(n as i64),
+        principal: principal.into(),
+        role: "admin".into(),
+        action: "policy.denied".into(),
+        run_id: None,
+        config_fingerprint: None,
+        source_ip: None,
+        tenant: None,
+        target: None,
+        detail: Some(detail.to_string()),
+        result: "denied".into(),
+    };
+    // Cut off before its closing brace: the text says "submit", but it is no
+    // JSON, and the writer was the runtime.
+    h.record_audit(&entry(1, "runtime", r#"{"phase":"submit""#))
+        .await
+        .unwrap();
+    h.record_audit(&entry(2, "alice", r#"{"phase":"submit""#))
+        .await
+        .unwrap();
+    h.record_audit(&entry(3, "alice", r#"{"phase":"submit"}"#))
+        .await
+        .unwrap();
+    let since = now - ChronoDuration::days(1);
+    assert_eq!(h.policy_refusal_counts(None, since).await.unwrap(), (3, 2));
+}
+
+#[tokio::test]
+async fn policy_refusal_counts_match_the_listing_arithmetic() {
+    use faucet_cli::serve::history::AuditEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "refusals.db").await;
+    let now = Utc::now();
+    let entry = |n: u32,
+                 principal: &str,
+                 tenant: Option<&str>,
+                 target: Option<&str>,
+                 detail: Option<&str>| AuditEntry {
+        id: format!("00000000-0000-7000-8000-{n:012}"),
+        timestamp: now - ChronoDuration::minutes(n as i64),
+        principal: principal.into(),
+        role: "admin".into(),
+        action: "policy.denied".into(),
+        run_id: None,
+        config_fingerprint: None,
+        source_ip: None,
+        tenant: tenant.map(str::to_string),
+        target: target.map(str::to_string),
+        detail: detail.map(str::to_string),
+        result: "denied".into(),
+    };
+    let rows = [
+        entry(
+            1,
+            "alice",
+            None,
+            None,
+            Some(r#"{"phase":"submit","rule":"r"}"#),
+        ),
+        entry(
+            2,
+            "runtime",
+            None,
+            None,
+            Some(r#"{"phase":"runtime","rule":"r"}"#),
+        ),
+        entry(3, "alice", Some("acme"), None, Some(r#"{"rule":"r"}"#)),
+        entry(4, "runtime", Some("acme"), None, None),
+        entry(
+            5,
+            "alice",
+            None,
+            Some("template params"),
+            Some(r#"{"phase":"submit"}"#),
+        ),
+        entry(6, "alice", None, None, Some("not json {")),
+    ];
+    for r in &rows {
+        h.record_audit(r).await.unwrap();
+    }
+    let since = now - ChronoDuration::days(1);
+    // Everything but the template-parameter row: 5 refusals; submit = rows 1, 3 and 6.
+    assert_eq!(h.policy_refusal_counts(None, since).await.unwrap(), (5, 3));
+    // The tenant's own: rows 3 (no phase, submit) and 4 (runtime).
+    assert_eq!(
+        h.policy_refusal_counts(Some("acme"), since).await.unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        h.policy_refusal_counts(Some("none"), since).await.unwrap(),
+        (0, 0)
+    );
+}
+
+/// One grouped statement counts connections by status (#1190, SERVE-API-L16).
+#[tokio::test]
+async fn connection_status_counts_group_in_one_statement() {
+    use faucet_cli::serve::history::tenants::ConnectionRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "conns.db").await;
+    assert_eq!(h.connection_status_counts().await.unwrap(), (0, 0));
+    let now = Utc::now();
+    for (tenant, name, status) in [
+        ("a", "x", "active"),
+        ("a", "y", "needs_reauth"),
+        ("b", "x", "active"),
+    ] {
+        let rec: ConnectionRecord = serde_json::from_value(serde_json::json!({
+            "tenant": tenant, "name": name, "provider_type": "static", "sealed": "s",
+            "status": status, "created_at": now, "updated_at": now, "updated_by": "t",
+        }))
+        .unwrap();
+        h.connection_upsert(&rec).await.unwrap();
+    }
+    assert_eq!(h.connection_status_counts().await.unwrap(), (2, 1));
+}

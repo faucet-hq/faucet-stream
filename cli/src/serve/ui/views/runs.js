@@ -236,6 +236,7 @@ export async function renderRuns(host, params) {
   let alive = true;
   let seq = 0;
   let summary = null;
+  let countsAt = 0; // when `counts` was last read
 
   function readFilters(q) {
     const status = (q.get("status") || "").split(",").filter((s) => STATUSES.includes(s));
@@ -267,8 +268,10 @@ export async function renderRuns(host, params) {
     if (f.pool) p.set("pool", f.pool);
     if (f.since) p.set("since", f.since);
     if (f.until) p.set("until", f.until);
-    p.set("limit", String(mode === "refresh" ? Math.min(500, Math.max(PAGE, runs.length)) : PAGE));
-    p.set("counts", "true");
+    // The live refresh re-reads the newest page only (older loaded pages are
+    // kept below it), and the per-status totals every 30 s or on a new filter.
+    p.set("limit", String(PAGE));
+    p.set("counts", mode !== "refresh" || !counts || Date.now() - countsAt >= 30000 ? "true" : "false");
     if (mode === "more" && cursor) p.set("cursor", cursor);
     for (const l of f.labels) p.append("label", l);
     withTenant(p);
@@ -299,7 +302,7 @@ export async function renderRuns(host, params) {
         runs = mode === "more" ? runs.concat(page) : page;
         cursor = data.next_cursor || null;
       }
-      counts = data.counts || null;
+      if (data.counts) { counts = data.counts; countsAt = Date.now(); } else if (mode !== "refresh") counts = null;
       loaded = true;
       listErr = null;
     } catch (e) {
@@ -644,27 +647,51 @@ export async function renderRuns(host, params) {
     });
   }
   let logPaintQueued = false;
+  let logDrops = 0; // lines dropped from the front: a shifted window repaints in full
   function pushLog(l) {
     logs.push(l);
-    if (logs.length > 5000) logs.splice(0, logs.length - 5000);
-    if (!logPaintQueued) { logPaintQueued = true; requestAnimationFrame(() => { logPaintQueued = false; paintLogs(); }); }
+    if (logs.length > 5000) { logDrops += logs.length - 5000; logs.splice(0, logs.length - 5000); }
+    // One repaint per 250 ms, however many lines arrived meanwhile.
+    if (!logPaintQueued) { logPaintQueued = true; setTimeout(() => { logPaintQueued = false; if (alive) paintLogs(); }, 250); }
   }
-  const lvOf = (l) => (l.note ? "" : parseLog(l.text).lv);
+  // The level of a line is parsed once.
+  const lvOf = (l) => (l.note ? "" : (l.__lv ??= parseLog(l.text).lv));
+  const logMatches = (l, q) => (ui.logLv === "All" || l.note || lvOf(l) === ui.logLv.toUpperCase()) && (!q || l.text.toLowerCase().includes(q));
   function filteredLogs() {
     const q = ui.logQ.toLowerCase();
-    return logs.filter((l) => (ui.logLv === "All" || l.note || lvOf(l) === ui.logLv.toUpperCase()) && (!q || l.text.toLowerCase().includes(q)));
+    return logs.filter((l) => logMatches(l, q));
   }
   function paintLogs() {
     const tail = L.detail.querySelector("#ru-tail");
     if (tail) patch(tail, logs.length ? join(logs.slice(-6).map(logLine)) : html`<div class="end">${logState === "connecting" ? "waiting for log lines…" : logState === "expired" ? "these logs have expired" : "no log lines"}</div>`);
     const box = L.detail.querySelector("#ru-log");
     if (box) {
-      const shown = filteredLogs();
+      const q = ui.logQ.toLowerCase();
+      const following = !!(rec && isLive(rec) && ui.follow && (logState === "streaming" || logState === "connecting"));
+      const followEnd = html`<div class="end">following · new lines appear here</div>`;
       const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-      patch(box, shown.length ? html`${join(shown.map(logLine))}${rec && isLive(rec) && ui.follow && (logState === "streaming" || logState === "connecting") ? html`<div class="end">following · new lines appear here</div>` : ""}` : html`<div class="end">${logs.length ? "No line matches." : logState === "expired" ? "These logs have expired from the server." : "No log lines yet."}</div>`);
+      const key = `${ui.logLv}|${ui.logQ}|${logDrops}`;
+      if (box.__logKey === key && box.__logShown && box.__logUpto <= logs.length) {
+        // Same filter and window: append the lines that arrived, keep the rest.
+        const fresh = logs.slice(box.__logUpto).filter((l) => logMatches(l, q));
+        box.__logUpto = logs.length;
+        box.__logShown += fresh.length;
+        box.__logMatchN += fresh.filter((l) => !l.note).length;
+        box.querySelector(":scope > .end")?.remove();
+        if (fresh.length) box.insertAdjacentHTML("beforeend", v(join(fresh.map(logLine))));
+        if (following) box.insertAdjacentHTML("beforeend", v(followEnd));
+        box.__html = null; // the markup no longer equals what `patch` last wrote
+      } else {
+        const shown = filteredLogs();
+        patch(box, shown.length ? html`${join(shown.map(logLine))}${following ? followEnd : ""}` : html`<div class="end">${logs.length ? "No line matches." : logState === "expired" ? "These logs have expired from the server." : "No log lines yet."}</div>`);
+        box.__logKey = key;
+        box.__logUpto = logs.length;
+        box.__logShown = shown.length;
+        box.__logMatchN = shown.filter((l) => !l.note).length;
+      }
       if (ui.follow && atEnd) box.scrollTop = box.scrollHeight;
       const c = L.detail.querySelector("#ru-log-count");
-      if (c) c.textContent = `${fmtInt(logs.filter((l) => !l.note).length)} lines${ui.logQ || ui.logLv !== "All" ? ` · ${fmtInt(shown.filter((l) => !l.note).length)} match` : ""}`;
+      if (c) c.textContent = `${fmtInt(logs.filter((l) => !l.note).length)} lines${ui.logQ || ui.logLv !== "All" ? ` · ${fmtInt(box.__logMatchN)} match` : ""}`;
       const st = L.detail.querySelector("#ru-log-state");
       if (st) st.textContent = logState;
     }

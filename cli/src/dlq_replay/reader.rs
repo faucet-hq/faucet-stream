@@ -295,30 +295,36 @@ impl DlqDecryptor {
         false
     }
 
-    /// The lines of `text` without those whose id is in `drop`, when `text`
-    /// is a DLQ file sealed with whole-file integrity: the kept records are
-    /// re-sealed under a fresh header and trailer (with the current key), so
-    /// the rewritten file still verifies. `None` for a file whose lines are
-    /// not sealed this way, which can be filtered line by line. A sealed file
-    /// needs a key, and one that fails its integrity check is refused.
-    pub fn reseal_without(
+    /// Stream the sealed file `file` into a new writer without the lines whose
+    /// id is in `drop`, when it is a DLQ file sealed with whole-file
+    /// integrity: the kept records are re-sealed under a fresh header and
+    /// trailer (with the current key), so the rewritten file still verifies.
+    /// `None` (and `open_out` is never called) for a file whose lines are not
+    /// sealed this way, which can be filtered line by line. A sealed file
+    /// needs a key, and one that fails its integrity check is refused, before
+    /// anything is written.
+    ///
+    /// Two streaming passes (verify, then rewrite), one line in memory at a
+    /// time whatever the file size (CLI-CMD-L14). The caller refuses the result
+    /// when the file changed underneath, as for a plain purge.
+    pub fn reseal_without_into<W: std::io::Write>(
         &self,
         file: &Path,
-        text: &str,
         drop: &std::collections::HashSet<String>,
-    ) -> Result<Option<(String, usize)>, FaucetError> {
-        let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        open_out: impl FnOnce() -> std::io::Result<W>,
+    ) -> Result<Option<(W, usize)>, FaucetError> {
+        let Some(first) = first_nonblank_line(file)? else {
             return Ok(None);
         };
-        if !first.starts_with(SEALED_LINE_PREFIX) {
+        if !first.trim().starts_with(SEALED_LINE_PREFIX) {
             return Ok(None);
         }
         #[cfg(feature = "encryption")]
         if let Some(enc) = &self.inner {
-            return reseal(enc, file, text, drop);
+            return reseal(enc, file, drop, open_out);
         }
         #[cfg(not(feature = "encryption"))]
-        let _ = drop;
+        let _ = (drop, open_out);
         Err(FaucetError::Config(format!(
             "DLQ file '{}' is encrypted; purging it rewrites its integrity trailer, which \
              needs the key (--encryption-key, or the config's dlq `encryption` block)",
@@ -377,14 +383,13 @@ impl DlqDecryptor {
                 out.extend(seal.seal(enc, r));
             }
             out.extend(seal.trailer(enc));
-            let tmp = dest.with_file_name(format!(
-                "{}.faucet-reseal",
-                dest.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("dlq.jsonl")
-            ));
-            std::fs::write(&tmp, &out).map_err(io)?;
-            std::fs::rename(&tmp, dest).map_err(io)?;
+            // Durable and private like the purge's own replacement (#1190
+            // CLI-CMD-M2): a unique new file, synced, then renamed in.
+            let tmp = super::durable::temp_path(dest, "faucet-reseal");
+            let guard = super::durable::TempGuard::new(tmp.clone());
+            super::durable::write_new(&tmp, dest, &out).map_err(io)?;
+            super::durable::publish(&tmp, dest).map_err(io)?;
+            guard.disarm();
             return Ok(records.len());
         }
         let _ = tail;
@@ -426,44 +431,66 @@ impl DlqDecryptor {
 }
 
 #[cfg(feature = "encryption")]
-fn reseal(
+fn reseal<W: std::io::Write>(
     enc: &faucet_core::CompiledEncryption,
     file: &Path,
-    text: &str,
     drop: &std::collections::HashSet<String>,
-) -> Result<Option<(String, usize)>, FaucetError> {
+    open_out: impl FnOnce() -> std::io::Result<W>,
+) -> Result<Option<(W, usize)>, FaucetError> {
     use base64::Engine as _;
-    use faucet_common_file::sealed_lines::{LineSeal, Opened, open};
+    use faucet_common_file::sealed_lines::{LineSeal, Verdict, Verifier};
     let damaged = |why: String| {
         FaucetError::Source(format!(
             "DLQ file '{}' can not be purged: {why}",
             file.display()
         ))
     };
-    match open(text.as_bytes(), enc).map_err(|e| damaged(e.to_string()))? {
-        Opened::Sealed { .. } => {}
-        Opened::Legacy { .. } | Opened::Empty => return Ok(None),
+    let write_err = |e: std::io::Error| {
+        FaucetError::Source(format!("writing the re-sealed '{}': {e}", file.display()))
+    };
+    // Pass 1: verify the whole file before writing a byte.
+    let mut verifier = Verifier::new(enc);
+    for_each_line(file, |line| {
+        verifier.push(line);
+        Ok(())
+    })?;
+    match verifier.finish().map_err(|e| damaged(e.to_string()))? {
+        Verdict::Whole => {}
+        Verdict::Legacy | Verdict::Empty => return Ok(None),
+        // An unfinished last flush is not covered by a trailer; a purge must
+        // not re-seal lines nothing vouches for.
+        _ => {
+            return Err(damaged(
+                "it ends without its trailer — the file was cut short".into(),
+            ));
+        }
     }
+    // Pass 2: re-seal the kept records, one line in memory at a time.
+    let mut out = open_out().map_err(write_err)?;
     let mut seal = LineSeal::new();
-    let mut out = String::from_utf8_lossy(&seal.header(enc)).into_owned();
+    out.write_all(&seal.header(enc)).map_err(write_err)?;
     let mut purged = 0usize;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for_each_line(file, |line| {
+        if line.trim().is_empty() {
+            return Ok(());
+        }
         if drop.contains(&line_id(line)) {
             purged += 1;
-            continue;
+            return Ok(());
         }
         let sealed = base64::engine::general_purpose::STANDARD
             .decode(line.trim())
             .map_err(|e| damaged(format!("a line is not base64: {e}")))?;
         match enc.open_line(&sealed) {
             Ok(faucet_core::SealedLine::Data(plain)) => {
-                out.push_str(&String::from_utf8_lossy(&seal.seal(enc, &plain)));
+                out.write_all(&seal.seal(enc, &plain)).map_err(write_err)?;
             }
             Ok(_) => {}
             Err(e) => return Err(damaged(e.to_string())),
         }
-    }
-    out.push_str(&String::from_utf8_lossy(&seal.trailer(enc)));
+        Ok(())
+    })?;
+    out.write_all(&seal.trailer(enc)).map_err(write_err)?;
     Ok(Some((out, purged)))
 }
 
@@ -906,24 +933,73 @@ pub struct ScanTally {
 /// to `visit`, one line in memory at a time.
 pub fn for_each_line(
     file: &Path,
+    visit: impl FnMut(&str) -> Result<(), FaucetError>,
+) -> Result<(), FaucetError> {
+    for_each_line_within(file, MAX_DLQ_LINE_BYTES, visit)
+}
+
+fn for_each_line_within(
+    file: &Path,
+    max_line: usize,
     mut visit: impl FnMut(&str) -> Result<(), FaucetError>,
 ) -> Result<(), FaucetError> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     let read_err = |e: std::io::Error| {
         FaucetError::Source(format!("reading DLQ file '{}': {e}", file.display()))
     };
     let mut reader = open_lines(file)?;
-    let mut line = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(read_err)? == 0 {
+        buf.clear();
+        // At most max_line + 1 bytes of a line are held: a file that is one
+        // enormous line (a minified export, a binary) is counted as an
+        // unreadable line, never loaded whole (E-P-12).
+        let read = (&mut reader)
+            .take(max_line as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(read_err)?;
+        if read == 0 {
             return Ok(());
         }
-        let text = line.strip_suffix('\n').unwrap_or(&line);
+        if buf.len() > max_line && buf.last() != Some(&b'\n') {
+            // Skip the rest of the line without keeping it.
+            loop {
+                let (skip, done) = {
+                    let chunk = reader.fill_buf().map_err(read_err)?;
+                    if chunk.is_empty() {
+                        (0, true)
+                    } else if let Some(i) = chunk.iter().position(|b| *b == b'\n') {
+                        (i + 1, true)
+                    } else {
+                        (chunk.len(), false)
+                    }
+                };
+                reader.consume(skip);
+                if done {
+                    break;
+                }
+            }
+            visit(OVERSIZE_LINE)?;
+            continue;
+        }
+        let line = std::str::from_utf8(&buf).map_err(|e| {
+            read_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("stream did not contain valid UTF-8: {e}"),
+            ))
+        })?;
+        let text = line.strip_suffix('\n').unwrap_or(line);
         let text = text.strip_suffix('\r').unwrap_or(text);
         visit(text)?;
     }
 }
+
+/// The longest DLQ line read into memory; a longer one is reported to the
+/// visitor as [`OVERSIZE_LINE`] (not JSON, so it counts as unreadable).
+pub const MAX_DLQ_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the visitor is given in place of a line over [`MAX_DLQ_LINE_BYTES`].
+pub const OVERSIZE_LINE: &str = "<line over the DLQ line size limit>";
 
 /// [`for_each_line`] limited to the first `limit` non-blank lines (all when
 /// `None`): the lines a [`DlqDecryptor::verify_file`] verdict covers.
@@ -1251,6 +1327,30 @@ impl Source for DlqReaderSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_over_the_limit_is_reported_not_loaded_and_reading_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.jsonl");
+        let long = "x".repeat(5_000);
+        std::fs::write(&path, format!("{{\"a\":1}}\n{long}\n{{\"b\":2}}\r\n{long}")).unwrap();
+        let mut seen = Vec::new();
+        for_each_line_within(&path, 100, |l| {
+            seen.push(l.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "{\"a\":1}".to_string(),
+                OVERSIZE_LINE.to_string(),
+                "{\"b\":2}".to_string(),
+                OVERSIZE_LINE.to_string(),
+            ]
+        );
+    }
+
     use serde_json::json;
     use std::io::Write;
 

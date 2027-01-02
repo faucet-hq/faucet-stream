@@ -147,6 +147,7 @@ pub async fn build_state_store(spec: &StateStoreSpec) -> CliResult<Arc<dyn State
 
 /// Names of every state-store backend compiled into this build.
 pub fn available_state_kinds() -> Vec<&'static str> {
+    #[allow(unused_mut)] // pushed to only when a state backend feature is on
     let mut v = vec!["memory", "file"];
     #[cfg(feature = "state-redis")]
     v.push("redis");
@@ -177,6 +178,22 @@ pub fn state_store_schema(kind: &str) -> Option<serde_json::Value> {
     Some(schema.to_value())
 }
 
+/// Refuse a `state.config` key the backend does not declare (#1190
+/// CLI-RUN-M1). The config structs stay lenient on the wire (adding
+/// `deny_unknown_fields` would change the published JSON Schema), so the check
+/// is made here, at config load, before any bookmark is written: a misspelt
+/// `encryption` must not silently store bookmarks in plaintext.
+pub fn check_config_keys(spec: &StateStoreSpec) -> CliResult<()> {
+    let Some(schema) = state_store_schema(&spec.kind) else {
+        return Ok(()); // an unknown kind is refused where the store is built
+    };
+    let Some((list, hint)) = crate::registry::unknown_config_keys(&spec.config, &schema) else {
+        return Ok(());
+    };
+    let message = format!("state.config: unknown key {list}{hint}");
+    Err(CliError::Config(message))
+}
+
 fn decode<T: serde::de::DeserializeOwned>(name: &str, config: serde_json::Value) -> CliResult<T> {
     serde_json::from_value(config).map_err(|e| CliError::InvalidConnectorConfig {
         kind: "state",
@@ -188,6 +205,37 @@ fn decode<T: serde::de::DeserializeOwned>(name: &str, config: serde_json::Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(kind: &str, config: serde_json::Value) -> StateStoreSpec {
+        StateStoreSpec {
+            kind: kind.into(),
+            config,
+        }
+    }
+
+    #[test]
+    fn a_misspelt_state_key_is_refused_and_a_known_one_passes() {
+        let ok = spec(
+            "file",
+            serde_json::json!({"path": "/tmp/s", "encryption": {"key": "k"}}),
+        );
+        assert!(check_config_keys(&ok).is_ok());
+        let typo = spec(
+            "file",
+            serde_json::json!({"path": "/tmp/s", "encripton": {"key": "k"}}),
+        );
+        let err = check_config_keys(&typo).unwrap_err().to_string();
+        assert!(err.contains("state.config: unknown key"), "{err}");
+        assert!(
+            err.contains("encripton") && err.contains("encryption"),
+            "{err}"
+        );
+        assert!(check_config_keys(&spec("memory", serde_json::json!({}))).is_ok());
+        // `memory` declares no keys and ignores its config: nothing to check.
+        assert!(check_config_keys(&spec("memory", serde_json::json!({"x": 1}))).is_ok());
+        // An unknown kind is refused where the store is built, not here.
+        assert!(check_config_keys(&spec("nope", serde_json::json!({"a": 1}))).is_ok());
+    }
 
     #[test]
     fn every_compiled_backend_has_a_config_schema() {

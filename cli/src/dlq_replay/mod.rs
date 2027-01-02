@@ -10,6 +10,7 @@
 //! but never prints. The CLI command layer ([`crate::commands::dlq`]) renders
 //! them for the terminal; `faucet serve` renders them as JSON.
 
+mod durable;
 pub mod plan;
 #[cfg(feature = "masking")]
 pub mod proof;
@@ -76,6 +77,52 @@ pub struct InspectSummary {
     pub by_reason: BTreeMap<String, usize>,
     pub by_error_kind: BTreeMap<String, usize>,
     pub sample: Vec<EnvelopeSummary>,
+    /// A byte or time limit stopped sampling: the counts are complete, the
+    /// sample is not (only set for a bounded inspect, e.g. over HTTP).
+    #[serde(default)]
+    pub samples_truncated: bool,
+}
+
+/// Bounds on what one [`inspect_limited`] call may collect. The CLI reads the
+/// operator's own files and passes [`InspectLimits::unlimited`]; the server
+/// bounds a caller-chosen request.
+#[derive(Debug, Clone, Copy)]
+pub struct InspectLimits {
+    /// At most this many sampled envelopes.
+    pub max_samples: usize,
+    /// At most this many bytes of sampled payload (serialized size).
+    pub max_sample_bytes: usize,
+    /// Sampling stops after this long (counting continues).
+    pub deadline: Option<std::time::Duration>,
+}
+
+impl InspectLimits {
+    /// The server's ceiling for one request.
+    pub const MAX_INSPECT_SAMPLES: usize = 1_000;
+    /// The server's payload byte budget.
+    pub const MAX_INSPECT_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+    /// The server's sampling deadline.
+    pub const INSPECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// No bound beyond the sample count.
+    pub fn unlimited(max_samples: usize) -> Self {
+        Self {
+            max_samples,
+            max_sample_bytes: usize::MAX,
+            deadline: None,
+        }
+    }
+
+    /// The server's bounds for a request asking for `requested` samples
+    /// (`0` = the default 5, clamped to [`Self::MAX_INSPECT_SAMPLES`]).
+    pub fn server(requested: usize) -> Self {
+        let n = if requested == 0 { 5 } else { requested };
+        Self {
+            max_samples: n.min(Self::MAX_INSPECT_SAMPLES),
+            max_sample_bytes: Self::MAX_INSPECT_SAMPLE_BYTES,
+            deadline: Some(Self::INSPECT_DEADLINE),
+        }
+    }
 }
 
 /// Outcome of a [`replay`] run.
@@ -119,6 +166,26 @@ pub fn inspect(
     sample_limit: usize,
     dec: &DlqDecryptor,
 ) -> CliResult<InspectSummary> {
+    inspect_limited(
+        location,
+        reason,
+        dec,
+        InspectLimits::unlimited(sample_limit),
+    )
+}
+
+/// [`inspect`] under explicit [`InspectLimits`]: a limit stops sampling, never
+/// counting, and sets `samples_truncated`.
+pub fn inspect_limited(
+    location: &str,
+    reason: Option<&str>,
+    dec: &DlqDecryptor,
+    limits: InspectLimits,
+) -> CliResult<InspectSummary> {
+    let started = std::time::Instant::now();
+    let mut sample_bytes = 0usize;
+    let mut truncated = false;
+    let sample_limit = limits.max_samples;
     let reason = validate_reason(reason)?;
     let files = expand_location(location)?;
     let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
@@ -136,8 +203,15 @@ pub fn inspect(
         *by_error_kind
             .entry(e.error_kind.clone().unwrap_or_else(|| "unknown".into()))
             .or_default() += 1;
-        if sample.len() < sample_limit {
-            sample.push(EnvelopeSummary::from(&e));
+        if sample.len() < sample_limit && !truncated {
+            let size = e.payload.to_string().len();
+            let out_of_time = limits.deadline.is_some_and(|d| started.elapsed() > d);
+            if out_of_time || sample_bytes.saturating_add(size) > limits.max_sample_bytes {
+                truncated = true;
+            } else {
+                sample_bytes += size;
+                sample.push(EnvelopeSummary::from(&e));
+            }
         }
         Ok(())
     })?;
@@ -153,6 +227,7 @@ pub fn inspect(
         by_reason,
         by_error_kind,
         sample,
+        samples_truncated: truncated,
     })
 }
 
@@ -420,7 +495,7 @@ pub fn discard(
                 removed.push('\n');
                 // Archive in bounded chunks, never the whole file at once.
                 if removed.len() >= ARCHIVE_CHUNK_BYTES {
-                    append_to(&archive, &removed)
+                    append_to(&archive, &removed, file)
                         .map_err(|e| faucet_core::FaucetError::Source(e.to_string()))?;
                     removed.clear();
                     archived = true;
@@ -433,13 +508,13 @@ pub fn discard(
         }
         discarded += file_discarded;
         if !delete && !removed.is_empty() {
-            append_to(&archive, &removed)?;
+            append_to(&archive, &removed, file)?;
             archived = true;
         }
         if archived {
             archived_to.push(archive.to_string_lossy().into_owned());
         }
-        append_to(&reader::discard_sidecar(file), &ids)?;
+        append_to(&reader::discard_sidecar(file), &ids, file)?;
         files_rewritten += 1;
     }
 
@@ -474,14 +549,15 @@ pub fn reseal_plain_discards(location: &str, dec: &DlqDecryptor) -> CliResult<us
             .iter()
             .map(|id| format!("{}\n", dec.discard_entry(file, id, true)))
             .collect();
-        append_to(&reader::discard_sidecar(file), &entries)?;
+        append_to(&reader::discard_sidecar(file), &entries, file)?;
         recorded += ids.len();
     }
     Ok(recorded)
 }
 
-/// Copy `file` into `tmp` line by line without the lines whose id is in
-/// `drop`; returns how many were dropped.
+/// Copy `file` into the new private file `tmp` line by line without the lines
+/// whose id is in `drop`; returns how many were dropped. The temp file is
+/// synced before it returns.
 fn filter_lines_into(
     file: &std::path::Path,
     tmp: &std::path::Path,
@@ -491,7 +567,7 @@ fn filter_lines_into(
     let write_err = |e: std::io::Error| {
         faucet_core::FaucetError::Source(format!("writing '{}': {e}", tmp.display()))
     };
-    let mut out = std::io::BufWriter::new(std::fs::File::create(tmp).map_err(write_err)?);
+    let mut out = std::io::BufWriter::new(durable::create_like(tmp, file).map_err(write_err)?);
     let mut purged = 0usize;
     reader::for_each_line(file, |line| {
         if drop.contains(&reader::line_id(line)) {
@@ -503,6 +579,7 @@ fn filter_lines_into(
         Ok(())
     })?;
     out.flush().map_err(write_err)?;
+    out.get_ref().sync_all().map_err(write_err)?;
     Ok(purged)
 }
 
@@ -563,24 +640,28 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             CliError::Internal(format!("reading DLQ file '{}': {e}", file.display()))
         })?;
         let before = stamp(file)?;
-        let tmp = file.with_file_name(format!(
-            "{}.faucet-purge",
-            file.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("dlq.jsonl")
-        ));
+        // A leftover of a crashed purge goes first; this purge writes its own
+        // unpredictably named, private temp file and removes it on any
+        // failure before the rename (#1190 CLI-CMD-M2).
+        durable::sweep_stale(file);
+        let tmp = durable::temp_path(file, "faucet-purge");
+        let guard = durable::TempGuard::new(tmp.clone());
         let write_err =
             |e: std::io::Error| CliError::Internal(format!("writing '{}': {e}", tmp.display()));
         let sealed = reader::starts_sealed(file)?;
         let purged = if sealed {
-            // A file sealed with whole-file integrity is verified and
-            // re-sealed as a whole.
-            let text = std::fs::read_to_string(file).map_err(|e| {
-                CliError::Internal(format!("reading DLQ file '{}': {e}", file.display()))
+            // A file sealed with whole-file integrity is verified, then
+            // re-sealed line by line into the temp file (CLI-CMD-L14).
+            let resealed = dec.reseal_without_into(file, &ids, || {
+                durable::create_like(&tmp, file)
+                    .map(std::io::BufWriter::new)
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", tmp.display())))
             })?;
-            match dec.reseal_without(file, &text, &ids)? {
-                Some((kept, purged)) => {
-                    std::fs::write(&tmp, &kept).map_err(write_err)?;
+            match resealed {
+                Some((mut out, purged)) => {
+                    use std::io::Write;
+                    out.flush().map_err(write_err)?;
+                    out.get_ref().sync_all().map_err(write_err)?;
                     purged
                 }
                 None => filter_lines_into(file, &tmp, &ids)?,
@@ -589,15 +670,15 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             filter_lines_into(file, &tmp, &ids)?
         };
         if stamp(file)? != before {
-            let _ = std::fs::remove_file(&tmp);
             return Err(CliError::Config(format!(
                 "DLQ file '{}' changed while it was being purged — a pipeline is still \
                  writing to it; purge it once nothing writes the DLQ",
                 file.display()
             )));
         }
-        std::fs::rename(&tmp, file)
+        durable::publish(&tmp, file)
             .map_err(|e| CliError::Internal(format!("replacing '{}': {e}", file.display())))?;
+        guard.disarm();
         copy_late_appends(&original, before.0, file, sealed.then_some(dec))?;
         let sidecar = reader::discard_sidecar(file);
         if let Err(e) = std::fs::remove_file(&sidecar)
@@ -627,13 +708,11 @@ fn archive_path(file: &std::path::Path) -> PathBuf {
     parent.join(format!("{name}{}", reader::ARCHIVE_SUFFIX))
 }
 
-/// Append `body` to `path`, creating it if absent.
-fn append_to(path: &std::path::Path, body: &str) -> CliResult<()> {
+/// Append `body` to `path`, creating it if absent with the permission bits of
+/// the DLQ file `like` (an existing file keeps its own), and sync it.
+fn append_to(path: &std::path::Path, body: &str, like: &std::path::Path) -> CliResult<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut f = durable::open_append_like(path, like)
         .map_err(|e| CliError::Internal(format!("opening archive '{}': {e}", path.display())))?;
     f.write_all(body.as_bytes())
         .and_then(|()| f.sync_all())
@@ -1032,6 +1111,55 @@ mod tests {
         assert_eq!(out.discarded, 1, "only verified lines are discarded");
     }
 
+    /// A purge replaces the file durably and privately: the kept lines are
+    /// there, no temp file is left, a crashed purge's leftover is swept, and
+    /// the file keeps its mode (#1190 CLI-CMD-M2).
+    #[test]
+    fn purge_leaves_no_temp_file_sweeps_old_leftovers_and_keeps_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dlq.jsonl");
+        std::fs::write(&file, "secret\nkeep\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        std::fs::write(
+            reader::discard_sidecar(&file),
+            format!("{}\n", reader::line_id("secret")),
+        )
+        .unwrap();
+        // A crash's leftover under the old fixed name, an hour old.
+        let leftover = dir.path().join("dlq.jsonl.faucet-purge");
+        std::fs::write(&leftover, "stale").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&leftover)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let out = purge(file.to_str().unwrap()).unwrap();
+        assert_eq!((out.purged, out.files_rewritten), (1, 1));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep\n");
+        assert!(!leftover.exists(), "the old leftover is swept");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains("faucet-purge")),
+            "no temp file is left: {names:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+
     #[test]
     fn purge_reports_an_unwritable_temp_and_an_unreadable_sealed_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1042,20 +1170,54 @@ mod tests {
             format!("{}\n", reader::line_id("secret")),
         )
         .unwrap();
-        let tmp = dir.path().join("dlq.jsonl.faucet-purge");
-        std::fs::create_dir(&tmp).unwrap();
-        let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
-        assert!(
-            err.contains("writing") && err.contains("faucet-purge"),
-            "{err}"
-        );
-        std::fs::remove_dir(&tmp).unwrap();
+        // The temp name is unique now, so the write is made to fail by
+        // taking write permission from the directory (the old test occupied
+        // the fixed temp name, which is the predictable name #1190 CLI-CMD-M2
+        // removed). Skipped when the directory stays writable (running as
+        // root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = |m: u32| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            dir_mode(0o555);
+            let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
+            if !writable {
+                let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
+                assert!(
+                    err.contains("writing") && err.contains("faucet-purge"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret\nkeep\n");
+            }
+            dir_mode(0o755);
+            let _ = std::fs::remove_file(dir.path().join("probe"));
+        }
 
         let mut sealed = b"RkNUheader\n".to_vec();
         sealed.extend_from_slice(&[0xff, 0xfe, b'\n']);
         std::fs::write(&file, &sealed).unwrap();
+        // CLI-CMD-L14 changed the order of the two refusals: the sealed purge
+        // no longer reads the whole file as text first (which failed on the
+        // invalid UTF-8 before the missing key was noticed), so without a key
+        // it says so up front; with a key it streams and hits the unreadable
+        // line. (The previous assertion expected the read error keyless.)
         let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
-        assert!(err.contains("reading DLQ file"), "{err}");
+        assert!(err.contains("needs the key"), "{err}");
+        #[cfg(feature = "encryption")]
+        {
+            let dec = DlqDecryptor::from_keys(&["k".to_string()]).unwrap();
+            std::fs::write(
+                reader::discard_sidecar(&file),
+                format!("{}\n", reader::line_id("secret")),
+            )
+            .unwrap();
+            let err = purge_with(file.to_str().unwrap(), &dec)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reading DLQ file"), "{err}");
+        }
     }
 
     #[cfg(feature = "encryption")]
@@ -1089,15 +1251,77 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::create_dir(dir.path().join("dlq.jsonl.faucet-purge")).unwrap();
+        // See `purge_reports_an_unwritable_temp_and_an_unreadable_sealed_file`:
+        // the failure is a directory without write permission now.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = |m: u32| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            dir_mode(0o555);
+            let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
+            if !writable {
+                let err = purge_with(file.to_str().unwrap(), &dec)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("writing") && err.contains("faucet-purge"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "untouched");
+            }
+            dir_mode(0o755);
+            let _ = std::fs::remove_file(dir.path().join("probe"));
+        }
+    }
+
+    /// CLI-CMD-L14: a sealed file whose last flush has no trailer is refused
+    /// before the re-seal writes anything (no temp file is left behind), and
+    /// the file is untouched.
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn purge_of_a_sealed_file_cut_short_is_refused_before_writing() {
+        use faucet_common_file::sealed_lines::LineSeal;
+        let enc = faucet_core::CompiledEncryption::compile(&faucet_core::EncryptionSpec {
+            key: "k".into(),
+            previous_keys: vec![],
+            algorithm: Default::default(),
+        })
+        .unwrap();
+        let mut seal = LineSeal::new();
+        let mut body = String::from_utf8(seal.header(&enc)).unwrap();
+        let mut lines = Vec::new();
+        for text in ["keep", "secret"] {
+            let line = String::from_utf8(seal.seal(&enc, text.as_bytes())).unwrap();
+            lines.push(line.trim_end().to_string());
+            body.push_str(&line);
+        }
+        // No trailer.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dlq.jsonl");
+        std::fs::write(&file, &body).unwrap();
+        let dec = DlqDecryptor::from_keys(&["k".to_string()]).unwrap();
+        std::fs::write(
+            reader::discard_sidecar(&file),
+            format!(
+                "{}\n",
+                dec.discard_entry(&file, &reader::line_id(&lines[1]), true)
+            ),
+        )
+        .unwrap();
         let err = purge_with(file.to_str().unwrap(), &dec)
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("writing") && err.contains("faucet-purge"),
-            "{err}"
-        );
+        assert!(err.contains("can not be purged"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "untouched");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("faucet-purge"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

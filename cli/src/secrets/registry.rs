@@ -39,6 +39,15 @@ struct Registry {
     /// Credentials the server holds for a tenant (connections, rotating
     /// refresh tokens): never evicted, removed only when rotated away.
     protected: HashSet<String>,
+    /// Tenant-connection holds per form ([`hold_protected`]): a form is
+    /// released only when its last hold goes.
+    holds: HashMap<String, usize>,
+    /// Forms whose protection is owned by holds alone (no other registrar
+    /// protected or pinned them): only these are removed on release.
+    hold_owned: HashSet<String>,
+    /// What a hold-owned form displaced from the ordinary and caller sets, so
+    /// releasing it restores the form instead of losing its redaction.
+    displaced: HashMap<String, (Option<u64>, Option<u64>)>,
     /// Forms of caller-supplied values, bounded on their own.
     caller: HashMap<String, u64>,
     seq: u64,
@@ -55,6 +64,9 @@ impl Default for Registry {
             forms: HashMap::new(),
             pinned: HashSet::new(),
             protected: HashSet::new(),
+            holds: HashMap::new(),
+            hold_owned: HashSet::new(),
+            displaced: HashMap::new(),
             caller: HashMap::new(),
             seq: 0,
             max_forms: MAX_FORMS,
@@ -126,9 +138,62 @@ impl Registry {
         }
     }
 
+    /// A hold on `forms` for a tenant connection: protected like
+    /// [`protect`](Self::protect) but reference-counted and releasable.
+    fn hold(&mut self, forms: Vec<String>) {
+        let mut changed = false;
+        for f in forms {
+            let n = self.holds.entry(f.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 || self.pinned.contains(&f) || self.protected.contains(&f) {
+                continue;
+            }
+            let displaced = (self.forms.remove(&f), self.caller.remove(&f));
+            self.displaced.insert(f.clone(), displaced);
+            self.hold_owned.insert(f.clone());
+            changed |= self.protected.insert(f);
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// Drop one hold on each of `forms`; the last hold of a hold-owned form
+    /// removes its protection and restores what it displaced.
+    fn release(&mut self, forms: Vec<String>) {
+        let mut changed = false;
+        for f in forms {
+            let Some(n) = self.holds.get_mut(&f) else {
+                continue;
+            };
+            *n -= 1;
+            if *n > 0 {
+                continue;
+            }
+            self.holds.remove(&f);
+            if self.hold_owned.remove(&f) {
+                changed |= self.protected.remove(&f);
+                if let Some((form, caller)) = self.displaced.remove(&f) {
+                    if let Some(seq) = form {
+                        self.forms.insert(f.clone(), seq);
+                    }
+                    if let Some(seq) = caller {
+                        self.caller.insert(f.clone(), seq);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
     fn protect(&mut self, forms: Vec<String>) {
         let mut changed = false;
         for f in forms {
+            // Another registrar now owns this form's protection.
+            self.hold_owned.remove(&f);
+            self.displaced.remove(&f);
             if !self.pinned.contains(&f) {
                 changed |= self.forms.remove(&f).is_some();
                 changed |= self.caller.remove(&f).is_some();
@@ -180,14 +245,21 @@ impl Compiled {
     }
 }
 
-/// Drop the least recently registered forms of `forms` above `max`; whether
-/// any was dropped.
+/// Drop the least recently registered forms of `forms` once it is above `max`,
+/// down to a low-water mark (90% of `max`); whether any was dropped.
+///
+/// Evicting to the mark instead of to `max` means the sort and the matcher
+/// rebuild an eviction forces happen once per ~`max / 10` registrations, not on
+/// every registration at capacity (#1190 CLI-RUN-L18). The forms dropped are
+/// the oldest ones, as before; a set this small (under ten) is trimmed to `max`
+/// exactly.
 fn evict_oldest(forms: &mut HashMap<String, u64>, max: usize) -> bool {
     let over = forms.len() > max;
     if over {
+        let keep = max - max / 10;
         let mut by_age: Vec<(u64, String)> = forms.iter().map(|(f, s)| (*s, f.clone())).collect();
         by_age.sort();
-        let excess = forms.len() - max;
+        let excess = forms.len() - keep;
         let cutoff = by_age[excess - 1].0;
         forms.retain(|_, s| *s > cutoff);
     }
@@ -350,9 +422,40 @@ pub fn register_protected(secret: &str) {
         .protect(forms_of(secret));
 }
 
+/// Hold `secret` protected on behalf of one tenant connection (#1190
+/// SERVE-API-M1). Unlike [`register_protected`] the hold is counted:
+/// [`release_protected`] takes one back, and the last release of a value this
+/// hold alone protected restores it as it was. A value the server pinned, or
+/// another registrar protected, is never removed by a release.
+pub fn hold_protected(secret: &str) {
+    if secret.len() < MIN_REDACT_LEN {
+        return;
+    }
+    registry()
+        .write()
+        .expect("secret registry lock poisoned")
+        .hold(forms_of(secret));
+}
+
+/// Take back one [`hold_protected`] on `secret`.
+pub fn release_protected(secret: &str) {
+    if secret.len() < MIN_REDACT_LEN {
+        return;
+    }
+    registry()
+        .write()
+        .expect("secret registry lock poisoned")
+        .release(forms_of(secret));
+}
+
 /// Stop scrubbing `secret`: a refresh token rotated away (#789 SERVE-24).
 pub fn unregister(secret: &str) {
     let mut reg = registry().write().expect("secret registry lock poisoned");
+    for f in forms_of(secret) {
+        reg.holds.remove(&f);
+        reg.hold_owned.remove(&f);
+        reg.displaced.remove(&f);
+    }
     let before = reg.forms.len() + reg.caller.len() + reg.protected.len();
     for f in forms_of(secret) {
         reg.forms.remove(&f);

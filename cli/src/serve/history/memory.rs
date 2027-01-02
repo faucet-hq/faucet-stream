@@ -1227,7 +1227,8 @@ impl RunHistory for MemoryHistory {
             .map_err(|_| HistoryError::Backend("catalog lock poisoned".into()))?;
         match cat.datasets.get_mut(dataset_id) {
             Some(ds) => {
-                catalog::apply_annotation(ds, annotation);
+                catalog::apply_annotation_checked(ds, annotation)
+                    .map_err(HistoryError::Rejected)?;
                 Ok(true)
             }
             None => Ok(false),

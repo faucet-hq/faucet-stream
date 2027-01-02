@@ -70,9 +70,12 @@ impl RunOutcomes {
     }
 }
 
-/// Redact and bound an error message before it is persisted.
+/// Redact and bound an error message before it is persisted: registered
+/// secrets and the credentials of any URL in it (`scheme://user:pass@host`,
+/// credential query parameters), so the marker is clean whichever instance
+/// reads it (#1190 G-CLI-OTHER-A-L3).
 pub fn scrub_error(message: &str) -> String {
-    let redacted = crate::secrets::registry::redact(message).into_owned();
+    let redacted = crate::secrets::registry::redact_message(message);
     if redacted.chars().count() <= MAX_ERROR_CHARS {
         return redacted;
     }
@@ -115,6 +118,15 @@ mod tests {
     use super::*;
     use faucet_core::MemoryStateStore;
     use serde_json::json;
+
+    #[test]
+    fn a_persisted_error_loses_url_credentials_and_is_bounded() {
+        let scrubbed = scrub_error("connect failed: postgres://app:hunter2-pw@db.example:5432/x");
+        assert!(!scrubbed.contains("hunter2-pw"), "{scrubbed}");
+        assert!(scrubbed.contains("db.example"), "{scrubbed}");
+        let long = "x".repeat(MAX_ERROR_CHARS + 50);
+        assert_eq!(scrub_error(&long).chars().count(), MAX_ERROR_CHARS + 1);
+    }
 
     fn ev(secs: i64, err: Option<&str>) -> OutcomeEvent {
         OutcomeEvent {

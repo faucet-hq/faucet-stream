@@ -65,12 +65,28 @@ pub use store::{
     RegisterRequest, Registration, RegistrationStage, SinkChoice, TemplateStore,
     deprecation_warning, launch, launch_expecting, list_with_state, local_actor, materialize,
     materialize_for_run, materialize_for_run_selected, materialize_pair, materialize_pair_overlaid,
-    parse_body, preview_register, promote, register, register_staged, register_tested,
-    resolve_store_url, resolve_version, rollback, run_gate, set_deprecated, set_version_deprecated,
-    template_state,
+    parse_body, preview_register, promote, promote_by, register, register_staged, register_tested,
+    resolve_in_state, resolve_store_url, resolve_version, rollback, run_gate, set_deprecated,
+    set_version_deprecated, template_state,
 };
 
 use crate::error::{CliError, CliResult};
+
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Passes a registry write's result through and marks the registry as changed,
+/// whether the write succeeded or not (an unknown outcome is a change too), so
+/// list caches rebuild at once (#1190, SERVE-API-M5).
+pub fn touched<T>(result: T) -> T {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+
+/// How many registry writes this process has made; a cache keyed by it is
+/// stale the moment a local write lands.
+pub fn generation() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Strip comments from a stored template body and re-emit it as canonical YAML.
 /// The YAML parser reads JSON too (JSON ⊂ YAML), so a JSON-format template

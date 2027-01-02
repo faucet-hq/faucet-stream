@@ -118,6 +118,62 @@ whole config. A `secret: true` param is echoed back as `"***"`.
 Every MCP call over HTTP is written to the audit log; secret material is
 redacted from any tool output.
 
+## Arguments, errors and notes
+
+- **Arguments are typed.** A present argument of the wrong JSON type is an
+  error (`invalid arguments: dry_run: expected boolean, got string`), never a
+  silent default: `"dry_run": "true"` does not start a real run. `params`
+  must be an object and every `env` value a string.
+- **A `tools/call` needs an `id`.** Without one it is a notification, which is
+  never answered, so the tool would not run: over HTTP it answers `400`
+  (`-32600`) and is audited as an error.
+- **A line that is not UTF-8** on stdio is answered with a `-32700` parse error
+  and the session goes on (a line over 1 MiB still ends it).
+- **Under `faucet mcp` (stdio, unix) stdout belongs to the protocol.** Anything
+  else that writes to stdout, such as a `stdout` sink, goes to stderr, so it can
+  never interleave with a frame.
+- **Where stdout cannot be redirected (non-unix builds)** `run_pipeline`
+  refuses a config whose sink, dead-letter sink or topology sink node is
+  `stdout`, with a tool error saying why.
+- **stdio requests run concurrently** (up to 8 at once; the next waits for a
+  slot, up to 256 waiting, and one past that is answered with a `-32001`
+  server-busy error; a `notifications/cancelled` is read even when every slot
+  is busy, and cancels a waiting request before it starts), so a long `run_pipeline` does not block `ping` or `tools/list`.
+  Responses can therefore arrive out of order: correlate them by `id`. A
+  `notifications/cancelled` with the `requestId` (or SIGINT / SIGTERM for the
+  whole session) stops a running pipeline at its next page boundary and flushes
+  its sink; a request that has not stopped within 10 seconds is answered with a
+  `-32800` error. Closing stdin lets the running requests finish (up to 30
+  seconds); runs still going then are cancelled, get the same 10 seconds to
+  stop at a page boundary and flush, and are answered before the server exits.
+- **Config-executing tools queue.** At most 4 of `validate_config`, `preview`,
+  a `run_pipeline` dry run and `test_template` run at once in one server; the
+  rest wait. `preview` returns at most 256 KiB of records (`truncated` and
+  `omitted_records` say what was cut); a topology preview samples at most 8
+  source nodes (the rest are listed in `skipped`), 4 at a time, within 60
+  seconds.
+- **A dry run is a real run's check.** `run_pipeline {dry_run: true}` applies
+  `depends_on` and `selection` as the run would, and a failing one is a tool
+  error. A preview that cannot reach its source is reported as
+  `{"preview": {"status": "failed", "error": ...}}` (redacted), not as text.
+- **On a trusted client** (stdio with `--allow-mutations`, or an operator / admin
+  over HTTP) `validate_config` and `preview` resolve `${vault:}` / `${aws-sm:}` /
+  `${gcp-sm:}` / `${azure-kv:}` references as `faucet validate` does; a caller's
+  config keeps them refused. On the HTTP transport a caller's config meets the
+  same screens as `POST /v1/runs` (server pinning, listeners, memory bounds).
+- **Template tools write the same audit rows as the HTTP routes**
+  (`template.register`, `.launch` and `.rollback` including refused ones,
+  `.deprecate`, `.undeprecate`, `.test`), and `register_template` returns the
+  same `warnings`.
+- **Failed runs say why.** A failed `run_pipeline` / `run_template` result lists
+  each failed invocation (`id`, redacted `error`, `error_kind`) and counts
+  `skipped` rows apart from `ok` ones.
+- **Audit (`faucet serve --mcp`).** Each call is audited `mcp:<tool>`; a name
+  the server does not advertise is audited as `mcp:<unknown>` with a capped
+  copy of the text in `detail`. The outcome follows the response (a tool error
+  or JSON-RPC error is `error`), and the call and its audit row complete even
+  when the client disconnects.
+
 ## Protocol
 
 A JSON-RPC 2.0 subset: `initialize`, `tools/list`, `tools/call`,

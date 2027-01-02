@@ -99,7 +99,15 @@ def request(method: str, path: str, body: dict | None = None) -> tuple[int, dict
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        raw = e.read() or b"{}"
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"error": raw.decode("utf-8", "replace")}
+    except (urllib.error.URLError, OSError) as e:
+        return 0, {"error": str(e)}
+    except ValueError:
+        return 0, {"error": "the server answered with a body that is not JSON"}
 
 
 def source_doc(owner: str, name: str, desc: str, streams: list[tuple[str, str]]) -> str:

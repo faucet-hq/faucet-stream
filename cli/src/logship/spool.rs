@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// fsync the segment after this many lines.
@@ -76,6 +76,23 @@ pub struct Cursor {
 #[derive(Debug, Clone)]
 pub struct Spool {
     dir: PathBuf,
+    /// What the last pending-line scan of each run found, so a pass over a
+    /// growing backlog reads only the bytes appended since (CLI-CMD-L5).
+    scans: Arc<Mutex<HashMap<String, PendingScan>>>,
+}
+
+/// The result of scanning a run's segment from `offset`: `count` complete
+/// lines ending at byte `end`, the first one stamped `first_ts`. Valid for the
+/// same segment file (`file`) as long as the cursor offset is unchanged and the
+/// segment has not shrunk below `end`; segments are append-only, so the lines
+/// it counted are still there and a later scan starts at `end`.
+#[derive(Debug, Clone)]
+struct PendingScan {
+    offset: u64,
+    end: u64,
+    count: u64,
+    first_ts: Option<String>,
+    file: Option<u64>,
 }
 
 /// `open` creating its file readable by the owner only.
@@ -115,7 +132,10 @@ impl Spool {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            scans: Arc::default(),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -190,6 +210,10 @@ impl Spool {
 
     /// Remove every file of a run.
     pub fn remove_run(&self, run_id: &str) {
+        self.scans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
         for p in [
             self.segment(run_id),
             self.meta_path(run_id),
@@ -243,9 +267,70 @@ impl Spool {
     }
 
     /// Complete lines after `offset` and the first one's timestamp.
+    ///
+    /// Incremental: a run whose cursor has not moved since the last call and
+    /// whose segment only grew is scanned from where the last scan ended, not
+    /// from the cursor, so a collector outage with a large backlog costs the
+    /// new bytes per pass, not the whole backlog (CLI-CMD-L5). Any other
+    /// change (cursor moved, segment shrunk or replaced) rescans from the
+    /// cursor, which is always correct.
     pub fn count_from(&self, run_id: &str, offset: u64) -> (u64, Option<String>) {
-        let (n, _, ts) = self.scan_from(run_id, offset);
-        (n, ts)
+        let meta = std::fs::metadata(self.segment(run_id)).ok();
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        let file = meta.as_ref().and_then(file_identity);
+        let cached = self
+            .scans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .filter(|c| c.offset == offset && c.file == file && len >= c.end && c.end >= offset)
+            .cloned()
+            // A segment rewritten in place keeps its inode and can be as long
+            // as before; a cached scan must still end on a line boundary.
+            .filter(|c| self.ends_on_line(run_id, c.end, c.offset));
+        let (count, end, first_ts) = match cached {
+            Some(c) if len == c.end => return (c.count, c.first_ts),
+            Some(c) => {
+                let (n, end, ts) = self.scan_from(run_id, c.end);
+                (c.count + n, end, c.first_ts.or(ts))
+            }
+            None => self.scan_from(run_id, offset),
+        };
+        let mut scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+        scans.insert(
+            run_id.to_string(),
+            PendingScan {
+                offset,
+                end,
+                count,
+                first_ts: first_ts.clone(),
+                file,
+            },
+        );
+        (count, first_ts)
+    }
+
+    /// Whether the byte before `end` in the segment is a newline (or `end` is
+    /// where the scan started): a cheap proof the cached scan still describes
+    /// this file's content (E-P-13).
+    fn ends_on_line(&self, run_id: &str, end: u64, start: u64) -> bool {
+        if end <= start || end == 0 {
+            return true;
+        }
+        let Ok(mut f) = File::open(self.segment(run_id)) else {
+            return false;
+        };
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(end - 1)).is_ok() && f.read_exact(&mut b).is_ok() && b[0] == b'\n'
+    }
+
+    /// Forget scans of runs that are no longer in the spool.
+    pub fn retain_scans(&self, live: &[String]) {
+        let live: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
+        self.scans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| live.contains(id.as_str()));
     }
 
     /// Complete lines after `offset`, the byte offset just past the last of
@@ -283,6 +368,20 @@ impl Spool {
             pos += read as u64;
         }
         (n, end, ts)
+    }
+}
+
+/// The segment's inode, where the platform has one: a replaced file with a
+/// longer body must not be mistaken for the scanned one growing.
+fn file_identity(m: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::fs::MetadataExt::ino(m))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
     }
 }
 
@@ -609,8 +708,16 @@ pub async fn ship_pass(
     now: DateTime<Utc>,
 ) -> PassReport {
     let mut report = PassReport::default();
-    let ids = spool.run_ids();
-    let bytes_drop = plan_bytes_drops(spool, &ids, opts.max_bytes);
+    let (ids, bytes_drop) = {
+        let spool = spool.clone();
+        blocking(move || {
+            let ids = spool.run_ids();
+            spool.retain_scans(&ids);
+            let drops = plan_bytes_drops(&spool, &ids, opts.max_bytes);
+            (ids, drops)
+        })
+        .await
+    };
     for id in ids {
         // Once the collector could not be reached this pass, the remaining
         // runs still get their bounds and retention, but are not each made to
@@ -657,6 +764,44 @@ fn plan_bytes_drops(spool: &Spool, ids: &[String], max_bytes: u64) -> HashMap<St
     out
 }
 
+/// Run blocking file work off the async worker threads (CLI-CMD-L4): a pass
+/// reads directories, segments and fsyncs cursors, which stalls whatever
+/// pipeline task shares the worker when done inline. A panic in the closure is
+/// re-raised here, as it would have been inline.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => v,
+        Err(e) => match e.try_into_panic() {
+            Ok(p) => std::panic::resume_unwind(p),
+            Err(e) => unreachable!("the blocking task is never cancelled: {e}"),
+        },
+    }
+}
+
+/// Everything `process_run` learned before the export, or the whole report when
+/// another process owns the run.
+enum Prepared {
+    Elsewhere(Box<RunReport>),
+    Ready(Box<Ready>),
+}
+
+struct Ready {
+    _lock: RunLock,
+    meta: RunMeta,
+    cursor: Cursor,
+    ended: bool,
+    /// Pending lines with their end offsets; only read when exporting.
+    pending: Vec<(ShipLine, u64)>,
+}
+
+/// What the run looks like after the export: the report plus its gauge share.
+struct Settled {
+    report: RunReport,
+    gauge_lines: u64,
+    gauge_bytes: u64,
+    oldest_secs: u64,
+}
+
 async fn process_run(
     spool: &Spool,
     id: &str,
@@ -666,84 +811,27 @@ async fn process_run(
     bytes_drop: &HashMap<String, bool>,
     report: &mut PassReport,
 ) -> Option<RunReport> {
-    let mut meta = spool.read_meta(id).unwrap_or_else(|| RunMeta {
-        run_id: id.to_string(),
-        ended_at: Some(now),
-        ..Default::default()
-    });
-    let Some((_lock, shared)) = RunLock::acquire_detect(spool.lock_path(id)) else {
-        let c = spool.read_cursor(id);
-        let (pending, _) = spool.count_from(id, c.offset);
-        return Some(RunReport {
-            run_id: id.to_string(),
-            view: derive_view(true, &delivery_state(&meta, &c, pending)),
-            meta,
-            locked_elsewhere: true,
-            removed: false,
-            notify_failure: false,
-            notify_drop: false,
-        });
+    let prep = {
+        let (spool, id) = (spool.clone(), id.to_string());
+        let drop = bytes_drop.get(&id).copied();
+        let export = exporter.is_some();
+        blocking(move || prepare_run(&spool, &id, opts, now, drop, export)).await
     };
-    if !shared && meta.ended_at.is_none() {
-        // Nobody holds the run's lock, so the process writing it is gone.
-        meta.ended_at = Some(now);
-        let _ = spool.write_meta(&meta);
-    }
-    let mut c = spool.read_cursor(id);
-    let ended = meta.ended_at.is_some();
-
-    if let Some(settled) = bytes_drop.get(id) {
-        if *settled {
-            let _ = std::fs::remove_file(spool.segment(id));
-        } else {
-            // Drop through the last complete line, never into one a writer is
-            // still appending.
-            let (n, end, _) = spool.scan_from(id, c.offset);
-            c.dropped += n;
-            c.offset = end;
-            metrics::dropped(DropReason::MaxBytes, n);
-            if ended {
-                let _ = std::fs::remove_file(spool.segment(id));
-                c.offset = 0;
-            }
-        }
-    }
-
-    let cutoff = now - chrono::Duration::from_std(opts.max_age).unwrap_or_default();
-    let mut aged = 0u64;
-    while let Ok(lines) = spool.read_lines(id, c.offset, MAX_LINES_PER_PASS) {
-        let mut advanced = false;
-        for (l, end) in &lines {
-            let old = DateTime::parse_from_rfc3339(&l.ts)
-                .map(|t| t.with_timezone(&Utc) < cutoff)
-                .unwrap_or(false);
-            if !old {
-                break;
-            }
-            c.offset = *end;
-            aged += 1;
-            advanced = true;
-        }
-        if !advanced || lines.len() < MAX_LINES_PER_PASS {
-            break;
-        }
-    }
-    if aged > 0 {
-        c.dropped += aged;
-        metrics::dropped(DropReason::MaxAge, aged);
-    }
+    let mut ready = match prep {
+        Prepared::Elsewhere(r) => return Some(*r),
+        Prepared::Ready(r) => r,
+    };
 
     if let Some(exporter) = exporter {
-        let pending: Vec<(ShipLine, u64)> = spool
-            .read_lines(id, c.offset, MAX_LINES_PER_PASS)
-            .unwrap_or_default();
+        let pending = std::mem::take(&mut ready.pending);
         // Offsets go by position: an unreadable line has no sequence of its
         // own, so a sequence cannot locate its end.
         let (lines, ends): (Vec<ShipLine>, Vec<u64>) = pending.into_iter().unzip();
         let mut consumed = 0usize;
+        let c = &mut ready.cursor;
         for batch in batches(lines) {
             c.last_attempt_at = Some(now);
-            let out = exporter.export_isolating(&meta.attrs, &batch).await;
+            let out = exporter.export_isolating(&ready.meta.attrs, &batch).await;
             if out.handled > 0 {
                 consumed += out.handled;
                 if let Some(end) = consumed.checked_sub(1).and_then(|i| ends.get(i)) {
@@ -770,9 +858,13 @@ async fn process_run(
                     c.last_error = None;
                     c.failing_since = None;
                     c.notified_failure = false;
-                    if let Err(e) = spool.write_cursor(id, &c) {
-                        tracing::warn!(run_id = id, error = %e, "writing the log-delivery cursor failed");
-                    }
+                    let (spool, id, snapshot) = (spool.clone(), id.to_string(), c.clone());
+                    blocking(move || {
+                        if let Err(e) = spool.write_cursor(&id, &snapshot) {
+                            tracing::warn!(run_id = id, error = %e, "writing the log-delivery cursor failed");
+                        }
+                    })
+                    .await;
                 }
                 Some(e) => {
                     tracing::warn!(run_id = id, error = %e.detail, "shipping run logs failed");
@@ -787,6 +879,130 @@ async fn process_run(
         }
     }
 
+    let settled = {
+        let (spool, id) = (spool.clone(), id.to_string());
+        blocking(move || settle_run(&spool, &id, opts, now, *ready)).await
+    };
+    report.gauges.lines += settled.gauge_lines;
+    report.gauges.bytes += settled.gauge_bytes;
+    report.gauges.oldest_secs = report.gauges.oldest_secs.max(settled.oldest_secs);
+    Some(settled.report)
+}
+
+/// The file work before the export: take the run's lock, apply the bytes and
+/// age bounds, and read the lines to ship.
+fn prepare_run(
+    spool: &Spool,
+    id: &str,
+    opts: ShipOptions,
+    now: DateTime<Utc>,
+    bytes_drop: Option<bool>,
+    export: bool,
+) -> Prepared {
+    let mut meta = spool.read_meta(id).unwrap_or_else(|| RunMeta {
+        run_id: id.to_string(),
+        ended_at: Some(now),
+        ..Default::default()
+    });
+    let Some((lock, shared)) = RunLock::acquire_detect(spool.lock_path(id)) else {
+        let c = spool.read_cursor(id);
+        let (pending, _) = spool.count_from(id, c.offset);
+        return Prepared::Elsewhere(Box::new(RunReport {
+            run_id: id.to_string(),
+            view: derive_view(true, &delivery_state(&meta, &c, pending)),
+            meta,
+            locked_elsewhere: true,
+            removed: false,
+            notify_failure: false,
+            notify_drop: false,
+        }));
+    };
+    if !shared && meta.ended_at.is_none() {
+        // Nobody holds the run's lock, so the process writing it is gone.
+        meta.ended_at = Some(now);
+        let _ = spool.write_meta(&meta);
+    }
+    let mut c = spool.read_cursor(id);
+    let ended = meta.ended_at.is_some();
+
+    if let Some(settled) = bytes_drop {
+        if settled {
+            let _ = std::fs::remove_file(spool.segment(id));
+        } else {
+            // Drop through the last complete line, never into one a writer is
+            // still appending.
+            let (n, end, _) = spool.scan_from(id, c.offset);
+            c.dropped += n;
+            c.offset = end;
+            metrics::dropped(DropReason::MaxBytes, n);
+            if ended {
+                let _ = std::fs::remove_file(spool.segment(id));
+                c.offset = 0;
+            }
+        }
+    }
+
+    // A duration past what the clock represents saturates (nothing is that old),
+    // it does not become zero (everything is) (#1190 CLI-CMD-L1).
+    let cutoff = now
+        .checked_sub_signed(
+            chrono::Duration::from_std(opts.max_age).unwrap_or(chrono::Duration::MAX),
+        )
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let mut aged = 0u64;
+    while let Ok(lines) = spool.read_lines(id, c.offset, MAX_LINES_PER_PASS) {
+        let mut advanced = false;
+        for (l, end) in &lines {
+            let old = DateTime::parse_from_rfc3339(&l.ts)
+                .map(|t| t.with_timezone(&Utc) < cutoff)
+                .unwrap_or(false);
+            if !old {
+                break;
+            }
+            c.offset = *end;
+            aged += 1;
+            advanced = true;
+        }
+        if !advanced || lines.len() < MAX_LINES_PER_PASS {
+            break;
+        }
+    }
+    if aged > 0 {
+        c.dropped += aged;
+        metrics::dropped(DropReason::MaxAge, aged);
+    }
+
+    let pending = if export {
+        spool
+            .read_lines(id, c.offset, MAX_LINES_PER_PASS)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Prepared::Ready(Box::new(Ready {
+        _lock: lock,
+        meta,
+        cursor: c,
+        ended,
+        pending,
+    }))
+}
+
+/// The file work after the export: count what is left, settle or remove the
+/// run, persist its cursor.
+fn settle_run(
+    spool: &Spool,
+    id: &str,
+    opts: ShipOptions,
+    now: DateTime<Utc>,
+    ready: Ready,
+) -> Settled {
+    let Ready {
+        meta,
+        cursor: mut c,
+        ended,
+        ..
+    } = ready;
     let (pending, first_ts) = spool.count_from(id, c.offset);
     if ended && pending == 0 {
         c.settled_at.get_or_insert(now);
@@ -800,33 +1016,38 @@ async fn process_run(
     c.notified_failure |= notify_failure;
     c.notified_drop |= notify_drop;
 
-    let removed = c
-        .settled_at
-        .is_some_and(|t| now - t >= chrono::Duration::from_std(opts.retention).unwrap_or_default());
+    let removed = c.settled_at.is_some_and(|t| {
+        now - t >= chrono::Duration::from_std(opts.retention).unwrap_or(chrono::Duration::MAX)
+    });
     if removed {
         spool.remove_run(id);
     } else if let Err(e) = spool.write_cursor(id, &c) {
         tracing::warn!(run_id = id, error = %e, "writing the log-delivery cursor failed");
     }
+    let (mut gauge_lines, mut gauge_bytes, mut oldest_secs) = (0, 0, 0);
     if pending > 0 {
-        report.gauges.lines += pending;
-        report.gauges.bytes += spool.segment_len(id).saturating_sub(c.offset);
+        gauge_lines = pending;
+        gauge_bytes = spool.segment_len(id).saturating_sub(c.offset);
         if let Some(ts) = first_ts
             && let Ok(t) = DateTime::parse_from_rfc3339(&ts)
         {
-            let age = (now - t.with_timezone(&Utc)).num_seconds().max(0) as u64;
-            report.gauges.oldest_secs = report.gauges.oldest_secs.max(age);
+            oldest_secs = (now - t.with_timezone(&Utc)).num_seconds().max(0) as u64;
         }
     }
-    Some(RunReport {
-        run_id: id.to_string(),
-        view: derive_view(true, &st),
-        meta,
-        locked_elsewhere: false,
-        removed,
-        notify_failure,
-        notify_drop,
-    })
+    Settled {
+        report: RunReport {
+            run_id: id.to_string(),
+            view: derive_view(true, &st),
+            meta,
+            locked_elsewhere: false,
+            removed,
+            notify_failure,
+            notify_drop,
+        },
+        gauge_lines,
+        gauge_bytes,
+        oldest_secs,
+    }
 }
 
 #[cfg(test)]
@@ -979,6 +1200,57 @@ mod tests {
         assert_eq!(ts.as_deref(), Some("t1"));
         assert_eq!(spool.scan_from("r", complete), (0, complete, None));
         assert_eq!(spool.scan_from("absent", 7), (0, 7, None));
+    }
+
+    /// CLI-CMD-L5: the pending count extends from where the last scan ended,
+    /// and falls back to a rescan whenever that would not be provably right.
+    #[test]
+    fn the_pending_count_is_incremental_and_rescans_when_the_cursor_or_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let l = |n: u32, ts: &str| {
+            format!("{{\"seq\":{n},\"ts\":\"{ts}\",\"level\":\"INFO\",\"body\":\"x\"}}\n")
+        };
+        let seg = spool.segment("r");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&seg)
+            .unwrap();
+        f.write_all((l(1, "t1") + &l(2, "t2")).as_bytes()).unwrap();
+        assert_eq!(spool.count_from("r", 0), (2, Some("t1".into())));
+        // Unchanged: answered from the cache.
+        assert_eq!(spool.count_from("r", 0), (2, Some("t1".into())));
+        // Appended (plus a partial line): only the new complete lines are added,
+        // the first timestamp stays.
+        f.write_all((l(3, "t3") + "{\"seq\":4").as_bytes()).unwrap();
+        assert_eq!(spool.count_from("r", 0), (3, Some("t1".into())));
+        // The writer finishes the partial line.
+        f.write_all(b",\"ts\":\"t4\",\"level\":\"INFO\",\"body\":\"x\"}\n")
+            .unwrap();
+        assert_eq!(spool.count_from("r", 0).0, 4);
+        // The cursor moved: a rescan from the new offset, not the cached count.
+        let after_two = (l(1, "t1") + &l(2, "t2")).len() as u64;
+        assert_eq!(spool.count_from("r", after_two), (2, Some("t3".into())));
+        // The segment is replaced by a shorter one: never a stale count.
+        std::fs::write(&seg, l(9, "n1")).unwrap();
+        assert_eq!(spool.count_from("r", 0), (1, Some("n1".into())));
+        // Removed: zero, and the run's cache entry goes with it.
+        spool.remove_run("r");
+        assert_eq!(spool.count_from("r", 0), (0, None));
+    }
+
+    /// A segment rewritten in place to the same length keeps its inode; the
+    /// cached count must not be reused when its boundary no longer holds (E-P-13).
+    #[test]
+    fn a_segment_rewritten_in_place_is_rescanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let line = "{\"seq\":1,\"ts\":\"t1\",\"level\":\"INFO\",\"body\":\"x\"}\n";
+        std::fs::write(spool.segment("r"), line.repeat(2)).unwrap();
+        assert_eq!(spool.count_from("r", 0).0, 2);
+        std::fs::write(spool.segment("r"), "y".repeat(line.len() * 2)).unwrap();
+        assert_eq!(spool.count_from("r", 0), (0, None));
     }
 
     #[test]
@@ -1376,6 +1648,7 @@ mod tests {
         assert!(spool.run_ids().is_empty());
         let missing = Spool {
             dir: dir.path().join("gone"),
+            scans: Default::default(),
         };
         assert!(missing.run_ids().is_empty());
     }

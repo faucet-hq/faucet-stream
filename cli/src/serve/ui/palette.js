@@ -81,13 +81,33 @@ function filter(all, q) {
   return list.sort((a, b) => ORDER.indexOf(a.group) - ORDER.indexOf(b.group));
 }
 
-function mark(title, terms) {
-  let out = esc(title);
-  for (const t of terms) {
-    if (!t) continue;
-    out = out.replace(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig"), (m) => `<mark>${m}</mark>`);
+/** `title` HTML-escaped with each matching term wrapped in `<mark>`. Matches are
+ *  found on the raw title and merged, then every segment is escaped on its own,
+ *  so a term such as `amp` cannot match inside an entity (`&amp;`) and markup
+ *  is never matched or rewritten. */
+export function mark(title, terms) {
+  const low = title.toLowerCase();
+  const ranges = [];
+  if (low.length === title.length) {
+    for (const t of terms) {
+      if (!t) continue;
+      for (let i = low.indexOf(t); i >= 0; i = low.indexOf(t, i + t.length)) ranges.push([i, i + t.length]);
+    }
   }
-  return out;
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const r of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else merged.push([...r]);
+  }
+  let out = "";
+  let at = 0;
+  for (const [from, to] of merged) {
+    out += esc(title.slice(at, from)) + `<mark>${esc(title.slice(from, to))}</mark>`;
+    at = to;
+  }
+  return out + esc(title.slice(at));
 }
 
 function render(list, el, q) {
@@ -97,7 +117,7 @@ function render(list, el, q) {
     el.innerHTML = v(html`<div class="empty"><b>Nothing matches.</b><span>Try a run name, a template id or a dataset path.</span></div>`);
     return;
   }
-  const terms = q.toLowerCase().split(/\s+/).filter(Boolean).map((t) => esc(t));
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   let last = "";
   el.innerHTML = items.map((it, i) => {
     const g = it.group !== last ? `<div class="pg">${esc(it.group)}</div>` : "";

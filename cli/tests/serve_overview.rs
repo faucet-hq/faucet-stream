@@ -317,6 +317,43 @@ async fn exercise(history: Option<String>, grafana: Option<&str>) {
         assert_eq!(status, 400, "{bad}: {body}");
     }
 
+    // The sidebar badges come from one read (#1190, SERVE-API-M4): the counts
+    // equal the individual endpoints, and a tenant principal gets only its own.
+    let nav = format!("{base}/v1/nav/counts");
+    assert_eq!(
+        client.get(&nav).send().await.unwrap().status().as_u16(),
+        401
+    );
+    let (status, counts) = get(&client, &nav, "viewer-tok").await;
+    assert_eq!(status, 200, "{counts}");
+    assert_eq!(counts["runs_active"], 0, "{counts}");
+    assert_eq!(counts["changes_pending"], 0, "{counts}");
+    let (_, datasets) = get(
+        &client,
+        &format!("{base}/v1/catalog/datasets?limit=1"),
+        "viewer-tok",
+    )
+    .await;
+    assert_eq!(
+        counts["datasets"], datasets["total"],
+        "{counts} vs {datasets}"
+    );
+    assert!(counts["datasets"].as_u64().unwrap() >= 2, "{counts}");
+    assert!(counts.as_object().unwrap().len() == 7, "{counts}");
+    let (status, mine) = get(&client, &nav, "tenant-tok").await;
+    assert_eq!(status, 200, "{mine}");
+    assert_eq!(mine["runs_active"], 0, "{mine}");
+    for hidden in ["datasets", "templates", "tenants"] {
+        assert!(
+            mine[hidden].is_null(),
+            "a tenant principal has no {hidden} count: {mine}"
+        );
+    }
+    let (status, _) = get(&client, &format!("{nav}?tenant=other"), "tenant-tok").await;
+    assert_eq!(status, 404);
+    let (status, _) = get(&client, &format!("{nav}?bogus=1"), "viewer-tok").await;
+    assert_eq!(status, 400);
+
     let (status, audit) = get(
         &client,
         &format!("{base}/v1/audit?action=overview.get"),

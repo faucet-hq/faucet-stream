@@ -56,7 +56,7 @@ pub struct DlqInspectRequest {
 /// `POST /v1/dlq/inspect` → 200 with the grouped
 /// [`InspectSummary`](crate::dlq_replay::InspectSummary). Read-only.
 pub async fn inspect(
-    State(_state): State<ServerState>,
+    State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
     Json(req): Json<DlqInspectRequest>,
 ) -> Result<Json<Value>, ServeError> {
@@ -67,12 +67,32 @@ pub async fn inspect(
     let dec = DlqDecryptor::from_keys(&req.encryption_keys)
         .map_err(CliError::from)
         .map_err(cli_to_serve)?;
+    let limits = dlq_replay::InspectLimits::server(limit);
+    let audit_location = faucet_core::util::redact_uri_credentials(&location);
+    let audit_reason = reason.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        dlq_replay::inspect(&location, reason.as_deref(), limit, &dec)
+        dlq_replay::inspect_limited(&location, reason.as_deref(), &dec, limits)
     })
     .await
     .map_err(|e| ServeError::Internal(format!("dlq inspect task: {e}")))?
     .map_err(cli_to_serve)?;
+    // The response carries failed rows' data, so it is audited (no payload).
+    let detail = serde_json::json!({
+        "reason": audit_reason,
+        "limit": limits.max_samples,
+        "samples": summary.sample.len(),
+        "truncated": summary.samples_truncated,
+    })
+    .to_string();
+    crate::serve::audit::write_target_detail(
+        &state,
+        &actor,
+        "dlq.inspect",
+        format!("dlq:{audit_location}"),
+        detail,
+        "ok",
+    )
+    .await;
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }
 
@@ -165,6 +185,16 @@ pub async fn discard(
     let dec = DlqDecryptor::from_keys(&req.encryption_keys)
         .map_err(CliError::from)
         .map_err(cli_to_serve)?;
+    let audit_target = format!(
+        "dlq:{}",
+        faucet_core::util::redact_uri_credentials(&location)
+    );
+    let audit_detail = serde_json::json!({
+        "reason": reason,
+        "before_ms": before_ms,
+        "delete": delete,
+    })
+    .to_string();
     let outcome = tokio::task::spawn_blocking(move || {
         dlq_replay::discard(&location, reason.as_deref(), before_ms, delete, &dec)
     })
@@ -176,7 +206,15 @@ pub async fn discard(
     } else {
         "error"
     };
-    crate::serve::audit::write(&state, &actor, "dlq.discard", None, None, result_label).await;
+    crate::serve::audit::write_target_detail(
+        &state,
+        &actor,
+        "dlq.discard",
+        audit_target,
+        audit_detail,
+        result_label,
+    )
+    .await;
 
     let outcome = outcome?.map_err(cli_to_serve)?;
     Ok(Json(serde_json::to_value(outcome).unwrap_or(Value::Null)))

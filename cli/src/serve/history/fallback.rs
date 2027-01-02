@@ -926,6 +926,13 @@ impl RunHistory for FallbackHistory {
     async fn list_audit(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>, HistoryError> {
         via!(self, p => p.list_audit(filter), f => f.list_audit(filter))
     }
+    async fn policy_refusal_counts(
+        &self,
+        tenant: Option<&str>,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(usize, usize), HistoryError> {
+        via!(self, p => p.policy_refusal_counts(tenant, since), f => f.policy_refusal_counts(tenant, since))
+    }
     async fn get_audit(&self, id: &str) -> Result<Option<AuditEntry>, HistoryError> {
         via!(self, p => p.get_audit(id), f => f.get_audit(id))
     }
@@ -1138,6 +1145,9 @@ impl RunHistory for FallbackHistory {
         name: &str,
     ) -> Result<Option<super::tenants::ConnectionRecord>, HistoryError> {
         strict!(self, p => p.connection_get(tenant, name), f => f.connection_get(tenant, name))
+    }
+    async fn connection_status_counts(&self) -> Result<(u64, u64), HistoryError> {
+        via!(self, p => p.connection_status_counts(), f => f.connection_status_counts())
     }
     async fn connection_list(
         &self,

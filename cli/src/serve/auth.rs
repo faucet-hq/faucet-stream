@@ -28,6 +28,12 @@ pub const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED: usize = 10_000;
 /// `auth.failed` audit records written per window across all addresses.
 const MAX_AUDITS_PER_WINDOW: u32 = 60;
+/// Window over which repeated denials of one (principal, action) are coalesced.
+pub const DENIAL_WINDOW: Duration = Duration::from_secs(60);
+/// (principal, action) pairs tracked at once.
+const MAX_DENIAL_KEYS: usize = 10_000;
+/// Denial audit rows written per window across all principals.
+pub const MAX_DENIAL_AUDITS_PER_WINDOW: u32 = 120;
 /// A token shorter than this draws a startup warning.
 pub const MIN_TOKEN_LEN: usize = 16;
 
@@ -39,7 +45,11 @@ struct Window {
 
 impl Window {
     fn open(&self, now: Instant) -> bool {
-        now.duration_since(self.start) < FAILURE_WINDOW
+        self.open_for(now, FAILURE_WINDOW)
+    }
+
+    fn open_for(&self, now: Instant, window: Duration) -> bool {
+        now.duration_since(self.start) < window
     }
 }
 
@@ -49,6 +59,35 @@ impl Window {
 pub struct FailedAuth {
     by_source: Mutex<HashMap<String, Window>>,
     audits: Mutex<Option<Window>>,
+    denials: Mutex<DenialBook>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DenialWindow {
+    start: Instant,
+    suppressed: u64,
+}
+
+#[derive(Debug, Default)]
+struct DenialBook {
+    by_key: HashMap<(String, String), DenialWindow>,
+    /// The first few distinct targets (run ids) of the denials a window
+    /// suppressed, so the next row says what was probed, not only how often.
+    targets: HashMap<(String, String), Vec<String>>,
+    written: Option<Window>,
+}
+
+/// Most suppressed targets one (principal, action) remembers per window.
+const MAX_SUPPRESSED_TARGETS: usize = 16;
+
+/// What recording one authenticated denial decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialAudit {
+    /// Write an audit row; `suppressed_before` denials of the previous window
+    /// were counted but not written, and the row says so.
+    Write { suppressed_before: u64 },
+    /// Counted into the open window; the next window's row reports it.
+    Skip,
 }
 
 /// What recording one failed attempt decided.
@@ -115,6 +154,96 @@ impl FailedAuth {
         }
     }
 
+    /// Decide whether an authenticated denial of `action` for `principal`
+    /// gets its own audit row. The first denial of a (principal, action) in a
+    /// [`DENIAL_WINDOW`] is written; later ones are counted, and the row of
+    /// the next window carries that count, so none is lost silently. A global
+    /// budget of [`MAX_DENIAL_AUDITS_PER_WINDOW`] rows bounds distinct keys.
+    pub fn record_denial(&self, principal: &str, action: &str, now: Instant) -> DenialAudit {
+        self.record_denial_capped(principal, action, now, MAX_DENIAL_KEYS)
+    }
+
+    fn record_denial_capped(
+        &self,
+        principal: &str,
+        action: &str,
+        now: Instant,
+        cap: usize,
+    ) -> DenialAudit {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (principal.to_string(), action.to_string());
+        let open = |w: &DenialWindow| now.duration_since(w.start) < DENIAL_WINDOW;
+        if let Some(w) = book.by_key.get_mut(&key)
+            && open(w)
+        {
+            w.suppressed = w.suppressed.saturating_add(1);
+            return DenialAudit::Skip;
+        }
+        if book.by_key.len() >= cap && !book.by_key.contains_key(&key) {
+            book.by_key.retain(|_, w| open(w));
+            let DenialBook {
+                by_key, targets, ..
+            } = &mut *book;
+            targets.retain(|k, _| by_key.contains_key(k));
+            if book.by_key.len() >= cap {
+                return DenialAudit::Skip;
+            }
+        }
+        let carried = book.by_key.get(&key).map_or(0, |w| w.suppressed);
+        let budget = match book.written.as_mut() {
+            Some(w) if w.open_for(now, DENIAL_WINDOW) => w,
+            _ => book.written.insert(Window {
+                start: now,
+                failures: 0,
+            }),
+        };
+        if budget.failures >= MAX_DENIAL_AUDITS_PER_WINDOW {
+            // Over the global budget: keep the count for this key's next row.
+            book.by_key.insert(
+                key,
+                DenialWindow {
+                    start: now,
+                    suppressed: carried.saturating_add(1),
+                },
+            );
+            return DenialAudit::Skip;
+        }
+        budget.failures += 1;
+        book.by_key.insert(
+            key,
+            DenialWindow {
+                start: now,
+                suppressed: 0,
+            },
+        );
+        DenialAudit::Write {
+            suppressed_before: carried,
+        }
+    }
+
+    /// Remember `target` of a denial that was not written, for the next row
+    /// of this (principal, action). Bounded per key and only for keys that
+    /// have a window, so it holds no more keys than the window book.
+    pub fn note_suppressed_target(&self, principal: &str, action: &str, target: &str) {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (principal.to_string(), action.to_string());
+        if !book.by_key.contains_key(&key) {
+            return;
+        }
+        let list = book.targets.entry(key).or_default();
+        if list.len() < MAX_SUPPRESSED_TARGETS && !list.iter().any(|t| t == target) {
+            list.push(target.chars().take(128).collect());
+        }
+    }
+
+    /// The suppressed targets noted for this key, cleared.
+    pub fn take_suppressed_targets(&self, principal: &str, action: &str) -> Vec<String> {
+        let mut book = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+        book.targets
+            .remove(&(principal.to_string(), action.to_string()))
+            .unwrap_or_default()
+    }
+
     fn audit_budget(&self, now: Instant) -> bool {
         let mut slot = self.audits.lock().unwrap_or_else(|e| e.into_inner());
         let w = match slot.as_mut() {
@@ -153,9 +282,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Validate a raw `Authorization` header value against the expected token.
 pub fn authorize_header(header: Option<&str>, expected: &str) -> Result<(), ServeError> {
     let value = header.ok_or(ServeError::Unauthorized)?;
-    let token = value
-        .strip_prefix("Bearer ")
-        .ok_or(ServeError::Unauthorized)?;
+    let token = bearer_value(value).ok_or(ServeError::Unauthorized)?;
     if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
         Ok(())
     } else {
@@ -163,13 +290,26 @@ pub fn authorize_header(header: Option<&str>, expected: &str) -> Result<(), Serv
     }
 }
 
+/// The token of an `Authorization` header value: the scheme name is matched
+/// case-insensitively (RFC 9110 section 11.1), extra spaces before the token
+/// are skipped, and an empty token is `None`.
+pub(crate) fn bearer_value(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ');
+    (!token.is_empty()).then_some(token)
+}
+
 /// Extract the raw bearer token from an `Authorization: Bearer <token>` header.
 fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    bearer_value(
+        headers
+            .get(axum::http::header::AUTHORIZATION)?
+            .to_str()
+            .ok()?,
+    )
 }
 
 /// Best-effort `run_id` from a `/v1/runs/{id}[/…]` path (for denial audit
@@ -178,6 +318,45 @@ fn extract_run_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/v1/runs/")?;
     let id = rest.split('/').next()?;
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Audit an authenticated denial, coalesced per (principal, action) and
+/// window (see [`FailedAuth::record_denial`]). The 403 does not depend on it.
+async fn audit_denial(
+    state: &ServerState,
+    ctx: &rbac::AuthContext,
+    action: &str,
+    run_id: Option<String>,
+) {
+    match state
+        .failed_auth()
+        .record_denial(&ctx.principal, action, Instant::now())
+    {
+        DenialAudit::Write {
+            suppressed_before: 0,
+        } => audit::write(state, ctx, action, run_id, None, "denied").await,
+        DenialAudit::Write { suppressed_before } => {
+            let targets = state
+                .failed_auth()
+                .take_suppressed_targets(&ctx.principal, action);
+            let detail = if targets.is_empty() {
+                serde_json::json!({ "suppressed": suppressed_before })
+            } else {
+                serde_json::json!({ "suppressed": suppressed_before, "targets": targets })
+            }
+            .to_string();
+            audit::write_detail(state, ctx, action, run_id, detail, "denied").await;
+        }
+        DenialAudit::Skip => {
+            if let Some(target) = &run_id {
+                state
+                    .failed_auth()
+                    .note_suppressed_target(&ctx.principal, action, target);
+            }
+            metrics::counter!("faucet_serve_audit_suppressed_total", "kind" => "denied")
+                .increment(1);
+        }
+    }
 }
 
 /// Axum middleware enforcing bearer auth + RBAC on `/v1/*`. Under `--no-auth`
@@ -258,7 +437,7 @@ pub async fn require_auth(
                     .as_deref()
                     .map(|mp| rbac::audit_action(&method, mp))
                     .unwrap_or("unknown");
-                audit::write(&state, &ctx, action, None, None, "denied").await;
+                audit_denial(&state, &ctx, action, None).await;
                 return Err(ServeError::Forbidden(format!(
                     "principal '{}' is confined to tenant '{scoped}' and may not perform \
                      this action",
@@ -278,7 +457,7 @@ pub async fn require_auth(
             principal = %ctx.principal, role = ctx.role.as_str(), action,
             "RBAC denied a control-plane action"
         );
-        audit::write(&state, &ctx, action, run_id, None, "denied").await;
+        audit_denial(&state, &ctx, action, run_id).await;
         return Err(ServeError::Forbidden(format!(
             "principal '{}' (role {}) is not permitted to perform this action",
             ctx.principal,
@@ -292,7 +471,107 @@ pub async fn require_auth(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        use super::bearer_value;
+        assert_eq!(bearer_value("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_value("bearer abc"), Some("abc"));
+        assert_eq!(bearer_value("BEARER   abc"), Some("abc"));
+        assert_eq!(bearer_value("Bearer "), None);
+        assert_eq!(bearer_value("Basic abc"), None);
+        assert_eq!(bearer_value("Bearer"), None);
+        assert!(super::authorize_header(Some("bearer t0k"), "t0k").is_ok());
+        assert!(super::authorize_header(Some("bearer nope"), "t0k").is_err());
+    }
+
     use super::*;
+
+    /// A principal probing many run ids in one window leaves the first ones
+    /// behind for the next row, bounded (E-S-10).
+    #[test]
+    fn suppressed_denials_remember_a_bounded_set_of_distinct_targets() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        // No window yet: nothing is remembered.
+        f.note_suppressed_target("v", "run.cancel", "early");
+        assert!(f.take_suppressed_targets("v", "run.cancel").is_empty());
+        assert!(matches!(
+            f.record_denial("v", "run.cancel", t0),
+            DenialAudit::Write { .. }
+        ));
+        for i in 0..40 {
+            assert_eq!(f.record_denial("v", "run.cancel", t0), DenialAudit::Skip);
+            f.note_suppressed_target("v", "run.cancel", &format!("run-{}", i % 20));
+        }
+        let targets = f.take_suppressed_targets("v", "run.cancel");
+        assert_eq!(targets.len(), MAX_SUPPRESSED_TARGETS);
+        assert_eq!(targets[0], "run-0");
+        assert!(f.take_suppressed_targets("v", "run.cancel").is_empty());
+    }
+
+    #[test]
+    fn repeated_denials_are_coalesced_and_the_next_window_reports_the_count() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            f.record_denial("v", "run.submit", t0),
+            DenialAudit::Write {
+                suppressed_before: 0
+            }
+        );
+        for _ in 0..499 {
+            assert_eq!(f.record_denial("v", "run.submit", t0), DenialAudit::Skip);
+        }
+        // Another action or principal is its own key.
+        assert!(matches!(
+            f.record_denial("v", "run.cancel", t0),
+            DenialAudit::Write { .. }
+        ));
+        assert!(matches!(
+            f.record_denial("w", "run.submit", t0),
+            DenialAudit::Write { .. }
+        ));
+        assert_eq!(
+            f.record_denial("v", "run.submit", t0 + DENIAL_WINDOW),
+            DenialAudit::Write {
+                suppressed_before: 499
+            }
+        );
+    }
+
+    #[test]
+    fn distinct_denial_keys_are_bounded_by_a_write_budget_and_a_map_cap() {
+        let f = FailedAuth::default();
+        let t0 = Instant::now();
+        let mut written = 0;
+        for i in 0..(MAX_DENIAL_AUDITS_PER_WINDOW + 50) {
+            if matches!(
+                f.record_denial(&format!("p{i}"), "a", t0),
+                DenialAudit::Write { .. }
+            ) {
+                written += 1;
+            }
+        }
+        assert_eq!(written, MAX_DENIAL_AUDITS_PER_WINDOW);
+        // A key refused by the budget reports its count in the next window.
+        assert_eq!(
+            f.record_denial(
+                &format!("p{}", MAX_DENIAL_AUDITS_PER_WINDOW),
+                "a",
+                t0 + DENIAL_WINDOW
+            ),
+            DenialAudit::Write {
+                suppressed_before: 1
+            }
+        );
+        // The map is capped: a full, all-open book tracks no new key.
+        let g = FailedAuth::default();
+        assert!(matches!(
+            g.record_denial_capped("a", "x", t0, 1),
+            DenialAudit::Write { .. }
+        ));
+        assert_eq!(g.record_denial_capped("b", "x", t0, 1), DenialAudit::Skip);
+    }
 
     #[test]
     fn failed_attempts_lock_a_source_for_the_window() {

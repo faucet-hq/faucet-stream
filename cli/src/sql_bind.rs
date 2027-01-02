@@ -413,6 +413,17 @@ pub fn is_safe_identifier(s: &str) -> bool {
         && !s.starts_with(['.', '-'])
 }
 
+/// [`is_safe_identifier`] for a value placed into SQL text **outside quotes**
+/// (`${tenant.*}` in a query): a dash and a `$` are legal in the identifier
+/// alphabet, but `--` starts a line comment and `$$` a dollar-quoted string, so
+/// `x--` would comment out the rest of `SELECT * FROM t_${tenant.id} WHERE …`.
+/// A trailing `-` is refused too. Fan-out fields for other backends
+/// (Elasticsearch, MongoDB, dataset ids) keep the plain check (#1190
+/// CLI-RUN-L9).
+pub fn is_safe_sql_identifier(s: &str) -> bool {
+    is_safe_identifier(s) && !s.contains("--") && !s.contains("$$") && !s.ends_with('-')
+}
+
 /// Refuse a fan-out-resolved identifier field (`table`, `collection`, …) whose
 /// value is not a plain identifier. `before` is the config as written, `after`
 /// the config with fan-out tokens resolved; only fields that carried a fan-out
@@ -666,5 +677,11 @@ mod tests {
         assert!(!is_safe_identifier(""));
         assert!(!is_safe_identifier(".x"));
         assert!(!is_safe_identifier("a b"));
+        // Bound outside quotes: comment and dollar-quote starts are refused.
+        assert!(is_safe_sql_identifier("t_acme-corp"));
+        for bad in ["x--", "x--y", "a$$b", "abc-", "", ".x"] {
+            assert!(!is_safe_sql_identifier(bad), "{bad}");
+        }
+        assert!(is_safe_identifier("x--y"), "the plain check is unchanged");
     }
 }

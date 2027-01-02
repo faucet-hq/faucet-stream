@@ -259,7 +259,8 @@ export async function renderTenants(host, params) {
     renderDetail();
   }
 
-  async function loadDetail(keep = false) {
+  let extrasAt = 0; // when the usage / runs / changes / audit extras were last read
+  async function loadDetail(keep = false, forceExtras = false) {
     const tid = state.id;
     if (!tid || state.create) { renderDetail(); return; }
     const gen = ++detailGen;
@@ -275,10 +276,12 @@ export async function renderTenants(host, params) {
       if (!keep || !t) { t = null; tErr = e; }
     }
     renderDetail();
-    if (t) loadExtras(tid, gen);
+    // The background poll re-reads the tenant itself; its usage, runs, changes
+    // and audit are read on open, on a refresh, and every 120 s.
+    if (t && (!keep || forceExtras || Date.now() - extrasAt >= 120000)) { extrasAt = Date.now(); loadExtras(tid, gen); }
   }
 
-  const refreshAll = async () => { await load(); await loadDetail(true); refreshBadges(true); };
+  const refreshAll = async () => { await load(); await loadDetail(true, true); refreshBadges(true); };
 
   L.detail.addEventListener("click", async (e) => {
     const tb = e.target.closest("[data-tab]");

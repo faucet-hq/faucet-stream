@@ -97,6 +97,21 @@ credentials are registered with the redaction registry, so they never reach a
 log line or an error body. `PUT …/connections/{name}` replaces one (that is how
 a tenant reconnects), `DELETE` removes it.
 
+**Limits.** A credential value (under a key such as `token`, `secret`, `password`,
+`api_key`, `private_key`, `client_secret`, `refresh_token`) must be at
+least 8 characters: a shorter one cannot be redacted without rewriting ordinary
+words in every message, so it is refused with `422` (a connection stored before
+this limit keeps working, with one warning in the log and a count in
+`faucet_serve_tenant_short_credentials_total`). A connection holds at
+most 32 credential values and a 16 KiB spec, a tenant at most 100 connections
+and 4,096 distinct credential values across them, 65,536 across the whole
+server (`503` "credential capacity" when full). The values a connection holds are redacted while it exists and
+released when it is deleted or replaced (once that tenant has no run in
+flight, so a running pipeline's credential stays redacted) or its tenant is
+deleted; a value two
+connections share stays redacted until both are gone. Keys that name where a
+credential is (`*_path`, `*_url`, `*_field`, `*_name`) are not credentials.
+
 **Refresh-token rotation.** An `oauth2_refresh` connection writes every
 rotated refresh token back into its sealed record, so the next run — on any
 cluster instance — presents the current one.
@@ -153,7 +168,9 @@ callback arrives is caught before the code is exchanged, so no grant is
 issued for it. A token rotation by a running pipeline in the meantime does
 not count as a change.
 The `state` parameter is random,
-single-use and valid for ten minutes; a `redirect` outside `allowed_redirects`
+single-use and valid for ten minutes, and carries an HMAC tag under a key derived
+from the vault key (a flow started before an upgrade to this tag is refused at the
+callback: start it again); a `redirect` outside `allowed_redirects`
 is refused, so the callback is never an open redirector. The start call is a
 bearer-authenticated `POST` precisely so a bearer token never travels in a
 browser URL.

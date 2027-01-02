@@ -89,7 +89,7 @@ impl std::fmt::Display for WindowStep {
 impl WindowStep {
     /// The nominal duration, for the absolute fallback. `None` when the step
     /// does not fit in a [`Duration`].
-    fn nominal(self) -> Option<Duration> {
+    pub(crate) fn nominal(self) -> Option<Duration> {
         match self {
             Self::Absolute(d) => Some(d),
             Self::Days(n) => Duration::try_days(n),

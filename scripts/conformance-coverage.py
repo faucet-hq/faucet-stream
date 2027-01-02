@@ -60,6 +60,7 @@ ROLE_DIRS = {"sources": ("source", "crates/source"), "sinks": ("sink", "crates/s
 
 
 RAW_STRING = re.compile(r'b?r(#*)"')
+CHAR_LITERAL = re.compile(r"'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
 
 
 def strip_comments(text):
@@ -93,10 +94,10 @@ def strip_comments(text):
             out.append('""')
             i += 1
         elif c == "'":
-            m = re.match(r"'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'", text[i:])
+            m = CHAR_LITERAL.match(text, i)
             if m:
                 out.append("' '")
-                i += m.end()
+                i = m.end()
             else:
                 out.append(c)
                 i += 1
@@ -107,23 +108,28 @@ def strip_comments(text):
 
 
 IGNORED_TEST = re.compile(r"#\[ignore\b[^\]]*\]")
+FN_OPEN = re.compile(r"\bfn\s+\w+[^{;]*\{")
 
 
 def drop_ignored_tests(text):
     """Test source without the functions marked `#[ignore]`, which a plain
-    `cargo test` never runs. Expects comment-stripped input."""
+    `cargo test` never runs. Expects comment-stripped input. One left-to-right
+    pass over kept segments (no re-scan of the rest after every removal)."""
+    out, pos = [], 0
     while True:
-        m = IGNORED_TEST.search(text)
+        m = IGNORED_TEST.search(text, pos)
         if not m:
-            return text
-        f = re.compile(r"\bfn\s+\w+[^{;]*\{").search(text, m.end())
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos : m.start()])
+        f = FN_OPEN.search(text, m.end())
         if not f:
-            return text[: m.start()]
+            return "".join(out)
         depth, i = 1, f.end()
         while i < len(text) and depth:
             depth += {"{": 1, "}": -1}.get(text[i], 0)
             i += 1
-        text = text[: m.start()] + text[i:]
+        pos = i
 
 
 def non_test_source(text):

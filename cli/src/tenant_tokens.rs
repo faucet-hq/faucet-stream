@@ -64,7 +64,13 @@ fn bind_str(s: &str, tenant: &TenantValues, field: Field) -> Result<String, Stri
         };
         let path = &after[..end];
         let value = tenant.lookup(path)?;
-        if field != Field::Plain && !crate::sql_bind::is_safe_identifier(&value) {
+        let safe = match field {
+            Field::Plain => true,
+            // Placed into SQL text outside quotes: `--` / `$$` are refused too.
+            Field::Sql => crate::sql_bind::is_safe_sql_identifier(&value),
+            _ => crate::sql_bind::is_safe_identifier(&value),
+        };
+        if !safe {
             let place = if field == Field::Sql {
                 "a SQL query"
             } else {
@@ -240,6 +246,32 @@ mod tests {
             name: Some("Acme Corp".into()),
             labels: BTreeMap::from([("region".into(), "eu".into())]),
         }
+    }
+
+    /// #1190 CLI-RUN-L9: a tenant id or label ending in `--` would comment out
+    /// the rest of a query it is placed into.
+    #[test]
+    fn a_sql_query_refuses_a_value_that_would_start_a_comment() {
+        for bad in ["x--", "a--b", "a$$b", "abc-"] {
+            let t = TenantValues {
+                id: "acme".into(),
+                name: None,
+                labels: BTreeMap::from([("l".into(), bad.into())]),
+            };
+            let mut doc = json!({"source": {"type": "postgres", "config": {
+                "query": "SELECT * FROM t_${tenant.labels.l} WHERE flag = 1"}}});
+            let err = bind_document(&mut doc, Some(&t)).unwrap_err().to_string();
+            assert!(err.contains("not a plain identifier"), "{bad}: {err}");
+        }
+        // A dash inside an identifier is still fine.
+        let t = TenantValues {
+            id: "acme-corp".into(),
+            name: None,
+            labels: BTreeMap::new(),
+        };
+        let mut doc = json!({"source": {"type": "postgres", "config": {
+            "query": "SELECT * FROM t_${tenant.id}"}}});
+        bind_document(&mut doc, Some(&t)).unwrap();
     }
 
     #[test]

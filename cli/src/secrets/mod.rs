@@ -233,17 +233,31 @@ fn visit_config_values<F: FnMut(&Value)>(cfg: &PipelineConfig, mut f: F) {
     if let Some(r) = cfg.replication.as_ref() {
         f(&r.snapshot.source.config);
     }
+    // A source template's own `transforms:` are config locations too
+    // (#1190 CLI-RUN-L15): a secret in one resolves like any other.
     for spec in cfg.pipeline.sources.values() {
         f(&spec.config);
+        for t in spec.transforms.iter().flatten() {
+            f(&t.config);
+        }
     }
     for spec in cfg.pipeline.sinks.values() {
         f(&spec.config);
+        for t in spec.transforms.iter().flatten() {
+            f(&t.config);
+        }
     }
     if let Some(spec) = cfg.pipeline.source.as_ref() {
         f(&spec.config);
+        for t in spec.transforms.iter().flatten() {
+            f(&t.config);
+        }
     }
     if let Some(spec) = cfg.pipeline.sink.as_ref() {
         f(&spec.config);
+        for t in spec.transforms.iter().flatten() {
+            f(&t.config);
+        }
     }
     for t in cfg.pipeline.transforms.iter() {
         f(&t.config);
@@ -398,17 +412,31 @@ fn visit_config_values_mut<F: FnMut(&mut Value, bool) -> CliResult<()>>(
             f(&mut t.config, true)?;
         }
     }
+    // Template transforms are unescaped when compiled, like
+    // `pipeline.transforms`, so a resolved value here is escaped too.
     for spec in cfg.pipeline.sources.values_mut() {
         f(&mut spec.config, true)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            f(&mut t.config, true)?;
+        }
     }
     for spec in cfg.pipeline.sinks.values_mut() {
         f(&mut spec.config, true)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            f(&mut t.config, true)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.source.as_mut() {
         f(&mut spec.config, true)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            f(&mut t.config, true)?;
+        }
     }
     if let Some(spec) = cfg.pipeline.sink.as_mut() {
         f(&mut spec.config, true)?;
+        for t in spec.transforms.iter_mut().flatten() {
+            f(&mut t.config, true)?;
+        }
     }
     for t in cfg.pipeline.transforms.iter_mut() {
         f(&mut t.config, true)?;
@@ -688,6 +716,37 @@ mod tests {
             "gcp-sm".into(),
             "projects/p/secrets/s/versions/latest".into()
         )));
+    }
+
+    #[test]
+    fn a_source_templates_transforms_are_scanned_and_substituted() {
+        let yaml = r#"
+version: 1
+pipeline:
+  sources:
+    s:
+      type: csv
+      config: { path: in.csv }
+      transforms:
+        - { type: set, config: { fields: { k: "${vault:secret/data/app#token}" } } }
+  sink: { type: jsonl, config: { path: out.jsonl } }
+"#;
+        let mut cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
+        let refs = scan_config(&cfg);
+        assert!(
+            refs.contains(&("vault".into(), "secret/data/app#token".into())),
+            "{refs:?}"
+        );
+        let mut cache = HashMap::new();
+        cache.insert(
+            ("vault".into(), "secret/data/app#token".into()),
+            "abc123".into(),
+        );
+        visit_config_values_mut(&mut cfg, |v, _| substitute(v, &cache)).unwrap();
+        assert_eq!(
+            cfg.pipeline.sources["s"].transforms.as_ref().unwrap()[0].config["fields"]["k"],
+            "abc123"
+        );
     }
 
     #[test]

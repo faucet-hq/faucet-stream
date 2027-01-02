@@ -230,11 +230,14 @@ pub async fn probe_invocation(
         Err(e) => probes.push(construct_fail("source", &source.kind, &e)),
     }
 
-    match bounded(ctx, build_sink(&sink.kind, sink.config.clone(), auth)).await {
-        Ok(snk) => {
-            probes.extend(collect_probes("sink", snk.connector_name(), ctx, snk.check(ctx)).await)
+    if let Some(path) = crate::registry::absent_local_sink_file(&sink.kind, &sink.config) {
+        probes.push(absent_sink_probe(&sink.kind, &path));
+    } else {
+        match bounded(ctx, build_sink(&sink.kind, sink.config.clone(), auth)).await {
+            Ok(snk) => probes
+                .extend(collect_probes("sink", snk.connector_name(), ctx, snk.check(ctx)).await),
+            Err(e) => probes.push(construct_fail("sink", &sink.kind, &e)),
         }
-        Err(e) => probes.push(construct_fail("sink", &sink.kind, &e)),
     }
 
     let mut store = None;
@@ -613,7 +616,14 @@ async fn probe_root(r: RootProbe<'_>) -> InvocationOut {
         build_source(&r.source.kind, r.source.config.clone(), r.auth, None),
     )
     .await;
-    let sink = bounded(ctx, build_sink(&r.sink.kind, r.sink.config.clone(), r.auth)).await;
+    let absent_sink = crate::registry::absent_local_sink_file(&r.sink.kind, &r.sink.config);
+    let sink = match &absent_sink {
+        // Building it would create the file (GAP1-L3).
+        Some(_) => Err(CliError::Config(
+            "destination file does not exist yet".into(),
+        )),
+        None => bounded(ctx, build_sink(&r.sink.kind, r.sink.config.clone(), r.auth)).await,
+    };
     let store = match &r.state {
         Some(spec) => Some(bounded(ctx, build_state_store(spec)).await),
         None => None,
@@ -643,6 +653,10 @@ async fn probe_root(r: RootProbe<'_>) -> InvocationOut {
         Ok(snk) => {
             probes.extend(collect_probes("sink", snk.connector_name(), ctx, snk.check(ctx)).await)
         }
+        Err(_) if absent_sink.is_some() => probes.push(absent_sink_probe(
+            &r.sink.kind,
+            absent_sink.as_deref().unwrap_or(std::path::Path::new("")),
+        )),
         Err(e) => probes.push(construct_fail("sink", &r.sink.kind, e)),
     }
     if let (Some(spec), Some(store)) = (&r.state, &store) {
@@ -888,6 +902,22 @@ async fn collect_probes(
 /// A `construct` failure: the connector could not even be built from its config.
 /// Accepts any `Display` error (build errors are `CliError`; the unit test uses
 /// `FaucetError`).
+/// The sink's database file is not there yet: a probe must not create it, so
+/// it is skipped (the first run creates it).
+fn absent_sink_probe(kind: &str, path: &std::path::Path) -> ProbeOut {
+    ProbeOut::from_probe(
+        "sink",
+        kind.to_string(),
+        Probe::skip(
+            "connect",
+            format!(
+                "'{}' does not exist yet; the first run creates it (a probe does not)",
+                path.display()
+            ),
+        ),
+    )
+}
+
 fn construct_fail(role: &'static str, kind: &str, e: impl std::fmt::Display) -> ProbeOut {
     ProbeOut::from_probe(
         role,

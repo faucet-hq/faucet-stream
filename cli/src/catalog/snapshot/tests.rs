@@ -117,6 +117,41 @@ fn the_snapshot_key_file_is_created_once_owner_only() {
     assert_ne!(random_key(), random_key());
 }
 
+/// Processes that start together end with one key, and a short file is never
+/// taken for a key (#1190 GAP1-L2).
+#[test]
+fn concurrent_creators_agree_on_one_key_and_a_short_file_is_not_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::sync::Arc::new(dir.path().join("faucet/snapshot.key"));
+    let keys: Vec<Vec<u8>> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || load_or_create_key(&path).unwrap())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .collect();
+    assert!(keys.iter().all(|k| k == &keys[0]), "one published key");
+    assert_eq!(keys[0].len(), 32);
+    let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "no temp file is left behind: {names:?}");
+
+    // A truncated key file: the reader waits, then refuses it.
+    let short = dir.path().join("short.key");
+    std::fs::write(&short, b"too-short").unwrap();
+    let err = load_or_create_key(&short).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        std::fs::read(&short).unwrap(),
+        b"too-short",
+        "left as found"
+    );
+}
+
 #[test]
 fn redact_value_replaces_registered_secret_with_stable_token() {
     crate::secrets::registry::register("supersecrettoken");
@@ -139,6 +174,7 @@ fn redact_value_hides_inline_credentials() {
         "auth": {"type": "bearer", "config": {"token": "tok-literal-value"}},
         "api_key": "${param.api_key}",
         "next_token": "$.paging.next",
+        "secret": "x1",
         "key": ["id"],
         "table": "orders",
     }));
@@ -158,7 +194,12 @@ fn redact_value_hides_inline_credentials() {
     ));
     assert_eq!(redacted["auth"]["type"], json!("bearer"));
     assert_eq!(redacted["api_key"], json!("${param.api_key}"));
-    assert_eq!(redacted["next_token"], json!("$.paging.next"));
+    // The snapshot is taken of resolved values: a `$.`-looking string or a
+    // two-character constant under a credential key is a credential, not a
+    // reference (#1190 G-CLI-OTHER-A-L1). The old assertion here kept
+    // `$.paging.next` verbatim, which is the exemption this removes.
+    assert!(is_secret_token(redacted["next_token"].as_str().unwrap()));
+    assert!(is_secret_token(redacted["secret"].as_str().unwrap()));
     assert_eq!(redacted["key"], json!(["id"]));
     assert_eq!(redacted["table"], json!("orders"));
     assert_eq!(redact_value(&redacted), redacted, "redaction is idempotent");
