@@ -19,6 +19,7 @@ async-trait.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["time", "net", "sync", "macros", "rt"] }
 axum = { workspace = true }
+hyper-util = { workspace = true, features = ["server-auto", "tokio", "service"] }
 
 [dev-dependencies]
 hmac.workspace = true

@@ -7371,6 +7371,7 @@ dependencies = [
  "faucet-conformance",
  "faucet-core",
  "hmac 0.12.1",
+ "hyper-util",
  "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
