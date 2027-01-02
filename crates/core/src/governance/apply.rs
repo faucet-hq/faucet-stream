@@ -111,8 +111,16 @@ pub(crate) struct GovernanceOutcome {
 /// Pages of at least this many rows run their CPU-bound passes through
 /// `block_in_place`, so one large masked or validated page does not pin a
 /// runtime worker (CORE-PIPE-L4). Default batches (1,000 rows) stay inline.
+#[cfg_attr(
+    not(any(feature = "masking", feature = "quality", feature = "contract")),
+    allow(dead_code)
+)]
 const LARGE_PAGE_ROWS: usize = 2048;
 
+#[cfg_attr(
+    not(any(feature = "masking", feature = "quality", feature = "contract")),
+    allow(dead_code)
+)]
 fn heavy(rows: usize) -> bool {
     rows >= LARGE_PAGE_ROWS
 }

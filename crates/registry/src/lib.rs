@@ -67,7 +67,7 @@ mod vocabulary;
 
 pub use auth_catalog::AuthCatalog;
 pub use connectors::{
-    HostIdentity, PluginRegistry, SchemaFn, SinkFactory, SourceFactory, build_sink,
+    HostIdentity, MAX_CONCURRENCY_OVERRIDE, concurrency_override_problem, PluginRegistry, SchemaFn, SinkFactory, SourceFactory, build_sink,
     build_sink_with, build_source, build_source_with, migrate_source_state, plugin_connectors,
     sink_capabilities, sink_checks_host_identity_at_runtime, sink_descriptions, sink_descriptor,
     sink_exists, sink_host_identity, sink_kind_capabilities, sink_kinds, sink_kinds_where,

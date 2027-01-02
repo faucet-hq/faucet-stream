@@ -296,9 +296,17 @@ impl PluginRegistry {
         if !self.errors.is_empty() {
             return Err(RegistryError::Config(self.errors.join("; ")));
         }
-        GLOBAL_REGISTRY
-            .set(self)
-            .map_err(|_| RegistryError::Config("connector registry already installed".to_owned()))
+        if SERVED_EMPTY.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "connector registry read before install: connectors resolved earlier saw no \
+                 plugins"
+            );
+        }
+        GLOBAL_REGISTRY.set(self).map_err(|_| {
+            RegistryError::Config(
+                "connector registry already installed by an earlier call to install()".to_owned(),
+            )
+        })
     }
 
     fn custom_source_descriptions(&self) -> Vec<(&'static str, &'static str)> {
@@ -347,8 +355,19 @@ static GLOBAL_REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
 /// The process-global custom-connector registry, or an empty one if none was
 /// installed (the default `faucet` binary registers no customs).
 fn global() -> &'static PluginRegistry {
-    GLOBAL_REGISTRY.get_or_init(PluginRegistry::default)
+    // A read never initialises the lock: a registry that was read before
+    // `install` must not freeze as empty and make `install` fail.
+    static EMPTY: std::sync::LazyLock<PluginRegistry> =
+        std::sync::LazyLock::new(PluginRegistry::default);
+    GLOBAL_REGISTRY.get().unwrap_or_else(|| {
+        SERVED_EMPTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        &EMPTY
+    })
 }
+
+/// Set when `global()` answered with the empty registry because none was
+/// installed yet.
+static SERVED_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The custom connectors registered without a [`ConnectorDescriptor`]
 /// (`source:<name>` / `sink:<name>`), sorted. Their capabilities cannot be
@@ -2185,11 +2204,38 @@ pub fn apply_concurrency_override(
     let knob = CONCURRENCY_KNOBS
         .into_iter()
         .find(|k| declared.contains_key(*k))?;
+    let requested = n;
+    let n = n.min(MAX_CONCURRENCY_OVERRIDE);
+    if n != requested {
+        tracing::warn!(
+            knob,
+            requested,
+            applied = n,
+            "concurrency override above the ceiling; clamped"
+        );
+    }
     config.as_object_mut()?.insert(
         knob.to_string(),
         Value::Number(serde_json::Number::from(n as u64)),
     );
     Some(knob)
+}
+
+/// The most a run-level concurrency override may set one connector's knob to.
+pub const MAX_CONCURRENCY_OVERRIDE: usize = 256;
+
+/// Why `n` is not an acceptable run-level concurrency override (callers that can
+/// refuse use this before overriding; [`apply_concurrency_override`] clamps).
+pub fn concurrency_override_problem(n: usize) -> Option<String> {
+    if n == 0 {
+        Some("concurrency must be greater than 0".to_owned())
+    } else if n > MAX_CONCURRENCY_OVERRIDE {
+        Some(format!(
+            "concurrency must be at most {MAX_CONCURRENCY_OVERRIDE}"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Apply [`apply_concurrency_override`] to a **source** config, resolving the
@@ -3489,6 +3535,40 @@ fn unknown(name: &str, kind: &'static str, available: Vec<&'static str>) -> Regi
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// PLATFORM-L10: a run-level override is clamped, and callers that can
+    /// refuse are told why.
+    #[test]
+    fn the_concurrency_override_is_clamped_and_checkable() {
+        let schema = json!({"properties": {"max_connections": {}}});
+        let mut cfg = json!({});
+        assert_eq!(
+            apply_concurrency_override(&schema, &mut cfg, 1_000_000),
+            Some("max_connections")
+        );
+        assert_eq!(cfg["max_connections"], json!(MAX_CONCURRENCY_OVERRIDE as u64));
+        apply_concurrency_override(&schema, &mut cfg, 8);
+        assert_eq!(cfg["max_connections"], json!(8));
+        assert!(concurrency_override_problem(0).is_some());
+        assert!(concurrency_override_problem(257).is_some());
+        assert!(concurrency_override_problem(256).is_none());
+    }
+
+    /// PLATFORM-L16: reading the registry before `install` does not freeze it.
+    #[test]
+    fn a_read_before_install_does_not_make_install_fail() {
+        // `global()` is process-wide, so this only checks that a read leaves the
+        // lock uninitialised (another test may already have installed one).
+        let before = GLOBAL_REGISTRY.get().is_some();
+        let _ = global();
+        assert_eq!(GLOBAL_REGISTRY.get().is_some(), before);
+    }
+}
 
 #[cfg(test)]
 mod truncating_tests {
