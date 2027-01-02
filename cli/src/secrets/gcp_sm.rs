@@ -60,6 +60,34 @@ impl Default for GcpSmResolver {
     }
 }
 
+/// Refuse a reference that is not `projects/<p>/secrets/<s>/versions/<n|latest>`
+/// before it is placed into a request URL: a `?`, `#`, `..` or extra segment
+/// would change which resource the request addresses (#1190 G-CLI-OTHER-B-L1).
+/// The error names the shape, never the reference text.
+fn check_reference(reference: &str) -> CliResult<()> {
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    let parts: Vec<&str> = reference.split('/').collect();
+    let ok = matches!(
+        parts.as_slice(),
+        ["projects", p, "secrets", s, "versions", v]
+            if ident(p) && ident(s)
+                && (*v == "latest" || (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit())))
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::Config(
+            "a `${gcp-sm:…}` reference must be \
+             `projects/<project>/secrets/<secret>/versions/<number|latest>`"
+                .into(),
+        ))
+    }
+}
+
 #[async_trait]
 impl SecretResolver for GcpSmResolver {
     fn scheme(&self) -> &'static str {
@@ -68,6 +96,7 @@ impl SecretResolver for GcpSmResolver {
 
     async fn resolve(&self, reference: &str) -> CliResult<String> {
         super::reject_field("gcp-sm", reference)?;
+        check_reference(reference)?;
         let token = self.token().await?;
         let url = format!("https://secretmanager.googleapis.com/v1/{reference}:access");
         let resp = self
@@ -162,5 +191,30 @@ mod tests {
             .decode(extracted)
             .unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "topsecret");
+    }
+
+    #[test]
+    fn only_a_well_formed_secret_version_reference_reaches_the_url() {
+        for good in [
+            "projects/my-proj/secrets/db_pw/versions/latest",
+            "projects/123456/secrets/s/versions/7",
+        ] {
+            assert!(check_reference(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "projects/p/secrets/s/versions/latest?alt=media",
+            "projects/p/secrets/s/versions/latest#frag",
+            "projects/p/secrets/../secrets/s/versions/1",
+            "projects/p/secrets/s/versions/abc",
+            "projects/p/secrets/s/versions/",
+            "projects/p/secrets/s",
+            "projects/p/secrets/s/versions/1/extra",
+            "projects//secrets/s/versions/1",
+            "folders/p/secrets/s/versions/1",
+        ] {
+            let err = check_reference(bad).unwrap_err().to_string();
+            assert!(err.contains("projects/<project>"), "{bad}: {err}");
+            assert!(!err.contains(bad), "the text is not echoed: {err}");
+        }
     }
 }

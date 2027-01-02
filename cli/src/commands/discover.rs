@@ -37,8 +37,11 @@ pub async fn run(args: DiscoverArgs) -> CliResult<()> {
     let spec = select_source_template(&cfg.pipeline, template)?;
 
     let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())?;
-    let source =
-        crate::registry::build_source(&spec.kind, spec.config.clone(), &auth, None).await?;
+    // `${now.*}` in the connection config resolves to the current instant, as
+    // it does for a run (#1190 GAP1-L4); the echoed config stays raw.
+    let mut connect_cfg = spec.config.clone();
+    crate::executor::resolve_now_inplace(&mut connect_cfg, chrono::Utc::now().fixed_offset())?;
+    let source = crate::registry::build_source(&spec.kind, connect_cfg, &auth, None).await?;
     if !source.supports_discover() {
         return Err(CliError::Config(format!(
             "source '{}' does not support dataset discovery — discovery is available for \
@@ -586,9 +589,7 @@ fn render_discovered_config(
 /// Dataset metadata as YAML-comment text: a newline (or any control
 /// character) would end the comment and let a dataset name inject config.
 fn comment_safe(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    crate::term::comment(s)
 }
 
 /// Escape every `${` in values (and keys) that came from the discovered

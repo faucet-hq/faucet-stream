@@ -117,13 +117,39 @@ pub struct AzureKvResolver {
     /// thereafter so the SDK's inner `TokenCache` survives across references
     /// (#135). Errors are not cached — a failed build is retried next call.
     credential: OnceCell<Arc<dyn TokenCredential>>,
+    /// One client per vault, built on first use: a config with many
+    /// references to one vault shares its HTTP pipeline and connections
+    /// instead of building one per reference (#1190 G-CLI-OTHER-B-L6).
+    clients: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<azure_security_keyvault_secrets::SecretClient>>,
+    >,
 }
 
 impl AzureKvResolver {
     pub fn new() -> Self {
         Self {
             credential: OnceCell::new(),
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// The client for `vault`, built once.
+    fn client_for(
+        &self,
+        vault: &str,
+        credential: Arc<dyn TokenCredential>,
+    ) -> azure_core::Result<Arc<azure_security_keyvault_secrets::SecretClient>> {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = clients.get(vault) {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(azure_security_keyvault_secrets::SecretClient::new(
+            &vault_url(vault),
+            credential,
+            None,
+        )?);
+        clients.insert(vault.to_string(), Arc::clone(&client));
+        Ok(client)
     }
 
     /// Build the Azure credential chain once and reuse it. The chain (and its
@@ -203,9 +229,8 @@ impl SecretResolver for AzureKvResolver {
 
         let credential = self.credential().await?;
 
-        let vault_url = vault_url(vault);
         let client =
-            azure_security_keyvault_secrets::SecretClient::new(&vault_url, credential, None)
+            self.client_for(vault, credential)
                 .map_err(|e| CliError::SecretFetchFailed {
                     scheme: "azure-kv".into(),
                     reference: reference.into(),

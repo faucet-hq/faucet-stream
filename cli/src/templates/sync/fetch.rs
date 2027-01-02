@@ -24,6 +24,47 @@ use crate::serve::load::ConfigFormat;
 /// How many files are fetched concurrently from one origin.
 const FETCH_CONCURRENCY: usize = 8;
 
+/// The largest single template file a sync reads (#1190 G-CLI-OTHER-B-L2): a
+/// larger one is skipped with a per-file error, so one bad file never fails
+/// the origin.
+pub const MAX_SYNC_FILE_BYTES: u64 = 1024 * 1024;
+/// The most files one sync pass reads from one origin.
+pub const MAX_SYNC_FILES: usize = 10_000;
+/// The most bytes one sync pass reads from one origin (64 MiB). Past it the
+/// origin fails for the pass, naming the limit; nothing is half-applied.
+pub const MAX_SYNC_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The per-file error for a file over [`MAX_SYNC_FILE_BYTES`].
+fn oversize_error(name: &str, size: u64) -> String {
+    format!(
+        "{name}: {size} bytes is over the {MAX_SYNC_FILE_BYTES}-byte limit for a template file; \
+         skipped"
+    )
+}
+
+/// Refuse an origin whose listing is past the per-pass limits, before any body
+/// is read.
+fn check_origin_limits(label: &str, files: usize, total_bytes: u64) -> CliResult<()> {
+    if files > MAX_SYNC_FILES {
+        return Err(io_err(
+            label,
+            format!(
+                "{files} candidate files is over the {MAX_SYNC_FILES}-file limit per sync pass"
+            ),
+        ));
+    }
+    if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        return Err(io_err(
+            label,
+            format!(
+                "{total_bytes} bytes of candidate files is over the {MAX_SYNC_TOTAL_BYTES}-byte \
+                 limit per sync pass"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One file read from an origin: its basename and UTF-8 body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteFile {
@@ -338,6 +379,9 @@ struct TreeEntry {
     kind: String,
     #[serde(default)]
     sha: Option<String>,
+    /// The file's size in bytes, when the contents API reports it.
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -491,6 +535,10 @@ impl GithubFetcher {
                 "reading file",
             )
             .await?;
+        // A body the server says is too large is not downloaded.
+        if let Some(size) = resp.content_length().filter(|n| *n > MAX_SYNC_FILE_BYTES) {
+            return Err(io_err("github", oversize_error("file", size)));
+        }
         resp.text()
             .await
             .map_err(|e| io_err("github", format!("reading file body: {e}")))
@@ -550,6 +598,9 @@ impl GithubFetcher {
                     kind: if e.kind == "tree" { "dir" } else { "file" }.to_string(),
                     url: self.contents_url_in(dir, Some(name)),
                     sha: e.sha,
+                    // The tree listing carries no size here; the body read is
+                    // bounded by its content length.
+                    size: None,
                 })
             })
             .collect())
@@ -645,9 +696,21 @@ impl Fetcher for GithubFetcher {
             .into_iter()
             .filter(|e| e.kind == "file" && is_candidate(&e.name))
             .collect();
+        check_origin_limits(
+            "github",
+            wanted.len(),
+            wanted.iter().filter_map(|e| e.size).sum(),
+        )?;
         let rref = self.read_ref().await;
         let files: Vec<RemoteFile> = futures::stream::iter(wanted)
             .map(|e| async move {
+                if let Some(size) = e.size.filter(|s| *s > MAX_SYNC_FILE_BYTES) {
+                    return RemoteFile {
+                        error: Some(oversize_error(&e.name, size)),
+                        name: e.name,
+                        body: String::new(),
+                    };
+                }
                 let url = format!("{}?ref={rref}", e.url.split('?').next().unwrap_or(&e.url));
                 match self.read_raw(&url).await {
                     Ok(body) => RemoteFile {
@@ -864,7 +927,7 @@ impl Fetcher for ObjectStoreFetcher {
             .map_err(|e| io_err(&self.label, format!("listing: {e}")))?;
         // Direct children, plus one level of owner directories (#682) whose
         // stems become `owner/name` — the same layout the GitHub reader takes.
-        let wanted: Vec<(String, object_store::path::Path)> = metas
+        let wanted: Vec<(String, object_store::path::Path, u64)> = metas
             .into_iter()
             .filter_map(|m| {
                 let parts: Vec<String> = m
@@ -878,11 +941,19 @@ impl Fetcher for ObjectStoreFetcher {
                     [owner, file] if !owner.starts_with('.') => format!("{owner}/{file}"),
                     _ => return None,
                 };
-                is_candidate(&name).then_some((name, m.location))
+                is_candidate(&name).then_some((name, m.location, m.size as u64))
             })
             .collect();
+        check_origin_limits(&self.label, wanted.len(), wanted.iter().map(|w| w.2).sum())?;
         let files: Vec<RemoteFile> = futures::stream::iter(wanted)
-            .map(|(name, loc)| async move {
+            .map(|(name, loc, size)| async move {
+                if size > MAX_SYNC_FILE_BYTES {
+                    return RemoteFile {
+                        error: Some(oversize_error(&name, size)),
+                        name,
+                        body: String::new(),
+                    };
+                }
                 let read = async {
                     let bytes = self
                         .store
@@ -1216,6 +1287,48 @@ mod tests {
                 .unwrap();
             }
             s
+        }
+
+        /// One oversized file is skipped with its own error and the rest of the
+        /// origin is read (#1190 G-CLI-OTHER-B-L2).
+        #[tokio::test]
+        async fn an_oversized_file_is_skipped_with_an_error_not_read() {
+            let s = seeded().await;
+            s.put(
+                &Path::from("tpl/huge.yaml"),
+                object_store::PutPayload::from("x".repeat(MAX_SYNC_FILE_BYTES as usize + 1)),
+            )
+            .await
+            .unwrap();
+            let f = ObjectStoreFetcher::new(s.clone(), "/tpl/", "mem");
+            let files = f.list().await.unwrap();
+            let huge = files.iter().find(|f| f.name == "huge.yaml").unwrap();
+            assert!(huge.body.is_empty());
+            assert!(
+                huge.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("over the")),
+                "{huge:?}"
+            );
+            assert!(
+                files
+                    .iter()
+                    .any(|f| f.name == "a.yaml" && f.error.is_none())
+            );
+        }
+
+        #[test]
+        fn a_listing_past_the_per_pass_limits_fails_the_origin_naming_the_limit() {
+            assert!(check_origin_limits("o", MAX_SYNC_FILES, MAX_SYNC_TOTAL_BYTES).is_ok());
+            let files = check_origin_limits("o", MAX_SYNC_FILES + 1, 0)
+                .unwrap_err()
+                .to_string();
+            assert!(files.contains("10000-file limit"), "{files}");
+            let bytes = check_origin_limits("o", 1, MAX_SYNC_TOTAL_BYTES + 1)
+                .unwrap_err()
+                .to_string();
+            assert!(bytes.contains("byte limit per sync pass"), "{bytes}");
+            assert!(oversize_error("x.yaml", 9).contains("x.yaml: 9 bytes"));
         }
 
         #[tokio::test]

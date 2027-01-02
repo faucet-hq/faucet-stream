@@ -47,6 +47,10 @@ pub async fn resolve_dynamic_fanout(cfg: &mut PipelineConfig, auth: &AuthCatalog
                 .into(),
         ));
     }
+    // Every dataset becomes a matrix row held in memory and expanded: the same
+    // ceiling as a static product (#1190 CLI-RUN-L16), and a warning well
+    // before it.
+    check_fanout_size(descriptors.len(), &src_ref)?;
     descriptors.sort_by(|a, b| a.name.cmp(&b.name));
     let sink_ref = fanout_block(&spec)
         .and_then(|b| b.get("emit"))
@@ -59,6 +63,30 @@ pub async fn resolve_dynamic_fanout(cfg: &mut PipelineConfig, auth: &AuthCatalog
         objects = cfg.matrix.len(),
         "dynamic fan-out: generated matrix from live discovery"
     );
+    Ok(())
+}
+
+/// A fan-out above this many datasets logs a warning.
+pub const FANOUT_WARN_DATASETS: usize = 1_000;
+
+/// Refuse a discovery that found more datasets than
+/// [`crate::discovery_matrix::MAX_MATRIX_PRODUCT`] rows, and warn above
+/// [`FANOUT_WARN_DATASETS`].
+fn check_fanout_size(found: usize, src_ref: &str) -> CliResult<()> {
+    let limit = crate::discovery_matrix::MAX_MATRIX_PRODUCT;
+    if found > limit {
+        return Err(CliError::Config(format!(
+            "dynamic fan-out: source '{src_ref}' found {found} datasets, above the limit \
+             {limit}; narrow it with include/exclude"
+        )));
+    }
+    if found > FANOUT_WARN_DATASETS {
+        tracing::warn!(
+            source = %src_ref,
+            datasets = found,
+            "dynamic fan-out found a large number of datasets; each becomes a matrix row"
+        );
+    }
     Ok(())
 }
 
@@ -175,6 +203,19 @@ fn descriptors_to_rows(
 mod tests {
     use super::*;
     use faucet_core::DatasetDescriptor;
+
+    #[test]
+    fn a_discovery_past_the_matrix_ceiling_is_refused_and_a_large_one_only_warns() {
+        let limit = crate::discovery_matrix::MAX_MATRIX_PRODUCT;
+        assert!(check_fanout_size(limit, "s").is_ok());
+        assert!(check_fanout_size(FANOUT_WARN_DATASETS + 1, "s").is_ok());
+        let err = check_fanout_size(limit + 1, "s").unwrap_err().to_string();
+        assert!(
+            err.contains("10001") || err.contains(&(limit + 1).to_string()),
+            "{err}"
+        );
+        assert!(err.contains("include/exclude"), "{err}");
+    }
 
     #[test]
     fn rows_carry_source_ref_config_and_sink_patch() {

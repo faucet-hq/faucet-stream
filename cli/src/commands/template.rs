@@ -588,13 +588,21 @@ fn report_launch(
 async fn launch(args: TemplateLaunchArgs) -> CliResult<()> {
     let store = connect(&args.common).await?;
     let target = VersionSelector::parse(&args.version)?;
-    let outcome = crate::templates::launch(&store, &args.id, target, None).await?;
+    let outcome = crate::templates::launch(
+        &store,
+        &args.id,
+        target,
+        Some(&crate::templates::local_actor()),
+    )
+    .await?;
     report_launch(&args.id, &outcome, args.common.json, "launched")
 }
 
 async fn rollback(args: TemplateRollbackArgs) -> CliResult<()> {
     let store = connect(&args.common).await?;
-    let outcome = crate::templates::rollback(&store, &args.id, None).await?;
+    let outcome =
+        crate::templates::rollback(&store, &args.id, Some(&crate::templates::local_actor()))
+            .await?;
     report_launch(&args.id, &outcome, args.common.json, "rolled back to")
 }
 
@@ -609,7 +617,7 @@ async fn deprecate(args: TemplateDeprecateArgs) -> CliResult<()> {
             &args.id,
             version,
             args.reason.clone(),
-            None,
+            Some(&crate::templates::local_actor()),
             !args.undo,
         )
         .await?;
@@ -631,9 +639,14 @@ async fn deprecate(args: TemplateDeprecateArgs) -> CliResult<()> {
         }
         return Ok(());
     }
-    let status =
-        crate::templates::set_deprecated(&store, &args.id, args.reason.clone(), None, !args.undo)
-            .await?;
+    let status = crate::templates::set_deprecated(
+        &store,
+        &args.id,
+        args.reason.clone(),
+        Some(&crate::templates::local_actor()),
+        !args.undo,
+    )
+    .await?;
     if args.common.json {
         println!(
             "{}",
@@ -655,7 +668,14 @@ async fn promote(args: TemplatePromoteArgs) -> CliResult<()> {
     let store = connect(&args.common).await?;
     let tag = VersionChannel::parse(&args.tag)?;
     let target = VersionSelector::parse(&args.version)?;
-    let version = crate::templates::promote(&store, &args.id, tag, target).await?;
+    let version = crate::templates::promote_by(
+        &store,
+        &args.id,
+        tag,
+        target,
+        Some(&crate::templates::local_actor()),
+    )
+    .await?;
     if args.common.json {
         println!(
             "{}",

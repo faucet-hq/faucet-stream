@@ -245,14 +245,21 @@ impl Compiled {
     }
 }
 
-/// Drop the least recently registered forms of `forms` above `max`; whether
-/// any was dropped.
+/// Drop the least recently registered forms of `forms` once it is above `max`,
+/// down to a low-water mark (90% of `max`); whether any was dropped.
+///
+/// Evicting to the mark instead of to `max` means the sort and the matcher
+/// rebuild an eviction forces happen once per ~`max / 10` registrations, not on
+/// every registration at capacity (#1190 CLI-RUN-L18). The forms dropped are
+/// the oldest ones, as before; a set this small (under ten) is trimmed to `max`
+/// exactly.
 fn evict_oldest(forms: &mut HashMap<String, u64>, max: usize) -> bool {
     let over = forms.len() > max;
     if over {
+        let keep = max - max / 10;
         let mut by_age: Vec<(u64, String)> = forms.iter().map(|(f, s)| (*s, f.clone())).collect();
         by_age.sort();
-        let excess = forms.len() - max;
+        let excess = forms.len() - keep;
         let cutoff = by_age[excess - 1].0;
         forms.retain(|_, s| *s > cutoff);
     }

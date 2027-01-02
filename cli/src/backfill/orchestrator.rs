@@ -385,6 +385,19 @@ pub async fn run_backfill(
     // ── Gates ────────────────────────────────────────────────────────────────
     if time_mode {
         let serialized = root.source.config.to_string();
+        let source_window = match &opts.range {
+            BackfillRange::Time { window, .. } => *window,
+            BackfillRange::Bookmark { .. } => None,
+        };
+        if let Some(note) = super::spec::coarse_scope_note(&serialized, source_window) {
+            return Err(CliError::Config(format!(
+                "source '{}' is scoped to the backfill window only by a `${{now.*}}` token{note}: \
+                 every window it shares would replay identical data. Use \
+                 `${{backfill.start}}` / `${{backfill.end}}`, or a --window at least as long \
+                 as the token changes",
+                root.source.kind
+            )));
+        }
         if !has_scoping_tokens(&serialized) {
             return Err(CliError::Config(format!(
                 "source '{}' is not scoped to the backfill window — its config references \
@@ -446,15 +459,20 @@ pub async fn run_backfill(
             "large backfill plan — consider a bigger --window"
         );
     }
+    let window = match &opts.range {
+        BackfillRange::Time { window, .. } => *window,
+        BackfillRange::Bookmark { .. } => None,
+    };
     if units.len() > 1
-        && let Some(how) = super::spec::replacing_unit_destination(&root)
+        && let Some(how) = super::spec::replacing_unit_destination(&root, window)
     {
-        return Err(CliError::Config(super::spec::replacing_destination_error(
-            &root.id,
-            &root.sink.kind,
-            &how,
-            units.len(),
-        )));
+        let mut message =
+            super::spec::replacing_destination_error(&root.id, &root.sink.kind, &how, units.len());
+        message.push_str(
+            &super::spec::coarse_scope_note(&root.sink.config.to_string(), window)
+                .unwrap_or_default(),
+        );
+        return Err(CliError::Config(message));
     }
     let descriptor = progress_descriptor(&opts.range, &root)?;
     let rhash = range_hash(&descriptor);
@@ -530,6 +548,10 @@ async fn run_plan(
     lease_lost: CancellationToken,
 ) -> CliResult<BackfillOutcome> {
     let time_mode = matches!(opts.range, BackfillRange::Time { .. });
+    let window = match &opts.range {
+        BackfillRange::Time { window, .. } => *window,
+        BackfillRange::Bookmark { .. } => None,
+    };
     let stored_marker = store
         .get(&marker_k)
         .await?
@@ -637,13 +659,11 @@ async fn run_plan(
     // ── Execute ──────────────────────────────────────────────────────────────
     if opts.concurrency > 1
         && todo.len() > 1
-        && let Some(dest) = super::spec::shared_unit_destination(&root)
+        && let Some(dest) = super::spec::shared_unit_destination(&root, window)
     {
-        return Err(CliError::Config(super::spec::shared_destination_error(
-            &root.id,
-            &root.sink.kind,
-            &dest,
-        )));
+        let mut message = super::spec::shared_destination_error(&root.id, &root.sink.kind, &dest);
+        message.push_str(&super::spec::coarse_scope_note(&dest, window).unwrap_or_default());
+        return Err(CliError::Config(message));
     }
     let lease_error = || crate::pipeline_state::markers::RunMarkers::lease_lost_error(&marker_k);
     if lease_lost.is_cancelled() {
@@ -1177,9 +1197,39 @@ pipeline:
         ));
         let nodes = crate::expand::expand(&appending).unwrap();
         assert_eq!(
-            super::super::spec::replacing_unit_destination(&nodes[0]),
+            super::super::spec::replacing_unit_destination(&nodes[0], None),
             None
         );
+    }
+
+    /// Hourly windows into a path scoped only by `${now.date}`: the units
+    /// would share one file per day, so it is refused as an unscoped one is,
+    /// with the token's granularity named (#1190 G-CLI-OTHER-A-M1).
+    #[tokio::test]
+    async fn an_hourly_backfill_into_a_day_scoped_destination_is_refused() {
+        let day_scoped = SCOPED.replace("./out.jsonl", "\"./out-${now.date}.jsonl\"");
+        let cfg = parse_cfg(&day_scoped);
+        let mut opts = base_opts(time_range(
+            "2026-06-01",
+            "2026-06-02",
+            Some(crate::backfill::plan::WindowStep::Absolute(
+                chrono::Duration::hours(1),
+            )),
+        ));
+        opts.dry_run = false;
+        let err = run_backfill(&cfg, opts).await.unwrap_err().to_string();
+        assert!(
+            err.contains("every 1 day(s), the window is 1 hour(s)"),
+            "{err}"
+        );
+        // Daily windows into the same destination are one file per window.
+        let mut daily = base_opts(time_range(
+            "2026-06-01",
+            "2026-06-03",
+            Some(crate::backfill::plan::WindowStep::Days(1)),
+        ));
+        daily.dry_run = true;
+        assert!(run_backfill(&cfg, daily).await.is_ok());
     }
 
     #[tokio::test]
@@ -1199,7 +1249,10 @@ pipeline:
         let scoped_sink = SCOPED.replace("./out.jsonl", "\"./out-${backfill.unit}.jsonl\"");
         let row = parse_cfg(&scoped_sink);
         let nodes = crate::expand::expand(&row).unwrap();
-        assert_eq!(super::super::spec::shared_unit_destination(&nodes[0]), None);
+        assert_eq!(
+            super::super::spec::shared_unit_destination(&nodes[0], None),
+            None
+        );
     }
 
     #[tokio::test]

@@ -21,7 +21,25 @@ static DESCRIBE: Once = Once::new();
 
 type SeriesKey = (&'static str, String, String, String);
 
-static CARRY: Mutex<Option<HashMap<SeriesKey, f64>>> = Mutex::new(None);
+/// The fractional rest carried per series, with the sequence number of its last
+/// use (for eviction).
+struct Carry {
+    rest: f64,
+    used: u64,
+}
+
+struct CarryMap {
+    series: HashMap<SeriesKey, Carry>,
+    clock: u64,
+}
+
+static CARRY: Mutex<Option<CarryMap>> = Mutex::new(None);
+
+/// The most series whose carry is kept. A long-running `serve` sees tenants and
+/// rows come and go; past this the least recently used carry is dropped (it is
+/// under one thousandth of a currency unit, so dropping it cannot change an
+/// estimate measurably) (#1190 G-CLI-OTHER-B-L8).
+const MAX_CARRY_SERIES: usize = 10_000;
 
 /// Whole thousandths to add for `amount` (in currency units), carrying the
 /// fractional rest in `carry` for the next call.
@@ -43,11 +61,31 @@ fn thousandths(metric: &'static str, r: &UsageRecord, amount: f64) -> u64 {
         r.cost.currency.clone(),
     );
     let mut guard = CARRY.lock().unwrap_or_else(|e| e.into_inner());
-    let carry = guard
-        .get_or_insert_with(HashMap::new)
+    let map = guard.get_or_insert_with(|| CarryMap {
+        series: HashMap::new(),
+        clock: 0,
+    });
+    carry_in(map, key, amount, MAX_CARRY_SERIES)
+}
+
+fn carry_in(map: &mut CarryMap, key: SeriesKey, amount: f64, cap: usize) -> u64 {
+    map.clock += 1;
+    if !map.series.contains_key(&key)
+        && map.series.len() >= cap
+        && let Some(oldest) = map
+            .series
+            .iter()
+            .min_by_key(|(_, c)| c.used)
+            .map(|(k, _)| k.clone())
+    {
+        map.series.remove(&oldest);
+    }
+    let entry = map
+        .series
         .entry(key)
-        .or_insert(0.0);
-    take_thousandths(carry, amount)
+        .or_insert(Carry { rest: 0.0, used: 0 });
+    entry.used = map.clock;
+    take_thousandths(&mut entry.rest, amount)
 }
 
 fn describe() {
@@ -118,7 +156,35 @@ pub fn record(r: &UsageRecord) {
 #[cfg(test)]
 mod tests {
     use super::super::{PricingSpec, RecordIdentity, build_record};
+    use super::*;
     use faucet_core::usage::UsageSnapshot;
+
+    fn key(row: &str) -> SeriesKey {
+        ("m", "p".into(), row.into(), "USD".into())
+    }
+
+    /// The carry map holds at most `cap` series, dropping the least recently
+    /// used, and still carries a fractional rest between calls.
+    #[test]
+    fn the_carry_map_is_bounded_and_still_carries() {
+        let mut map = CarryMap {
+            series: HashMap::new(),
+            clock: 0,
+        };
+        assert_eq!(carry_in(&mut map, key("a"), 0.0006, 2), 0);
+        assert_eq!(
+            carry_in(&mut map, key("a"), 0.0006, 2),
+            1,
+            "0.6 + 0.6 carries one"
+        );
+        carry_in(&mut map, key("b"), 0.0001, 2);
+        carry_in(&mut map, key("a"), 0.0001, 2); // a is now the most recent
+        carry_in(&mut map, key("c"), 0.0001, 2); // evicts b, the least recent
+        assert_eq!(map.series.len(), 2);
+        assert!(map.series.contains_key(&key("a")));
+        assert!(!map.series.contains_key(&key("b")));
+        assert!(map.series.contains_key(&key("c")));
+    }
 
     #[test]
     fn emit_is_safe_without_a_recorder() {

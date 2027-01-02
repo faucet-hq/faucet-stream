@@ -14,7 +14,7 @@ use crate::cli::DevArgs;
 use crate::error::{CliError, CliResult};
 use crate::pipeline_test::runner::run_case;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,16 +26,38 @@ pub struct RecordDiff {
     pub kept: usize,
 }
 
-/// Diff two output record sets by their canonical JSON (order-insensitive).
+/// Diff two output record sets by their canonical JSON (order-insensitive),
+/// counting duplicates: a record that appears twice in one run and once in the
+/// other shows one added or removed, and `kept` plus `added` always equals the
+/// current run's record count (#1190 CLI-CMD-L10).
 pub fn diff_records(prev: &[Value], curr: &[Value]) -> RecordDiff {
-    let ser = |v: &Value| serde_json::to_string(v).unwrap_or_default();
-    let prev_set: BTreeSet<String> = prev.iter().map(ser).collect();
-    let curr_set: BTreeSet<String> = curr.iter().map(ser).collect();
-    RecordDiff {
-        added: curr_set.difference(&prev_set).cloned().collect(),
-        removed: prev_set.difference(&curr_set).cloned().collect(),
-        kept: prev_set.intersection(&curr_set).count(),
+    let count = |records: &[Value]| {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for r in records {
+            *counts
+                .entry(serde_json::to_string(r).unwrap_or_default())
+                .or_default() += 1;
+        }
+        counts
+    };
+    let (prev_counts, curr_counts) = (count(prev), count(curr));
+    let mut diff = RecordDiff::default();
+    for (record, &now) in &curr_counts {
+        let before = prev_counts.get(record).copied().unwrap_or(0);
+        diff.kept += now.min(before);
+        diff.added.extend(std::iter::repeat_n(
+            record.clone(),
+            now.saturating_sub(before),
+        ));
     }
+    for (record, &before) in &prev_counts {
+        let now = curr_counts.get(record).copied().unwrap_or(0);
+        diff.removed.extend(std::iter::repeat_n(
+            record.clone(),
+            before.saturating_sub(now),
+        ));
+    }
+    diff
 }
 
 /// Shallowly extract the paths a config references so we can watch them too:

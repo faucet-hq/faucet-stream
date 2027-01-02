@@ -186,9 +186,9 @@ pub fn derive_view(configured: bool, st: &DeliveryState) -> LogExportView {
 /// Whether a run has been failing long enough to notify.
 pub fn failing_past(st: &DeliveryState, threshold: Duration, now: DateTime<Utc>) -> bool {
     st.pending_lines > 0
-        && st
-            .failing_since
-            .is_some_and(|t| now - t >= chrono::Duration::from_std(threshold).unwrap_or_default())
+        && st.failing_since.is_some_and(|t| {
+            now - t >= chrono::Duration::from_std(threshold).unwrap_or(chrono::Duration::MAX)
+        })
 }
 
 impl LogExportView {

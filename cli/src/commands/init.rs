@@ -30,6 +30,9 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     let (source_kind, sink_kind) = resolve_kinds(&args)?;
     let name = args.name.as_deref().unwrap_or(DEFAULT_NAME);
     let template = &args.template;
+    // Both are written into the generated file as bare scalars.
+    check_slug("name", name)?;
+    check_slug("--template", template)?;
 
     let source_schema = registry::source_schema(&source_kind)?;
     let sink_schema = registry::sink_schema(&sink_kind)?;
@@ -164,6 +167,7 @@ async fn run_singer_discover(args: &InitArgs) -> CliResult<()> {
     let catalog_inline = serde_json::to_string(&inert_directives(catalog))
         .map_err(|e| CliError::Config(format!("failed to serialize catalog: {e}")))?;
     let name = args.name.as_deref().unwrap_or(DEFAULT_NAME);
+    check_slug("name", name)?;
     let body = render_singer_config(name, executable, &catalog_inline, &streams, target);
     std::fs::write(&args.output, body)?;
 
@@ -273,6 +277,26 @@ fn inert_directives(v: serde_json::Value) -> serde_json::Value {
 /// syntax is valid YAML) with `${` escaped, so it can neither break the
 /// document structure nor become a directive.
 #[cfg(feature = "source-singer")]
+/// A name that is written into a generated config unquoted must be a plain
+/// slug (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`): a colon, newline or `#` would
+/// change the document (#1190 G-CLI-CMD-L6).
+fn check_slug(what: &str, value: &str) -> CliResult<()> {
+    let ok = !value.is_empty()
+        && value.len() <= 64
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::Config(format!(
+            "{what} must be 1-64 characters of letters, digits, '.', '_' or '-', starting with a \
+             letter or digit"
+        )))
+    }
+}
+
 fn yaml_scalar(s: &str) -> String {
     serde_json::Value::String(s.replace("${", "$${")).to_string()
 }
@@ -281,10 +305,7 @@ fn yaml_scalar(s: &str) -> String {
 /// directive.
 #[cfg(feature = "source-singer")]
 fn comment_text(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .replace("${", "$${")
+    crate::term::comment(s).replace("${", "$${")
 }
 
 fn resolve_kinds(args: &InitArgs) -> CliResult<(String, String)> {
@@ -497,7 +518,29 @@ fn render_pipeline(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SINK, DEFAULT_SOURCE, resolve_kinds};
+    use super::{DEFAULT_SINK, DEFAULT_SOURCE, check_slug, resolve_kinds};
+
+    #[test]
+    fn only_a_plain_slug_is_written_into_a_generated_config() {
+        for ok in ["my-pipeline", "a", "orders.v2", "A_b-9", &"x".repeat(64)] {
+            assert!(check_slug("name", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-lead",
+            ".hidden",
+            "a b",
+            "a: b",
+            "a\nb: c",
+            "a#b",
+            "${env:X}",
+            "{x: 1}",
+            &"x".repeat(65),
+        ] {
+            let err = check_slug("name", bad).unwrap_err().to_string();
+            assert!(err.contains("name must be 1-64 characters"), "{bad}: {err}");
+        }
+    }
     use crate::cli::InitArgs;
     use crate::error::CliError;
     use std::path::PathBuf;

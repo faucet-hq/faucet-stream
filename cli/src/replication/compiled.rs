@@ -49,6 +49,9 @@ pub struct CompiledTables {
     pub cdc_kind: String,
 }
 
+/// The longest any `mirror.tables` interval may be: one year.
+pub const MAX_MIRROR_SECS: u64 = 31_536_000;
+
 fn compile_tables(
     spec: &ReplicationSpec,
     cdc: &ConnectorSpec,
@@ -103,6 +106,20 @@ fn compile_tables(
         return Err(CliError::Config(
             "mirror.snapshot.concurrency must be at least 1".into(),
         ));
+    }
+    // A duration past a year is a misconfiguration, and one past what the clock
+    // represents would overflow the scheduling arithmetic (#1190 CLI-CMD-L2).
+    for (name, secs) in [
+        ("discover_interval_secs", tables.discover_interval_secs),
+        ("retry_paused_secs", tables.retry_paused_secs),
+        ("lag_warning_secs", tables.lag_warning_secs),
+    ] {
+        if secs > MAX_MIRROR_SECS {
+            return Err(CliError::Config(format!(
+                "mirror.tables.{name} is {secs}; the largest accepted value is \
+                 {MAX_MIRROR_SECS} (one year)"
+            )));
+        }
     }
     if tables.stalled_send_secs == 0 {
         return Err(CliError::Config(
@@ -617,6 +634,31 @@ mirror:
         );
         let c = cfg(&incremental);
         assert!(CompiledReplication::compile(c.replication.as_ref().unwrap(), &c).is_ok());
+    }
+
+    /// A `mirror.tables` interval past a year is refused (#1190 CLI-CMD-L2).
+    #[test]
+    fn a_mirror_interval_past_a_year_is_refused() {
+        for field in [
+            "discover_interval_secs",
+            "retry_paused_secs",
+            "lag_warning_secs",
+        ] {
+            let over = format!(
+                "{GOOD}  tables:\n    include: [\"*\"]\n    {field}: {}\n",
+                MAX_MIRROR_SECS + 1
+            );
+            let c = cfg(&over);
+            let err = CompiledReplication::compile(c.replication.as_ref().unwrap(), &c)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains(field) && err.contains("one year"), "{err}");
+            let at =
+                format!("{GOOD}  tables:\n    include: [\"*\"]\n    {field}: {MAX_MIRROR_SECS}\n");
+            let c = cfg(&at);
+            assert!(CompiledReplication::compile(c.replication.as_ref().unwrap(), &c).is_ok());
+        }
     }
 
     /// R173: the stall window must be at least a second.

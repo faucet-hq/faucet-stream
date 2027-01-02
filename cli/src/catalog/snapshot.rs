@@ -155,7 +155,7 @@ fn redact_under(key: Option<&str>, value: &Value) -> Value {
     let secret_key = key.is_some_and(crate::hub::catalog::is_secret_key);
     match value {
         Value::String(s) => {
-            if secret_key && !crate::hub::catalog::looks_like_reference(s) && !is_secret_token(s) {
+            if secret_key && !s.is_empty() && !is_unresolved_reference(s) && !is_secret_token(s) {
                 return Value::String(secret_token(s));
             }
             let s = crate::secrets::registry::redact_with(s, secret_token);
@@ -175,6 +175,16 @@ fn redact_under(key: Option<&str>, value: &Value) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+/// Text that is a directive the snapshot was taken before resolving
+/// (`${vault:…}`), which holds no secret. A snapshot is taken of *resolved*
+/// values, so a short constant, a `$.` JSONPath or any other literal under a
+/// credential-looking key is a credential and is tokenised (#1190
+/// G-CLI-OTHER-A-L1); only the hub lint, which reads authored templates, treats
+/// those as references.
+fn is_unresolved_reference(s: &str) -> bool {
+    s.starts_with("${") && s.ends_with('}')
 }
 
 /// The stable, non-reversible token a secret value is replaced with: an
@@ -230,17 +240,33 @@ fn random_key() -> Vec<u8> {
     key
 }
 
+/// The shortest key a published key file holds (two UUIDs).
+const KEY_BYTES: usize = 32;
+
+/// Read the key file, or create it. The new key is written complete to a unique
+/// temp file (owner-only, synced) and then published with a hard link, which
+/// fails if a peer published first: a reader never sees a half-written key, and
+/// two processes starting together end with the same one. A file shorter than a
+/// key is never used (it is a peer's write in progress or a damaged file): the
+/// read is retried briefly, and a key that stays unreadable is an error, so the
+/// caller falls back to a process-local key with a warning (#1190 GAP1-L2).
 fn load_or_create_key(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Write as _;
-    if let Ok(existing) = std::fs::read(path)
-        && !existing.is_empty()
-    {
+    let read_full = |path: &std::path::Path| -> Option<Vec<u8>> {
+        std::fs::read(path).ok().filter(|k| k.len() >= KEY_BYTES)
+    };
+    if let Some(existing) = read_full(path) {
         return Ok(existing);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let key = random_key();
+    let temp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -248,12 +274,30 @@ fn load_or_create_key(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    match opts.open(path) {
-        Ok(mut file) => {
-            file.write_all(&key)?;
-            Ok(key)
+    let mut file = opts.open(&temp)?;
+    let written = file.write_all(&key).and_then(|()| file.sync_all());
+    drop(file);
+    let published = written.and_then(|()| std::fs::hard_link(&temp, path));
+    let _ = std::fs::remove_file(&temp);
+    match published {
+        Ok(()) => Ok(key),
+        // A peer published first (or a short file is in the way): read theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            for attempt in 0..50 {
+                if let Some(existing) = read_full(path) {
+                    return Ok(existing);
+                }
+                if attempt + 1 < 50 {
+                    #[allow(clippy::disallowed_methods)]
+                    // a one-off synchronous read of a peer's key on first use
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the snapshot key file exists but holds no complete key",
+            ))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::read(path),
         Err(e) => Err(e),
     }
 }

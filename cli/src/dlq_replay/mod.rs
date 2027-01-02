@@ -10,6 +10,7 @@
 //! but never prints. The CLI command layer ([`crate::commands::dlq`]) renders
 //! them for the terminal; `faucet serve` renders them as JSON.
 
+mod durable;
 pub mod plan;
 #[cfg(feature = "masking")]
 pub mod proof;
@@ -494,7 +495,7 @@ pub fn discard(
                 removed.push('\n');
                 // Archive in bounded chunks, never the whole file at once.
                 if removed.len() >= ARCHIVE_CHUNK_BYTES {
-                    append_to(&archive, &removed)
+                    append_to(&archive, &removed, file)
                         .map_err(|e| faucet_core::FaucetError::Source(e.to_string()))?;
                     removed.clear();
                     archived = true;
@@ -507,13 +508,13 @@ pub fn discard(
         }
         discarded += file_discarded;
         if !delete && !removed.is_empty() {
-            append_to(&archive, &removed)?;
+            append_to(&archive, &removed, file)?;
             archived = true;
         }
         if archived {
             archived_to.push(archive.to_string_lossy().into_owned());
         }
-        append_to(&reader::discard_sidecar(file), &ids)?;
+        append_to(&reader::discard_sidecar(file), &ids, file)?;
         files_rewritten += 1;
     }
 
@@ -548,14 +549,15 @@ pub fn reseal_plain_discards(location: &str, dec: &DlqDecryptor) -> CliResult<us
             .iter()
             .map(|id| format!("{}\n", dec.discard_entry(file, id, true)))
             .collect();
-        append_to(&reader::discard_sidecar(file), &entries)?;
+        append_to(&reader::discard_sidecar(file), &entries, file)?;
         recorded += ids.len();
     }
     Ok(recorded)
 }
 
-/// Copy `file` into `tmp` line by line without the lines whose id is in
-/// `drop`; returns how many were dropped.
+/// Copy `file` into the new private file `tmp` line by line without the lines
+/// whose id is in `drop`; returns how many were dropped. The temp file is
+/// synced before it returns.
 fn filter_lines_into(
     file: &std::path::Path,
     tmp: &std::path::Path,
@@ -565,7 +567,7 @@ fn filter_lines_into(
     let write_err = |e: std::io::Error| {
         faucet_core::FaucetError::Source(format!("writing '{}': {e}", tmp.display()))
     };
-    let mut out = std::io::BufWriter::new(std::fs::File::create(tmp).map_err(write_err)?);
+    let mut out = std::io::BufWriter::new(durable::create_like(tmp, file).map_err(write_err)?);
     let mut purged = 0usize;
     reader::for_each_line(file, |line| {
         if drop.contains(&reader::line_id(line)) {
@@ -577,6 +579,7 @@ fn filter_lines_into(
         Ok(())
     })?;
     out.flush().map_err(write_err)?;
+    out.get_ref().sync_all().map_err(write_err)?;
     Ok(purged)
 }
 
@@ -637,12 +640,12 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             CliError::Internal(format!("reading DLQ file '{}': {e}", file.display()))
         })?;
         let before = stamp(file)?;
-        let tmp = file.with_file_name(format!(
-            "{}.faucet-purge",
-            file.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("dlq.jsonl")
-        ));
+        // A leftover of a crashed purge goes first; this purge writes its own
+        // unpredictably named, private temp file and removes it on any
+        // failure before the rename (#1190 CLI-CMD-M2).
+        durable::sweep_stale(file);
+        let tmp = durable::temp_path(file, "faucet-purge");
+        let guard = durable::TempGuard::new(tmp.clone());
         let write_err =
             |e: std::io::Error| CliError::Internal(format!("writing '{}': {e}", tmp.display()));
         let sealed = reader::starts_sealed(file)?;
@@ -654,7 +657,7 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             })?;
             match dec.reseal_without(file, &text, &ids)? {
                 Some((kept, purged)) => {
-                    std::fs::write(&tmp, &kept).map_err(write_err)?;
+                    durable::write_new(&tmp, file, kept.as_bytes()).map_err(write_err)?;
                     purged
                 }
                 None => filter_lines_into(file, &tmp, &ids)?,
@@ -663,15 +666,15 @@ pub fn purge_with(location: &str, dec: &DlqDecryptor) -> CliResult<PurgeOutcome>
             filter_lines_into(file, &tmp, &ids)?
         };
         if stamp(file)? != before {
-            let _ = std::fs::remove_file(&tmp);
             return Err(CliError::Config(format!(
                 "DLQ file '{}' changed while it was being purged — a pipeline is still \
                  writing to it; purge it once nothing writes the DLQ",
                 file.display()
             )));
         }
-        std::fs::rename(&tmp, file)
+        durable::publish(&tmp, file)
             .map_err(|e| CliError::Internal(format!("replacing '{}': {e}", file.display())))?;
+        guard.disarm();
         copy_late_appends(&original, before.0, file, sealed.then_some(dec))?;
         let sidecar = reader::discard_sidecar(file);
         if let Err(e) = std::fs::remove_file(&sidecar)
@@ -701,13 +704,11 @@ fn archive_path(file: &std::path::Path) -> PathBuf {
     parent.join(format!("{name}{}", reader::ARCHIVE_SUFFIX))
 }
 
-/// Append `body` to `path`, creating it if absent.
-fn append_to(path: &std::path::Path, body: &str) -> CliResult<()> {
+/// Append `body` to `path`, creating it if absent with the permission bits of
+/// the DLQ file `like` (an existing file keeps its own), and sync it.
+fn append_to(path: &std::path::Path, body: &str, like: &std::path::Path) -> CliResult<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut f = durable::open_append_like(path, like)
         .map_err(|e| CliError::Internal(format!("opening archive '{}': {e}", path.display())))?;
     f.write_all(body.as_bytes())
         .and_then(|()| f.sync_all())
@@ -1106,6 +1107,55 @@ mod tests {
         assert_eq!(out.discarded, 1, "only verified lines are discarded");
     }
 
+    /// A purge replaces the file durably and privately: the kept lines are
+    /// there, no temp file is left, a crashed purge's leftover is swept, and
+    /// the file keeps its mode (#1190 CLI-CMD-M2).
+    #[test]
+    fn purge_leaves_no_temp_file_sweeps_old_leftovers_and_keeps_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dlq.jsonl");
+        std::fs::write(&file, "secret\nkeep\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        std::fs::write(
+            reader::discard_sidecar(&file),
+            format!("{}\n", reader::line_id("secret")),
+        )
+        .unwrap();
+        // A crash's leftover under the old fixed name, an hour old.
+        let leftover = dir.path().join("dlq.jsonl.faucet-purge");
+        std::fs::write(&leftover, "stale").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&leftover)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let out = purge(file.to_str().unwrap()).unwrap();
+        assert_eq!((out.purged, out.files_rewritten), (1, 1));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep\n");
+        assert!(!leftover.exists(), "the old leftover is swept");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains("faucet-purge")),
+            "no temp file is left: {names:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+
     #[test]
     fn purge_reports_an_unwritable_temp_and_an_unreadable_sealed_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1116,14 +1166,30 @@ mod tests {
             format!("{}\n", reader::line_id("secret")),
         )
         .unwrap();
-        let tmp = dir.path().join("dlq.jsonl.faucet-purge");
-        std::fs::create_dir(&tmp).unwrap();
-        let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
-        assert!(
-            err.contains("writing") && err.contains("faucet-purge"),
-            "{err}"
-        );
-        std::fs::remove_dir(&tmp).unwrap();
+        // The temp name is unique now, so the write is made to fail by
+        // taking write permission from the directory (the old test occupied
+        // the fixed temp name, which is the predictable name #1190 CLI-CMD-M2
+        // removed). Skipped when the directory stays writable (running as
+        // root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = |m: u32| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            dir_mode(0o555);
+            let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
+            if !writable {
+                let err = purge(file.to_str().unwrap()).unwrap_err().to_string();
+                assert!(
+                    err.contains("writing") && err.contains("faucet-purge"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret\nkeep\n");
+            }
+            dir_mode(0o755);
+            let _ = std::fs::remove_file(dir.path().join("probe"));
+        }
 
         let mut sealed = b"RkNUheader\n".to_vec();
         sealed.extend_from_slice(&[0xff, 0xfe, b'\n']);
@@ -1163,15 +1229,29 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::create_dir(dir.path().join("dlq.jsonl.faucet-purge")).unwrap();
-        let err = purge_with(file.to_str().unwrap(), &dec)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("writing") && err.contains("faucet-purge"),
-            "{err}"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "untouched");
+        // See `purge_reports_an_unwritable_temp_and_an_unreadable_sealed_file`:
+        // the failure is a directory without write permission now.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = |m: u32| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            dir_mode(0o555);
+            let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
+            if !writable {
+                let err = purge_with(file.to_str().unwrap(), &dec)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("writing") && err.contains("faucet-purge"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "untouched");
+            }
+            dir_mode(0o755);
+            let _ = std::fs::remove_file(dir.path().join("probe"));
+        }
     }
 
     #[test]

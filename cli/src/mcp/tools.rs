@@ -2604,16 +2604,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_topology_preview_that_outlives_its_deadline_fails_naming_it() {
+        // A backend that accepts the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
         let dir = tempfile::tempdir().unwrap();
-        let cfg =
-            PipelineConfig::from_text(&topology_config(dir.path()), std::path::Path::new("t.yaml"))
-                .unwrap();
+        let config = format!(
+            "version: 1\nname: t\npipeline:\n  sources:\n    s: {{ type: rest, config: {{ base_url: 'http://{addr}', path: /x, records_path: '$.items[*]' }} }}\n  sinks:\n    o: {{ type: jsonl, config: {{ path: {} }} }}\n  nodes:\n    src: {{ kind: source, ref: s }}\n    w: {{ kind: sink, ref: o }}\n  edges:\n    - {{ from: src, to: w }}\n",
+            dir.path().join("out.jsonl").display()
+        );
+        let cfg = PipelineConfig::from_text(&config, std::path::Path::new("t.yaml")).unwrap();
         let auth = crate::auth_catalog::build_auth_catalog(None).unwrap();
-        let err = crate::topology::preview_bounded(&cfg, &auth, 5, std::time::Duration::ZERO)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err =
+            crate::topology::preview_bounded(&cfg, &auth, 5, std::time::Duration::from_millis(300))
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("did not finish"), "{err}");
+        hold.abort();
     }
 
     #[tokio::test]

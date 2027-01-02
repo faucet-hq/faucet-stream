@@ -1953,8 +1953,9 @@ pub async fn resolve_store_url(url: &str) -> CliResult<TemplateStore> {
         u if u.starts_with("sqlite:") => HistoryBackendSpec::Sqlite(u.to_string()),
         other => {
             return Err(CliError::Config(format!(
-                "template store '{other}' is not recognised — expected 'memory', \
-                 'sqlite:<path>', or a 'postgres://…' URL"
+                "template store '{}' is not recognised — expected 'memory', \
+                 'sqlite:<path>', or a 'postgres://…' URL",
+                faucet_core::util::redact_uri_credentials(other)
             )));
         }
     };
@@ -1973,6 +1974,17 @@ pub async fn resolve_store_url(url: &str) -> CliResult<TemplateStore> {
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unrecognised_store_url_is_reported_without_its_password() {
+        let err = resolve_store_url("mysql://app:hunter2-secret@db.example/x")
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("not recognised"), "{err}");
+        assert!(!err.contains("hunter2-secret"), "{err}");
+    }
 
     #[test]
     fn a_local_registration_names_the_user_when_known() {

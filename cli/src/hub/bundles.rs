@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::catalog::{SINK_DIR, SOURCE_DIR, load_test_suites};
-use super::{DEPLOYMENT_DIR, TemplateKind, detect_kind, resolve_locator};
+use super::{DEPLOYMENT_DIR, TemplateKind, detect_kind, resolve_companion};
 use crate::error::{CliError, CliResult};
 use crate::template_tests::bundle::{TestBundle, bundle_of};
 use crate::template_tests::result::BundleOutcome;
@@ -60,7 +60,7 @@ pub fn hub_shared(bundle: &TestBundle, hub: &Path) -> CliResult<Vec<SharedSuite>
 }
 
 fn companion(hub: &Path, id: &str, dir: &str) -> CliResult<String> {
-    read(&resolve_locator(id, hub, dir)?)
+    read(&resolve_companion(id, hub, dir)?)
 }
 
 /// The document target for a bundle of `kind` whose subject text is `text`.
@@ -71,7 +71,7 @@ pub fn document_target(
     hub: &Path,
 ) -> CliResult<Target<'static>> {
     let overlay_value = |id: &str| -> CliResult<Value> {
-        let p = resolve_locator(id, hub, DEPLOYMENT_DIR)?;
+        let p = resolve_companion(id, hub, DEPLOYMENT_DIR)?;
         parse(&read(&p)?, &p)
     };
     // Version selectors apply to registry companions only.

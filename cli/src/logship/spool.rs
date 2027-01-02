@@ -709,7 +709,13 @@ async fn process_run(
         }
     }
 
-    let cutoff = now - chrono::Duration::from_std(opts.max_age).unwrap_or_default();
+    // A duration past what the clock represents saturates (nothing is that old),
+    // it does not become zero (everything is) (#1190 CLI-CMD-L1).
+    let cutoff = now
+        .checked_sub_signed(
+            chrono::Duration::from_std(opts.max_age).unwrap_or(chrono::Duration::MAX),
+        )
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
     let mut aged = 0u64;
     while let Ok(lines) = spool.read_lines(id, c.offset, MAX_LINES_PER_PASS) {
         let mut advanced = false;
@@ -800,9 +806,9 @@ async fn process_run(
     c.notified_failure |= notify_failure;
     c.notified_drop |= notify_drop;
 
-    let removed = c
-        .settled_at
-        .is_some_and(|t| now - t >= chrono::Duration::from_std(opts.retention).unwrap_or_default());
+    let removed = c.settled_at.is_some_and(|t| {
+        now - t >= chrono::Duration::from_std(opts.retention).unwrap_or(chrono::Duration::MAX)
+    });
     if removed {
         spool.remove_run(id);
     } else if let Err(e) = spool.write_cursor(id, &c) {

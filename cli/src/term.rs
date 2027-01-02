@@ -27,9 +27,33 @@ pub fn safe(s: &str) -> Cow<'_, str> {
     )
 }
 
+/// Text for a YAML `#` comment (and the like) in a generated file: every
+/// control character, line/paragraph separator and NEL is a space, so it can
+/// never end the comment and start a new line of config (#1190 G-CLI-CMD-L2).
+pub fn comment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::safe;
+    use super::{comment, safe};
+
+    #[test]
+    fn a_comment_cannot_end_its_line() {
+        assert_eq!(
+            comment("a\nb\rc\u{85}d\u{2028}e\u{2029}f\tg"),
+            "a b c d e f g"
+        );
+        assert_eq!(comment("plain text"), "plain text");
+    }
 
     #[test]
     fn escape_sequences_c1_separators_and_bidi_overrides_are_replaced() {

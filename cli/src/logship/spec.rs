@@ -46,6 +46,9 @@ pub struct LogsSpec {
     pub link_template: Option<String>,
 }
 
+/// The longest any logs duration may be: ten years.
+pub const MAX_LOG_SECS: u64 = 315_360_000;
+
 pub(crate) fn default_retention_secs() -> u64 {
     86_400
 }
@@ -91,6 +94,18 @@ impl LogsSpec {
         }
         if self.max_lines_per_run == 0 {
             return Err("observability.logs.max_lines_per_run must be > 0".into());
+        }
+        for (name, secs) in [
+            ("buffer_max_age_secs", self.buffer_max_age_secs),
+            ("retention_secs", self.retention_secs),
+            ("notify_after_secs", self.notify_after_secs),
+        ] {
+            if secs > MAX_LOG_SECS {
+                return Err(format!(
+                    "observability.logs.{name} is {secs}; the largest accepted value is \
+                     {MAX_LOG_SECS} (ten years)"
+                ));
+            }
         }
         if let Some(t) = &self.link_template
             && t.trim().is_empty()
@@ -175,6 +190,37 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(serde_json::from_str::<LogsSpec>(r#"{"nope":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_duration_past_ten_years_is_refused() {
+        for bad in [
+            LogsSpec {
+                retention_secs: MAX_LOG_SECS + 1,
+                ..Default::default()
+            },
+            LogsSpec {
+                buffer_max_age_secs: u64::MAX,
+                ..Default::default()
+            },
+            LogsSpec {
+                notify_after_secs: u64::MAX,
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().unwrap_err().contains("ten years"), "{bad:?}");
+        }
+        let ok = LogsSpec {
+            retention_secs: MAX_LOG_SECS,
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+        // The conversions the spool makes saturate instead of becoming zero.
+        let huge = Duration::from_secs(u64::MAX);
+        assert_eq!(
+            chrono::Duration::from_std(huge).unwrap_or(chrono::Duration::MAX),
+            chrono::Duration::MAX
+        );
     }
 
     #[test]

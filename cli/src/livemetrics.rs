@@ -135,7 +135,7 @@ fn parse_line(line: &str) -> Option<Sample> {
     // Split into name[{labels}] and value. The value is the last
     // whitespace-separated token (an optional timestamp would follow it, but
     // metrics-exporter-prometheus does not emit timestamps).
-    let (head, value_str) = match line.find('}') {
+    let (head, value_str) = match closing_brace(line) {
         Some(close) => {
             let (h, rest) = line.split_at(close + 1);
             (h, rest.trim())
@@ -164,6 +164,33 @@ fn parse_line(line: &str) -> Option<Sample> {
         labels,
         value,
     })
+}
+
+/// The byte index of the `}` that closes the label set of `line`, skipping
+/// any `}` inside a quoted label value (a value may hold one; backslash
+/// escapes are honoured). `None` when the line has no label set or it never
+/// closes (#1190 GAP2-L1).
+fn closing_brace(line: &str) -> Option<usize> {
+    let open = line.find('{')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in line[open + 1..].char_indices() {
+        if in_quotes {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                '}' => return Some(open + 1 + i),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Parse `k="v",k2="v2"` with Prometheus escaping (`\\`, `\"`, `\n`) inside
@@ -262,7 +289,21 @@ impl Sampler {
     /// live view started (monotonic), used for rate windows.
     pub fn observe(&mut self, text: &str, elapsed: std::time::Duration) -> TuiModel {
         let mut model = TuiModel::default();
-        for s in parse_samples(text) {
+        // Only this pipeline's `faucet_*` lines are parsed: a scrape of a busy
+        // server is mostly other series, and each line parsed costs
+        // allocations (#1190 G-CLI-OTHER-A-L4).
+        let needle = format!(
+            "pipeline=\"{}\"",
+            self.pipeline
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        );
+        for s in text
+            .lines()
+            .filter(|l| l.starts_with("faucet_") && l.contains(&needle))
+            .filter_map(parse_line)
+        {
             if s.labels.get("pipeline").map(String::as_str) != Some(self.pipeline.as_str()) {
                 continue;
             }
@@ -341,6 +382,26 @@ impl Sampler {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A `}` inside a quoted label value does not end the label set, and a
+    /// pipeline named with a quote or backslash is still found by the
+    /// sampler's prefilter (#1190 GAP2-L1, G-CLI-OTHER-A-L4).
+    #[test]
+    fn a_brace_in_a_label_value_does_not_end_the_labels() {
+        let line = "faucet_sink_records_total{pipeline=\"p\",row=\"a}b\",connector=\"x\\\"}\"} 7";
+        let sample = parse_line(line).expect("parses");
+        assert_eq!(sample.labels["row"], "a}b");
+        assert_eq!(sample.labels["connector"], "x\"}");
+        assert_eq!(sample.value, 7.0);
+        assert_eq!(closing_brace("no_labels 1"), None);
+        assert_eq!(closing_brace("m{a=\"unclosed} 1"), None);
+        let odd = "we\"ird\\name";
+        let scrape = "faucet_sink_records_total{pipeline=\"we\\\"ird\\\\name\",row=\"r\",connector=\"c\"} 5\n\
+                      faucet_sink_records_total{pipeline=\"other\",row=\"r\",connector=\"c\"} 9\n\
+                      node_cpu_seconds_total{cpu=\"0\"} 1\n";
+        let model = Sampler::new(odd).observe(scrape, Duration::from_secs(1));
+        assert_eq!(model.rows["r"].records_out, 5);
+    }
 
     #[test]
     fn parses_bare_and_labelled_samples() {

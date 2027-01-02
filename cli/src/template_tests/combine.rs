@@ -109,6 +109,7 @@ pub fn generate(suite: &Suite, params: &ParamsSpec) -> CliResult<Vec<GeneratedCa
 fn from_combine(cb: &Combine, params: &ParamsSpec) -> CliResult<Vec<GeneratedCase>> {
     let axes: Vec<(&String, &Vec<Value>)> = cb.params.iter().collect();
     let selected = if cb.pairwise {
+        check_pair_count(&axes)?;
         all_pairs(&axes)
     } else {
         // Sized before it is built: a product past the ceiling would exhaust
@@ -172,6 +173,48 @@ fn from_combine(cb: &Combine, params: &ParamsSpec) -> CliResult<Vec<GeneratedCas
         .collect())
 }
 
+/// The most (param=value, param=value) pairs an all-pairs sweep will enumerate
+/// before building anything: it holds every pair in memory while it covers them
+/// (#1190 GAP4-M1).
+const MAX_PAIRS: usize = 2_000_000;
+
+/// How many pairs an all-pairs sweep over `axes` has to cover: the sum over
+/// every two params of the product of their value counts. `None` on overflow.
+fn pair_count(axes: &[(&String, &Vec<Value>)]) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..axes.len() {
+        for j in (i + 1)..axes.len() {
+            total = total.checked_add(axes[i].1.len().checked_mul(axes[j].1.len())?)?;
+        }
+    }
+    Some(total)
+}
+
+/// Refuse an all-pairs sweep whose pair set would not fit in memory, naming the
+/// params that make it big, before any of it is built.
+fn check_pair_count(axes: &[(&String, &Vec<Value>)]) -> CliResult<()> {
+    match pair_count(axes) {
+        Some(n) if n <= MAX_PAIRS => Ok(()),
+        found => {
+            let mut biggest: Vec<(&String, usize)> =
+                axes.iter().map(|(n, v)| (*n, v.len())).collect();
+            biggest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let named: Vec<String> = biggest
+                .iter()
+                .take(3)
+                .map(|(n, len)| format!("'{n}' ({len} values)"))
+                .collect();
+            Err(CliError::Config(format!(
+                "template test suite: `pairwise: true` over `combine.params` has {} pairs to \
+                 cover, past the {MAX_PAIRS}-pair ceiling; the largest axes are {}. Narrow the \
+                 value lists or the params.",
+                found.map_or_else(|| "more than usize::MAX".to_string(), |n| n.to_string()),
+                named.join(", ")
+            )))
+        }
+    }
+}
+
 /// The largest product built before `exclude:` filters it — room for
 /// exclusions to bring a sweep under [`MAX_CASES`], without letting a typo'd
 /// axis allocate millions of combinations.
@@ -232,6 +275,11 @@ fn all_pairs(axes: &[(&String, &Vec<Value>)]) -> Vec<BTreeMap<String, Value>> {
 
     let mut chosen: Vec<BTreeMap<String, Value>> = Vec::new();
     while let Some((an, av, bn, bv)) = needed.iter().next().cloned() {
+        // One past the case ceiling is enough for the caller to refuse the
+        // suite; building millions of combinations first would not change it.
+        if chosen.len() > MAX_CASES {
+            break;
+        }
         let mut combo: BTreeMap<String, Value> = BTreeMap::new();
         combo.insert(an.clone(), value(&an, &av).unwrap_or(Value::Null));
         combo.insert(bn.clone(), value(&bn, &bv).unwrap_or(Value::Null));
@@ -281,10 +329,28 @@ fn pairs_of(combo: &BTreeMap<String, Value>) -> BTreeSet<(String, String, String
     out
 }
 
-/// A stable string key for a param value, so pairs compare structurally
-/// (`1` and `1.0` are different values and stay different pairs).
+/// A stable string key for a param value, so pairs compare structurally: the
+/// kind is part of it, so the string `"1"` and the number `1` are different
+/// values and different cases (#1190 GAP4-L1); `1` and `1.0` stay different
+/// too.
 fn key_of(v: &Value) -> String {
     match v {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        Value::Bool(b) => format!("b:{b}"),
+        Value::Null => "z:".to_string(),
+        other => format!("j:{other}"),
+    }
+}
+
+/// A value as readable text, for case names: the string itself, or the JSON. A
+/// string that would read as another kind of value (`"1"`, `"true"`) is quoted,
+/// so `"1"` and `1` are named apart.
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) if serde_json::from_str::<Value>(s).is_ok_and(|p| !p.is_string()) => {
+            format!("{s:?}")
+        }
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
@@ -300,7 +366,7 @@ fn matches_partial(combo: &BTreeMap<String, Value>, part: &BTreeMap<String, Valu
 fn combo_name(params: &BTreeMap<String, Value>) -> String {
     params
         .iter()
-        .map(|(k, v)| format!("{k}={}", key_of(v)))
+        .map(|(k, v)| format!("{k}={}", text_of(v)))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -342,7 +408,7 @@ fn from_auto(auto: &Auto, params: &ParamsSpec) -> Vec<GeneratedCase> {
                 let mut supplied = required.clone();
                 supplied.insert(name.clone(), v.clone());
                 out.push(GeneratedCase {
-                    name: format!("auto:{name}={}", key_of(v)),
+                    name: format!("auto:{name}={}", text_of(v)),
                     params: supplied,
                     expect: Expect::default(),
                     origin: Origin::Auto,
@@ -526,6 +592,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("60466176 combinations"), "{err}");
+    }
+
+    /// An all-pairs sweep is sized before it is built (#1190 GAP4-M1): 100
+    /// params of 100 values have ~49.5 million pairs to hold.
+    #[test]
+    fn a_pairwise_sweep_with_too_many_pairs_is_refused_before_it_is_built() {
+        let axes: Vec<(String, Vec<Value>)> = (0..100)
+            .map(|i| (format!("p{i:03}"), (0..100).map(|v| json!(v)).collect()))
+            .collect();
+        let refs: Vec<(&str, Vec<Value>)> =
+            axes.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let err = generate(&suite_of(combine(&refs, true)), &ParamsSpec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("4950") || err.contains("pairs to cover"),
+            "{err}"
+        );
+        assert!(err.contains("'p000' (100 values)"), "{err}");
+        assert_eq!(pair_count(&[]), Some(0));
+        let (a, b) = (String::from("a"), String::from("b"));
+        let two = vec![json!(1), json!(2)];
+        assert_eq!(pair_count(&[(&a, &two), (&b, &two)]), Some(4));
+    }
+
+    /// `"1"` and `1` are different param values and different cases (#1190
+    /// GAP4-L1).
+    #[test]
+    fn a_string_and_a_number_that_print_alike_are_distinct_values() {
+        let axes = [("v", vec![json!("1"), json!(1)])];
+        let cases = generate(&suite_of(combine(&axes, false)), &ParamsSpec::new()).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_ne!(key_of(&json!("1")), key_of(&json!(1)));
+        let combo: BTreeMap<String, Value> = [("v".to_string(), json!(1))].into_iter().collect();
+        let want_string: BTreeMap<String, Value> =
+            [("v".to_string(), json!("1"))].into_iter().collect();
+        assert!(!matches_partial(&combo, &want_string));
+        assert!(matches_partial(&combo, &combo));
+        // Names stay readable, and tell the two apart.
+        assert_eq!(combo_name(&combo), "v=1");
+        assert_eq!(combo_name(&want_string), "v=\"1\"");
+        assert_eq!(text_of(&json!("x")), "x");
     }
 
     #[test]

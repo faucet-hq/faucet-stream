@@ -11,6 +11,11 @@ pub const DEFAULT_TOP_VALUES: usize = 10;
 /// Default distinct-count ceiling above which a column is treated as
 /// high-cardinality (no top values are published for it).
 pub const DEFAULT_CATEGORICAL_MAX_DISTINCT: u64 = 100;
+/// The largest accepted rolling window. Every run's profile is kept for this
+/// many runs and read back on each run, so an unbounded window grows the stored
+/// history and the per-run read without bound (#1190 CLI-CMD-L7).
+pub const MAX_WINDOW: u32 = 100;
+
 /// Default rolling-window size (successful runs kept as the baseline).
 pub const DEFAULT_WINDOW: u32 = 20;
 /// Default number of baseline runs required before drift detection fires.
@@ -180,6 +185,12 @@ impl ProfilingSpec {
                 self.min_history
             ));
         }
+        if self.window > MAX_WINDOW {
+            return Err(format!(
+                "window ({}) must be at most {MAX_WINDOW}",
+                self.window
+            ));
+        }
         if self.window < self.min_history {
             return Err(format!(
                 "window ({}) must be >= min_history ({})",
@@ -247,6 +258,15 @@ mod tests {
         assert!(bad(|s| s.top_values = MAX_TOP_VALUES + 1).contains("top_values"));
         assert!(bad(|s| s.min_history = 1).contains("min_history"));
         assert!(bad(|s| s.window = 3).contains("window"));
+        assert!(bad(|s| s.window = MAX_WINDOW + 1).contains("at most 100"));
+        assert!(
+            ProfilingSpec {
+                window: MAX_WINDOW,
+                ..ProfilingSpec::default()
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(bad(|s| s.sensitivity = Some(0.0)).contains("sensitivity"));
         assert!(bad(|s| s.sensitivity = Some(f64::NAN)).contains("sensitivity"));
         assert!(bad(|s| s.new_value_min_share = 0.0).contains("new_value_min_share"));

@@ -5,7 +5,7 @@
 use crate::config::DlqSpec;
 use crate::dlq_replay::plan::{dlq_encryption_value, writes_json_lines};
 use crate::dlq_replay::reader::{
-    DlqDecryptor, count_unreadable_glob_entries, expand_location, is_no_files, scan_files,
+    DlqDecryptor, count_unreadable_glob_entries, expand_location, is_no_files,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -103,25 +103,33 @@ pub fn backlog(spec: Option<&DlqSpec>, pipeline: &str, row: &str) -> DlqStatus {
         }
     };
     let skipped = count_unreadable_glob_entries(&glob);
-    match scan_files(&files, &dec) {
-        Ok(scan) => {
+    // Counted as the file is read: each envelope is checked and dropped, so a
+    // multi-gigabyte DLQ costs one line of memory, not one `Vec` of every
+    // envelope (#1190 CLI-CMD-L6 / GAP4-M2).
+    let mut count = 0usize;
+    let mut oldest: Option<DateTime<Utc>> = None;
+    let scanned = crate::dlq_replay::reader::scan_each(&files, &dec, |e| {
+        if e.pipeline.as_deref().is_none_or(|p| p == pipeline)
+            && e.row.as_deref().is_none_or(|r| r.is_empty() || r == row)
+        {
+            count += 1;
+            if let Some(ts) = e.ts_ms.and_then(DateTime::from_timestamp_millis)
+                && oldest.is_none_or(|o| ts < o)
+            {
+                oldest = Some(ts);
+            }
+        }
+        Ok(())
+    });
+    match scanned {
+        Ok(tally) => {
             out.readable = true;
             if skipped > 0 {
                 out.note = Some(format!("{skipped} glob entries unreadable"));
             }
-            out.unreadable_lines = scan.malformed + scan.undecryptable;
-            let mine = scan.envelopes.iter().filter(|e| {
-                e.pipeline.as_deref().is_none_or(|p| p == pipeline)
-                    && e.row.as_deref().is_none_or(|r| r.is_empty() || r == row)
-            });
-            for e in mine {
-                out.count += 1;
-                if let Some(ts) = e.ts_ms.and_then(DateTime::from_timestamp_millis)
-                    && out.oldest.is_none_or(|o| ts < o)
-                {
-                    out.oldest = Some(ts);
-                }
-            }
+            out.unreadable_lines = tally.malformed + tally.undecryptable;
+            out.count = count;
+            out.oldest = oldest;
         }
         Err(e) => out.note = Some(format!("DLQ unreadable: {e}")),
     }

@@ -402,6 +402,9 @@ impl TestBundle {
                     "tests: `{role}: {raw}` names no template"
                 )));
             }
+            // A companion is a catalog entry named `name` or `owner/name`,
+            // never a path (#1190 G-CLI-OTHER-A-L2).
+            crate::hub::check_companion_id(id.trim())?;
             if let (Some(i), Some(s)) = (inline, sel.as_deref()) {
                 return Err(CliError::Config(format!(
                     "tests: `{role}: {raw}` selects `{i}` and `{role}_select: {s}` selects \

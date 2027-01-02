@@ -736,29 +736,112 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Stream one side of a range and fold it into a client-side digest.
+    /// Stream one side of a range and fold it into a client-side digest. Each
+    /// page is shaped (masking, contract), checked, folded into the
+    /// accumulator and dropped, so memory stays one page however large the
+    /// range is (#1190 CLI-CMD-M3); only a leaf range is ever materialised
+    /// (`diff_leaf`). The digest is the same function of the same rows.
     async fn client_digest(
         &mut self,
         range: &KeyRange,
         is_source: bool,
     ) -> CliResult<Option<faucet_core::diff::ContentDigest>> {
-        let rows = if is_source {
-            self.fetch_source(range).await?
+        let (src, side) = if is_source {
+            (self.source, "source")
         } else {
-            self.fetch_dest(range).await?
+            (self.dest, "destination")
         };
-        let Some(rows) = rows else {
-            return Ok(None);
-        };
+        let limit = self.budget_left();
         let mut acc = DigestAccumulator::new();
-        for r in &rows {
-            acc.add(
-                row_hash(r, self.key, self.columns, self.exclude, self.norm),
-                faucet_core::diff::key_int(r, self.key),
-            );
+        let (key, columns, exclude, norm) = (self.key, self.columns, self.exclude, self.norm);
+        #[cfg(feature = "masking")]
+        let masking = self.masking;
+        #[cfg(feature = "contract")]
+        let contract = self.contract;
+        let (fetched, complete) = stream_range(src, range, key, side, limit, |rows| {
+            let rows = if is_source {
+                #[cfg(feature = "masking")]
+                let rows = match masking {
+                    Some(m) => faucet_core::apply_masking(rows, m).records,
+                    None => rows,
+                };
+                #[cfg(feature = "contract")]
+                let rows = match contract {
+                    Some(contract) => {
+                        faucet_core::contract::apply_contract(rows, contract)?.survivors
+                    }
+                    None => rows,
+                };
+                rows
+            } else {
+                rows
+            };
+            validate_keys(&rows, key, side)?;
+            for r in &rows {
+                acc.add(
+                    row_hash(r, key, columns, exclude, norm),
+                    faucet_core::diff::key_int(r, key),
+                );
+            }
+            Ok(())
+        })
+        .await?;
+        if is_source {
+            self.report.rows_fetched_source += fetched;
+        } else {
+            self.report.rows_fetched_dest += fetched;
+        }
+        if !complete {
+            self.report.truncated = true;
+            return Ok(None);
         }
         Ok(Some(acc.finish()))
     }
+}
+
+/// Stream a fresh source (narrowed to one key range) page by page into
+/// `on_page`, counting the rows read; stops past `limit` rows, in which case
+/// the flag is `false` (the range was not read completely) and the count is
+/// the limit.
+async fn stream_range(
+    src: &dyn Source,
+    range: &KeyRange,
+    key: &[String],
+    side: &str,
+    limit: Option<u64>,
+    mut on_page: impl FnMut(Vec<Value>) -> CliResult<()>,
+) -> CliResult<(u64, bool)> {
+    use futures::StreamExt as _;
+    if key.len() == 1 && (range.lo.is_some() || range.hi.is_some()) {
+        src.apply_shard(&range.to_shard(&key[0]))
+            .await
+            .map_err(|e| {
+                CliError::Config(format!("verify: narrowing the {side} to {range}: {e}"))
+            })?;
+    }
+    let read_err = |e: FaucetError| {
+        CliError::Faucet(FaucetError::Source(format!(
+            "verify: reading the {side}: {e}"
+        )))
+    };
+    let context = HashMap::new();
+    let mut pages = src.stream_pages(&context, faucet_core::DEFAULT_BATCH_SIZE);
+    let mut fetched = 0u64;
+    while let Some(page) = pages.next().await {
+        let rows = page.map_err(read_err)?.records;
+        if let Some(limit) = limit
+            && fetched + rows.len() as u64 > limit
+        {
+            // The rows counted are the rows budgeted, exactly as a buffered
+            // read truncated at the limit would count.
+            // (The partial page is not folded: an incomplete range yields no
+            // digest.)
+            return Ok((limit, false));
+        }
+        fetched += rows.len() as u64;
+        on_page(rows)?;
+    }
+    Ok((fetched, true))
 }
 
 /// Read a fresh source or narrow it to one key range. With a
@@ -1082,6 +1165,54 @@ pub fn digests_comparable(a: &ServerDigest, b: &ServerDigest) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The client digest folds a range page by page and is the digest of the
+    /// same rows a buffered read would give; a read past its row budget stops
+    /// at the budget and yields no digest (#1190 CLI-CMD-M3).
+    #[tokio::test]
+    async fn a_range_is_folded_page_by_page_into_the_buffered_digest() {
+        let rows: Vec<Value> = (0..2500)
+            .map(|i| json!({ "id": i, "v": format!("row-{i}") }))
+            .collect();
+        let key = vec!["id".to_string()];
+        let norm = Normalizer::default();
+        let digest_of = |rows: &[Value]| {
+            let mut acc = DigestAccumulator::new();
+            for r in rows {
+                acc.add(
+                    row_hash(r, &key, None, &[], &norm),
+                    faucet_core::diff::key_int(r, &key),
+                );
+            }
+            acc.finish()
+        };
+        let mut acc = DigestAccumulator::new();
+        let mut pages = 0;
+        let src = VecSource::new(rows.clone());
+        let (fetched, complete) =
+            stream_range(&src, &KeyRange::ALL, &key, "source", None, |page| {
+                pages += 1;
+                for r in &page {
+                    acc.add(
+                        row_hash(r, &key, None, &[], &norm),
+                        faucet_core::diff::key_int(r, &key),
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!((fetched, complete), (2500, true));
+        assert!(pages > 1, "folded in pages, got {pages}");
+        assert_eq!(acc.finish(), digest_of(&rows));
+        // Past the budget: stops, reports the budget, and is incomplete.
+        let src = VecSource::new(rows);
+        let (fetched, complete) =
+            stream_range(&src, &KeyRange::ALL, &key, "source", Some(1500), |_| Ok(()))
+                .await
+                .unwrap();
+        assert_eq!((fetched, complete), (1500, false));
+    }
 
     /// #871: a repair runs under its caller's budget and never feeds the
     /// profile baseline (profiling and masking are opted out by name).

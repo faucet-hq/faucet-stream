@@ -377,14 +377,13 @@ impl DlqDecryptor {
                 out.extend(seal.seal(enc, r));
             }
             out.extend(seal.trailer(enc));
-            let tmp = dest.with_file_name(format!(
-                "{}.faucet-reseal",
-                dest.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("dlq.jsonl")
-            ));
-            std::fs::write(&tmp, &out).map_err(io)?;
-            std::fs::rename(&tmp, dest).map_err(io)?;
+            // Durable and private like the purge's own replacement (#1190
+            // CLI-CMD-M2): a unique new file, synced, then renamed in.
+            let tmp = super::durable::temp_path(dest, "faucet-reseal");
+            let guard = super::durable::TempGuard::new(tmp.clone());
+            super::durable::write_new(&tmp, dest, &out).map_err(io)?;
+            super::durable::publish(&tmp, dest).map_err(io)?;
+            guard.disarm();
             return Ok(records.len());
         }
         let _ = tail;

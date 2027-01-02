@@ -58,6 +58,9 @@ pub async fn run(args: PreviewArgs) -> CliResult<()> {
     tracing::info!(row = %first_root.id, "previewing first root row");
 
     let mut source_cfg = first_root.source.config.clone();
+    // `${now.*}` resolves to the current instant, as it does for a run
+    // (#1190 GAP1-L4).
+    crate::executor::resolve_now_inplace(&mut source_cfg, chrono::Utc::now().fixed_offset())?;
     crate::preview_sample::bound_batch_size(&first_root.source.kind, &mut source_cfg, args.limit);
     let source = build_source(&first_root.source.kind, source_cfg, &auth, None).await?;
     let compiled = compile_transforms(&first_root.transforms)?

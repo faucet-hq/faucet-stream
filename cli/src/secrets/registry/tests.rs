@@ -559,3 +559,24 @@ fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
         unregister(s);
     }
 }
+
+#[test]
+fn eviction_drops_the_oldest_forms_down_to_a_low_water_mark() {
+    let mut forms: HashMap<String, u64> = (0..=100u64).map(|i| (format!("form-{i}"), i)).collect();
+    // At the limit nothing goes.
+    let mut at_limit: HashMap<String, u64> = (0..100u64).map(|i| (format!("f{i}"), i)).collect();
+    assert!(!evict_oldest(&mut at_limit, 100));
+    assert_eq!(at_limit.len(), 100);
+    // One over: dropped down to 90% of the limit, oldest first, so the next
+    // nine registrations need no eviction (and no matcher rebuild).
+    assert!(evict_oldest(&mut forms, 100));
+    assert_eq!(forms.len(), 90);
+    assert!(!forms.contains_key("form-0"));
+    assert!(!forms.contains_key("form-10"));
+    assert!(forms.contains_key("form-11"));
+    assert!(forms.contains_key("form-100"));
+    // A small set is trimmed to the limit exactly.
+    let mut small: HashMap<String, u64> = (0..6u64).map(|i| (format!("s{i}"), i)).collect();
+    assert!(evict_oldest(&mut small, 5));
+    assert_eq!(small.len(), 5);
+}

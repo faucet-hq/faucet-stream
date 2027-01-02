@@ -335,22 +335,6 @@ pub async fn submit_backfill(
             details: None,
         });
     }
-    let unscoped: Vec<&str> = loaded
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.role, crate::expand::NodeRole::Root))
-        .filter(|n| !has_scoping_tokens(&n.source.config.to_string()))
-        .map(|n| n.id.as_str())
-        .collect();
-    if !unscoped.is_empty() {
-        return Err(ServeError::BadConfig(format!(
-            "root row(s) {} are not scoped to the backfill window — their source configs \
-             reference no `${{backfill.start}}` / `${{backfill.end}}` / `${{now.*}}` token, \
-             so every window would replay identical data (bookmark-positioned backfills \
-             are CLI-only: `faucet backfill --from-bookmark`)",
-            unscoped.join(", ")
-        )));
-    }
 
     let spec = loaded.cfg.backfill.clone().unwrap_or_default();
     let tz = match req.timezone.as_deref().or(spec.timezone.as_deref()) {
@@ -365,32 +349,59 @@ pub async fn submit_backfill(
     let to = parse_boundary(&req.to, tz).map_err(|e| ServeError::BadConfig(e.to_string()))?;
     let units = crate::backfill::plan::plan_windows(from, to, window, tz)
         .map_err(|e| ServeError::BadConfig(e.to_string()))?;
+    let unscoped: Vec<&str> = loaded
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.role, crate::expand::NodeRole::Root))
+        .filter(|n| {
+            let source = n.source.config.to_string();
+            !has_scoping_tokens(&source)
+                || crate::backfill::spec::coarse_now_scope(&source, window).is_some()
+        })
+        .map(|n| n.id.as_str())
+        .collect();
+    if !unscoped.is_empty() {
+        return Err(ServeError::BadConfig(format!(
+            "root row(s) {} are not scoped to the backfill window — their source configs \
+             reference no `${{backfill.start}}` / `${{backfill.end}}` / `${{now.*}}` token, \
+             so every window would replay identical data (bookmark-positioned backfills \
+             are CLI-only: `faucet backfill --from-bookmark`)",
+            unscoped.join(", ")
+        )));
+    }
     if units.len() > 1
         && let Some((node, dest)) = loaded
             .nodes
             .iter()
             .filter(|n| matches!(n.role, crate::expand::NodeRole::Root))
-            .find_map(|n| crate::backfill::spec::shared_unit_destination(n).map(|d| (n, d)))
+            .find_map(|n| crate::backfill::spec::shared_unit_destination(n, window).map(|d| (n, d)))
     {
-        return Err(ServeError::BadConfig(
-            crate::backfill::spec::shared_destination_error(&node.id, &node.sink.kind, &dest),
-        ));
+        let mut message =
+            crate::backfill::spec::shared_destination_error(&node.id, &node.sink.kind, &dest);
+        message
+            .push_str(&crate::backfill::spec::coarse_scope_note(&dest, window).unwrap_or_default());
+        return Err(ServeError::BadConfig(message));
     }
     if units.len() > 1
         && let Some((node, how)) = loaded
             .nodes
             .iter()
             .filter(|n| matches!(n.role, crate::expand::NodeRole::Root))
-            .find_map(|n| crate::backfill::spec::replacing_unit_destination(n).map(|h| (n, h)))
+            .find_map(|n| {
+                crate::backfill::spec::replacing_unit_destination(n, window).map(|h| (n, h))
+            })
     {
-        return Err(ServeError::BadConfig(
-            crate::backfill::spec::replacing_destination_error(
-                &node.id,
-                &node.sink.kind,
-                &how,
-                units.len(),
-            ),
-        ));
+        let mut message = crate::backfill::spec::replacing_destination_error(
+            &node.id,
+            &node.sink.kind,
+            &how,
+            units.len(),
+        );
+        message.push_str(
+            &crate::backfill::spec::coarse_scope_note(&node.sink.config.to_string(), window)
+                .unwrap_or_default(),
+        );
+        return Err(ServeError::BadConfig(message));
     }
 
     let base_name = req
