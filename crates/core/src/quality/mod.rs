@@ -83,6 +83,17 @@ pub fn apply_quality(
     q: &CompiledQuality,
 ) -> Result<QualityOutcome, FaucetError> {
     let mut out = QualityOutcome::default();
+    apply_quality_into(records, q, &mut out)?;
+    Ok(out)
+}
+
+/// [`apply_quality`] filling a caller's outcome, so the tally of the checks that
+/// ran survives an `abort` error (a run that aborts still reports its counts).
+pub fn apply_quality_into(
+    records: Vec<Value>,
+    q: &CompiledQuality,
+    out: &mut QualityOutcome,
+) -> Result<(), FaucetError> {
     // Original page index of each survivor, kept in lockstep with
     // `out.survivors`, so a record quarantined later by a *batch* check still
     // carries its true page position (not its index within the survivor slice).
@@ -204,7 +215,7 @@ pub fn apply_quality(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn field_msg(field: &Option<String>, message: &str) -> String {
