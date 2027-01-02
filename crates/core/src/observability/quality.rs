@@ -9,7 +9,7 @@ use metrics::{Label, SharedString, counter, histogram};
 use serde_json::Value;
 
 /// Apply the quality pass and emit metrics. Returns the same outcome as
-/// [`apply_quality`]; on abort, increments `faucet_quality_aborts_total` before
+/// [`apply_quality`](crate::quality::apply_quality); on abort, increments `faucet_quality_aborts_total` before
 /// propagating the error.
 pub fn instrumented_apply_quality(
     records: Vec<Value>,
