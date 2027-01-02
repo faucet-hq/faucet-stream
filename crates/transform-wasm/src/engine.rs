@@ -59,6 +59,8 @@ impl LogBudget {
 
 /// Longest `faucet_v1::log` message forwarded; longer ones are truncated.
 pub(crate) const MAX_LOG_BYTES: usize = 4096;
+/// The most bytes of a module-supplied error message the host reads.
+pub(crate) const MAX_ERROR_BYTES: usize = 4096;
 /// Log lines one transform may emit per run; the rest are counted and reported.
 pub(crate) const MAX_LOGS_PER_RUN: u32 = 100;
 /// Table-element ceiling, so a module cannot grow a table past the memory cap.
@@ -397,7 +399,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, FaucetError> {
                 if !caller.data().logs.admit() {
                     return;
                 }
-                let capped = len.clamp(0, MAX_LOG_BYTES as i32);
+                // The length is unsigned in the guest: cap it, do not drop it.
+                let capped = crate::abi::guest_len(len).min(MAX_LOG_BYTES) as i32;
                 let msg = read_host_string(&mut caller, ptr, capped);
                 emit_log(level, &msg);
             },
@@ -431,7 +434,7 @@ fn read_host_string(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> S
     let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
         return String::new();
     };
-    let (ptr, len) = (ptr as usize, len as usize);
+    let (ptr, len) = (crate::abi::guest_offset(ptr), crate::abi::guest_len(len));
     let data = mem.data(&caller);
     match data.get(ptr..ptr.saturating_add(len)) {
         Some(slice) => String::from_utf8_lossy(slice).into_owned(),

@@ -156,6 +156,19 @@ fn execute_page(
             Outcome::Emit(bytes) => {
                 let total = admit_output(output_bytes, bytes.len(), output_limit)?;
                 match faucet_core::fidelity::from_slice(&bytes) {
+                    Ok(v) if !v.is_object() => {
+                        let kind = match &v {
+                            Value::Null => "null",
+                            Value::Bool(_) => "a boolean",
+                            Value::Number(_) => "a number",
+                            Value::String(_) => "a string",
+                            _ => "an array",
+                        };
+                        format!(
+                            "wasm transform: module returned a non-object JSON value ({kind}); \
+                             a transform must return one JSON object per record"
+                        )
+                    }
                     Ok(v) => {
                         output_bytes = total;
                         metrics::invocation(module_label, "ok");
@@ -391,6 +404,16 @@ mod tests {
         )
     }
 
+    /// Emits `[1]`: valid JSON, but not one object per record.
+    fn array_output_wat() -> String {
+        format!(
+            r#"(module {PREAMBLE}
+            (data (i32.const 200) "[1]")
+            (func (export "transform") (param i32) (param i32) (result i64)
+                (i64.or (i64.shl (i64.const 200) (i64.const 32)) (i64.const 3))))"#
+        )
+    }
+
     /// Emits `{"id":123456789012345678901234}` — an integer past `u64`.
     fn big_integer_wat() -> String {
         format!(
@@ -615,6 +638,14 @@ mod tests {
         let (t, _f) = build(&invalid_json_wat(), |_| {});
         let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
         assert!(format!("{err}").contains("invalid JSON"), "{err}");
+    }
+
+    /// PLATFORM-L23: a transform returns one object per record.
+    #[test]
+    fn non_object_output_is_an_error() {
+        let (t, _f) = build(&array_output_wat(), |_| {});
+        let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
+        assert!(format!("{err}").contains("non-object JSON value (an array)"), "{err}");
     }
 
     #[test]

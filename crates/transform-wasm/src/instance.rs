@@ -121,7 +121,7 @@ impl WasmInstance {
             Ok(l) => l,
             Err(_) => {
                 return Ok(self.finish(Outcome::Error(
-                    "wasm transform: record exceeds the wasm32 4 GiB address space".to_owned(),
+                    "wasm transform: record exceeds 2 GiB, the largest length the ABI passes as an i32".to_owned(),
                 )));
             }
         };
@@ -134,7 +134,7 @@ impl WasmInstance {
                 return Ok(self.finish(Outcome::Error(trap_msg("alloc", &e))));
             }
         };
-        if let Err(e) = self.memory.write(&mut self.store, in_ptr as usize, input) {
+        if let Err(e) = self.memory.write(&mut self.store, crate::abi::guest_offset(in_ptr), input) {
             let _ = self.free_buf(in_ptr, len);
             return Ok(self.finish(Outcome::Error(format!(
                 "wasm transform: failed to write input at offset {in_ptr}: {e}"
@@ -232,13 +232,19 @@ impl WasmInstance {
             }
         };
         let data = self.memory.data(&self.store);
-        let start = ptr as usize;
-        let end = start.saturating_add(len as usize);
+        let start = crate::abi::guest_offset(ptr);
+        let end = start.saturating_add(crate::abi::guest_len(len));
         match data.get(start..end) {
-            Some(slice) => format!(
-                "wasm transform: module error: {}",
-                String::from_utf8_lossy(slice)
-            ),
+            Some(slice) => {
+                // Module-supplied text: read at most MAX_ERROR_BYTES of it, so a
+                // huge `error_len` cannot become a huge message.
+                let shown = &slice[..slice.len().min(crate::engine::MAX_ERROR_BYTES)];
+                let mut text = String::from_utf8_lossy(shown).into_owned();
+                if slice.len() > shown.len() {
+                    text.push_str(&format!("…[truncated, {} bytes]", slice.len()));
+                }
+                format!("wasm transform: module error: {text}")
+            }
             None => {
                 "wasm transform: module signalled an error (error pointer out of bounds)".to_owned()
             }
