@@ -2240,7 +2240,10 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
                 n.id, n.sink.kind
             )));
         }
-        if let Some(other) = seen.insert(dest.clone(), n.id.as_str()) {
+        // Compared by the file it names, not the spelling of its path.
+        let key = crate::registry::sink_destination_key(&n.sink.kind, &n.sink.config)
+            .unwrap_or_else(|| dest.clone());
+        if let Some(other) = seen.insert(key, n.id.as_str()) {
             return Err(CliError::Config(format!(
                 "rows '{other}' and '{}' both write the {} sink destination '{dest}' — give each \
                  row its own path (a per-row template such as `out/${{stream}}.jsonl` in a sink \
@@ -2249,9 +2252,13 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
             )));
         }
     }
-    let data_paths: HashMap<&str, &str> = writers()
+    let path_key = |path: &str| {
+        crate::registry::sink_destination_key("file", &serde_json::json!({ "path": path }))
+            .unwrap_or_else(|| path.to_owned())
+    };
+    let data_paths: HashMap<String, &str> = writers()
         .filter(|n| matches!(n.sink.kind.as_str(), "file" | "jsonl" | "csv"))
-        .filter_map(|n| Some((n.sink.config.get("path")?.as_str()?, n.id.as_str())))
+        .filter_map(|n| Some((path_key(n.sink.config.get("path")?.as_str()?), n.id.as_str())))
         .collect();
     for n in nodes {
         let Some(path) = n
@@ -2262,7 +2269,7 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
         else {
             continue;
         };
-        if let Some(writer) = data_paths.get(path) {
+        if let Some(writer) = data_paths.get(&path_key(path)) {
             return Err(CliError::Config(format!(
                 "row '{}': its DLQ writes '{path}', which row '{writer}' also writes as its \
                  data sink — dead letters and data would overwrite each other; give the DLQ \
@@ -2273,7 +2280,7 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
     }
     let data_dests: HashMap<String, &str> = writers()
         .filter_map(|n| {
-            crate::registry::sink_shared_destination(&n.sink.kind, &n.sink.config)
+            crate::registry::sink_destination_key(&n.sink.kind, &n.sink.config)
                 .map(|d| (d, n.id.as_str()))
         })
         .collect();
@@ -2285,7 +2292,12 @@ fn check_file_sink_paths(nodes: &[ExpandedNode]) -> CliResult<()> {
         else {
             continue;
         };
-        if let Some(writer) = data_dests.get(&dest) {
+        let key = n
+            .dlq
+            .as_ref()
+            .and_then(|d| crate::registry::sink_destination_key(&d.sink.kind, &d.sink.config))
+            .unwrap_or_else(|| dest.clone());
+        if let Some(writer) = data_dests.get(&key) {
             return Err(CliError::Config(format!(
                 "row '{}': its DLQ writes '{dest}', which row '{writer}' also writes as its \
                  data sink — dead letters and data would overwrite each other; give the DLQ \

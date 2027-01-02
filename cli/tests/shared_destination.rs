@@ -37,6 +37,17 @@ fn root_rows_sharing_a_jsonl_path_are_refused() {
     .unwrap();
 }
 
+/// PLATFORM-L17: two spellings of one local file are the same destination.
+#[test]
+fn rows_naming_one_file_with_different_spellings_are_refused() {
+    let e = expand(
+        "    type: jsonl\n    config: { path: out/x.jsonl }\n",
+        "  - id: a\n  - id: b\n    sink:\n      config: { path: ./out//x.jsonl }\n",
+    )
+    .unwrap_err();
+    assert!(e.contains("both write"), "{e}");
+}
+
 #[test]
 fn root_rows_sharing_a_fixed_object_store_path_are_refused() {
     let e = expand(S3_FIXED, "  - id: a\n  - id: b\n").unwrap_err();

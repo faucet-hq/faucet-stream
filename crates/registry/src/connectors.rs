@@ -1412,6 +1412,73 @@ pub fn sink_shared_destination(kind: &str, cfg: &Value) -> Option<String> {
     }
 }
 
+/// [`sink_shared_destination`] as a comparison key: a local `file:` destination
+/// is normalised (joined to the working directory, `.` / empty / `..` segments
+/// resolved lexically, the longest existing prefix canonicalised so symlinks
+/// and case folding agree), so `out/a.jsonl`, `./out/a.jsonl`, `out//a.jsonl`
+/// and the absolute spelling of one file compare equal. Remote destinations are
+/// unchanged. Not detected: hard links, bind mounts, a symlink created after the
+/// check, and names that do not exist yet on case-insensitive volumes.
+pub fn sink_destination_key(kind: &str, cfg: &Value) -> Option<String> {
+    let shared = sink_shared_destination(kind, cfg)?;
+    Some(match shared.strip_prefix("file:") {
+        Some(path) => format!("file:{}", normalize_local_destination(path)),
+        None => shared,
+    })
+}
+
+/// Normalise a local destination path for comparison (see
+/// [`sink_destination_key`]). A path holding a template (`${..}` or `{part}`)
+/// is compared as written past its first template segment.
+fn normalize_local_destination(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let joined: PathBuf = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return path.to_owned(),
+        }
+    };
+    let mut stack: Vec<String> = Vec::new();
+    let mut rooted = false;
+    for component in joined.components() {
+        match component {
+            Component::Prefix(p) => stack.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+        }
+    }
+    // Canonicalise the longest prefix that exists and holds no template.
+    let templated = stack.iter().position(|s| s.contains("${") || s.contains('{'));
+    let plain = templated.unwrap_or(stack.len());
+    let mut base = if rooted { PathBuf::from("/") } else { PathBuf::new() };
+    let mut canon_len = 0;
+    for n in (0..=plain).rev() {
+        let candidate: PathBuf = base.join(stack[..n].iter().collect::<PathBuf>());
+        if let Ok(real) = std::fs::canonicalize(&candidate) {
+            base = real;
+            canon_len = n;
+            break;
+        }
+    }
+    if canon_len == 0 {
+        base = if rooted { PathBuf::from("/") } else { PathBuf::new() };
+    }
+    let mut out = base.to_string_lossy().into_owned();
+    for segment in &stack[canon_len..] {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
 /// A sink-config patch that gives one row of a fan-out its own destination,
 /// for a sink [`sink_shared_destination`] reports a fixed destination for:
 /// `tag` (a path-safe name such as a row id) goes into the file name before
@@ -3540,6 +3607,26 @@ mod tests;
 mod override_tests {
     use super::*;
     use serde_json::json;
+
+    /// PLATFORM-L17: spellings of one local file compare equal.
+    #[test]
+    fn local_destinations_compare_by_the_file_they_name() {
+        let key = |path: &str| sink_destination_key("file", &json!({ "path": path })).unwrap();
+        let a = key("out/a.jsonl");
+        assert_eq!(a, key("./out/a.jsonl"));
+        assert_eq!(a, key("out//a.jsonl"));
+        assert_eq!(a, key("out/x/../a.jsonl"));
+        let abs = std::env::current_dir().unwrap().join("out/a.jsonl");
+        assert_eq!(a, key(&abs.to_string_lossy()));
+        assert_ne!(a, key("out/b.jsonl"));
+        // A templated name stays distinct per template.
+        assert_ne!(key("out/${row}.jsonl"), key("out/b.jsonl"));
+        // Remote destinations are unchanged.
+        assert_eq!(
+            sink_destination_key("s3", &json!({"bucket": "b", "path": "k"})).unwrap(),
+            "s3://b/k"
+        );
+    }
 
     /// PLATFORM-L10: a run-level override is clamped, and callers that can
     /// refuse are told why.

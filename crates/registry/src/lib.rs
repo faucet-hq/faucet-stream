@@ -90,7 +90,7 @@ pub mod internal {
         FIRST_PARTY_SINKS, FIRST_PARTY_SOURCES, apply_concurrency_override,
         builtin_sink_descriptions, builtin_source_descriptions, is_known_sink_kind,
         override_sink_concurrency, override_source_concurrency, sink_batch_atomicity,
-        sink_destination_patch, sink_replaced_object, sink_shared_destination,
+        sink_destination_key, sink_destination_patch, sink_replaced_object, sink_shared_destination,
         sink_truncating_path, source_kind_consumes_destructively, sql_incremental,
         unknown_config_keys,
     };
