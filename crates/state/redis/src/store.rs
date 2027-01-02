@@ -289,13 +289,15 @@ impl StateStore for RedisStateStore {
             FaucetError::State(format!("failed to serialize state for key '{key}': {e}"))
         })?;
         let rkey = self.redis_key(key);
-        let _: () = self
-            .conn
-            .0
-            .clone()
-            .set(rkey, serialized)
-            .await
-            .map_err(|e| FaucetError::State(format!("Redis SET for key '{key}' failed: {e}")))?;
+        // A full-value write: re-issuing it after a dropped connection applies the
+        // same value again, so a lost reply cannot change the outcome. (Like
+        // every faucet state write this assumes one writer per key.)
+        let _: () = with_retry(&self.conn.0, |mut c| {
+            let (rkey, serialized) = (rkey.clone(), serialized.clone());
+            async move { c.set(rkey, serialized).await }
+        })
+        .await
+        .map_err(|e| FaucetError::State(format!("Redis SET for key '{key}' failed: {e}")))?;
         tracing::debug!(key, namespace = %self.namespace, "state written to Redis");
         Ok(())
     }
@@ -303,10 +305,13 @@ impl StateStore for RedisStateStore {
     async fn delete(&self, key: &str) -> Result<(), FaucetError> {
         validate_state_key(key)?;
         let rkey = self.redis_key(key);
-        let _: i64 =
-            self.conn.0.clone().del(rkey).await.map_err(|e| {
-                FaucetError::State(format!("Redis DEL for key '{key}' failed: {e}"))
-            })?;
+        // Deleting twice is the same as deleting once: safe to retry.
+        let _: i64 = with_retry(&self.conn.0, |mut c| {
+            let rkey = rkey.clone();
+            async move { c.del(rkey).await }
+        })
+        .await
+        .map_err(|e| FaucetError::State(format!("Redis DEL for key '{key}' failed: {e}")))?;
         Ok(())
     }
 
@@ -398,13 +403,14 @@ impl StateStore for RedisStateStore {
             })?;
             pairs.push((self.redis_key(key), serialized));
         }
-        let _: () = self
-            .conn
-            .0
-            .clone()
-            .mset(&pairs)
-            .await
-            .map_err(|e| FaucetError::State(format!("Redis MSET failed: {e}")))?;
+        // One atomic MSET of full values: safe to re-issue after a dropped
+        // connection.
+        let _: () = with_retry(&self.conn.0, |mut c| {
+            let pairs = pairs.clone();
+            async move { c.mset(&pairs).await }
+        })
+        .await
+        .map_err(|e| FaucetError::State(format!("Redis MSET failed: {e}")))?;
         Ok(())
     }
 

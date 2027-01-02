@@ -128,6 +128,39 @@ async fn from_pool_with_custom_table_name() {
     assert_eq!(store.get("k").await.expect("get"), Some(v));
 }
 
+/// PLATFORM-L7 / L19: a batch naming one key twice keeps the last value, and
+/// concurrent `ensure_table` calls all succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_last_write_wins_and_concurrent_ensure_table_succeeds() {
+    let (_container, url) = start_postgres().await;
+    let store = PostgresStateStore::connect(&url).await.expect("connect");
+    let racers: Vec<_> = (0..6)
+        .map(|_| {
+            let url = url.clone();
+            tokio::spawn(async move {
+                PostgresStateStore::connect(&url)
+                    .await
+                    .expect("connect")
+                    .ensure_table()
+                    .await
+            })
+        })
+        .collect();
+    for r in racers {
+        r.await.unwrap().expect("ensure_table");
+    }
+    store
+        .put_batch(&[
+            ("k::a".to_string(), json!(1)),
+            ("k::b".to_string(), json!(2)),
+            ("k::a".to_string(), json!(3)),
+        ])
+        .await
+        .expect("batch");
+    assert_eq!(store.get("k::a").await.unwrap(), Some(json!(3)));
+    assert_eq!(store.get("k::b").await.unwrap(), Some(json!(2)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_by_prefix_and_atomic_batch() {
     let (_container, url) = start_postgres().await;

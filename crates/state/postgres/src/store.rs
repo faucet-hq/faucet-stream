@@ -8,6 +8,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 const STATEMENT_TIMEOUT_MS: &str = "30000";
+/// Advisory-lock class for state-table bootstrap, distinct from the Postgres
+/// sink's so the two never wait on each other.
+const STATE_BOOTSTRAP_LOCK_CLASS: i32 = 0x4653_5354;
 
 /// Default name for the state-store table. Override via
 /// [`PostgresStateStore::connect_with`].
@@ -39,6 +42,7 @@ pub struct PostgresStateStore {
 struct Statements {
     select: String,
     upsert: String,
+    upsert_many: String,
     delete: String,
     compare_update: String,
     compare_delete: String,
@@ -50,6 +54,7 @@ impl Statements {
         Self {
             select: select_sql(table),
             upsert: upsert_sql(table),
+            upsert_many: upsert_many_sql(table),
             delete: delete_sql(table),
             compare_update: compare_update_sql(table),
             compare_delete: compare_delete_sql(table),
@@ -169,12 +174,54 @@ impl PostgresStateStore {
     }
 
     /// Create the state-store table if it does not already exist.
+    ///
+    /// Concurrent creators (a CronJob and serve replicas starting together) are
+    /// serialised with a transaction-scoped advisory lock, so the catalog race
+    /// behind `CREATE TABLE IF NOT EXISTS` cannot fail one of them; a creator
+    /// outside faucet that still wins the race (`42P07` / `23505`) counts as
+    /// success once the table is there.
     pub async fn ensure_table(&self) -> Result<(), FaucetError> {
         let sql = create_table_sql(&self.table);
-        sqlx::query(&sql).execute(&self.pool).await.map_err(|e| {
+        let err = |e: sqlx::Error| {
             FaucetError::State(format!("failed to ensure state table {}: {e}", self.table))
-        })?;
-        Ok(())
+        };
+        let created = async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(&format!(
+                "SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}"
+            ))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+                .bind(STATE_BOOTSTRAP_LOCK_CLASS)
+                .bind(&self.table)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(&sql).execute(&mut *tx).await?;
+            tx.commit().await
+        }
+        .await;
+        match created {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let raced = e.as_database_error().and_then(|d| d.code()).is_some_and(|c| {
+                    c == "42P07" || c == "23505"
+                });
+                if raced {
+                    let exists: Option<bool> = sqlx::query_scalar(
+                        "SELECT to_regclass($1) IS NOT NULL",
+                    )
+                    .bind(quote_ident(&self.table))
+                    .fetch_one(&self.pool)
+                    .await
+                    .ok();
+                    if exists == Some(true) {
+                        return Ok(());
+                    }
+                }
+                Err(err(e))
+            }
+        }
     }
 }
 
@@ -211,6 +258,15 @@ pub(crate) fn create_table_sql(table: &str) -> String {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\
         )",
         table_ident = quote_ident(table)
+    )
+}
+
+pub(crate) fn upsert_many_sql(table: &str) -> String {
+    format!(
+        "INSERT INTO {tbl} (key, value, updated_at) \
+         SELECT k, v, NOW() FROM unnest($1::text[], $2::jsonb[]) AS u(k, v) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+        tbl = quote_ident(table)
     )
 }
 
@@ -429,16 +485,29 @@ impl StateStore for PostgresStateStore {
         .execute(&mut *tx)
         .await
         .map_err(err)?;
-        let sql = &self.sql.upsert;
-        for (key, value) in entries {
-            let stored = wrap_nul(value)?;
-            sqlx::query(sql)
-                .bind(key)
-                .bind(stored.as_ref())
-                .execute(&mut *tx)
-                .await
-                .map_err(err)?;
+        // Last write wins for a key listed twice, in first-seen order, as the
+        // one-by-one loop behaved; `ON CONFLICT` refuses a second hit on a row.
+        let mut seen = std::collections::HashSet::new();
+        let mut keep: Vec<&(String, Value)> = Vec::with_capacity(entries.len());
+        for entry in entries.iter().rev() {
+            if seen.insert(entry.0.as_str()) {
+                keep.push(entry);
+            }
         }
+        keep.reverse();
+        let mut keys: Vec<&str> = Vec::with_capacity(keep.len());
+        let mut values: Vec<Value> = Vec::with_capacity(keep.len());
+        for (key, value) in keep {
+            keys.push(key.as_str());
+            values.push(wrap_nul(value)?.into_owned());
+        }
+        // One statement for the whole batch: four round trips whatever its size.
+        sqlx::query(&self.sql.upsert_many)
+            .bind(&keys)
+            .bind(&values)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
         tx.commit().await.map_err(err)?;
         Ok(())
     }
