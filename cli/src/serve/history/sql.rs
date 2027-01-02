@@ -382,9 +382,13 @@ pub fn refusal_count_query(
         ));
     }
     if submit_only {
+        // A detail that is not a whole JSON object (truncated, damaged) has no
+        // readable phase, as in the in-memory reading: the principal decides.
+        // Nothing here casts, so one malformed row never aborts the count.
         sql.push_str(
-            " AND (a.detail LIKE '%\"phase\":\"submit\"%' OR ((a.detail IS NULL OR \
-             a.detail NOT LIKE '%\"phase\":\"%') AND principal <> 'runtime'))",
+            " AND ((COALESCE(a.detail, '') LIKE '{%}' AND a.detail LIKE '%\"phase\":\"submit\"%') \
+             OR ((COALESCE(a.detail, '') NOT LIKE '{%}' OR a.detail NOT LIKE '%\"phase\":\"%') \
+             AND principal <> 'runtime'))",
         );
     }
     (sql, binds)

@@ -4851,6 +4851,43 @@ async fn a_claim_stored_before_request_digests_still_reads() {
 /// listing the rows would give (#1190, SERVE-API-L15): template-parameter
 /// refusals are left out, a row with no phase is a submit unless its
 /// principal is `runtime`, and a malformed detail never aborts the count.
+/// A damaged `detail` has no readable phase: the count reads it as the
+/// in-memory listing does (the principal decides) and never aborts (E-C-9).
+#[tokio::test]
+async fn a_truncated_refusal_detail_is_read_by_its_principal() {
+    use faucet_cli::serve::history::AuditEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "refusals-damaged.db").await;
+    let now = Utc::now();
+    let entry = |n: u32, principal: &str, detail: &str| AuditEntry {
+        id: format!("00000000-0000-7000-8000-{n:012}"),
+        timestamp: now - ChronoDuration::minutes(n as i64),
+        principal: principal.into(),
+        role: "admin".into(),
+        action: "policy.denied".into(),
+        run_id: None,
+        config_fingerprint: None,
+        source_ip: None,
+        tenant: None,
+        target: None,
+        detail: Some(detail.to_string()),
+        result: "denied".into(),
+    };
+    // Cut off before its closing brace: the text says "submit", but it is no
+    // JSON, and the writer was the runtime.
+    h.record_audit(&entry(1, "runtime", r#"{"phase":"submit""#))
+        .await
+        .unwrap();
+    h.record_audit(&entry(2, "alice", r#"{"phase":"submit""#))
+        .await
+        .unwrap();
+    h.record_audit(&entry(3, "alice", r#"{"phase":"submit"}"#))
+        .await
+        .unwrap();
+    let since = now - ChronoDuration::days(1);
+    assert_eq!(h.policy_refusal_counts(None, since).await.unwrap(), (3, 2));
+}
+
 #[tokio::test]
 async fn policy_refusal_counts_match_the_listing_arithmetic() {
     use faucet_cli::serve::history::AuditEntry;
