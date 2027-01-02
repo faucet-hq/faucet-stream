@@ -335,7 +335,6 @@ mirror:
                 .unwrap();
         match cli.command {
             crate::cli::Command::Replicate(ReplicateArgs {
-                params: Default::default(),
                 action: Some(MirrorAction::Status(s)),
                 ..
             }) => {
