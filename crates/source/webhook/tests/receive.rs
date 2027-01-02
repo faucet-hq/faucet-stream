@@ -772,3 +772,55 @@ async fn concurrent_posts_at_max_payloads_accept_exactly_max_and_refuse_the_rest
     assert_eq!(ok, 3, "exactly max_payloads are acknowledged");
     assert_eq!(run.await.unwrap().unwrap().len(), 3);
 }
+
+/// One peer address may hold only a few signed-body reads open before the
+/// signature can be checked; the next request is answered 503 at once, so a
+/// sender that never finishes its body cannot use up the shared slots.
+#[tokio::test]
+async fn one_peer_cannot_hold_every_pre_authentication_body_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = free_addr();
+    let cfg = WebhookSourceConfig::new()
+        .listen_addr(addr.clone())
+        .timeout_secs(20)
+        .signature(
+            serde_json::from_value(json!({"header": "X-Signature", "secret": "s3cret"})).unwrap(),
+        );
+    let source = WebhookSource::new(cfg);
+    let run = tokio::spawn(async move { source.fetch_all().await });
+    let url = format!("http://{addr}/webhook");
+    let client = reqwest::Client::new();
+    // Wait for the server (an unsigned request is a plain 401).
+    let up = post_until_up(&client, &url, || client.post(&url).body("{}")).await;
+    assert_eq!(up.status(), 401);
+
+    // Four connections announce a body and never send it.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut c = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        c.write_all(
+            b"POST /webhook HTTP/1.1\r\nHost: x\r\nX-Signature: abc\r\nContent-Length: 100\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+        held.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = client
+        .post(&url)
+        .header("X-Signature", "abc")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 503, "the peer's share is spent");
+
+    // A held read is still bounded by the shorter pre-authentication deadline.
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(9), held[0].read(&mut buf))
+        .await
+        .expect("the stalled read is answered within the deadline")
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("408"));
+    run.abort();
+}
