@@ -227,6 +227,7 @@ impl GcsSource {
     }
 
     /// Whether the configured format is Avro or ORC.
+    #[cfg(feature = "arrow")]
     fn is_container(&self) -> bool {
         #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
         if let Some(f) = self.config.file_format.shared() {
