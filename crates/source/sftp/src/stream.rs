@@ -123,13 +123,7 @@ impl SftpSource {
     /// Create a new SFTP source. Lazy: performs no I/O and never connects here.
     /// The batch size is validated up front so a bad config fails fast.
     pub fn new(config: SftpSourceConfig) -> Result<Self, FaucetError> {
-        faucet_core::validate_batch_size(config.batch_size)?;
-        if config.max_listed_entries == 0 {
-            return Err(FaucetError::Config(
-                "SFTP source: max_listed_entries must be at least 1".into(),
-            ));
-        }
-        config.parquet.validate()?;
+        config.validate()?;
         Ok(Self {
             config,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),

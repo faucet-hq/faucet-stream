@@ -429,6 +429,24 @@ impl GrpcStreamConfig {
     }
 }
 
+impl GrpcStreamConfig {
+    /// Checks that need no file or connection. (The descriptor-dependent
+    /// method and `rpc_kind` checks stay in the constructor: they read the
+    /// descriptor file.)
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        // A zero initial backoff keeps every `reconnect_delay` at zero (the
+        // exponential and the jitter are both multiplicative), so a
+        // server-streaming reconnect loop would busy-spin with no delay.
+        if self.reconnect_initial_backoff.is_zero() {
+            return Err(faucet_core::FaucetError::Config(
+                "grpc reconnect_initial_backoff must be > 0 (a zero backoff busy-spins reconnects)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

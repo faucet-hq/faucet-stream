@@ -55,7 +55,11 @@ impl PageMetrics {
 
 impl Drop for PageMetrics {
     fn drop(&mut self) {
-        for (outcome, n) in [("ok", self.ok), ("filter", self.filter), ("error", self.error)] {
+        for (outcome, n) in [
+            ("ok", self.ok),
+            ("filter", self.filter),
+            ("error", self.error),
+        ] {
             if n > 0 {
                 counter!(
                     "faucet_wasm_invocations_total",

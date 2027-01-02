@@ -50,22 +50,7 @@ impl ParquetSource {
         // `batch_size == 0` is the "no batching" sentinel — accepted, and
         // means "let the file's native row-group size drive page cadence".
         // See `ParquetSourceConfig::batch_size` for the full contract.
-        if config.concurrency == 0 {
-            return Err(FaucetError::Config(
-                "parquet source: concurrency must be > 0".into(),
-            ));
-        }
-        faucet_core::ParquetReadOptions {
-            columns: config.columns.clone(),
-        }
-        .validate()
-        .map_err(|e| match e {
-            FaucetError::Config(m) => FaucetError::Config(format!(
-                "parquet source: {}",
-                m.trim_start_matches("parquet.")
-            )),
-            other => other,
-        })?;
+        config.validate()?;
 
         let s3_store = match &config.source {
             ParquetLocation::S3(s3) => Some(build_s3_store(s3).await?),

@@ -133,6 +133,20 @@ impl MongoSinkConfig {
     }
 }
 
+impl MongoSinkConfig {
+    /// Checks that need no connection: the batch size, the write-mode
+    /// settings (upsert/delete need a non-empty `key`) and the connection URI.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        // MongoDB is schemaless, so there is no column-mapping guard to apply.
+        self.write.validate()?;
+        if let Some(problem) = faucet_core::resolve::mongodb_uri_problem(&self.connection_uri) {
+            return Err(faucet_core::FaucetError::Config(problem.to_string()));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

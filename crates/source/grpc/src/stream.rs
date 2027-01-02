@@ -36,15 +36,7 @@ pub struct GrpcStream {
 impl GrpcStream {
     /// Create a new gRPC stream. Loads the `FileDescriptorSet` from disk.
     pub fn new(config: GrpcStreamConfig) -> Result<Self, FaucetError> {
-        // A zero initial backoff keeps every `reconnect_delay` at zero (the
-        // exponential and the jitter are both multiplicative), so a
-        // server-streaming reconnect loop would busy-spin with no delay.
-        if config.reconnect_initial_backoff.is_zero() {
-            return Err(FaucetError::Config(
-                "grpc reconnect_initial_backoff must be > 0 (a zero backoff busy-spins reconnects)"
-                    .into(),
-            ));
-        }
+        config.validate()?;
         let descriptor_bytes = std::fs::read(&config.descriptor_set_path).map_err(|e| {
             FaucetError::Config(format!(
                 "failed to read descriptor set at {}: {e}",

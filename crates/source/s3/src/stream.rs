@@ -90,7 +90,7 @@ impl S3Source {
     ///
     /// Builds the S3 client eagerly so it is reused across calls.
     pub async fn new(config: S3SourceConfig) -> Result<Self, FaucetError> {
-        config.parquet.validate()?;
+        config.validate()?;
         let filter = faucet_common_file::ObjectFilter::new(config.include.as_deref())
             .map_err(|e| faucet_common_file::config_context("S3 source", e))?;
         let client = Self::build_client(&config).await?;

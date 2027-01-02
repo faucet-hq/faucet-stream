@@ -2433,7 +2433,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             c.validate()
         }),
         #[cfg(feature = "source-grpc")]
-        "grpc" => check::<faucet_source_grpc::GrpcStreamConfig>("grpc", name, config),
+        "grpc" => {
+            check_with::<faucet_source_grpc::GrpcStreamConfig, _, _>("grpc", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-postgres")]
         "postgres" => check_with::<faucet_source_postgres::PostgresSourceConfig, _, _>(
             "postgres",
@@ -2487,7 +2491,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-sftp")]
-        "sftp" => check::<faucet_source_sftp::SftpSourceConfig>("sftp", name, config),
+        "sftp" => {
+            check_with::<faucet_source_sftp::SftpSourceConfig, _, _>("sftp", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-file")]
         "file" => {
             check_with::<faucet_source_file::FileSourceConfig, _, _>("file", name, config, |c| {
@@ -2495,7 +2503,9 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             })
         }
         #[cfg(feature = "source-s3")]
-        "s3" => check::<faucet_source_s3::S3SourceConfig>("s3", name, config),
+        "s3" => check_with::<faucet_source_s3::S3SourceConfig, _, _>("s3", name, config, |c| {
+            c.validate()
+        }),
         #[cfg(feature = "source-mongodb")]
         "mongodb" => check_with::<faucet_source_mongodb::MongoSourceConfig, _, _>(
             "mongodb",
@@ -2518,7 +2528,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-redis")]
-        "redis" => check::<faucet_source_redis::RedisSourceConfig>("redis", name, config),
+        "redis" => {
+            check_with::<faucet_source_redis::RedisSourceConfig, _, _>("redis", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-webhook")]
         "webhook" => check_with::<faucet_source_webhook::WebhookSourceConfig, _, _>(
             "webhook",
@@ -2575,7 +2589,12 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             |c| c.validate(),
         ),
         #[cfg(feature = "source-parquet")]
-        "parquet" => check::<faucet_source_parquet::ParquetSourceConfig>("parquet", name, config),
+        "parquet" => check_with::<faucet_source_parquet::ParquetSourceConfig, _, _>(
+            "parquet",
+            name,
+            config,
+            |c| c.validate(),
+        ),
         #[cfg(feature = "source-delta")]
         "delta" => {
             check_with::<faucet_source_delta::DeltaSourceConfig, _, _>("delta", name, config, |c| {
@@ -2919,9 +2938,17 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             check_with::<faucet_sink_s3::S3SinkConfig, _, _>("s3", name, config, |c| c.validate())
         }
         #[cfg(feature = "sink-mongodb")]
-        "mongodb" => check::<faucet_sink_mongodb::MongoSinkConfig>("mongodb", name, config),
+        "mongodb" => {
+            check_with::<faucet_sink_mongodb::MongoSinkConfig, _, _>("mongodb", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-redis")]
-        "redis" => check::<faucet_sink_redis::RedisSinkConfig>("redis", name, config),
+        "redis" => {
+            check_with::<faucet_sink_redis::RedisSinkConfig, _, _>("redis", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-csv")]
         "csv" => check::<faucet_sink_csv::CsvSinkConfig>("csv", name, config),
         #[cfg(feature = "sink-elasticsearch")]
