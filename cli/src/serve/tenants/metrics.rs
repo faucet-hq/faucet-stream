@@ -53,21 +53,35 @@ pub fn record_connect_flow(provider: &str, outcome: &'static str) {
 
 /// Count connections by status across every tenant. Best-effort.
 pub async fn refresh_connection_gauges(state: &ServerState) {
-    let history = state.history();
-    let Ok(tenants) = history.tenant_list().await else {
+    let Ok((active, reauth)) = state.history().connection_status_counts().await else {
         return;
     };
-    let (mut active, mut reauth) = (0u64, 0u64);
-    for t in tenants {
-        if let Ok(conns) = history.connection_list(&t.id).await {
-            for c in conns {
-                match c.status {
-                    crate::serve::history::tenants::ConnectionStatus::Active => active += 1,
-                    crate::serve::history::tenants::ConnectionStatus::NeedsReauth => reauth += 1,
-                }
-            }
-        }
-    }
     gauge!("faucet_serve_connections", "status" => "active").set(active as f64);
     gauge!("faucet_serve_connections", "status" => "needs_reauth").set(reauth as f64);
+}
+
+static GAUGE_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAUGE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask for the connection gauges to be recounted (#1190, SERVE-API-L16). The
+/// caller is a connection write or a running pipeline's credential path, so it
+/// never waits: at most one background recount runs, and a request made while
+/// one runs makes it go round once more.
+pub fn request_connection_gauge_refresh(state: &ServerState) {
+    use std::sync::atomic::Ordering::SeqCst;
+    GAUGE_DIRTY.store(true, SeqCst);
+    if GAUGE_REFRESHING.swap(true, SeqCst) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            GAUGE_DIRTY.store(false, SeqCst);
+            refresh_connection_gauges(&state).await;
+            GAUGE_REFRESHING.store(false, SeqCst);
+            if !GAUGE_DIRTY.load(SeqCst) || GAUGE_REFRESHING.swap(true, SeqCst) {
+                break;
+            }
+        }
+    });
 }

@@ -725,6 +725,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A refusal that can clear leaves the submitted units reported (#1190,
+    /// SERVE-API-L21); a permanent one is still an error.
+    #[test]
+    fn only_refusals_that_can_clear_leave_a_resumable_answer() {
+        assert!(resumable_refusal(&ServeError::Draining));
+        assert!(resumable_refusal(&ServeError::Unavailable("x".into())));
+        assert!(resumable_refusal(&ServeError::TooManyRequests("x".into())));
+        assert!(resumable_refusal(&ServeError::Unprocessable {
+            message: "x".into(),
+            details: None
+        }));
+        assert!(!resumable_refusal(&ServeError::Forbidden("x".into())));
+        assert!(!resumable_refusal(&ServeError::NotFound));
+        assert!(!resumable_refusal(&ServeError::Conflict("x".into())));
+    }
+
     #[test]
     fn unit_names_differ_between_ranges() {
         let a = unit_run_name("orders", &range_hash("a"), "20260615T000000Z");

@@ -33,6 +33,7 @@ pub mod policies;
 pub mod pools;
 pub mod preview;
 pub mod rbac;
+pub mod read_cache;
 pub mod references;
 pub mod registry;
 pub mod rollback_intents;

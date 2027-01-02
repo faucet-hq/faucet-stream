@@ -548,6 +548,22 @@ pub async fn active_runs(
     Ok(page.runs.len())
 }
 
+/// How many runs of `tenant` are queued, pending, running or sharded, for a
+/// display: one grouped count, not a listing of whole run records (#1190,
+/// SERVE-API-L12). Admission keeps [`active_runs`], which decides.
+pub async fn active_run_count(state: &ServerState, tenant: &str) -> Result<usize, ServeError> {
+    let counts = state
+        .history()
+        .count_by_status(&ListFilter {
+            status: ACTIVE_STATUSES.to_vec(),
+            tenant: Some(tenant.to_string()),
+            ..Default::default()
+        })
+        .await
+        .map_err(store_err)?;
+    Ok(usize::try_from(counts.values().sum::<u64>()).unwrap_or(usize::MAX))
+}
+
 /// Persists an `oauth2_refresh` connection's rotated refresh token back into
 /// its sealed record, so the next run — on any cluster instance — uses it.
 struct ConnectionTokenStore {
@@ -996,7 +1012,7 @@ async fn mark_failed_grant(
         reason,
         "tenant connection needs re-authorization"
     );
-    metrics::refresh_connection_gauges(state).await;
+    metrics::request_connection_gauge_refresh(state);
     let mut actor = AuthContext::system("tenants");
     actor.tenant = Some(tenant.to_string());
     crate::serve::audit::write_target(
@@ -1318,12 +1334,26 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     // Everything keyed by a run goes before the run records themselves: a
     // retry after a failure here enumerates the runs again, so it still finds
     // their logs, shipping state and catalog entries (#1168 R266).
-    for id in &run_ids {
-        history
-            .delete_run_logs_through(id, u64::MAX - 1)
-            .await
-            .map_err(store_err)?;
-        history.log_ship_forget(id).await.map_err(store_err)?;
+    // Concurrency 8 over chunks of 500 runs: the same statements as a serial
+    // walk, so a crash part-way leaves what a retry enumerates again (#1190,
+    // SERVE-API-L32).
+    use futures::StreamExt as _;
+    for chunk in run_ids.chunks(DELETE_CHUNK) {
+        let done: Vec<Result<(), ServeError>> = futures::stream::iter(chunk.to_vec())
+            .map(|id| {
+                let history = history.clone();
+                async move {
+                    history
+                        .delete_run_logs_through(&id, u64::MAX - 1)
+                        .await
+                        .map_err(store_err)?;
+                    history.log_ship_forget(&id).await.map_err(store_err)
+                }
+            })
+            .buffer_unordered(DELETE_CONCURRENCY)
+            .collect()
+            .await;
+        done.into_iter().collect::<Result<Vec<_>, _>>()?;
     }
 
     let purged = history
@@ -1337,26 +1367,48 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     report.catalog_edges = purged.edges;
     report.catalog_config_snapshots = purged.config_snapshots;
 
-    for id in &run_ids {
-        if matches!(
-            history.delete(id).await.map_err(store_err)?,
-            crate::serve::history::DeleteOutcome::Deleted
-        ) {
-            report.runs += 1;
+    for chunk in run_ids.chunks(DELETE_CHUNK) {
+        let done: Vec<Result<bool, ServeError>> = futures::stream::iter(chunk.to_vec())
+            .map(|id| {
+                let history = history.clone();
+                async move {
+                    Ok(matches!(
+                        history.delete(&id).await.map_err(store_err)?,
+                        crate::serve::history::DeleteOutcome::Deleted
+                    ))
+                }
+            })
+            .buffer_unordered(DELETE_CONCURRENCY)
+            .collect()
+            .await;
+        for deleted in done {
+            if deleted? {
+                report.runs += 1;
+            }
         }
     }
 
-    let changes = history
-        .change_list(&crate::serve::changes::ChangeListFilter {
-            tenant: Some(tenant.to_string()),
-            limit: usize::MAX,
-            ..Default::default()
-        })
-        .await
-        .map_err(store_err)?;
-    for c in changes {
-        if history.change_delete(&c.id).await.map_err(store_err)? {
-            report.change_requests += 1;
+    // Change requests, 500 at a time: a deleted page is gone from the next
+    // listing, and a page that deletes nothing ends the walk.
+    loop {
+        let changes = history
+            .change_list(&crate::serve::changes::ChangeListFilter {
+                tenant: Some(tenant.to_string()),
+                limit: DELETE_CHUNK,
+                ..Default::default()
+            })
+            .await
+            .map_err(store_err)?;
+        let listed = changes.len();
+        let mut removed = 0usize;
+        for c in changes {
+            if history.change_delete(&c.id).await.map_err(store_err)? {
+                removed += 1;
+            }
+        }
+        report.change_requests += removed;
+        if removed == 0 || listed < DELETE_CHUNK {
+            break;
         }
     }
     report.policy_versions = history
@@ -1384,8 +1436,21 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     }
 
     let rt = state.tenants();
+    // One state store per distinct recorded spec, not one per key.
+    let mut stores: std::collections::HashMap<
+        Option<String>,
+        Result<Arc<dyn faucet_core::StateStore>, String>,
+    > = std::collections::HashMap::new();
     for r in history.tenant_state_refs(tenant).await.map_err(store_err)? {
-        match delete_state_key(rt.vault.as_deref(), &r).await {
+        if !stores.contains_key(&r.spec) {
+            let built = open_state_store(rt.vault.as_deref(), &r).await;
+            stores.insert(r.spec.clone(), built);
+        }
+        let outcome = match &stores[&r.spec] {
+            Ok(store) => delete_state_key(store.as_ref(), &r).await,
+            Err(why) => Err(why.clone()),
+        };
+        match outcome {
             Ok(()) => report.state_keys_deleted += 1,
             Err(why) => report
                 .state_keys_not_deleted
@@ -1395,7 +1460,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
 
     history.tenant_delete(tenant).await.map_err(store_err)?;
     secrets::clear_tenant(tenant);
-    metrics::refresh_connection_gauges(state).await;
+    metrics::request_connection_gauge_refresh(state);
     Ok(report)
 }
 
@@ -1424,11 +1489,25 @@ async fn delete_dataset_trigger_state(
     Ok(deleted)
 }
 
-async fn delete_state_key(vault: Option<&Vault>, r: &TenantStateRef) -> Result<(), String> {
+/// The state store a recorded spec names.
+async fn open_state_store(
+    vault: Option<&Vault>,
+    r: &TenantStateRef,
+) -> Result<Arc<dyn faucet_core::StateStore>, String> {
     let spec = decode_state_spec(vault, r.spec.as_deref(), &r.tenant)?;
-    let store = crate::state::build_state_store(&spec)
+    crate::state::build_state_store(&spec)
         .await
-        .map_err(|e| format!("building its state store: {e}"))?;
+        .map_err(|e| format!("building its state store: {e}"))
+}
+
+/// Runs deleted at once, and runs per chunk, when a tenant is deleted.
+const DELETE_CONCURRENCY: usize = 8;
+const DELETE_CHUNK: usize = 500;
+
+async fn delete_state_key(
+    store: &dyn faucet_core::StateStore,
+    r: &TenantStateRef,
+) -> Result<(), String> {
     let mut keys = vec![r.key.clone()];
     let base = faucet_core::StateKey::from_rendered(r.key.as_str());
     keys.extend(
@@ -3463,7 +3542,8 @@ mod tests {
             spec: Some(format!("plain:{spec}")),
             store: None,
         };
-        delete_state_key(None, &r).await.unwrap();
+        let opened = open_state_store(None, &r).await.unwrap();
+        delete_state_key(opened.as_ref(), &r).await.unwrap();
         for k in [
             key.to_string(),
             format!("{key}::__sla__"),
@@ -3474,6 +3554,6 @@ mod tests {
             assert_eq!(store.get(&k).await.unwrap(), None, "{k}");
         }
         let unrecorded = TenantStateRef { spec: None, ..r };
-        assert!(delete_state_key(None, &unrecorded).await.is_err());
+        assert!(open_state_store(None, &unrecorded).await.is_err());
     }
 }

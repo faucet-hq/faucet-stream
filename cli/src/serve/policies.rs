@@ -1571,11 +1571,13 @@ fn sink_attribute_maps(doc: &Value) -> Vec<Vec<String>> {
 /// Refusals in the last 7 days, split by phase.
 pub async fn refusal_counts(state: &ServerState, tenant: Option<&str>) -> Value {
     let since = Utc::now() - chrono::Duration::days(7);
-    let list = refusals(state, tenant, Some(since), 10_000)
+    // Counted in the history (SQL `COUNT`), never by loading the rows (#1190, SERVE-API-L15).
+    let (total, submit) = state
+        .history()
+        .policy_refusal_counts(tenant, since)
         .await
         .unwrap_or_default();
-    let submit = list.iter().filter(|r| r.phase == "submit").count();
-    json!({ "total": list.len(), "submit": submit, "runtime": list.len() - submit })
+    json!({ "total": total, "submit": submit, "runtime": total.saturating_sub(submit) })
 }
 
 #[cfg(test)]

@@ -711,7 +711,7 @@ async fn complete(
         }
         return Err(e);
     }
-    super::metrics::refresh_connection_gauges(state).await;
+    super::metrics::request_connection_gauge_refresh(state);
     Ok(())
 }
 

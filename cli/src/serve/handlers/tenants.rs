@@ -110,7 +110,7 @@ async fn view(state: &ServerState, mut tenant: TenantRecord) -> Result<TenantVie
         .iter()
         .map(ConnectionView::from)
         .collect();
-    let active_runs = tenants::active_runs(state, &tenant.id, 1000).await?;
+    let active_runs = tenants::active_run_count(state, &tenant.id).await?;
     Ok(TenantView {
         tenant,
         connections,
@@ -208,13 +208,25 @@ pub async fn list_tenants(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
 ) -> Result<Json<Vec<TenantView>>, ServeError> {
-    let mut out = Vec::new();
-    for t in state.history().tenant_list().await.map_err(store_err)? {
-        if actor.sees_tenant(Some(&t.id)) {
-            out.push(view(&state, t).await?);
-        }
-    }
-    Ok(Json(out))
+    use futures::StreamExt;
+    let visible: Vec<TenantRecord> = state
+        .history()
+        .tenant_list()
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .filter(|t| actor.sees_tenant(Some(&t.id)))
+        .collect();
+    // Each view costs a few reads: bounded concurrency, order kept (#1190, SERVE-API-L12).
+    let views: Vec<Result<TenantView, ServeError>> = futures::stream::iter(visible)
+        .map(|t| {
+            let state = state.clone();
+            async move { view(&state, t).await }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    Ok(Json(views.into_iter().collect::<Result<Vec<_>, _>>()?))
 }
 
 pub async fn get_tenant(
@@ -461,7 +473,7 @@ async fn store_connection(
         name,
         tenants::secrets::collect_secret_values(&provider),
     );
-    tenants::metrics::refresh_connection_gauges(state).await;
+    tenants::metrics::request_connection_gauge_refresh(state);
     crate::serve::audit::write_target(
         state,
         &for_tenant(actor, tenant),
@@ -537,7 +549,7 @@ pub async fn delete_connection(
         return Err(ServeError::NotFound);
     }
     tenants::secrets::clear_connection(&tenant, &name);
-    tenants::metrics::refresh_connection_gauges(&state).await;
+    tenants::metrics::request_connection_gauge_refresh(&state);
     crate::serve::audit::write_target(
         &state,
         &for_tenant(&actor, &tenant),

@@ -411,9 +411,7 @@ pub async fn test_version(
         missing_companions: trace.missing,
         instance: crate::template_tests::trust::server_policy().map(|p| p.instance),
     };
-    store
-        .template_record_test(&result)
-        .await
+    crate::templates::touched(store.template_record_test(&result).await)
         .map_err(|e| crate::templates::store::registry_err("template test result write", e))?;
     crate::templates::metrics::record_test(result.passed);
     tracing::info!(

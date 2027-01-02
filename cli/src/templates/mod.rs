@@ -72,6 +72,22 @@ pub use store::{
 
 use crate::error::{CliError, CliResult};
 
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Passes a registry write's result through and marks the registry as changed,
+/// whether the write succeeded or not (an unknown outcome is a change too), so
+/// list caches rebuild at once (#1190, SERVE-API-M5).
+pub fn touched<T>(result: T) -> T {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+
+/// How many registry writes this process has made; a cache keyed by it is
+/// stale the moment a local write lands.
+pub fn generation() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Strip comments from a stored template body and re-emit it as canonical YAML.
 /// The YAML parser reads JSON too (JSON ⊂ YAML), so a JSON-format template
 /// normalizes to YAML as well; `${param.*}` tokens are plain strings and pass

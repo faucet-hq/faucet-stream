@@ -154,6 +154,8 @@ struct Inner {
     /// longer renewed, so orphan recovery clears them.
     forgotten_runs: std::sync::Mutex<std::collections::BTreeSet<String>>,
     lease_ttl: std::time::Duration,
+    /// Short-lived display-read caches (#1190, SERVE-API-M5).
+    caches: crate::serve::read_cache::Caches,
 }
 
 impl ServerState {
@@ -232,8 +234,14 @@ impl ServerState {
                 finalize_pass: tokio::sync::Mutex::new(()),
                 forgotten_runs: Default::default(),
                 lease_ttl: config.lease_ttl,
+                caches: Default::default(),
             }),
         }
+    }
+
+    /// The display-read caches (#1190, SERVE-API-M5). Never back a decision.
+    pub fn caches(&self) -> &crate::serve::read_cache::Caches {
+        &self.inner.caches
     }
 
     /// Whether `kind` actions must go through an approved change request

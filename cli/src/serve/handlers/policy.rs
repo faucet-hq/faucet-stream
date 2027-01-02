@@ -149,13 +149,34 @@ pub async fn get_policy(
     let persistent = state.persistent_history();
     let editable = actor.role == Role::Admin && layer.source == PolicySource::Server && persistent;
     let summary = match &layer.spec {
-        Some(spec) => json!({
-            "rules": spec.rules.len(),
-            "labels": spec.classifications.iter().map(|c| c.label.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
-            "value_detectors": spec.has_value_detectors(),
-            "sinks_with_attributes": policies::sink_attributes(&state).await,
-            "columns_seen": policies::columns_seen(&state, spec).await,
-        }),
+        Some(spec) => {
+            // Two of the summary's members scan the catalog and the template
+            // registry: computed once per 30 s per policy content, shared by
+            // every reader (#1190, SERVE-API-L15). A display value only.
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                serde_json::to_string(spec).unwrap_or_default().hash(&mut h);
+                format!("policy-summary:{:x}", h.finish())
+            };
+            let expensive = state
+                .caches()
+                .policy_summary
+                .get(key, 0, || async {
+                    Ok::<_, ServeError>(json!({
+                        "sinks_with_attributes": policies::sink_attributes(&state).await,
+                        "columns_seen": policies::columns_seen(&state, spec).await,
+                    }))
+                })
+                .await?;
+            json!({
+                "rules": spec.rules.len(),
+                "labels": spec.classifications.iter().map(|c| c.label.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
+                "value_detectors": spec.has_value_detectors(),
+                "sinks_with_attributes": expensive["sinks_with_attributes"],
+                "columns_seen": expensive["columns_seen"],
+            })
+        }
         None => Value::Null,
     };
     Ok(Json(json!({

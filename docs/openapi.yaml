@@ -2496,6 +2496,41 @@ paths:
                         max_concurrent: { type: integer }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /v1/nav/counts:
+    get:
+      summary: Sidebar badge counts
+      description: >
+        The console sidebar's numbers in one read (#1190): `runs_active`,
+        `changes_pending`, `schedules`, `feeds`, `datasets`, `templates`,
+        `tenants`. A value is `null` when the principal may not read that
+        resource, the feature is not built in, or its source failed. Cached for
+        five seconds per tenant scope and role. Requires `RunRead` (viewer); a
+        tenant-scoped principal gets only its own tenant's runs, changes,
+        schedules and feeds, and `null` for the server-wide counts. Not audited
+        when allowed (it is polled); a 403 denial is audited as `nav.counts`.
+      operationId: getNavCounts
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: tenant, in: query, required: false, schema: { type: string }, description: "Count only this tenant's resources; forced for a tenant-scoped principal." }
+      responses:
+        "200":
+          description: The counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs_active: { type: integer, nullable: true }
+                  changes_pending: { type: integer, nullable: true }
+                  schedules: { type: integer, nullable: true }
+                  feeds: { type: integer, nullable: true }
+                  datasets: { type: integer, nullable: true }
+                  templates: { type: integer, nullable: true }
+                  tenants: { type: integer, nullable: true }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: A tenant-scoped principal named another tenant }
   /v1/overview:
     get:
       summary: Fleet overview
@@ -3343,7 +3378,12 @@ paths:
         `stable` / `previous` / `newest`, channel pointers). Bodies are omitted —
         fetch one with `GET /v1/templates/{id}`. `?kind=` narrows to source
         templates, sink templates, or complete pipelines. Requires the
-        `TemplateRead` permission (viewer).
+        `TemplateRead` permission (viewer). The list is a display read served
+        from a five-second cache that a registry write made through this server
+        empties at once; a change made on another replica can take up to five
+        seconds to show (`GET /v1/templates/{id}` and every trigger read the
+        store directly). `?view=launches` answers `{launches: [...]}` instead:
+        the newest launch-log rows across templates.
       operationId: listTemplates
       security: [{ bearerAuth: [] }]
       parameters:
@@ -3352,6 +3392,16 @@ paths:
           required: false
           schema: { type: string, enum: [source-template, sink-template, deployment, pipeline] }
           description: Return only templates of this kind.
+        - name: view
+          in: query
+          required: false
+          schema: { type: string, enum: [launches] }
+          description: "`launches` returns the newest launches across templates (`{id, seq, version, launched_at, launched_by, ...}` each) instead of the summaries."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+          description: Rows of `?view=launches`.
       responses:
         "200":
           description: The template summaries.

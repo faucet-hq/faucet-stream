@@ -216,7 +216,7 @@ pub struct FailingTemplate {
     pub failed_cases: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ReauthConnection {
     pub tenant: String,
     pub name: String,
@@ -225,7 +225,7 @@ pub struct ReauthConnection {
 }
 
 /// One attention group: how many, and the first [`ATTENTION_LIMIT`].
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AttentionGroup<T> {
     pub count: usize,
     /// More exist than were counted.
@@ -376,10 +376,17 @@ async fn attention(state: &ServerState, actor: &AuthContext, tenant: Option<&str
     }
     #[cfg(feature = "tenants")]
     {
-        out.connections_needing_reauth = soft(
-            "connections_needing_reauth",
-            reauth_connections(state, tenant).await,
-        );
+        // Read once per 10 s per tenant scope, shared by every open Overview
+        // (#1190, SERVE-API-L10): a display value.
+        let cached = state
+            .caches()
+            .reauth
+            .get(tenant.unwrap_or("*").to_string(), 0, || {
+                reauth_connections(state, tenant)
+            })
+            .await
+            .map(|g| g.as_ref().clone());
+        out.connections_needing_reauth = soft("connections_needing_reauth", cached);
     }
     out
 }

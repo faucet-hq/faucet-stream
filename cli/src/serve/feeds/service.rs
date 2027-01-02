@@ -1101,6 +1101,24 @@ pub async fn list(
     Ok(list_page(state, actor, tenant, &all).await?.0)
 }
 
+/// How many feeds `actor` sees for `tenant` (`None` = every tenant's and the
+/// server's for an unscoped principal), without building a view of each: a
+/// sidebar badge reads this (#1190, SERVE-API-M4).
+pub async fn count(
+    state: &ServerState,
+    actor: &AuthContext,
+    tenant: Option<&str>,
+) -> Result<usize, ServeError> {
+    let everyone = actor.tenant.is_none() && tenant.is_none();
+    let tenant = scope(actor, tenant)?;
+    Ok(listed(state)
+        .await?
+        .feeds
+        .iter()
+        .filter(|f| everyone || f.tenant() == tenant.as_deref())
+        .count())
+}
+
 /// One page of the feeds `actor` sees for `tenant`, ordered by tenant and
 /// name, and where the next page starts. `tenant` [`ALL_TENANTS`] lists the
 /// server's feeds and every tenant's for a principal that is not confined

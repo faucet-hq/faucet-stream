@@ -2326,11 +2326,9 @@ async fn execute_template_delete(
     plan: &ChangePlan,
 ) -> Result<(Option<String>, Option<TemplateOutcome>), ServeError> {
     let target = planned_version(plan, "delete");
-    let removed = state
-        .history()
-        .template_delete(&body.id, target)
-        .await
-        .map_err(ServeError::from)?;
+    let removed =
+        crate::templates::touched(state.history().template_delete(&body.id, target).await)
+            .map_err(ServeError::from)?;
     if removed == 0 {
         return Err(ServeError::NotFound);
     }

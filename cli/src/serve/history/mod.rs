@@ -2493,6 +2493,51 @@ pub trait RunHistory: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// How many `policy.denied` audit rows exist since `since` (for `tenant`
+    /// when given), as `(total, submit_phase)` (#1190, SERVE-API-L15). Template
+    /// parameter refusals are not data-flow decisions and are left out. The
+    /// default lists the rows; the SQL backends count in the database.
+    async fn policy_refusal_counts(
+        &self,
+        tenant: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> Result<(usize, usize), HistoryError> {
+        let entries = self
+            .list_audit(&AuditFilter {
+                action: Some("policy.denied".into()),
+                tenant: tenant.map(str::to_string),
+                since: Some(since),
+                limit: usize::MAX / 2,
+                ..Default::default()
+            })
+            .await?;
+        let mut total = 0;
+        let mut submit = 0;
+        for e in entries
+            .iter()
+            .filter(|e| e.target.as_deref() != Some("template params"))
+        {
+            total += 1;
+            let phase = e
+                .detail
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                .and_then(|d| d.get("phase").and_then(|p| p.as_str().map(str::to_string)))
+                .unwrap_or_else(|| {
+                    if e.principal == "runtime" {
+                        "runtime"
+                    } else {
+                        "submit"
+                    }
+                    .to_string()
+                });
+            if phase == "submit" {
+                submit += 1;
+            }
+        }
+        Ok((total, submit))
+    }
+
     /// One audit record by id (#998); `None` once purged. Default: none.
     async fn get_audit(&self, id: &str) -> Result<Option<AuditEntry>, HistoryError> {
         let _ = id;
@@ -3125,6 +3170,22 @@ pub trait RunHistory: Send + Sync {
     ) -> Result<Vec<tenants::ConnectionRecord>, HistoryError> {
         let _ = tenant;
         Ok(Vec::new())
+    }
+
+    /// Connections across every tenant as `(active, needs_reauth)` (#1190,
+    /// SERVE-API-L16). The default walks every tenant; the SQL backends count
+    /// in one grouped statement.
+    async fn connection_status_counts(&self) -> Result<(u64, u64), HistoryError> {
+        let (mut active, mut reauth) = (0u64, 0u64);
+        for t in self.tenant_list().await? {
+            for c in self.connection_list(&t.id).await? {
+                match c.status {
+                    tenants::ConnectionStatus::Active => active += 1,
+                    tenants::ConnectionStatus::NeedsReauth => reauth += 1,
+                }
+            }
+        }
+        Ok((active, reauth))
     }
 
     /// Delete one connection. Returns whether it existed. Default: `false`.

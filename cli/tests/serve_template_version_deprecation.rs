@@ -308,3 +308,107 @@ async fn a_backend_without_version_deprecation_gets_safe_defaults() {
             .is_empty()
     );
 }
+
+/// The list views share a short cache and a launches view (#1190,
+/// SERVE-API-M5): a write made through this server shows at once, and the
+/// launches view returns the newest launch first.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_template_list_is_cached_but_never_behind_a_local_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client, base) = start(free_port(), None).await;
+    let list = || {
+        let client = client.clone();
+        let url = format!("{base}/v1/templates");
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let r = client
+        .post(format!("{base}/v1/templates"))
+        .json(&json!({ "config": pipeline(dir.path(), 1), "launch": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let first = list().await;
+    assert_eq!(first["templates"][0]["state"]["stable"], 1, "{first}");
+
+    let r = client
+        .post(format!("{base}/v1/templates"))
+        .json(&json!({ "config": pipeline(dir.path(), 2) }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let second = list().await;
+    assert_eq!(
+        second["templates"][0]["version"], 2,
+        "a register shows at once: {second}"
+    );
+
+    let r = client
+        .post(format!("{base}/v1/templates/orders/launch"))
+        .json(&json!({ "version": 2 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let third = list().await;
+    assert_eq!(
+        third["templates"][0]["state"]["stable"], 2,
+        "a launch shows at once: {third}"
+    );
+
+    let launches: Value = client
+        .get(format!("{base}/v1/templates?view=launches&limit=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = launches["launches"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{launches}");
+    assert_eq!(rows[0]["id"], "orders");
+    assert_eq!(rows[0]["version"], 2, "newest launch first: {launches}");
+    let all: Value = client
+        .get(format!("{base}/v1/templates?view=launches"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["launches"].as_array().unwrap().len(), 2, "{all}");
+    let bad = client
+        .get(format!("{base}/v1/templates?view=nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    let a: Value = client
+        .get(format!("{base}/v1/templates/matrix"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: Value = client
+        .get(format!("{base}/v1/templates/matrix"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a, b, "the composed matrix is stable across requests");
+}

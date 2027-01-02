@@ -370,11 +370,109 @@ fn sync_info(_state: &ServerState) -> Option<SyncInfo> {
     None
 }
 
-/// `GET /v1/templates` query: `?kind=source-template|sink-template|pipeline`.
+/// `GET /v1/templates` query: `?kind=source-template|sink-template|pipeline`,
+/// `?view=launches&limit=N` for the newest launches across templates.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListQuery {
     #[serde(default)]
     pub kind: Option<crate::hub::TemplateKind>,
+}
+
+/// `GET /v1/templates?view=launches&limit=N` (read beside [`ListQuery`]).
+#[derive(Debug, Default, Deserialize)]
+pub struct ViewQuery {
+    #[serde(default)]
+    pub view: Option<ListView>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// The alternative shapes of `GET /v1/templates`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ListView {
+    /// The newest launch-log rows across templates.
+    Launches,
+}
+
+/// The template list every list view shares: assembled with bounded
+/// concurrency and cached for a few seconds, invalidated at once by a write
+/// made through this process. A display read only; nothing that decides
+/// (trigger, launch, gate) reads it (#1190, SERVE-API-M5).
+pub(crate) async fn cached_list(
+    state: &ServerState,
+) -> Result<std::sync::Arc<Vec<TemplateSummary>>, ServeError> {
+    let store = store(state);
+    state
+        .caches()
+        .templates
+        .get(crate::templates::generation(), || async {
+            crate::templates::list_with_state(&store)
+                .await
+                .map_err(map_err)
+        })
+        .await
+}
+
+/// Most launch rows `?view=launches` returns.
+const LAUNCHES_MAX: usize = 200;
+const LAUNCHES_DEFAULT: usize = 20;
+
+/// One launch row of `?view=launches`: the template it belongs to and the log entry.
+#[derive(Debug, Serialize)]
+pub struct LaunchRow {
+    pub id: String,
+    #[serde(flatten)]
+    pub launch: crate::serve::history::templates::LaunchRecord,
+}
+
+/// `GET /v1/templates?view=launches` → 200. The newest `limit` (default 20,
+/// at most 200) launches across every launched template, newest first.
+async fn list_launches(
+    state: &ServerState,
+    limit: Option<usize>,
+) -> Result<Json<Value>, ServeError> {
+    use futures::StreamExt;
+    let limit = limit.unwrap_or(LAUNCHES_DEFAULT).clamp(1, LAUNCHES_MAX);
+    let all = cached_list(state).await?;
+    let store = store(state);
+    let ids: Vec<String> = all
+        .iter()
+        .filter(|t| t.state.as_ref().is_some_and(|s| s.stable.is_some()))
+        .map(|t| t.id.clone())
+        .collect();
+    let per: Vec<Result<Vec<LaunchRow>, ServeError>> = futures::stream::iter(ids)
+        .map(|id| {
+            let store = store.clone();
+            async move {
+                let launches = store
+                    .template_launches(&id)
+                    .await
+                    .map_err(ServeError::from)?;
+                Ok(launches
+                    .into_iter()
+                    .map(|launch| LaunchRow {
+                        id: id.clone(),
+                        launch,
+                    })
+                    .collect())
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    let mut rows = Vec::new();
+    for p in per {
+        rows.extend(p?);
+    }
+    rows.sort_by(|a, b| {
+        b.launch
+            .launched_at
+            .cmp(&a.launch.launched_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows.truncate(limit);
+    Ok(Json(serde_json::json!({ "launches": rows })))
 }
 
 /// `GET /v1/templates` → 200. Latest version of each registered template,
@@ -383,9 +481,7 @@ pub async fn list_templates(
     State(state): State<ServerState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ListResponse>, ServeError> {
-    let mut templates = crate::templates::list_with_state(&store(&state))
-        .await
-        .map_err(map_err)?;
+    let mut templates = cached_list(&state).await?.as_ref().clone();
     if let Some(kind) = query.kind {
         templates.retain(|t| t.kind == kind);
     }
@@ -398,6 +494,21 @@ pub async fn list_templates(
     }))
 }
 
+/// The `GET /v1/templates` route: the list, or `?view=launches`.
+pub async fn templates_index(
+    State(state): State<ServerState>,
+    Query(query): Query<ListQuery>,
+    Query(view): Query<ViewQuery>,
+) -> Result<axum::response::Response, ServeError> {
+    use axum::response::IntoResponse;
+    if view.view == Some(ListView::Launches) {
+        return Ok(list_launches(&state, view.limit).await?.into_response());
+    }
+    Ok(list_templates(State(state), Query(query))
+        .await?
+        .into_response())
+}
+
 // ── GET /v1/templates/matrix ────────────────────────────────────────────────
 
 /// `GET /v1/templates/matrix` → 200. Composes every registered
@@ -407,37 +518,85 @@ pub async fn list_templates(
 /// `faucet template run … --sink …` invocation. Static route, matched ahead
 /// of `{id}`, so no template can be addressed as `matrix`.
 pub async fn template_matrix(State(state): State<ServerState>) -> Result<Json<Value>, ServeError> {
+    use futures::StreamExt;
     let store = store(&state);
-    let templates = crate::templates::list_with_state(&store)
-        .await
-        .map_err(map_err)?;
+    let templates = cached_list(&state).await?;
+    // What an unpinned trigger would compose: the launched build, else the tip.
+    let hub: Vec<(String, crate::hub::TemplateKind, u32)> = templates
+        .iter()
+        .filter(|t| t.kind.is_hub())
+        .map(|t| {
+            let version = t.state.as_ref().and_then(|s| s.stable).unwrap_or(t.version);
+            (t.id.clone(), t.kind, version)
+        })
+        .collect();
+    let records: Vec<Result<Option<TemplateRecord>, ServeError>> =
+        futures::stream::iter(hub.clone())
+            .map(|(id, _, version)| {
+                let store = store.clone();
+                async move {
+                    store
+                        .template_get(&id, Some(version))
+                        .await
+                        .map_err(ServeError::from)
+                }
+            })
+            .buffered(8)
+            .collect()
+            .await;
+    let mut inputs = Vec::new();
+    for ((id, kind, _), rec) in hub.iter().zip(records) {
+        if let Some(rec) = rec? {
+            inputs.push((id.clone(), *kind, rec));
+        }
+    }
+    // The key is a digest of every input, so a hit is valid by construction:
+    // any version, body or launch change changes it, and no TTL decides.
+    let key = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for (id, kind, rec) in &inputs {
+            h.update(id.as_bytes());
+            h.update([0]);
+            h.update(format!("{kind:?}:{}", rec.version).as_bytes());
+            h.update([0]);
+            h.update(rec.body.as_bytes());
+            h.update([1]);
+        }
+        format!("{:x}", h.finalize())
+    };
+    let index = state
+        .caches()
+        .matrix
+        .get(key, 0, || async move {
+            tokio::task::spawn_blocking(move || compose_matrix(inputs))
+                .await
+                .map_err(|e| ServeError::Internal(format!("matrix composition failed: {e}")))?
+        })
+        .await?;
+    Ok(Json(index.as_ref().clone()))
+}
+
+/// The CPU-bound half of `GET /v1/templates/matrix`: every source x sink
+/// pairing is composed, so it runs off the async threads.
+fn compose_matrix(
+    inputs: Vec<(String, crate::hub::TemplateKind, TemplateRecord)>,
+) -> Result<Value, ServeError> {
     let mut sources = Vec::new();
     let mut sinks = Vec::new();
-    for t in templates {
-        if !t.kind.is_hub() {
-            continue;
-        }
-        // What an unpinned trigger would compose: the launched build, else the tip.
-        let version = t.state.as_ref().and_then(|s| s.stable).unwrap_or(t.version);
-        let Some(rec) = store
-            .template_get(&t.id, Some(version))
-            .await
-            .map_err(ServeError::from)?
-        else {
-            continue;
-        };
+    for (id, kind, rec) in inputs {
         let doc = crate::templates::parse_body(&rec.body, rec.format).map_err(map_err)?;
-        let path = std::path::PathBuf::from(&t.id);
-        match t.kind {
+        let path = std::path::PathBuf::from(&id);
+        match kind {
             crate::hub::TemplateKind::SourceTemplate => {
                 let s: crate::hub::SourceTemplate = serde_json::from_value(doc).map_err(|e| {
-                    ServeError::Internal(format!("stored source-template '{}': {e}", t.id))
+                    ServeError::Internal(format!("stored source-template '{id}': {e}"))
                 })?;
                 sources.push((path, s));
             }
             crate::hub::TemplateKind::SinkTemplate => {
                 let k: crate::hub::SinkTemplate = serde_json::from_value(doc).map_err(|e| {
-                    ServeError::Internal(format!("stored sink-template '{}': {e}", t.id))
+                    ServeError::Internal(format!("stored sink-template '{id}': {e}"))
                 })?;
                 sinks.push((path, k));
             }
@@ -483,7 +642,7 @@ pub async fn template_matrix(State(state): State<ServerState>) -> Result<Json<Va
             }
         }
     }
-    Ok(Json(index))
+    Ok(index)
 }
 
 // ── GET /v1/templates/{id} ──────────────────────────────────────────────────
