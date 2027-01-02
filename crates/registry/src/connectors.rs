@@ -2465,7 +2465,11 @@ pub fn validate_source_config(kind: &str, name: &str, config: Value) -> Registry
             })
         }
         #[cfg(feature = "source-sqlite")]
-        "sqlite" => check::<faucet_source_sqlite::SqliteSourceConfig>("sqlite", name, config),
+        "sqlite" => {
+            check_with::<faucet_source_sqlite::SqliteSourceConfig, _, _>("sqlite", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "source-duckdb")]
         "duckdb" => check_with::<faucet_source_duckdb::DuckdbSourceConfig, _, _>(
             "duckdb",
@@ -2905,7 +2909,11 @@ pub fn validate_sink_config(kind: &str, name: &str, config: Value) -> RegistryRe
             })
         }
         #[cfg(feature = "sink-sqlite")]
-        "sqlite" => check::<faucet_sink_sqlite::SqliteSinkConfig>("sqlite", name, config),
+        "sqlite" => {
+            check_with::<faucet_sink_sqlite::SqliteSinkConfig, _, _>("sqlite", name, config, |c| {
+                c.validate()
+            })
+        }
         #[cfg(feature = "sink-duckdb")]
         "duckdb" => check::<faucet_sink_duckdb::DuckdbSinkConfig>("duckdb", name, config),
         #[cfg(feature = "sink-sqs")]

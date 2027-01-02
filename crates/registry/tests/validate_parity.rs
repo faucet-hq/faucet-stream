@@ -10,7 +10,12 @@
     feature = "source-redis",
     feature = "sink-redis",
     feature = "sink-mongodb",
-    feature = "source-s3"
+    feature = "source-s3",
+    feature = "source-sftp",
+    feature = "source-parquet",
+    feature = "source-grpc",
+    feature = "source-sqlite",
+    feature = "sink-sqlite"
 ))]
 
 use std::time::Duration;
@@ -65,6 +70,64 @@ fn cases() -> Vec<Case> {
             kind: "s3",
             config: json!({"bucket": "b", "include": "["}),
             fragment: "S3 source",
+        },
+        Case {
+            sink: false,
+            kind: "sftp",
+            config: json!({
+                "host": "127.0.0.1",
+                "username": "u",
+                "type": "password",
+                "config": {"password": "p"},
+                "path": "/",
+                "max_listed_entries": 0,
+            }),
+            fragment: "max_listed_entries",
+        },
+        Case {
+            sink: false,
+            kind: "parquet",
+            config: json!({
+                "source": {"type": "local_path", "path": "x.parquet"},
+                "concurrency": 0,
+            }),
+            fragment: "concurrency must be > 0",
+        },
+        Case {
+            sink: false,
+            kind: "grpc",
+            config: json!({
+                "endpoint": "http://127.0.0.1:1",
+                "service_name": "s.S",
+                "method_name": "M",
+                "request": {},
+                "descriptor_set_path": "d.bin",
+                "auth": {"type": "none"},
+                "reconnect_initial_backoff": 0,
+            }),
+            fragment: "reconnect_initial_backoff",
+        },
+        Case {
+            sink: false,
+            kind: "sqlite",
+            config: json!({
+                "database_url": "sqlite::memory:",
+                "query": "SELECT 1",
+                "batch_size": 2_000_000,
+            }),
+            fragment: "exceeds maximum",
+        },
+        Case {
+            sink: true,
+            kind: "sqlite",
+            config: json!({
+                "database_url": "sqlite::memory:",
+                "table_name": "t",
+                "column_mapping": {"json": {"column": "data"}},
+                "write_mode": "upsert",
+                "key": ["id"],
+            }),
+            fragment: "requires column_mapping: auto_map",
         },
     ]
 }

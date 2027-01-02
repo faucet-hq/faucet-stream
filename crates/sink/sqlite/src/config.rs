@@ -173,6 +173,29 @@ impl SqliteSinkConfig {
 }
 
 impl SqliteSinkConfig {
+    /// The checks the constructor makes before it opens the database, so
+    /// `faucet validate` reports them instead of the first run.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::config::validate_pool_size(
+            "sqlite sink",
+            "max_connections",
+            self.max_connections,
+        )?;
+        self.write.validate()?;
+        if matches!(
+            self.write.write_mode,
+            faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
+        ) && !matches!(self.column_mapping, SqliteColumnMapping::AutoMap)
+        {
+            return Err(faucet_core::FaucetError::Config(
+                "sqlite sink: write_mode upsert/delete requires column_mapping: auto_map \
+                 (key columns must be real columns, not inside a JSON blob)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// What a failed batch write leaves behind (#737): each chunk is one transaction; keyed writes are one transaction.
     pub fn batch_atomicity(&self) -> faucet_core::BatchAtomicity {
         if self.write.dedups_by_key() || self.batch_size == 0 {

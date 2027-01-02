@@ -78,6 +78,13 @@ fn default_batch_size() -> usize {
 }
 
 impl SqliteSourceConfig {
+    /// The checks the constructor makes before it opens the database, so
+    /// `faucet validate` reports them instead of the first run.
+    pub fn validate(&self) -> Result<(), faucet_core::FaucetError> {
+        faucet_core::validate_batch_size(self.batch_size)?;
+        faucet_core::config::validate_pool_size("sqlite", "max_connections", self.max_connections)
+    }
+
     /// Create a new config with the required database URL and query.
     pub fn new(database_url: impl Into<String>, query: impl Into<String>) -> Self {
         Self {
