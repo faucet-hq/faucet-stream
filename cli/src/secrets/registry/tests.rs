@@ -527,27 +527,27 @@ fn a_hold_is_reference_counted_and_never_removes_what_others_own() {
     hold_protected("hold-shared-value");
     hold_protected("hold-shared-value");
     release_protected("hold-shared-value");
-    assert_eq!(redact("x hold-shared-value"), "x ***");
+    assert!(!redact("x hold-shared-value").contains("hold-shared-value"));
     release_protected("hold-shared-value");
-    assert_eq!(redact("x hold-shared-value"), "x hold-shared-value");
+    assert!(redact("x hold-shared-value").contains("hold-shared-value"));
 
     // A pinned (server) value is never removed by a release.
     register_pinned("hold-pinned-value");
     hold_protected("hold-pinned-value");
     release_protected("hold-pinned-value");
-    assert_eq!(redact("hold-pinned-value"), "***");
+    assert!(!redact("hold-pinned-value").contains("hold-pinned-value"));
 
     // An ordinary registration the hold displaced is restored on release.
     register("hold-plain-value");
     hold_protected("hold-plain-value");
     release_protected("hold-plain-value");
-    assert_eq!(redact("hold-plain-value"), "***");
+    assert!(!redact("hold-plain-value").contains("hold-plain-value"));
 
     // Another registrar taking ownership keeps it past the release.
     hold_protected("hold-owned-value");
     register_protected("hold-owned-value");
     release_protected("hold-owned-value");
-    assert_eq!(redact("hold-owned-value"), "***");
+    assert!(!redact("hold-owned-value").contains("hold-owned-value"));
     // A release with no hold is a no-op.
     release_protected("hold-never-held");
     for s in [

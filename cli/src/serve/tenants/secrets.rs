@@ -163,6 +163,15 @@ fn tenant_values_except(tenant: &str, name: &str) -> BTreeSet<String> {
 /// Check a provider spec about to be stored for `tenant`'s connection `name`
 /// against the limits (a refusal text names the limit).
 pub fn check_new_spec(tenant: &str, name: &str, spec: &Value) -> Result<(), String> {
+    check_new_spec_within(tenant, name, spec, MAX_TENANT_SECRET_FORMS)
+}
+
+fn check_new_spec_within(
+    tenant: &str,
+    name: &str,
+    spec: &Value,
+    tenant_budget: usize,
+) -> Result<(), String> {
     let size = serde_json::to_vec(spec).map(|b| b.len()).unwrap_or(0);
     if size > MAX_SPEC_BYTES {
         return Err(format!(
@@ -190,9 +199,9 @@ pub fn check_new_spec(tenant: &str, name: &str, spec: &Value) -> Result<(), Stri
     }
     let mut all = tenant_values_except(tenant, name);
     all.extend(values);
-    if all.len() > MAX_TENANT_SECRET_FORMS {
+    if all.len() > tenant_budget {
         return Err(format!(
-            "credential capacity reached for tenant '{tenant}' ({MAX_TENANT_SECRET_FORMS} \
+            "credential capacity reached for tenant '{tenant}' ({tenant_budget} \
              distinct credential values across its connections); delete a connection first"
         ));
     }
@@ -295,20 +304,17 @@ mod tests {
 
     #[test]
     fn the_per_tenant_budget_refuses_only_that_tenants_creates() {
-        let held: Vec<String> = (0..MAX_TENANT_SECRET_FORMS)
-            .map(|i| format!("m1-budget-value-{i:06}"))
-            .collect();
-        // Fill one tenant's budget across connections (32 per spec is the
-        // per-spec cap, so spread it over several names).
-        for (n, chunk) in held.chunks(MAX_VALUES_PER_CONNECTION).enumerate() {
-            set_connection("m1-full", &format!("c{n}"), chunk.to_vec());
-        }
-        let err = check_new_spec("m1-full", "new", &spec("another-value-1")).unwrap_err();
+        // A small budget: holding thousands of real forms would make every
+        // concurrent redaction in the test process recompile its matcher.
+        let held: Vec<String> = (0..6).map(|i| format!("m1-budget-value-{i:06}")).collect();
+        set_connection("m1-full", "c0", held);
+        let err = check_new_spec_within("m1-full", "new", &spec("another-value-1"), 6).unwrap_err();
         assert!(err.contains("capacity"), "{err}");
-        // Another tenant is unaffected, and so is replacing one of the full
-        // tenant's own connections with a same-sized one.
-        assert!(check_new_spec("m1-other", "new", &spec("another-value-1")).is_ok());
+        // Another tenant is unaffected, and replacing a connection the full
+        // tenant already holds (its own values leave the count) still works.
+        assert!(check_new_spec_within("m1-other", "new", &spec("another-value-1"), 6).is_ok());
+        assert!(check_new_spec_within("m1-full", "c0", &spec("another-value-1"), 6).is_ok());
         clear_tenant("m1-full");
-        assert!(check_new_spec("m1-full", "new", &spec("another-value-1")).is_ok());
+        assert!(check_new_spec_within("m1-full", "new", &spec("another-value-1"), 6).is_ok());
     }
 }
