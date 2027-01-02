@@ -109,7 +109,9 @@ pub fn tool_defs(ctx: &McpContext) -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "tenant": { "type": "string", "description": "Only this tenant's feeds (a tenant principal's own is implied)." }
+                    "tenant": { "type": "string", "description": "Only this tenant's feeds (a tenant principal's own is implied)." },
+                    "after": { "type": "string", "description": "The `next` of the previous page: where this page starts." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Feeds per page (default 200)." }
                 }
             }),
         });
@@ -583,8 +585,19 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string argument '{key}'"))
 }
 
+/// A connector's conformance tier, computed once per kind and side: the
+/// lookup parses the embedded registry index, which a listing of every
+/// connector would otherwise repeat per row (#1190, MCP-L17).
 fn tier_of(kind: &str, is_source: bool) -> &'static str {
-    crate::conformance::tier_for(kind, is_source).as_str()
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static TIERS: OnceLock<Mutex<HashMap<(String, bool), &'static str>>> = OnceLock::new();
+    let mut map = TIERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *map.entry((kind.to_string(), is_source))
+        .or_insert_with(|| crate::conformance::tier_for(kind, is_source).as_str())
 }
 
 fn list_connectors(args: &Value) -> Result<String, String> {
@@ -1079,9 +1092,20 @@ async fn feed_tool(ctx: &McpContext, tool: &str, args: &Value) -> Result<String,
     let tenant = args.get("tenant").and_then(Value::as_str);
     let message = |e: crate::serve::error::ServeError| e.api_error().error.message;
     let out = if tool == "list_feeds" {
-        let list = service::overview(&server.state, &server.actor, tenant, Default::default())
-            .await
-            .map_err(message)?;
+        let after = crate::mcp::args::opt_str(args, "after")?.map(str::to_string);
+        let limit = match crate::mcp::args::opt_u64(args, "limit")? {
+            Some(n) if (1..=200).contains(&n) => Some(n as usize),
+            Some(_) => return Err("limit: expected an integer from 1 to 200".into()),
+            None => None,
+        };
+        let list = service::overview(
+            &server.state,
+            &server.actor,
+            tenant,
+            service::Page { after, limit },
+        )
+        .await
+        .map_err(message)?;
         serde_json::to_string_pretty(&list)
     } else {
         let name = args
@@ -1648,6 +1672,18 @@ mod tests {
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["feeds"], json!([]));
         assert_eq!(body["stores"], json!(["default"]));
+        // Paging arguments are checked, never silently defaulted (MCP-L16).
+        for bad in [
+            json!({"limit": 0}),
+            json!({"limit": 201}),
+            json!({"limit": "5"}),
+            json!({"after": 3}),
+        ] {
+            let r = call_tool(&viewer, "list_feeds", &bad).await;
+            assert_eq!(r["isError"], true, "{bad}: {r}");
+        }
+        let paged = call_tool(&viewer, "list_feeds", &json!({"limit": 5, "after": "x"})).await;
+        assert_ne!(paged["isError"], true, "{paged}");
         let missing = call_tool(&viewer, "get_feed", &json!({"name": "nope"})).await;
         assert_eq!(missing["isError"], true, "{missing}");
         let unnamed = call_tool(&viewer, "get_feed", &json!({})).await;
