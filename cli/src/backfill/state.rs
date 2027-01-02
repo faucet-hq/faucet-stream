@@ -26,26 +26,122 @@ pub enum UnitOutcome {
         #[serde(default)]
         error: String,
     },
+    /// Not a unit: the entry a version 2 marker carries under [`V2_SENTINEL`]
+    /// so a release that does not know the compact layout refuses the marker
+    /// (an unknown `status`) instead of reading it as having no finished units.
+    SeeDoneSpans,
 }
 
-/// The durable backfill marker.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// The `units` key of the version 2 sentinel entry. Never a unit id (ids are
+/// `YYYYMMDDTHHMMSSZ` or `bookmark`).
+const V2_SENTINEL: &str = "~v2";
+
+/// Finished time units are stored as merged intervals: one `[start, end)` per
+/// contiguous run of finished units, not one entry per unit, so a marker for
+/// 10,000 contiguous units stays a few bytes and each per-unit rewrite stays
+/// cheap (CLI-CMD-L12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneSpan {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+/// The durable backfill marker (version 2; version 1 markers, one `units`
+/// entry per finished unit, are read and rewritten as version 2).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackfillState {
     /// Identity of the backfill, used to validate the progress marker key.
     pub descriptor: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bookmark_clock: Option<DateTime<FixedOffset>>,
-    /// Unit id → terminal outcome. Pending units are absent.
-    #[serde(default)]
+    /// Unit id → terminal outcome for failed units, units recorded by releases
+    /// before #1116 (`done`, no end) and non-time units. Pending units are
+    /// absent.
     pub units: BTreeMap<String, UnitOutcome>,
+    /// Finished time units, merged.
+    done_spans: Vec<DoneSpan>,
+    /// How many units `done_spans` stands for.
+    span_units: u64,
+}
+
+/// The on-disk shape.
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    descriptor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bookmark_clock: Option<DateTime<FixedOffset>>,
+    #[serde(default)]
+    units: BTreeMap<String, UnitOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    done_spans: Vec<DoneSpan>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    span_units: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Serialize for BackfillState {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let mut units = self.units.clone();
+        if !self.done_spans.is_empty() {
+            units.insert(V2_SENTINEL.to_string(), UnitOutcome::SeeDoneSpans);
+        }
+        Wire {
+            descriptor: self.descriptor.clone(),
+            bookmark_clock: self.bookmark_clock,
+            units,
+            done_spans: self.done_spans.clone(),
+            span_units: self.span_units,
+        }
+        .serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for BackfillState {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let wire = Wire::deserialize(de)?;
+        let mut state = BackfillState {
+            descriptor: wire.descriptor,
+            bookmark_clock: wire.bookmark_clock,
+            units: BTreeMap::new(),
+            done_spans: wire.done_spans,
+            span_units: wire.span_units,
+        };
+        // A version 1 marker's finished time units join the intervals; every
+        // other entry is kept as it was.
+        for (id, outcome) in wire.units {
+            match outcome {
+                UnitOutcome::SeeDoneSpans => {}
+                UnitOutcome::DoneRange { end } => {
+                    match (unit_start(&id), end.parse::<DateTime<Utc>>()) {
+                        (Some(start), Ok(end)) => state.add_span(start, end),
+                        _ => {
+                            state.units.insert(id, UnitOutcome::DoneRange { end });
+                        }
+                    }
+                }
+                other => {
+                    state.units.insert(id, other);
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+/// The start a time unit's id names (`YYYYMMDDTHHMMSSZ`, UTC).
+fn unit_start(id: &str) -> Option<DateTime<Utc>> {
+    chrono::NaiveDateTime::parse_from_str(id, "%Y%m%dT%H%M%SZ")
+        .ok()
+        .map(|n| n.and_utc())
 }
 
 impl BackfillState {
     pub fn new(descriptor: impl Into<String>) -> Self {
         Self {
             descriptor: descriptor.into(),
-            bookmark_clock: None,
-            units: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -64,14 +160,45 @@ impl BackfillState {
         self.units.insert(unit.to_string(), UnitOutcome::Done);
     }
 
+    /// Add `[start, end)` to the finished intervals, merging what it touches.
+    /// A window already inside one adds nothing.
+    fn add_span(&mut self, start: DateTime<Utc>, end: DateTime<Utc>) {
+        if self
+            .done_spans
+            .iter()
+            .any(|s| s.start <= start && end <= s.end)
+        {
+            return;
+        }
+        self.span_units += 1;
+        self.done_spans.push(DoneSpan { start, end });
+        self.done_spans.sort_by_key(|s| s.start);
+        let mut merged: Vec<DoneSpan> = Vec::with_capacity(self.done_spans.len());
+        for s in self.done_spans.drain(..) {
+            match merged.last_mut() {
+                Some(last) if s.start <= last.end => last.end = last.end.max(s.end),
+                _ => merged.push(s),
+            }
+        }
+        self.done_spans = merged;
+    }
+
     /// Record a finished unit with the end it was planned with.
     pub fn mark_done_range(&mut self, unit: &BackfillUnit) {
-        self.units.insert(
-            unit.id.clone(),
-            UnitOutcome::DoneRange {
-                end: utc_text(unit.end),
-            },
-        );
+        let (start, end) = (unit.start.with_timezone(&Utc), unit.end.with_timezone(&Utc));
+        if unit_start(&unit.id) == Some(start) {
+            // It may have been failed or legacy-done before: the interval
+            // now stands for it.
+            self.units.remove(&unit.id);
+            self.add_span(start, end);
+        } else {
+            self.units.insert(
+                unit.id.clone(),
+                UnitOutcome::DoneRange {
+                    end: utc_text(unit.end),
+                },
+            );
+        }
     }
 
     pub fn mark_failed(&mut self, unit: &str, error: impl Into<String>) {
@@ -88,14 +215,24 @@ impl BackfillState {
         matches!(
             self.units.get(unit),
             Some(UnitOutcome::Done | UnitOutcome::DoneRange { .. })
-        )
+        ) || unit_start(unit)
+            .is_some_and(|t| self.done_spans.iter().any(|s| s.start <= t && t <= s.end))
     }
 
     /// Whether `unit` already ran over exactly its planned window in `zone`.
-    /// A `done_range` counts only with the same end; a legacy `done` (no end)
-    /// counts only where tzdata 2025b and the current release plan the same
-    /// window (#1116).
+    /// A finished interval counts when it contains the whole window (every
+    /// instant of it was read); a `done_range` counts only with the same end;
+    /// a legacy `done` (no end) counts only where tzdata 2025b and the current
+    /// release plan the same window (#1116).
     pub fn covers(&self, unit: &BackfillUnit, zone: Zone) -> bool {
+        let (start, end) = (unit.start.with_timezone(&Utc), unit.end.with_timezone(&Utc));
+        if self
+            .done_spans
+            .iter()
+            .any(|s| s.start <= start && end <= s.end)
+        {
+            return true;
+        }
         match self.units.get(&unit.id) {
             Some(UnitOutcome::DoneRange { end }) => end
                 .parse::<DateTime<Utc>>()
@@ -106,14 +243,19 @@ impl BackfillState {
     }
 
     pub fn done_count(&self) -> usize {
-        self.units
-            .values()
-            .filter(|o| matches!(o, UnitOutcome::Done | UnitOutcome::DoneRange { .. }))
-            .count()
+        self.span_units as usize
+            + self
+                .units
+                .values()
+                .filter(|o| matches!(o, UnitOutcome::Done | UnitOutcome::DoneRange { .. }))
+                .count()
     }
 
     pub fn failed_count(&self) -> usize {
-        self.units.len() - self.done_count()
+        self.units
+            .values()
+            .filter(|o| matches!(o, UnitOutcome::Failed { .. }))
+            .count()
     }
 }
 
@@ -277,20 +419,115 @@ mod tests {
         assert_eq!(skipped, 0);
     }
 
+    /// CLI-CMD-L12 changed this layout: finished time units are merged
+    /// intervals in `done_spans`, not one `units` entry each. (The previous
+    /// assertion read the per-unit `done_range` entry, the layout whose size
+    /// grew with every unit.)
     #[test]
-    fn done_range_is_written_with_its_utc_end() {
-        let plan = units(1);
+    fn finished_units_are_written_as_merged_intervals() {
+        let plan = units(3);
+        let mut s = BackfillState::new("d");
+        // Out of order, as concurrent units finish.
+        s.mark_done_range(&plan[2]);
+        s.mark_done_range(&plan[0]);
+        s.mark_done_range(&plan[1]);
+        let v = s.to_value().unwrap();
+        assert_eq!(
+            v["done_spans"],
+            serde_json::json!([{"start": "2026-06-01T00:00:00Z", "end": "2026-06-04T00:00:00Z"}])
+        );
+        assert_eq!(v["span_units"], 3);
+        assert_eq!(
+            v["units"],
+            serde_json::json!({"~v2": {"status": "see_done_spans"}})
+        );
+        assert_eq!(s.done_count(), 3);
+        assert!(plan.iter().all(|u| s.covers(u, Zone::UTC)));
+        assert!(s.is_done(&plan[1].id));
+        let mut longer = plan[0].clone();
+        longer.end += chrono::Duration::hours(1 + 24 * 3);
+        assert!(!s.covers(&longer, Zone::UTC), "a longer window runs again");
+        // Re-marking a covered unit changes nothing.
+        s.mark_done_range(&plan[1]);
+        assert_eq!(s.done_count(), 3);
+        assert_eq!(BackfillState::from_value(v).unwrap(), s);
+    }
+
+    #[test]
+    fn a_gap_keeps_two_intervals_and_a_failed_unit_stays_pending() {
+        let plan = units(4);
         let mut s = BackfillState::new("d");
         s.mark_done_range(&plan[0]);
+        s.mark_failed(&plan[1].id, "boom");
+        s.mark_done_range(&plan[3]);
         assert_eq!(
-            s.to_value().unwrap()["units"]["20260601T000000Z"],
-            serde_json::json!({"status": "done_range", "end": "2026-06-02T00:00:00Z"})
+            s.to_value().unwrap()["done_spans"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
-        assert!(s.covers(&plan[0], Zone::UTC));
-        assert!(s.is_done(&plan[0].id));
-        let mut longer = plan[0].clone();
-        longer.end += chrono::Duration::hours(1);
-        assert!(!s.covers(&longer, Zone::UTC), "a different end runs again");
+        assert_eq!((s.done_count(), s.failed_count()), (2, 1));
+        let (todo, skipped) = split_remaining(plan.clone(), &s, Zone::UTC);
+        assert_eq!(skipped, 2);
+        assert_eq!(todo.len(), 2);
+        // The failed unit finishing later merges the intervals and clears it.
+        s.mark_done_range(&plan[1]);
+        s.mark_done_range(&plan[2]);
+        assert_eq!(
+            s.to_value().unwrap()["done_spans"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!((s.done_count(), s.failed_count()), (4, 0));
+    }
+
+    /// The frozen version 1 marker (one entry per unit) still reads: finished
+    /// time units join the intervals, a failed and a legacy `done` unit are
+    /// kept as they were, and it is rewritten as version 2.
+    #[test]
+    fn a_frozen_version_1_marker_reads_and_upgrades() {
+        let v1: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/backfill/marker-v1.json"))
+                .unwrap();
+        let s = BackfillState::from_value(v1).unwrap();
+        assert_eq!((s.done_count(), s.failed_count()), (3, 1));
+        let plan = units(4);
+        assert!(s.covers(&plan[0], Zone::UTC) && s.covers(&plan[1], Zone::UTC));
+        assert!(!s.covers(&plan[2], Zone::UTC), "the failed unit runs again");
+        assert!(
+            s.covers(&plan[3], Zone::UTC),
+            "a legacy done unit in UTC counts"
+        );
+        let v2 = s.to_value().unwrap();
+        assert_eq!(v2["done_spans"].as_array().unwrap().len(), 1);
+        assert_eq!(v2["units"]["20260603T000000Z"]["status"], "failed");
+        assert_eq!(v2["units"]["20260604T000000Z"]["status"], "done");
+        assert_eq!(BackfillState::from_value(v2).unwrap(), s);
+    }
+
+    /// 10,000 contiguous finished units stay a constant-size marker.
+    #[test]
+    fn a_long_contiguous_backfill_marker_stays_small() {
+        let utc: faucet_core::time::ChronoZone = "UTC".parse().unwrap();
+        let from = parse_boundary("2000-01-01", utc).unwrap();
+        let to = parse_boundary("2027-01-01", utc).unwrap();
+        let plan = plan_windows(
+            from,
+            to,
+            Some(crate::backfill::plan::WindowStep::Days(1)),
+            utc,
+        )
+        .unwrap();
+        assert!(plan.len() >= 9_800);
+        let mut s = BackfillState::new("d");
+        for u in &plan {
+            s.mark_done_range(u);
+        }
+        assert_eq!(s.done_count(), plan.len());
+        assert!(serde_json::to_vec(&s).unwrap().len() < 400);
     }
 
     /// What a release before #1116 deserialized a marker into.
@@ -313,12 +550,15 @@ mod tests {
         units: BTreeMap<String, OldUnitOutcome>,
     }
 
+    /// Still true of the version 2 layout (refused through the sentinel
+    /// entry); the marker now holds finished time units as intervals, so the
+    /// `done_range` text this test used to look for is gone.
     #[test]
-    fn an_older_release_refuses_a_done_range_marker() {
+    fn an_older_release_refuses_a_version_2_marker() {
         let mut s = BackfillState::new("d");
         s.mark_done_range(&units(1)[0]);
         let err = serde_json::from_value::<OldBackfillState>(s.to_value().unwrap()).unwrap_err();
-        assert!(err.to_string().contains("done_range"), "{err}");
+        assert!(err.to_string().contains("see_done_spans"), "{err}");
     }
 
     #[test]
