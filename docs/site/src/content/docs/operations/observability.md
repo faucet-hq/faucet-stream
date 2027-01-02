@@ -392,6 +392,12 @@ observability:
   longer than 16 KiB are cut and marked.
 - **Two processes, one spool.** A run's `.lock` makes sure only one process
   ships it; a run whose writer died is picked up by the next shipper.
+- **A backlog is not rescanned.** The shipper keeps, per run, how many complete
+  lines it last counted past the delivery cursor and where that scan ended; while
+  the cursor has not moved and the segment only grew, the next pass reads only the
+  new bytes. A cursor that moved, or a segment that shrank or was replaced, is
+  rescanned from the cursor. The pass's file work (directory listing, reads, cursor
+  writes with fsync) runs off the async worker threads.
 - **Bounds drop the oldest, visibly.** Past `buffer_max_age_secs` /
   `buffer_max_bytes` (or the per-run line cap) the oldest undelivered lines are
   dropped, counted in `faucet_logs_dropped_lines_total{reason}`, and the run is
