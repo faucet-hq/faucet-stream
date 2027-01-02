@@ -96,6 +96,7 @@ docs/superpowers/
 !/scripts/release-notes.py
 !/scripts/test_release_notes.py
 !/scripts/test_console_secret_field.py
+!/scripts/test_console_helpers.py
 !/scripts/conformance-coverage.py
 !/scripts/conformance-evidence/
 !/scripts/conformance-evidence/Cargo.lock
