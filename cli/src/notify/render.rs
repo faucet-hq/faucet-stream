@@ -34,26 +34,26 @@ pub fn slack(cfg: &SlackConfig, event: &NotifyEvent) -> Value {
         super::spec::Severity::Info => "✅",
     };
     let mut context_fields = vec![
-        format!("*Pipeline:* {}", event.pipeline),
+        format!("*Pipeline:* {}", mrkdwn(&event.pipeline)),
         format!("*Severity:* {}", event.severity.as_str()),
     ];
     if !event.row.is_empty() {
-        context_fields.push(format!("*Row:* {}", event.row));
+        context_fields.push(format!("*Row:* {}", mrkdwn(&event.row)));
     }
     for (k, v) in &event.details {
-        context_fields.push(format!("*{k}:* {}", scalar(v)));
+        context_fields.push(format!("*{}:* {}", mrkdwn(k), mrkdwn(&scalar(v))));
     }
 
     let mut body = json!({
-        "text": format!("{emoji} {}", event.title),
+        "text": clip(&format!("{emoji} {}", mrkdwn(&event.title)), SLACK_FALLBACK_MAX),
         "blocks": [
             {
                 "type": "section",
-                "text": { "type": "mrkdwn", "text": format!("{emoji} *{}*\n{}", event.title, event.message) }
+                "text": { "type": "mrkdwn", "text": clip(&format!("{emoji} *{}*\n{}", mrkdwn(&event.title), mrkdwn(&event.message)), SLACK_TEXT_MAX) }
             },
             {
                 "type": "context",
-                "elements": [ { "type": "mrkdwn", "text": context_fields.join("  •  ") } ]
+                "elements": [ { "type": "mrkdwn", "text": clip(&context_fields.join("  •  "), SLACK_TEXT_MAX) } ]
             }
         ]
     });
@@ -64,6 +64,30 @@ pub fn slack(cfg: &SlackConfig, event: &NotifyEvent) -> Value {
         body["username"] = Value::String(user.clone());
     }
     body
+}
+
+/// Slack rejects a section or context text over 3,000 characters; stay under it.
+const SLACK_TEXT_MAX: usize = 2_900;
+/// The top-level fallback `text` (notifications, screen readers).
+const SLACK_FALLBACK_MAX: usize = 1_000;
+
+/// Escape the three characters Slack's mrkdwn treats as markup (`&`, `<`,
+/// `>`), so a message holding `<!channel>` or `<http://x|click>` is shown as
+/// text and cannot mention a channel or forge a link.
+fn mrkdwn(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// At most `max` characters of `s`, ending in an ellipsis when cut.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Render a PagerDuty Events API v2 payload. `dedup_key` correlates a
@@ -160,6 +184,30 @@ mod tests {
             channel: Some("#alerts".into()),
             username: Some("faucet".into()),
         }
+    }
+
+    /// #1190 GAP2-L2: markup characters in a message are shown, not obeyed, and
+    /// a long message is cut under Slack's 3,000-character block limit.
+    #[test]
+    fn slack_escapes_markup_and_clips_long_text() {
+        let e =
+            NotifyEvent::run_failure("orders", "r", "sink", "<!channel> a & b <http://x|click>");
+        let body = slack(&slack_cfg(), &e);
+        let section = body["blocks"][0]["text"]["text"].as_str().unwrap();
+        assert!(
+            section.contains("&lt;!channel&gt; a &amp; b &lt;http://x|click&gt;"),
+            "{section}"
+        );
+        assert!(!section.contains("<!channel>"));
+        let long = "x".repeat(10_000);
+        let body = slack(
+            &slack_cfg(),
+            &NotifyEvent::run_failure("p", "r", "sink", &long),
+        );
+        let section = body["blocks"][0]["text"]["text"].as_str().unwrap();
+        assert!(section.chars().count() <= SLACK_TEXT_MAX);
+        assert!(section.ends_with('…'));
+        assert!(body["text"].as_str().unwrap().chars().count() <= SLACK_FALLBACK_MAX);
     }
 
     #[test]

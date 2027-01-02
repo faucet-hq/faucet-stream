@@ -94,6 +94,7 @@ pub mod template_tests;
 #[cfg(feature = "templates")]
 pub mod templates;
 pub mod tenant_tokens;
+pub mod term;
 pub mod topology;
 pub mod transforms;
 #[cfg(feature = "cli-tui")]

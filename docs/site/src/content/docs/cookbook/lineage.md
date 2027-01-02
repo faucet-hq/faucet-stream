@@ -213,7 +213,6 @@ These transforms produce exact column-lineage edges:
 | `cast` | Key unchanged; treated as identity (no rename). |
 | `redact` | Key unchanged; treated as identity. |
 | `value_case` | Key unchanged; treated as identity. |
-| `spell_symbols` | Key unchanged; treated as identity. |
 
 ### Omitted transforms (column-lineage facet suppressed)
 
@@ -225,6 +224,7 @@ If the chain includes any of these, the column-lineage facet is **not emitted** 
 | `explode` | Expands arrays — 1:N relationship cannot be expressed as a column graph. |
 | `keys_case` | Rewrites all key names — rename map is not declared, only computed. |
 | `rename_keys` | Regex-based key renaming — not statically analyzable per-field. |
+| `spell_symbols` | Rewrites key names that hold symbols — an output column can have no same-named input. |
 | Custom Rust closures | Unknown at config-parse time. |
 
 ## Example: PostgreSQL → BigQuery with lineage

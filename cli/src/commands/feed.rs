@@ -107,7 +107,9 @@ fn print<T: Serialize>(json: bool, value: &T, human: impl FnOnce() -> String) ->
             .map_err(|e| CliError::Serve(format!("serializing output: {e}")))?;
         println!("{text}");
     } else {
-        println!("{}", human());
+        // Event payloads and names come from senders: keep control sequences
+        // off the terminal (`--json` is escaped by the serializer instead).
+        println!("{}", crate::term::safe(&human()));
     }
     Ok(())
 }
@@ -264,11 +266,11 @@ fn print_events(json: bool, events: &[service::EventView]) -> CliResult<()> {
             println!("{line}");
             continue;
         }
-        println!("{}", event_line(e));
+        println!("{}", crate::term::safe(&event_line(e)));
         match (&e.payload, e.payload_encoding, e.payload_withheld) {
-            (Some(text), Some("utf8"), _) => println!("  {text}"),
+            (Some(text), Some("utf8"), _) => println!("  {}", crate::term::safe(text)),
             (Some(text), _, _) => println!("  base64:{text}"),
-            (None, _, Some(why)) => println!("  (payload withheld: {why})"),
+            (None, _, Some(why)) => println!("  (payload withheld: {})", crate::term::safe(why)),
             _ => {}
         }
     }

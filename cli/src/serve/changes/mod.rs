@@ -2469,12 +2469,43 @@ pub async fn counts(
     state: &ServerState,
     filter: &ChangeListFilter,
 ) -> Result<crate::serve::history::StatusCounts, ServeError> {
-    expire_due(state).await;
+    // The console polls this from every open tab. The expiry loop already
+    // sweeps every 60 seconds, so a sweep here (10,000 decoded bodies plus the
+    // approved reconcile) runs at most once per `COUNTS_SWEEP_EVERY` per
+    // history instead of once per request (#1190 SERVE-API-M2).
+    if counts_sweep_due(state) {
+        expire_due(state).await;
+    }
     state
         .history()
         .change_counts(filter)
         .await
         .map_err(store_err)
+}
+
+/// How often [`counts`] may run the expiry sweep itself.
+const COUNTS_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a [`counts`] call should sweep now: at most once per
+/// [`COUNTS_SWEEP_EVERY`] for each history (keyed by the handle, so two servers
+/// in one process do not share the budget).
+fn counts_sweep_due(state: &ServerState) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<std::collections::HashMap<usize, Instant>>> = OnceLock::new();
+    let key = std::sync::Arc::as_ptr(&state.history()) as *const () as usize;
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match last.get(&key) {
+        Some(t) if now.duration_since(*t) < COUNTS_SWEEP_EVERY => false,
+        _ => {
+            last.insert(key, now);
+            true
+        }
+    }
 }
 
 /// Expire every pending request past its window. Returns how many lapsed.
@@ -2599,6 +2630,17 @@ pub async fn expiry_loop(
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    /// #1190 SERVE-API-M2: the counts read sweeps at most once per window per
+    /// history, and another history has its own window.
+    #[test]
+    fn the_counts_sweep_is_rate_limited_per_history() {
+        let a = crate::serve::test_support::test_state();
+        let b = crate::serve::test_support::test_state();
+        assert!(counts_sweep_due(&a));
+        assert!(!counts_sweep_due(&a));
+        assert!(counts_sweep_due(&b));
+    }
+
     #[test]
     fn expiry_instant_is_checked() {
         let now = Utc::now();

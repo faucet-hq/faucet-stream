@@ -71,12 +71,13 @@ pub fn column_ops(specs: &[TransformSpec], has_masking: bool) -> Vec<ColumnOp> {
 
 fn map_one(s: &TransformSpec) -> ColumnOp {
     match s.kind.as_str() {
-        "cast" | "redact" | "value_case" | "spell_symbols" => ColumnOp::Identity,
+        "cast" | "redact" | "value_case" => ColumnOp::Identity,
         "select" => ColumnOp::Select(string_array(&s.config, "fields")),
         "drop" => ColumnOp::Drop(string_array(&s.config, "fields")),
         "set" => ColumnOp::Set(object_keys(&s.config, "values")),
         "rename_field" => ColumnOp::Rename(string_pairs(&s.config, "fields")),
-        // structure-changing / key-rewriting / unknown
+        // structure-changing / key-rewriting (`spell_symbols` rewrites key
+        // names, so an output column may have no same-named input) / unknown
         _ => ColumnOp::Opaque,
     }
 }
@@ -160,6 +161,7 @@ mod tests {
             "explode",
             "keys_case",
             "rename_keys",
+            "spell_symbols",
             "weird_custom",
         ] {
             let ops = column_ops(&[spec(k, json!({}))], false);

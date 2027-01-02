@@ -158,6 +158,15 @@ pub async fn create_tenant(
     Json(body): Json<CreateTenant>,
 ) -> Result<(StatusCode, Json<TenantView>), ServeError> {
     validate_tenant_id(&body.id).map_err(ServeError::BadConfig)?;
+    // A new id may not hold `--` (a SQL line comment): the id is placed into
+    // queries through `${tenant.id}`. Existing ids keep working everywhere
+    // but in SQL text, where the binding refuses them by name (#1190 CLI-RUN-L9).
+    if body.id.contains("--") {
+        return Err(ServeError::BadConfig(format!(
+            "tenant id '{}' must not contain `--`",
+            body.id
+        )));
+    }
     check_fields(&body.limits, &body.notifications)?;
     screen_notifications(&state, &body.notifications)?;
     let history = state.history();

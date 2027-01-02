@@ -1328,6 +1328,11 @@ async fn connections_are_bounded_redacted_then_freed_and_forged_states_are_refus
         .post("admin-tok", "/v1/tenants", json!({"id": "bounded"}))
         .await;
     assert_eq!(code, 201, "{t}");
+    // A new tenant id may not hold `--` (a SQL comment once bound into a query).
+    let (code, body) = api
+        .post("admin-tok", "/v1/tenants", json!({"id": "dash--ed"}))
+        .await;
+    assert_eq!(code, 400, "{body}");
     let make = |name: &str, token: &str| json!({"name": name, "provider": {"type": "static", "config": {"token": token}}});
     // A credential that short cannot be redacted: refused, nothing stored.
     let (code, body) = api

@@ -226,7 +226,7 @@ async fn column_lineage_set_literal_has_no_input_edge() {
 
 #[tokio::test]
 async fn identity_ops_preserve_all_columns() {
-    // cast / redact / value_case / spell_symbols all map to ColumnOp::Identity.
+    // cast / redact / value_case all map to ColumnOp::Identity.
     let inputs = vec!["a".to_string(), "b".to_string()];
     let cl = derive_column_lineage(
         &inputs,

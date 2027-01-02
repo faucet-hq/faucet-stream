@@ -256,12 +256,14 @@ async fn check(a: HubCheckArgs) -> CliResult<()> {
         let root = hub::bundles::hub_root_for(file, &fallback);
         if let Some(out) = hub::bundles::run_file(file, &root).await? {
             if !a.json {
+                // The bundle's own text comes from the catalog: print it as
+                // safely as every other hub output.
                 print!(
                     "\n{}",
-                    crate::template_tests::result::render_human(
+                    terminal_safe(&crate::template_tests::result::render_human(
                         &format!("tests ({role} {})", file.display()),
                         &out
-                    )
+                    ))
                 );
             }
             if !out.passed() {
@@ -489,9 +491,7 @@ fn render_list(
 /// control character but the line break replaced, so a catalog entry cannot
 /// move the cursor, recolour or rewrite the operator's terminal output.
 fn terminal_safe(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-        .collect()
+    crate::term::safe(s).into_owned()
 }
 
 /// `faucet hub matrix [--format table|markdown|json]` — the source × sink

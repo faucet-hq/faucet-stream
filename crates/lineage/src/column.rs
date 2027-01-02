@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 /// transform specs onto these.
 #[derive(Debug, Clone)]
 pub enum ColumnOp {
-    /// Keys unchanged (cast / redact / value_case / spell_symbols / filter).
+    /// Keys unchanged (cast / redact / value_case / filter).
     Identity,
     /// Explicit 1:1 key renames (old → new).
     Rename(Vec<(String, String)>),
