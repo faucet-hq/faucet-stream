@@ -499,7 +499,8 @@ pub fn binary_values_for_arrow_json(
                     .decode(s.as_bytes())
                     .map_err(|_| {
                         FaucetError::Transform(format!(
-                            "columnar shim: field '{path}' holds {s:?}, which is not base64"
+                            "columnar shim: field '{path}' holds a string of {} bytes, which is not base64",
+                            s.len()
                         ))
                     })?;
                 *s = hex_lower(&bytes);
@@ -1682,7 +1683,7 @@ mod perf_1100_tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("field 'outer.blobs' holds \"!\", which is not base64"),
+            e.contains("field 'outer.blobs' holds a string of 1 bytes, which is not base64"),
             "{e}"
         );
         let out = binary_values_for_arrow_json(&[json!({"outer": {"blobs": ["AQL/"]}})], &s)

@@ -530,13 +530,26 @@ fn non_finite_text(f: f64) -> Value {
     )
 }
 
+/// A string value as it appears in an error: its size, never its content
+/// (the text is data and may be personal or secret).
+fn shown_text(s: &str) -> String {
+    format!("a string of {} bytes", s.len())
+}
+
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
-        return Err(format!("{s:?} is not hex (odd length)"));
+        return Err(format!("{} is not hex (odd length)", shown_text(s)));
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("{s:?} is not hex")))
+    // Decode byte pairs, never slice the text: a multi-byte character would
+    // put a slice boundary inside it (a panic), where a non-hex byte is
+    // an ordinary error the row can be dead-lettered for.
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    s.as_bytes()
+        .chunks(2)
+        .map(|pair| match (digit(pair[0]), digit(pair[1])) {
+            (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
+            _ => Err(format!("{} is not hex", shown_text(s))),
+        })
         .collect()
 }
 
@@ -890,7 +903,16 @@ fn from_json_at(
             )
         }
         Schema::Long => Av::Long(v.as_i64().ok_or_else(|| want("an integer"))?),
-        Schema::Float => Av::Float(float_from(v).ok_or_else(|| want("a number"))? as f32),
+        Schema::Float => {
+            let x = float_from(v).ok_or_else(|| want("a number"))?;
+            let narrowed = x as f32;
+            // A finite value beyond `f32::MAX` would be written as Infinity,
+            // which reads back as a null (CORE-DATA L2).
+            if x.is_finite() && narrowed.is_infinite() {
+                return Err(format!("{}: does not fit an Avro float", at(path)));
+            }
+            Av::Float(narrowed)
+        }
         Schema::Double => Av::Double(float_from(v).ok_or_else(|| want("a number"))?),
         Schema::Bytes => Av::Bytes(bytes_from(v, text).map_err(|e| format!("{}: {e}", at(path)))?),
         Schema::String => Av::String(match v {
@@ -926,8 +948,15 @@ fn from_json_at(
             let mut fields = Vec::with_capacity(r.fields.len());
             for f in &r.fields {
                 let key = source_name(f);
-                let fv = obj.get(key).unwrap_or(&Value::Null);
+                let present = obj.get(key);
+                let fv = present.unwrap_or(&Value::Null);
                 let datum = match (fv, accepts_null(&f.schema, names), &f.default) {
+                    // A key that is absent takes the field's declared default,
+                    // whether or not the field could hold null; an explicit
+                    // null stays null where the schema allows it.
+                    (_, _, Some(default)) if present.is_none() => {
+                        from_json_at(default, &f.schema, names, text, AvPath::Key(&path, key))?
+                    }
                     (Value::Null, false, Some(default)) => {
                         from_json_at(default, &f.schema, names, text, AvPath::Key(&path, key))?
                     }
@@ -981,7 +1010,7 @@ fn from_json_at(
             let sym = v.as_str().ok_or_else(|| want("an enum symbol"))?;
             let i =
                 e.symbols.iter().position(|x| x == sym).ok_or_else(|| {
-                    format!("{}: {sym:?} is not one of {:?}", at(path), e.symbols)
+                    format!("{}: {} is not one of {:?}", at(path), shown_text(sym), e.symbols)
                 })?;
             Av::Enum(i as u32, sym.to_string())
         }
@@ -1028,15 +1057,15 @@ fn from_json_at(
             let t = v.as_str().ok_or_else(|| want("a UUID string"))?;
             Av::Uuid(
                 apache_avro::Uuid::parse_str(t)
-                    .map_err(|_| format!("{}: {t:?} is not a UUID", at(path)))?,
+                    .map_err(|_| format!("{}: {} is not a UUID", at(path), shown_text(t)))?,
             )
         }
         Schema::Date => Av::Date(match v {
             Value::String(t) => {
                 let d = NaiveDate::parse_from_str(t, "%Y-%m-%d")
-                    .map_err(|_| format!("{}: {t:?} is not YYYY-MM-DD", at(path)))?;
+                    .map_err(|_| format!("{}: {} is not YYYY-MM-DD", at(path), shown_text(t)))?;
                 i32::try_from((d - EPOCH).num_days())
-                    .map_err(|_| format!("{}: {t:?} is out of range", at(path)))?
+                    .map_err(|_| format!("{}: {} is out of range", at(path), shown_text(t)))?
             }
             _ => i32::try_from(v.as_i64().ok_or_else(|| want("a date"))?)
                 .map_err(|_| format!("{}: date out of range", at(path)))?,
@@ -1107,12 +1136,16 @@ fn join(path: &str, k: &str) -> String {
     }
 }
 
+/// What a value is, for an error message: its kind and size, never its
+/// content (CORE-DATA-L9).
 fn short(v: &Value) -> String {
-    let s = v.to_string();
-    if s.len() > 60 {
-        format!("{}…", &s[..s.floor_char_boundary(60)])
-    } else {
-        s
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(_) => "a boolean".to_owned(),
+        Value::Number(_) => "a number".to_owned(),
+        Value::String(s) => shown_text(s),
+        Value::Array(a) => format!("an array of {} items", a.len()),
+        Value::Object(o) => format!("an object of {} fields", o.len()),
     }
 }
 
@@ -1137,7 +1170,7 @@ fn bytes_from(v: &Value, text: BytesText) -> Result<Vec<u8>, String> {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD
                 .decode(s)
-                .map_err(|_| format!("{s:?} is not base64"))
+                .map_err(|_| format!("{} is not base64", shown_text(s)))
         }
         Value::Array(items) => items
             .iter()
@@ -1155,10 +1188,10 @@ fn time_from(v: &Value, nanos_per_unit: i64) -> Result<i64, String> {
     match v {
         Value::String(t) => {
             let parsed = NaiveTime::parse_from_str(t, "%H:%M:%S%.f")
-                .map_err(|_| format!("{t:?} is not HH:MM:SS[.fff]"))?;
+                .map_err(|_| format!("{} is not HH:MM:SS[.fff]", shown_text(t)))?;
             let nanos = i64::from(parsed.num_seconds_from_midnight()) * 1_000_000_000
                 + i64::from(parsed.nanosecond());
-            Ok(nanos / nanos_per_unit)
+            Ok(nanos.div_euclid(nanos_per_unit))
         }
         other => other
             .as_i64()
@@ -1186,7 +1219,7 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
         ]
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(t, f).ok())
-        .ok_or_else(|| format!("{t:?} is not an RFC 3339 / ISO 8601 timestamp"))?,
+        .ok_or_else(|| format!("{} is not an RFC 3339 / ISO 8601 timestamp", shown_text(t)))?,
     };
     let nanos = dt
         .and_utc()
@@ -1196,7 +1229,9 @@ fn ts_from(v: &Value, nanos_per_unit: i64, utc: bool) -> Result<i64, String> {
             i128::from(dt.and_utc().timestamp()) * 1_000_000_000
                 + i128::from(dt.and_utc().timestamp_subsec_nanos())
         });
-    i64::try_from(nanos / i128::from(nanos_per_unit)).map_err(|_| format!("{t:?} is out of range"))
+    // Floor, so a value before the epoch rounds down rather than toward zero.
+    i64::try_from(nanos.div_euclid(i128::from(nanos_per_unit)))
+        .map_err(|_| format!("{} is out of range", shown_text(t)))
 }
 
 // ── Schema inference ─────────────────────────────────────────────────────────
@@ -2066,7 +2101,36 @@ mod tests {
         let un = parse_schema(&json!(["long", "boolean"])).unwrap();
         assert!(from_json(&json!("x"), &un, &names, BytesText::Hex, "u").is_err());
         assert!(from_json(&Value::Null, &un, &names, BytesText::Hex, "u").is_err());
-        assert!(short(&json!("x".repeat(100))).ends_with('…'));
+        // Error text names a value's kind and size, never its content.
+        assert_eq!(short(&json!("x".repeat(100))), "a string of 100 bytes");
+    }
+
+    /// G-CORE-A-L2, L3, GAP7-L3: a float that does not fit is an error, an absent
+    /// key takes the declared default, non-ASCII "hex" is an error not a panic,
+    /// and a value before the epoch floors.
+    #[test]
+    fn writer_conversions_refuse_instead_of_corrupting() {
+        let names = Names::default();
+        let float = Schema::Float;
+        assert!(from_json(&json!(1e39), &float, &names, BytesText::Hex, "f").is_err());
+        assert!(from_json(&json!(1.5), &float, &names, BytesText::Hex, "f").is_ok());
+        assert!(unhex("aéb").is_err());
+        assert!(unhex("zz").is_err());
+        assert_eq!(unhex("0aFf").unwrap(), vec![0x0a, 0xff]);
+        let err = unhex("zzzz").unwrap_err();
+        assert!(!err.contains("zzzz"), "{err}");
+        let schema = parse_schema(&json!({
+            "type": "record", "name": "r",
+            "fields": [{"name": "s", "type": ["string", "null"], "default": "new"}]
+        }))
+        .unwrap();
+        let datum = datum_from_json(&json!({}), &schema).unwrap();
+        let back = datum_to_json(&datum, &schema).unwrap();
+        assert_eq!(back["s"], json!("new"));
+        let datum = datum_from_json(&json!({"s": null}), &schema).unwrap();
+        assert_eq!(datum_to_json(&datum, &schema).unwrap()["s"], Value::Null);
+        // 1969-12-31T23:59:59.9995Z to milliseconds is -1, not 0.
+        assert_eq!(ts_from(&json!("1969-12-31T23:59:59.9995Z"), 1_000_000, true).unwrap(), -1);
     }
 
     #[test]
@@ -2235,7 +2299,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("`items[1].n`: expected an integer, got \"x\""),
+            e.contains("`items[1].n`: expected an integer, got a string of 1 bytes"),
             "{e}"
         );
         let e = datum_from_json(&json!({"items": [{"n": 1, "m": {"k": "v"}}]}), &schema)
@@ -2269,7 +2333,7 @@ mod tests {
             Ok(Av::Union(0, b)) if *b == Av::Long(5)
         ));
         let e = from_json(&json!("x"), &only, &names, BytesText::Hex, "u").unwrap_err();
-        assert_eq!(e, "`u`: expected an integer, got \"x\"");
+        assert_eq!(e, "`u`: expected an integer, got a string of 1 bytes");
         let two = Schema::parse_str(r#"["null","string","long"]"#).unwrap();
         assert!(matches!(
             from_json(&json!(42), &two, &names, BytesText::Hex, "u"),
