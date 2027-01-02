@@ -84,6 +84,7 @@ impl GovernedPage<'static> {
     /// empty one (nothing to govern). Anything else is refused, exactly as
     /// `GovernedBatch::passthrough` refuses it. Used by the scalar columnar
     /// loop for a rows page that follows a batch page (#1191).
+    #[cfg(feature = "arrow")]
     pub(crate) fn passthrough(
         records: Vec<Value>,
         clearance: Option<&Clearance>,
