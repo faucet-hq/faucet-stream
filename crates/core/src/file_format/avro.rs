@@ -215,7 +215,7 @@ pub(crate) fn read_with<R: std::io::Read>(
     let mut buf = Vec::with_capacity(chunk.min(4096));
     for datum in r {
         let datum = datum.map_err(|e| refusal(e, "avro datum"))?;
-        let json = root_to_json(&datum, &schema, &names, mode)?;
+        let json = root_to_json_owned(datum, &schema, &names, mode)?;
         budget.charge_value(&json, "an avro batch")?;
         buf.push(json);
         if buf.len() >= chunk {
@@ -393,6 +393,112 @@ fn root_to_json(v: &Av, schema: &Schema, names: &Names, mode: Mode) -> Result<Va
             m.insert(VALUE_FIELD.into(), j);
             Value::Object(m)
         }
+    })
+}
+
+/// [`root_to_json`] for a datum the caller is done with: strings, enum
+/// symbols and field names move into the result instead of being copied.
+fn root_to_json_owned(
+    v: Av,
+    schema: &Schema,
+    names: &Names,
+    mode: Mode,
+) -> Result<Value, FaucetError> {
+    let mut stack = Vec::new();
+    let resolved = resolve(schema, names)?;
+    let j = to_json_owned(v, schema, names, mode, &mut stack)?;
+    Ok(match (resolved, j) {
+        (Schema::Record(_), j @ Value::Object(_)) => j,
+        (_, j) => {
+            let mut m = Map::new();
+            m.insert(VALUE_FIELD.into(), j);
+            Value::Object(m)
+        }
+    })
+}
+
+/// [`to_json`] taking the datum by value (G-CORE-A-L7). Containers and text
+/// move; every other arm, and every case that needs the whole datum (the
+/// Arrow recursion guard, a complex union on the Arrow path), is handed to
+/// [`to_json`], so the result and the first error are the same in the same
+/// order.
+fn to_json_owned(
+    v: Av,
+    schema: &Schema,
+    names: &Names,
+    mode: Mode,
+    stack: &mut Vec<String>,
+) -> Result<Value, FaucetError> {
+    let s = resolve(schema, names)?;
+    if mode == Mode::Arrow
+        && let Some(n) = ref_name(schema)
+        && stack.contains(&n)
+    {
+        return to_json(&v, schema, names, mode, stack);
+    }
+    Ok(match (v, s) {
+        (Av::Union(i, inner), Schema::Union(u)) => {
+            let branch = u.variants().get(i as usize).ok_or_else(|| {
+                FaucetError::Source(format!("avro: union branch {i} out of range"))
+            })?;
+            if mode == Mode::Arrow && is_complex_union(u) {
+                return to_json(&Av::Union(i, inner), schema, names, mode, stack);
+            }
+            to_json_owned(*inner, branch, names, mode, stack)?
+        }
+        (Av::Union(_, inner), other) => to_json_owned(*inner, other, names, mode, stack)?,
+        (Av::String(t), _) => Value::String(t),
+        (Av::Enum(_, sym), _) => Value::String(sym),
+        (Av::Array(items), s) => {
+            let item_schema = match s {
+                Schema::Array(a) => &*a.items,
+                _ => s,
+            };
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|i| to_json_owned(i, item_schema, names, mode, stack))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        (Av::Map(m), s) => {
+            let value_schema = match s {
+                Schema::Map(m) => &*m.types,
+                _ => s,
+            };
+            let mut entries: Vec<(String, Av)> = m.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = Map::new();
+            for (k, v) in entries {
+                out.insert(k, to_json_owned(v, value_schema, names, mode, stack)?);
+            }
+            Value::Object(out)
+        }
+        (Av::Record(fields), s) => {
+            let rec = match s {
+                Schema::Record(r) => Some(r),
+                _ => None,
+            };
+            let pushed = match (mode, rec) {
+                (Mode::Arrow, Some(r)) => {
+                    stack.push(r.name.fullname(None));
+                    true
+                }
+                _ => false,
+            };
+            let mut out = Map::new();
+            for (name, fv) in fields {
+                let fs = rec
+                    .and_then(|r| r.lookup.get(&name).map(|i| &r.fields[*i].schema))
+                    .unwrap_or(&Schema::Null);
+                out.insert(name, to_json_owned(fv, fs, names, mode, stack)?);
+            }
+            if pushed {
+                stack.pop();
+            }
+            Value::Object(out)
+        }
+        (other, _) => to_json(&other, schema, names, mode, stack)?,
     })
 }
 
@@ -1591,6 +1697,89 @@ pub(crate) fn read_batches_checked<R: std::io::Read>(
 
 #[cfg(test)]
 mod tests {
+    /// G-CORE-A-L7: the by-value conversion gives the result (or the error) of
+    /// the by-reference one for every datum shape, in both modes, including a
+    /// recursive record and a complex union on the Arrow path.
+    #[test]
+    fn owned_avro_conversion_equals_the_borrowing_one() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"R","fields":[
+                {"name":"s","type":"string"},
+                {"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}},
+                {"name":"n","type":["null","string"]},
+                {"name":"cx","type":["null","string","long"]},
+                {"name":"arr","type":{"type":"array","items":"string"}},
+                {"name":"m","type":{"type":"map","values":{"type":"array","items":"long"}}},
+                {"name":"b","type":"bytes"},
+                {"name":"d","type":{"type":"int","logicalType":"date"}},
+                {"name":"next","type":["null","R"]}]}"#,
+        )
+        .unwrap();
+        let names = named(&schema);
+        let inner = Av::Record(vec![
+            ("s".into(), Av::String("in".into())),
+            ("e".into(), Av::Enum(0, "A".into())),
+            ("n".into(), Av::Union(0, Box::new(Av::Null))),
+            ("cx".into(), Av::Union(0, Box::new(Av::Null))),
+            ("arr".into(), Av::Array(vec![])),
+            ("m".into(), Av::Map(Default::default())),
+            ("b".into(), Av::Bytes(vec![])),
+            ("d".into(), Av::Date(1)),
+            ("next".into(), Av::Union(0, Box::new(Av::Null))),
+        ]);
+        let datum = Av::Record(vec![
+            ("s".into(), Av::String("héllo".into())),
+            ("e".into(), Av::Enum(1, "B".into())),
+            ("n".into(), Av::Union(1, Box::new(Av::String("x".into())))),
+            ("cx".into(), Av::Union(2, Box::new(Av::Long(5)))),
+            (
+                "arr".into(),
+                Av::Array(vec![Av::String("p".into()), Av::String("q".into())]),
+            ),
+            (
+                "m".into(),
+                Av::Map(
+                    [
+                        ("z".to_string(), Av::Array(vec![Av::Long(1)])),
+                        ("a".to_string(), Av::Array(vec![])),
+                        ("m".to_string(), Av::Array(vec![Av::Long(2), Av::Long(3)])),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            ),
+            ("b".into(), Av::Bytes(vec![0, 255, 7])),
+            ("d".into(), Av::Date(19000)),
+            ("next".into(), Av::Union(1, Box::new(inner))),
+        ]);
+        // A datum with a date out of range fails at the same place either way.
+        let broken = Av::Record(vec![
+            ("s".into(), Av::String("x".into())),
+            ("e".into(), Av::Enum(0, "A".into())),
+            ("d".into(), Av::Date(i32::MAX)),
+            ("arr".into(), Av::Array(vec![Av::String("y".into())])),
+        ]);
+        for mode in [Mode::Record, Mode::Arrow] {
+            for d in [&datum, &broken] {
+                let old = root_to_json(d, &schema, &names, mode);
+                let new = root_to_json_owned(d.clone(), &schema, &names, mode);
+                match (old, new) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{mode:?}"),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                    (a, b) => panic!("{mode:?}: {a:?} vs {b:?}"),
+                }
+            }
+            let ok = root_to_json_owned(datum.clone(), &schema, &names, mode).unwrap();
+            assert_eq!(ok["m"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "m", "z"]);
+        }
+        // A non-record root is wrapped the same way.
+        let long = Schema::Long;
+        assert_eq!(
+            root_to_json_owned(Av::Long(3), &long, &Names::new(), Mode::Record).unwrap(),
+            root_to_json(&Av::Long(3), &long, &Names::new(), Mode::Record).unwrap()
+        );
+    }
+
     #[test]
     fn union_branch_rank_matches_an_array_to_an_array_branch() {
         let arr = Schema::parse_str(r#"{"type":"array","items":"long"}"#).unwrap();
