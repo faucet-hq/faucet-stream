@@ -1338,7 +1338,24 @@ impl RestDriver {
         headers: &HeaderMap,
         body: &str,
     ) -> Option<FaucetError> {
-        let m = crate::retry::matcher::find_match(
+        self.classify_retry_response_in(
+            status,
+            url,
+            headers,
+            &crate::retry::matcher::ResponseBody::new(body),
+        )
+    }
+
+    /// [`classify_retry_response`](Self::classify_retry_response) over a body
+    /// whose JSON is parsed at most once.
+    fn classify_retry_response_in(
+        &self,
+        status: u16,
+        url: &str,
+        headers: &HeaderMap,
+        body: &crate::retry::matcher::ResponseBody<'_>,
+    ) -> Option<FaucetError> {
+        let m = crate::retry::matcher::find_match_in(
             &self.config.retry_on_response,
             status,
             headers,
@@ -1360,7 +1377,7 @@ impl RestDriver {
                 "retry_on_response matched {hits} consecutive time(s); retries exhausted"
             );
             let url = faucet_core::redact_uri_credentials(url);
-            let shown = truncated_body(body);
+            let shown = truncated_body(body.text());
             return Some(FaucetError::Source(if hits == 0 {
                 format!(
                     "rest: HTTP {status} from {url} matched retry_on_response; not retried: \
@@ -1376,7 +1393,7 @@ impl RestDriver {
         let retry_after = headers
             .contains_key(reqwest::header::RETRY_AFTER)
             .then(|| parse_retry_after(headers));
-        let wait = match m.wait(headers, body, retry_after, self.retry_policy.base, hits) {
+        let wait = match m.wait_in(headers, body, retry_after, self.retry_policy.base, hits) {
             Ok(w) => w,
             Err(e) => {
                 self.reset_matcher_hits();
@@ -1409,15 +1426,22 @@ impl RestDriver {
         if !self.has_success_rules() {
             return None;
         }
-        let text = String::from_utf8_lossy(body);
-        if crate::retry::matcher::find_match(&self.config.retry_on_response, status, headers, &text)
-            .is_none()
+        // One body, one JSON parse: the match, the retry verdict and the wait
+        // all read it.
+        let shared = crate::retry::matcher::ResponseBody::new(String::from_utf8_lossy(body));
+        if crate::retry::matcher::find_match_in(
+            &self.config.retry_on_response,
+            status,
+            headers,
+            &shared,
+        )
+        .is_none()
         {
             self.reset_matcher_hits();
             return None;
         }
-        // A rule matched just above, so `classify_retry_response` always answers.
-        self.classify_retry_response(status, url, headers, &text)
+        // A rule matched just above, so `classify_retry_response_in` always answers.
+        self.classify_retry_response_in(status, url, headers, &shared)
     }
 
     /// Count one `retry_on_response` match for the current backend call and
@@ -2137,6 +2161,8 @@ impl RestDriver {
                 }
                 let mut pages_fetched = 0usize;
                 let mut running_max: Option<Value> = effective_start.clone();
+                // Until a page observes a value, `running_max` is the seed.
+                let mut running_is_seed = running_max.is_some();
                 // #547: the terminal cursor to persist as this run's bookmark.
                 let mut running_cursor: Option<Value> = effective_start.clone();
                 let mut bookmark_emitted = false;
@@ -2280,9 +2306,13 @@ impl RestDriver {
                         };
                         if let Some(page_max) = page_max {
                             running_max = Some(match running_max.take() {
+                                Some(prev) if running_is_seed => {
+                                    faucet_core::replication::max_over_seed(prev, page_max)
+                                }
                                 Some(prev) => max_value(prev, page_max),
                                 None => page_max,
                             });
+                            running_is_seed = false;
                         }
                     }
 

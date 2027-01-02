@@ -306,6 +306,20 @@ pub fn max_value(a: Value, b: Value) -> Value {
     }
 }
 
+/// The bookmark after a pass that started from `seed` (a configured or stored
+/// start) and observed `observed`: the larger of the two when they are the
+/// same kind, otherwise the observed value. A seed is a floor the source
+/// started from, not an observation: a `2024-06-01` start beside `...Z`
+/// timestamps from the API must not pin the bookmark at the seed because the
+/// kind order ranks it higher.
+pub fn max_over_seed(seed: Value, observed: Value) -> Value {
+    if comparable(&seed, &observed) {
+        max_value(seed, observed)
+    } else {
+        observed
+    }
+}
+
 /// The kind of a replication value. Only values of the same kind are compared
 /// as cursors; the variant order ranks the kinds for the total order
 /// [`json_compare`] gives, so the result is always deterministic.
@@ -1025,6 +1039,18 @@ mod inclusive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seed_of_another_kind_never_pins_the_bookmark() {
+        // A date seed and zoned observations are different kinds; the kind
+        // order would keep the seed forever.
+        let seed = json!("2024-06-01");
+        let seen = json!("2024-07-15T00:00:00Z");
+        assert_eq!(max_over_seed(seed.clone(), seen.clone()), seen);
+        // Same kind: the larger wins, seed included.
+        assert_eq!(max_over_seed(json!(5), json!(3)), json!(5));
+        assert_eq!(max_over_seed(json!(5), json!(9)), json!(9));
+    }
     use serde_json::json;
 
     #[test]

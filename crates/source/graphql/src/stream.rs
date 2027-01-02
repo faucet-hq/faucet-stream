@@ -519,15 +519,23 @@ impl GraphqlDriver {
         // replacement character in a row (R511).
         let bytes = self.client.bytes(resp).await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        if let Some(rule) = faucet_core::resilience::find_match(
+        // One JSON parse for every rule and the wait; a multi-MiB body is
+        // parsed off the async worker.
+        let shared = faucet_core::resilience::ResponseBody::prepared(
+            text,
+            &self.config.retry_on_response,
+            status,
+        )
+        .await?;
+        if let Some(rule) = faucet_core::resilience::find_match_in(
             &self.config.retry_on_response,
             status,
             &headers,
-            &text,
+            &shared,
         ) {
             let n = matches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let retry_after = util::retry_after(&headers);
-            let wait = rule.wait(&headers, &text, retry_after, self.retry_policy.base, n)?;
+            let wait = rule.wait_in(&headers, &shared, retry_after, self.retry_policy.base, n)?;
             tracing::warn!(
                 status,
                 ?wait,
@@ -544,6 +552,7 @@ impl GraphqlDriver {
             ));
         }
         if !(200..300).contains(&status) {
+            let text = shared.into_text().into_owned();
             let body = if text.len() > DEFAULT_ERROR_BODY_MAX_LEN {
                 let end = text.floor_char_boundary(DEFAULT_ERROR_BODY_MAX_LEN);
                 format!("{}...(truncated)", &text[..end])
@@ -632,6 +641,7 @@ impl GraphqlDriver {
                 _ => None,
             };
             let mut running_max: Option<Value> = start.clone();
+            let mut running_is_seed = running_max.is_some();
             let mut missing_keys = 0usize;
             let mut bookmark_emitted = false;
             // How the page loop ended; a pass that stopped with pages possibly
@@ -705,9 +715,13 @@ impl GraphqlDriver {
                     }
                     if let Some(page_max) = max_replication_value_path(&records, key) {
                         running_max = Some(match running_max.take() {
+                            Some(prev) if running_is_seed => {
+                                faucet_core::replication::max_over_seed(prev, page_max.clone())
+                            }
                             Some(prev) => max_value(prev, page_max.clone()),
                             None => page_max.clone(),
                         });
+                        running_is_seed = false;
                     }
                 }
 

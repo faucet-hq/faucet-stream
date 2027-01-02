@@ -2,7 +2,8 @@
 //! source through `faucet_core::resilience::response_matcher`.
 
 pub use faucet_core::resilience::response_matcher::{
-    BackoffFrom, DEFAULT_MAX_WAIT_SECS, RetryMatcher, WaitUnit, find_match,
+    BackoffFrom, DEFAULT_MAX_WAIT_SECS, ResponseBody, RetryMatcher, WaitUnit, find_match,
+    find_match_in,
 };
 use std::time::Duration;
 
