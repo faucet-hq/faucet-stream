@@ -4,7 +4,7 @@
 
 use crate::error::FaucetError;
 use crate::observability::Labels;
-use crate::quality::{CompiledQuality, QualityOutcome, apply_quality};
+use crate::quality::{CompiledQuality, QualityOutcome};
 use metrics::{Label, SharedString, counter, histogram};
 use serde_json::Value;
 
