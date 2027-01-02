@@ -394,6 +394,8 @@ jobs:
     permissions:
       contents: write   # upload the release asset
       packages: write   # push the OCI chart
+      id-token: write   # keyless signing (cosign) and attestation
+      attestations: write # build provenance for the chart and the bundle (#1190 DIST-L2)
     env:
       RELEASE: ${{ inputs.release }}
     steps:
@@ -451,10 +453,32 @@ jobs:
           ACTOR: ${{ github.actor }}
           CHART_VERSION: ${{ steps.v.outputs.v }}
         run: |
+          set -euo pipefail
           echo "$REGISTRY_TOKEN" \
             | helm registry login "${REGISTRY}" -u "$ACTOR" --password-stdin
           helm push "faucet-stream-${CHART_VERSION}.tgz" \
-            "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/charts"
+            "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/charts" | tee "${RUNNER_TEMP}/helm-push.txt"
+          # `helm push` prints `Digest: sha256:...`; the signature names it.
+          digest="$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "${RUNNER_TEMP}/helm-push.txt" | tail -1)"
+          if [ -z "$digest" ]; then
+            echo "::error::helm push printed no digest; the chart cannot be signed"
+            exit 1
+          fi
+          echo "CHART_DIGEST=$digest" >> "$GITHUB_ENV"
+
+      - name: Install cosign
+        if: github.event_name == 'release' || inputs.push
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the chart
+        if: github.event_name == 'release' || inputs.push
+        run: cosign sign --yes "${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts/faucet-stream@${CHART_DIGEST}"
+
+      - name: Attest the chart package
+        if: github.event_name == 'release' || inputs.push
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: faucet-stream-${{ steps.v.outputs.v }}.tgz
 
       - name: Build deploy bundle (Dockerfile + chart + README)
         env:
@@ -481,4 +505,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHART_VERSION: ${{ steps.v.outputs.v }}
-        run: gh release upload "${GITHUB_REF_NAME}" "faucet-stream-deploy-${CHART_VERSION}.tar.gz" --clobber
+        run: |
+          # Compare-before-replace, like the binaries' assets (#1190 DIST-L2).
+          TAG="${GITHUB_REF_NAME}" scripts/upload-release-assets.sh "faucet-stream-deploy-${CHART_VERSION}.tar.gz"
+
+      - name: Attest the deploy bundle
+        if: github.event_name == 'release'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: faucet-stream-deploy-${{ steps.v.outputs.v }}.tar.gz

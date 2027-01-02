@@ -24,6 +24,25 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
+          {{- if eq (toString $.Values.ingress.exposeOperationalPaths) "false" }}
+          {{- /* Only the API, the MCP route and the console: /healthz, /readyz and /metrics are unauthenticated and stay off the Ingress. The host's own `paths` are not used in this mode (#1190 DIST-L6). */}}
+          {{- range $path := list "/v1" "/mcp" "/assets" }}
+          - path: {{ $path }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullName }}
+                port:
+                  number: {{ $svcPort }}
+          {{- end }}
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $fullName }}
+                port:
+                  number: {{ $svcPort }}
+          {{- else }}
           {{- range .paths }}
           - path: {{ .path }}
             pathType: {{ .pathType | default "Prefix" }}
@@ -32,6 +51,7 @@ spec:
                 name: {{ $fullName }}
                 port:
                   number: {{ $svcPort }}
+          {{- end }}
           {{- end }}
     {{- end }}
 {{- end }}

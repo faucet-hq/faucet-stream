@@ -737,6 +737,12 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  # `true` (default): each host's `paths` are rendered as written (the usual
+  # single `/` Prefix rule forwards everything, including the unauthenticated
+  # /healthz, /readyz and /metrics). `false`: each host gets only `/v1`, `/mcp`,
+  # `/assets` (Prefix) and `/` (Exact, the console page), and the host's own
+  # `paths` are not used. Probes and scrapes use the Service, not the Ingress.
+  exposeOperationalPaths: true
   hosts:
     - host: faucet.example.com
       paths:

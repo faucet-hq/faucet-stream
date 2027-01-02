@@ -17,6 +17,12 @@ Port-forward and probe it:
   curl -s localhost:{{ .Values.service.port }}/healthz && echo OK
   curl -s localhost:{{ .Values.service.port }}/metrics | head
 
+{{- if and .Values.ingress.enabled (ne (toString .Values.ingress.exposeOperationalPaths) "false") }}
+
+WARNING: the Ingress forwards /healthz, /readyz and /metrics, which are not authenticated.
+  Set ingress.exposeOperationalPaths=false to publish only /v1, /mcp and the console.
+{{- end }}
+
 {{- if eq .Values.serve.auth.mode "token" }}
 {{- if include "faucet-stream.serveAuthTokenGenerated" . }}
 

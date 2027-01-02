@@ -141,6 +141,21 @@ Usage: {{ include "faucet-stream.serveAuthChecksum" (dict "root" . "material" $m
 {{- end -}}
 
 {{/*
+The pod-annotation digest of rendered content (a ConfigMap, Secret or file set):
+a digest over everything the pod mounts, salted per release, and independent of
+the chart version. The chart and app version labels are removed from the text
+first, so a chart-only upgrade does not restart pods; the salt (release
+namespace, name and chart name) keeps the annotation from being a bare digest of
+a secret's content (#1190 DIST-L5, L22).
+Usage: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" $text) }}
+*/}}
+{{- define "faucet-stream.contentChecksum" -}}
+{{- $salt := printf "%s/%s/%s" .root.Release.Namespace .root.Release.Name .root.Chart.Name | sha256sum -}}
+{{- $text := regexReplaceAll "(?m)^[ \t]*(helm\\.sh/chart|app\\.kubernetes\\.io/version):.*$" .content "" -}}
+{{- printf "%s|%s" $salt $text | sha256sum -}}
+{{- end -}}
+
+{{/*
 Shared env block for every faucet pod. Renders user env, the chart Secret (if
 created), and (for serve token auth) the auth token from its Secret.
 Usage: {{- include "faucet-stream.env" . | nindent 12 }}

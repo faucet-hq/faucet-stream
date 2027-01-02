@@ -31,16 +31,16 @@ spec:
         {{- end }}
       annotations:
         {{- if .Values.pipelineConfig.create }}
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/config: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" (include (print $.Template.BasePath "/configmap.yaml") .)) }}
         {{- end }}
         {{- if trim $serveFiles }}
-        checksum/serve-files: {{ $serveFiles | sha256sum }}
+        checksum/serve-files: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" $serveFiles) }}
         {{- end }}
         {{- if .Values.secret.create }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret-env.yaml") . | sha256sum }}
+        checksum/secret: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" (include (print $.Template.BasePath "/secret-env.yaml") .)) }}
         {{- end }}
         {{- if include "faucet-stream.historyUrlSecret" . }}
-        checksum/serve-history: {{ include (print $.Template.BasePath "/secret-serve-history.yaml") . | sha256sum }}
+        checksum/serve-history: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" (include (print $.Template.BasePath "/secret-serve-history.yaml") .)) }}
         {{- end }}
         {{- /* Over the explicit credentials only: a lookup-derived random token
                is stable and must not restart pods on every render. */}}
@@ -52,7 +52,7 @@ spec:
         {{- end }}
         {{- end }}
         {{- if .Values.otel.logs.enabled }}
-        checksum/otel: {{ include (print $.Template.BasePath "/otel-logs.yaml") . | sha256sum }}
+        checksum/otel: {{ include "faucet-stream.contentChecksum" (dict "root" . "content" (include (print $.Template.BasePath "/otel-logs.yaml") .)) }}
         {{- end }}
         {{- with .Values.serve.podAnnotations }}
         {{- toYaml . | nindent 8 }}
