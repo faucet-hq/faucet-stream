@@ -172,6 +172,9 @@ pub(crate) struct LagPoller<'a> {
     timeout: std::time::Duration,
     last_poll: std::sync::Mutex<Option<std::time::Instant>>,
     warned: std::sync::atomic::AtomicBool,
+    /// A lag was recorded at least once: only then can a later failure or
+    /// empty answer leave the gauges stale.
+    reported: std::sync::atomic::AtomicBool,
     /// After a timeout: no poll before this instant, and the next pause.
     backoff: std::sync::Mutex<(Option<std::time::Instant>, std::time::Duration)>,
     backoff_max: std::time::Duration,
@@ -200,6 +203,7 @@ impl<'a> LagPoller<'a> {
             timeout: LAG_POLL_TIMEOUT,
             last_poll: std::sync::Mutex::new(None),
             warned: std::sync::atomic::AtomicBool::new(false),
+            reported: std::sync::atomic::AtomicBool::new(false),
             backoff: std::sync::Mutex::new((None, LAG_BACKOFF_START)),
             backoff_max: LAG_BACKOFF_MAX,
         }
@@ -274,12 +278,20 @@ impl<'a> LagPoller<'a> {
             Ok(Some(lag)) if !lag.is_empty() => {
                 record_lag_gauges(&self.labels, &lag);
                 record_lag_stale(&self.labels, false);
+                self.reported
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(o) = &self.observer {
                     o.record(lag);
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                // No lag now: what was reported before is no longer current.
+                if self.reported.load(std::sync::atomic::Ordering::Relaxed) {
+                    record_lag_stale(&self.labels, true);
+                }
+            }
             Err(e) => {
+                record_lag_stale(&self.labels, true);
                 if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     tracing::warn!(
                         connector = self.source.connector_name(),
@@ -387,6 +399,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// G-CORE-A-L6: only a poller that reported a lag can leave it stale.
+    #[tokio::test]
+    async fn the_poller_remembers_that_it_reported() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let none = lag_source(Ok(None));
+        let p = LagPoller::new(&none, "p", "r", None);
+        p.poll(true).await;
+        assert!(!p.reported.load(Relaxed));
+        let failing = lag_source(Err(()));
+        let p = LagPoller::new(&failing, "p", "r", None);
+        p.poll(true).await;
+        assert!(!p.reported.load(Relaxed));
+        let some = lag_source(Ok(Some(SourceLag::events(2))));
+        let p = LagPoller::new(&some, "p", "r", None);
+        p.poll(true).await;
+        assert!(p.reported.load(Relaxed));
     }
 
     #[test]
