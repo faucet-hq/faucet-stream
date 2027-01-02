@@ -212,6 +212,15 @@ pub trait StorageBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Names of hidden swap areas an earlier release left for this output
+    /// under the lossy pre-digest name
+    /// ([`NameTemplate::legacy_swap_dir_name`](super::NameTemplate::legacy_swap_dir_name)),
+    /// empty when the current name is that name. They are reported, never
+    /// adopted. Default: none.
+    async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
+        Ok(Vec::new())
+    }
+
     /// Delete the swap area of overwrite run `run` (`None`: the untokened
     /// area) and everything in it. A missing area is not an error. Default:
     /// nothing to delete.
@@ -461,6 +470,14 @@ macro_rules! delegate_storage_backend {
                 $crate::__private::FaucetError,
             > {
                 $crate::write::StorageBackend::swap_runs(&self.$field).await
+            }
+            async fn legacy_swap_areas(
+                &self,
+            ) -> ::std::result::Result<
+                ::std::vec::Vec<::std::string::String>,
+                $crate::__private::FaucetError,
+            > {
+                $crate::write::StorageBackend::legacy_swap_areas(&self.$field).await
             }
             async fn drop_swap_run(
                 &self,

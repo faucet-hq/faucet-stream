@@ -631,6 +631,21 @@ impl StorageBackend for RemoteBackend {
             .collect())
     }
 
+    async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
+        let legacy = self.template.legacy_swap_dir_name();
+        if legacy == self.template.swap_dir_name() {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{}{legacy}", self.base);
+        Ok(self
+            .client
+            .list_dirs(&prefix)
+            .await?
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(&self.base).map(str::to_owned))
+            .collect())
+    }
+
     async fn drop_swap_run(&self, run: Option<&str>) -> Result<(), FaucetError> {
         let prefix = self.run_prefix(run);
         let marker = format!("{prefix}{}", super::COMMIT_MARKER);

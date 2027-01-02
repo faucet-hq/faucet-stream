@@ -754,6 +754,32 @@ impl StorageBackend for LocalBackend {
         Ok(())
     }
 
+    async fn legacy_swap_areas(&self) -> Result<Vec<String>, FaucetError> {
+        let legacy = self.template.legacy_swap_dir_name();
+        if legacy == self.template.swap_dir_name() {
+            return Ok(Vec::new());
+        }
+        let dir = self.dir.clone();
+        self.fs(move || {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(io_err("listing", &dir, e)),
+            };
+            let mut found: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.strip_prefix(&legacy)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+                .collect();
+            found.sort();
+            Ok(found)
+        })
+        .await
+    }
+
     async fn swap_runs(&self) -> Result<Vec<String>, FaucetError> {
         let dir = self.dir.clone();
         let template = self.template.clone();
@@ -1142,6 +1168,36 @@ mod tests {
         })
         .unwrap();
         assert!(retried);
+    }
+
+    #[tokio::test]
+    async fn legacy_swap_areas_are_listed_only_for_a_changed_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        // A safe template keeps its tag: nothing is ever "legacy".
+        std::fs::create_dir(dir.path().join(template().legacy_swap_dir_name())).unwrap();
+        assert!(
+            backend(dir.path(), false)
+                .legacy_swap_areas()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // An unsafe character adds a digest, so the old lossy name is reported.
+        let odd = NameTemplate {
+            name: "x y-{part}.jsonl".into(),
+        };
+        let old = odd.legacy_swap_dir_name();
+        assert_ne!(old, odd.swap_dir_name());
+        std::fs::create_dir(dir.path().join(&old)).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{old}.run-67000000abcdef"))).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{old}x"))).unwrap();
+        let b = LocalBackend::new(&dir.path().to_string_lossy(), &odd, false);
+        assert_eq!(
+            b.legacy_swap_areas().await.unwrap(),
+            vec![old.clone(), format!("{old}.run-67000000abcdef")]
+        );
+        let empty = LocalBackend::new(&dir.path().join("none").to_string_lossy(), &odd, false);
+        assert!(empty.legacy_swap_areas().await.unwrap().is_empty());
     }
 
     #[tokio::test]

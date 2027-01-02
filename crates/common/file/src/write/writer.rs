@@ -1425,7 +1425,27 @@ impl FileWriter {
         result
     }
 
+    /// Report (once per call, best effort) swap areas an earlier release left
+    /// under this template's old lossy name. They are not recovered here.
+    async fn warn_legacy_swap_areas(&self) {
+        match self.backend.legacy_swap_areas().await {
+            Ok(found) if !found.is_empty() => {
+                let shown: Vec<&str> = found.iter().take(5).map(String::as_str).collect();
+                tracing::warn!(
+                    areas = %shown.join(", "),
+                    "found overwrite swap area(s) from an earlier release under the old name; \
+                     they are not recovered automatically (this may also be the area of another \
+                     output whose template differs only in unsafe characters). A successful \
+                     overwrite run replaces the whole output; delete them after checking"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "listing legacy swap areas failed"),
+        }
+    }
+
     async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        self.warn_legacy_swap_areas().await;
         let census = self.commit_census().await?;
         if census.completed_token(self.overwrite_run.get().map(String::as_str)) {
             self.cleanup_completed(&census, g).await?;
