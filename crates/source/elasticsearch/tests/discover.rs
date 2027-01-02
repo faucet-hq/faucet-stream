@@ -269,3 +269,40 @@ async fn discover_surfaces_transport_and_body_failures() {
         "{err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_run_stays_cancelled_instead_of_a_partial_catalog() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_cat/indices"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"index": "slow", "docs.count": "1"},
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/slow/_mapping"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(10))
+                .set_body_json(json!({"slow": {"mappings": {}}})),
+        )
+        .mount(&server)
+        .await;
+    let token = faucet_core::CancellationToken::new();
+    let mut source =
+        ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "x")).unwrap();
+    source.set_call_context(faucet_core::CallContext::new().with_cancel(token.clone()));
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        token.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = source.discover().await.unwrap_err();
+    canceller.await.unwrap();
+    assert!(
+        matches!(err, faucet_core::FaucetError::Cancelled { .. }),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

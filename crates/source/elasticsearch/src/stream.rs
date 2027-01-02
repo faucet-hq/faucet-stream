@@ -475,6 +475,7 @@ impl faucet_core::Source for ElasticsearchSource {
                             d.kind = kind;
                             Some(d)
                         }
+                        Err(e @ FaucetError::Cancelled { .. }) => return Err(e),
                         Err(e) => {
                             tracing::warn!(index = %index, error = %e, "elasticsearch discover: skipping an index whose mapping could not be read");
                             None
@@ -507,10 +508,12 @@ impl ElasticsearchSource {
             .calls
             .call("discover", || self.send_authed(self.client.get(&url), auth))
             .await
-            .map_err(|e| {
-                FaucetError::Source(format!(
+            .map_err(|e| match e {
+                // A cancelled run stays cancelled, not one more unreadable index.
+                e @ FaucetError::Cancelled { .. } => e,
+                e => FaucetError::Source(format!(
                     "elasticsearch: catalog discovery failed (mapping for {index:?}): {e}"
-                ))
+                )),
             })?;
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
         self.client.json_typed(resp).await.map_err(|e| {
