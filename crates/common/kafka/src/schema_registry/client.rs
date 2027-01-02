@@ -475,7 +475,12 @@ impl SchemaRegistryClient {
                 if !resp.status().is_success() {
                     return Err(faucet_core::http::status_error(resp).await);
                 }
-                self.http.json(resp).await
+                self.http.json(resp).await.map_err(|e| match e {
+                    FaucetError::Json(e) => {
+                        FaucetError::Sink(format!("schema registry register JSON decode: {e}"))
+                    }
+                    other => other,
+                })
             })
             .await?;
         put_entry(
