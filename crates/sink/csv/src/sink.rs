@@ -78,7 +78,7 @@ pub struct CsvSink {
 
 /// The connector's I/O primitives (RFC 0014).
 pub(crate) struct CsvDriver {
-    config: CsvSinkConfig,
+    config: Arc<CsvSinkConfig>,
     state: Arc<Mutex<CsvState>>,
 }
 
@@ -128,20 +128,28 @@ impl faucet_core::Sink for CsvSink {
 impl CsvDriver {
     fn new(config: CsvSinkConfig) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             state: Arc::new(Mutex::new(CsvState::default())),
         }
     }
 
     /// Convert a JSON value to a string suitable for a CSV field.
+    #[cfg(test)]
     fn value_to_csv_field(value: &Value) -> String {
+        Self::csv_field_cow(value).into_owned()
+    }
+
+    /// [`value_to_csv_field`](Self::value_to_csv_field) borrowing a string
+    /// value instead of copying it.
+    fn csv_field_cow(value: &Value) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         match value {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
+            Value::Null => Cow::Borrowed(""),
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+            Value::Number(n) => Cow::Owned(n.to_string()),
             // For nested objects/arrays, serialize as JSON.
-            other => other.to_string(),
+            other => Cow::Owned(other.to_string()),
         }
     }
 }
@@ -202,7 +210,7 @@ impl SinkDriver for CsvDriver {
             return Ok(());
         }
 
-        let config = self.config.clone();
+        let config = Arc::clone(&self.config);
         run_blocking(state, "truncate", move |state| {
             let path = std::path::PathBuf::from(&config.path);
             let pre_existing = faucet_core::probe_pre_existing(&path);
@@ -250,7 +258,7 @@ impl CsvDriver {
             ));
         }
 
-        let config = self.config.clone();
+        let config = Arc::clone(&self.config);
         let records = records.to_vec();
         run_blocking(state, "write", move |state| {
             write_csv_blocking(&config, state, &records)
@@ -812,19 +820,17 @@ fn write_rows_to<W: std::io::Write>(
     }
 
     let mut count = 0;
+    let mut row: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(columns.len());
     for record in records {
-        let row: Vec<String> = columns
-            .iter()
-            .map(|col| {
-                record
-                    .get(col)
-                    .map(CsvDriver::value_to_csv_field)
-                    .unwrap_or_default()
-            })
-            .collect();
+        row.clear();
+        row.extend(columns.iter().map(|col| {
+            record
+                .get(col)
+                .map_or(std::borrow::Cow::Borrowed(""), CsvDriver::csv_field_cow)
+        }));
 
         writer
-            .write_record(&row)
+            .write_record(row.iter().map(|f| f.as_bytes()))
             .map_err(|e| RowsError::Dirty(FaucetError::Sink(format!("CSV write error: {e}"))))?;
         count += 1;
     }
