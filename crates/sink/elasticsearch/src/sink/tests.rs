@@ -770,7 +770,7 @@ fn bulk_entries_are_byte_identical_to_the_two_step_form() {
     }
     let upsert = PlannedAction {
         id: "k\"1".to_string(),
-        doc: Some(docs[0].clone()),
+        doc: Some(std::borrow::Cow::Borrowed(&docs[0])),
         origins: vec![0],
     };
     assert_eq!(
@@ -879,4 +879,51 @@ fn a_bulk_item_must_have_the_documented_shape() {
         &json!({"index": {"status": 201}, "x": 1})
     ));
     assert!(!well_formed_item(&json!(null)));
+}
+
+/// API-CONN-L15: an upsert row is sent as the page's own row unless it holds
+/// the delete-marker field, in which case the stripped copy is what goes out;
+/// a superseded row is never copied. The planned documents equal the
+/// clone-and-strip ones.
+#[test]
+fn planned_documents_are_borrowed_unless_the_marker_is_stripped() {
+    use std::borrow::Cow;
+    let spec = faucet_core::WriteSpec {
+        write_mode: faucet_core::WriteMode::Upsert,
+        key: vec!["id".into()],
+        delete_marker: Some(faucet_core::DeleteMarker {
+            field: "op".into(),
+            values: vec!["d".into()],
+        }),
+        ..Default::default()
+    };
+    let page = vec![
+        json!({"id": 1, "v": "first"}),
+        json!({"id": 1, "v": "second", "op": "u"}),
+        json!({"id": 2, "a": 1, "op": "u", "z": 2}),
+        json!({"id": 3, "op": "d"}),
+        json!({"id": 4}),
+    ];
+    let plan = plan_origins(&page, &spec);
+    assert_eq!(plan.actions.len(), 4);
+    let docs: Vec<Option<&Cow<'_, Value>>> = plan.actions.iter().map(|a| a.doc.as_ref()).collect();
+    // id 1: the last write won and it carried the marker, so it is a copy.
+    assert!(matches!(docs[0], Some(Cow::Owned(_))));
+    assert_eq!(docs[0].unwrap().as_ref(), &strip_marker(page[1].clone(), spec.delete_marker.as_ref()));
+    assert_eq!(docs[1].unwrap().as_ref(), &strip_marker(page[2].clone(), spec.delete_marker.as_ref()));
+    assert!(docs[2].is_none());
+    // A row with no marker field is the page's own row.
+    assert!(matches!(docs[3], Some(Cow::Borrowed(_))));
+    assert_eq!(docs[3].unwrap().as_ref(), &page[4]);
+    // Every document equals what cloning and stripping gave.
+    for (a, rows) in plan.actions.iter().zip([1usize, 2, 3, 4]) {
+        if let Some(doc) = &a.doc {
+            let last = a.origins.last().copied().unwrap();
+            assert_eq!(
+                serde_json::to_string(doc.as_ref()).unwrap(),
+                serde_json::to_string(&strip_marker(page[last].clone(), spec.delete_marker.as_ref())).unwrap(),
+                "action for id {rows}"
+            );
+        }
+    }
 }

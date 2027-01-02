@@ -1279,19 +1279,21 @@ fn deleted_from_delete_by_query(body: &Value) -> Result<u64, FaucetError> {
 /// One planned upsert/delete `_bulk` action and the original page indices that
 /// deduped into it (used to attribute per-item `_bulk` results back to records
 /// for per-row DLQ routing, #F14).
-struct PlannedAction {
+struct PlannedAction<'a> {
     /// The document `_id` ([`faucet_core::key_to_doc_id`]).
     id: String,
-    /// `Some(doc)` for an upsert (`index` action), `None` for a delete.
-    doc: Option<Value>,
+    /// `Some(doc)` for an upsert (`index` action), `None` for a delete. The
+    /// page's own row unless the delete-marker field has to be removed from it
+    /// (API-CONN-L15: a row that is superseded or never stripped is not copied).
+    doc: Option<std::borrow::Cow<'a, Value>>,
     /// Original page indices behind this action.
     origins: Vec<usize>,
 }
 
 /// An upsert/delete page planned into `_bulk` actions.
-struct PlanWithOrigins {
+struct PlanWithOrigins<'a> {
     /// Actions in the order their `_id` first appears in the page.
-    actions: Vec<PlannedAction>,
+    actions: Vec<PlannedAction<'a>>,
     /// `(page_index, message)` for rows whose key could not be extracted.
     failed: Vec<(usize, String)>,
     upserts: usize,
@@ -1305,14 +1307,14 @@ struct PlanWithOrigins {
 /// JSON value kept both and emitted every upsert before every delete, so a
 /// page ending in a delete of `"7"` could be followed by an upsert of `7`
 /// (#789 MSG-94). `WriteMode::Append` must never reach here.
-fn plan_origins(page: &[Value], spec: &faucet_core::WriteSpec) -> PlanWithOrigins {
+fn plan_origins<'a>(page: &'a [Value], spec: &faucet_core::WriteSpec) -> PlanWithOrigins<'a> {
     use faucet_core::{KeyTuple, WriteMode};
 
     let key = &spec.key;
     let marker = spec.delete_marker.as_ref();
     let mut failed: Vec<(usize, String)> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut actions: Vec<PlannedAction> = Vec::new();
+    let mut actions: Vec<PlannedAction<'a>> = Vec::new();
 
     for (i, rec) in page.iter().enumerate() {
         let Some(obj) = rec.as_object() else {
@@ -1345,7 +1347,7 @@ fn plan_origins(page: &[Value], spec: &faucet_core::WriteSpec) -> PlanWithOrigin
             WriteMode::Upsert => is_delete_marked(rec, marker),
             _ => false,
         };
-        let doc = (!is_delete).then(|| strip_marker(rec.clone(), marker));
+        let doc = (!is_delete).then(|| strip_marker_cow(rec, marker));
 
         match index.get(&id) {
             Some(&pos) => {
@@ -1653,6 +1655,21 @@ fn strip_marker(mut rec: Value, marker: Option<&faucet_core::DeleteMarker>) -> V
         map.remove(&dm.field);
     }
     rec
+}
+
+/// [`strip_marker`] without the copy when there is nothing to strip: a row
+/// that does not hold the marker field is the row itself, so the bytes sent are
+/// those of the stripped clone (removing an absent key changes nothing).
+fn strip_marker_cow<'a>(
+    rec: &'a Value,
+    marker: Option<&faucet_core::DeleteMarker>,
+) -> std::borrow::Cow<'a, Value> {
+    match (marker, rec) {
+        (Some(dm), Value::Object(map)) if map.contains_key(&dm.field) => {
+            std::borrow::Cow::Owned(strip_marker(rec.clone(), marker))
+        }
+        _ => std::borrow::Cow::Borrowed(rec),
+    }
 }
 
 /// Map an Elasticsearch field-mapping `type` to a JSON-Schema base type name.
@@ -2258,8 +2275,10 @@ impl EsDriver {
         }
         let mut outcomes: Vec<faucet_core::RowOutcome> =
             (0..records.len()).map(|_| Ok(())).collect();
-        // (entry, original page indices behind it)
-        let mut sendable: Vec<(String, Vec<usize>)> = Vec::new();
+        // The serialized entries and, beside them, the original page indices
+        // behind each.
+        let mut entries: Vec<String> = Vec::new();
+        let mut origins_of: Vec<Vec<usize>> = Vec::new();
 
         if !matches!(
             self.config.write.write_mode,
@@ -2274,19 +2293,23 @@ impl EsDriver {
                     self.config.write.write_mode.as_str()
                 )));
             }
-            for action in &planned.actions {
-                sendable.push((self.plan_entry(action)?, action.origins.clone()));
+            for action in planned.actions {
+                entries.push(self.plan_entry(&action)?);
+                origins_of.push(action.origins);
             }
         } else {
             for (i, record) in records.iter().enumerate() {
                 match self.append_entry(record) {
-                    Ok(entry) => sendable.push((entry, vec![i])),
+                    Ok(entry) => {
+                        entries.push(entry);
+                        origins_of.push(vec![i]);
+                    }
                     Err(e) => outcomes[i] = Err(e),
                 }
             }
         }
 
-        if sendable.is_empty() {
+        if entries.is_empty() {
             return Ok(outcomes);
         }
         let auth = self.resolve_auth().await?;
@@ -2297,16 +2320,20 @@ impl EsDriver {
                 }
             }
         };
-        let chunks = self.chunked(&sendable);
+        let chunks = self.chunked(&entries);
+        let mut start = 0;
         for (ci, chunk) in chunks.iter().enumerate() {
-            let entries: Vec<String> = chunk.iter().map(|(e, _)| e.clone()).collect();
-            let run = self.bulk_items_run(calls, &entries, &auth).await;
+            // The chunk's entries are a slice of the page's; its origins are
+            // the slice of `origins_of` at the same positions.
+            let chunk_origins = &origins_of[start..start + chunk.len()];
+            start += chunk.len();
+            let run = self.bulk_items_run(calls, chunk, &auth).await;
             let unknown: std::collections::HashSet<usize> = run
                 .failed
                 .as_ref()
                 .map(|(pending, _)| pending.iter().copied().collect())
                 .unwrap_or_default();
-            for (pos, ((_, origins), item)) in chunk.iter().zip(&run.results).enumerate() {
+            for (pos, (origins, item)) in chunk_origins.iter().zip(&run.results).enumerate() {
                 if unknown.contains(&pos) {
                     continue;
                 }
@@ -2324,17 +2351,15 @@ impl EsDriver {
                     return Err(e);
                 }
                 let unsent = format!("Elasticsearch bulk request failed: {e}");
-                for (pos, (_, origins)) in chunk.iter().enumerate() {
+                for (pos, origins) in chunk_origins.iter().enumerate() {
                     if unknown.contains(&pos) {
                         mark(&mut outcomes, origins, &unsent);
                     }
                 }
                 let skipped =
                     format!("not sent: an earlier Elasticsearch bulk request failed: {e}");
-                for later in &chunks[ci + 1..] {
-                    for (_, origins) in later.iter() {
-                        mark(&mut outcomes, origins, &skipped);
-                    }
+                for origins in &origins_of[start..] {
+                    mark(&mut outcomes, origins, &skipped);
                 }
                 break;
             }
