@@ -3744,7 +3744,14 @@ impl RestDriver {
         // extraction passes it straight through. `validate()` guarantees
         // pagination is `none`, so a single response is fetched.
         let body: Value = match self.config.response_format {
-            crate::config::ResponseFormat::Json => faucet_core::fidelity::from_slice(&bytes)?,
+            // Json, Excel and Jsonl parse on a blocking thread from 1 MiB up
+            // (the body is moved in; the parsers are the same functions).
+            crate::config::ResponseFormat::Json => {
+                faucet_core::http::decode_blocking(bytes, |b| {
+                    faucet_core::fidelity::from_slice(b).map_err(FaucetError::from)
+                })
+                .await?
+            }
             crate::config::ResponseFormat::Csv => Value::Array(
                 crate::format::parse_csv_with_nulls(
                     &bytes,
@@ -3757,14 +3764,19 @@ impl RestDriver {
                 )
                 .await?,
             ),
-            crate::config::ResponseFormat::Excel => Value::Array(crate::format::parse_excel(
-                &bytes,
-                self.config.excel_sheet.as_deref(),
-                self.config.excel_header_row,
-            )?),
-            crate::config::ResponseFormat::Jsonl => {
-                Value::Array(crate::format::parse_jsonl(&bytes)?)
+            crate::config::ResponseFormat::Excel => {
+                let sheet = self.config.excel_sheet.clone();
+                let header_row = self.config.excel_header_row;
+                Value::Array(
+                    faucet_core::http::decode_blocking(bytes, move |b| {
+                        crate::format::parse_excel(b, sheet.as_deref(), header_row)
+                    })
+                    .await?,
+                )
             }
+            crate::config::ResponseFormat::Jsonl => Value::Array(
+                faucet_core::http::decode_blocking(bytes, crate::format::parse_jsonl).await?,
+            ),
         };
         Ok((body, resp_headers))
     }

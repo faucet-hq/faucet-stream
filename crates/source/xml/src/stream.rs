@@ -341,6 +341,91 @@ impl faucet_core::Source for XmlStream {
     faucet_core::forward_source!(inner);
 }
 
+/// The CPU-bound half of one page, with no effect on run state.
+enum PageParse {
+    Records(Vec<Value>),
+    /// A SOAP `<Fault>` with its message.
+    Fault(String),
+    /// A `decode:` pipeline takes the raw text (it is async and offloads
+    /// itself).
+    Decode,
+}
+
+/// [`eager_parse`]'s answer.
+enum Eager {
+    Records(Vec<Value>),
+    Fault(String),
+}
+
+fn effective_records_path_of(config: &XmlStreamConfig) -> Option<String> {
+    match (&config.soap, &config.records_element_path) {
+        (Some(soap), Some(path)) if soap.path_relative_to_body => {
+            Some(format!("Envelope.Body.{path}"))
+        }
+        (_, path) => path.clone(),
+    }
+}
+
+/// Eagerly convert one page of XML to JSON and extract its records, detecting
+/// a SOAP `<Fault>` first when a `soap:` block is present. Without `soap` this
+/// is the legacy eager path (`xml_to_json` + an extraction). The converted
+/// document is owned here, so the extraction moves the records out of it.
+fn eager_parse(config: &XmlStreamConfig, xml_text: &str) -> Result<Eager, FaucetError> {
+    let doc = convert::xml_to_json(xml_text)?;
+
+    if config.soap.is_some()
+        && let Some(message) = convert::detect_soap_fault(&doc)
+    {
+        return Ok(Eager::Fault(message));
+    }
+
+    let records = match (&config.soap, &config.records_element_path) {
+        (Some(soap), Some(path)) => {
+            convert::extract_soap_records_owned(doc, path, soap.path_relative_to_body)?
+        }
+        _ => match effective_records_path_of(config) {
+            Some(path) => convert::extract_at_path_owned(doc, &path),
+            None => vec![doc],
+        },
+    };
+    Ok(Eager::Records(records))
+}
+
+/// Everything [`XmlDriver::page_records`] does before a `decode:` pipeline.
+fn parse_page(config: &XmlStreamConfig, xml_text: &str) -> Result<PageParse, FaucetError> {
+    if config.soap.is_some() {
+        if config.decode.is_empty() {
+            return Ok(match eager_parse(config, xml_text)? {
+                Eager::Records(records) => PageParse::Records(records),
+                Eager::Fault(message) => PageParse::Fault(message),
+            });
+        }
+        let doc = convert::xml_to_json(xml_text)?;
+        if let Some(message) = convert::detect_soap_fault(&doc) {
+            return Ok(PageParse::Fault(message));
+        }
+    }
+    if !config.decode.is_empty() {
+        return Ok(PageParse::Decode);
+    }
+    let mut records = Vec::new();
+    let path = config.records_element_path.as_deref();
+    let seen = convert::stream_extract_checked(xml_text, path, |rec| records.push(rec))?;
+    if let Some(path) = path
+        && !seen.container
+        && !config.allow_missing_records_path
+    {
+        let parent = path.rsplit_once('.').map_or(path, |(parent, _)| parent);
+        return Err(FaucetError::Source(format!(
+            "xml: the response has no `{parent}` element (records_element_path `{path}`); \
+             it is usually an error document served with HTTP 200, or a renamed element. \
+             Set allow_missing_records_path: true if the API omits the container on an \
+             empty result"
+        )));
+    }
+    Ok(PageParse::Records(records))
+}
+
 impl XmlDriver {
     fn new(config: XmlStreamConfig) -> Self {
         Self::try_new(config)
@@ -388,13 +473,9 @@ impl XmlDriver {
     /// the SOAP body — `Envelope.Body.` is prepended so the user writes
     /// `GetUsersResponse.Users.User`. Otherwise the configured path is used
     /// verbatim (the non-SOAP behavior).
+    #[cfg(test)]
     fn effective_records_path(&self) -> Option<String> {
-        match (&self.config.soap, &self.config.records_element_path) {
-            (Some(soap), Some(path)) if soap.path_relative_to_body => {
-                Some(format!("Envelope.Body.{path}"))
-            }
-            (_, path) => path.clone(),
-        }
+        effective_records_path_of(&self.config)
     }
 
     /// A SOAP `<Fault>`: an error with `fault_as_error`, else zero records and
@@ -426,29 +507,16 @@ impl XmlDriver {
     /// `Envelope.Body`: with `fault_as_error` it raises
     /// [`FaucetError::Source`]; otherwise it emits zero records and logs the
     /// fault once (tracked via `fault_logged`).
+    #[cfg(test)]
     fn extract_records_eager(
         &self,
         xml_text: &str,
         fault_logged: &mut bool,
     ) -> Result<Vec<Value>, FaucetError> {
-        let doc = convert::xml_to_json(xml_text)?;
-
-        if self.config.soap.is_some()
-            && let Some(message) = convert::detect_soap_fault(&doc)
-        {
-            return self.soap_fault(message, fault_logged);
+        match eager_parse(&self.config, xml_text)? {
+            Eager::Records(records) => Ok(records),
+            Eager::Fault(message) => self.soap_fault(message, fault_logged),
         }
-
-        let records = match (&self.config.soap, &self.config.records_element_path) {
-            (Some(soap), Some(path)) => {
-                convert::extract_soap_records(&doc, path, soap.path_relative_to_body)?
-            }
-            _ => match self.effective_records_path() {
-                Some(path) => convert::extract_at_path(&doc, &path),
-                None => vec![doc],
-            },
-        };
-        Ok(records)
     }
 
     /// Fetch all records, substituting parent context into path, query_params, and body.
@@ -470,39 +538,33 @@ impl XmlDriver {
     /// The records of one HTTP response: the decode pipeline's output when one
     /// is configured, else the elements at `records_element_path`. With a
     /// `soap:` block a `<Fault>` is detected first.
+    ///
+    /// The CPU-bound parse of a page of [`BLOCKING_DECODE_BYTES`] or more runs
+    /// on a blocking thread (API-CONN-L5); the text comes back with the result
+    /// because body-cursor paging reads the next token from it.
     async fn page_records(
         &self,
-        xml_text: &str,
+        xml_text: String,
         fault_logged: &mut bool,
-    ) -> Result<Vec<Value>, FaucetError> {
-        if self.config.soap.is_some() {
-            if self.config.decode.is_empty() {
-                return self.extract_records_eager(xml_text, fault_logged);
+    ) -> Result<(Vec<Value>, String), FaucetError> {
+        let (parsed, xml_text) = if xml_text.len() < faucet_core::http::BLOCKING_DECODE_BYTES {
+            (parse_page(&self.config, &xml_text)?, xml_text)
+        } else {
+            let config = self.config.clone();
+            faucet_core::http::offload_blocking(move || {
+                let parsed = parse_page(&config, &xml_text)?;
+                Ok((parsed, xml_text))
+            })
+            .await?
+        };
+        let records = match parsed {
+            PageParse::Records(records) => records,
+            PageParse::Fault(message) => self.soap_fault(message, fault_logged)?,
+            PageParse::Decode => {
+                crate::decode::run_decode(xml_text.as_bytes(), &self.config.decode).await?
             }
-            let doc = convert::xml_to_json(xml_text)?;
-            if let Some(message) = convert::detect_soap_fault(&doc) {
-                return self.soap_fault(message, fault_logged);
-            }
-        }
-        if !self.config.decode.is_empty() {
-            return crate::decode::run_decode(xml_text.as_bytes(), &self.config.decode).await;
-        }
-        let mut records = Vec::new();
-        let path = self.config.records_element_path.as_deref();
-        let seen = convert::stream_extract_checked(xml_text, path, |rec| records.push(rec))?;
-        if let Some(path) = path
-            && !seen.container
-            && !self.config.allow_missing_records_path
-        {
-            let parent = path.rsplit_once('.').map_or(path, |(parent, _)| parent);
-            return Err(FaucetError::Source(format!(
-                "xml: the response has no `{parent}` element (records_element_path `{path}`); \
-                 it is usually an error document served with HTTP 200, or a renamed element. \
-                 Set allow_missing_records_path: true if the API omits the container on an \
-                 empty result"
-            )));
-        }
-        Ok(records)
+        };
+        Ok((records, xml_text))
     }
 
     /// One item per HTTP response, for every pagination mode, so a caller
@@ -546,7 +608,7 @@ impl XmlDriver {
                     _ => None,
                 };
                 let xml_text = self.execute_request(calls, &params, context, next).await?;
-                let records = self.page_records(&xml_text, &mut fault_logged).await?;
+                let (records, xml_text) = self.page_records(xml_text, &mut fault_logged).await?;
                 let record_count = records.len();
                 // A body cursor's token guards decide whether paging goes on, and
                 // a fresh token is direct evidence of continuation, so identical

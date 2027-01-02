@@ -341,3 +341,57 @@ async fn a_repeated_excel_header_fails_instead_of_dropping_a_column() {
         .to_string();
     assert!(err.contains("Excel header \"amount\" repeats"), "{err}");
 }
+
+/// API-CONN-L5: a body past the 1 MiB offload threshold parses to the same
+/// records as a small one, for JSON and JSONL, and a malformed large body
+/// fails with the inline parser's error.
+#[tokio::test]
+async fn large_json_and_jsonl_bodies_parse_off_the_worker_with_the_same_result() {
+    let server = MockServer::start().await;
+    let n = faucet_core::http::BLOCKING_DECODE_BYTES / 20;
+    let rows: Vec<serde_json::Value> = (0..n)
+        .map(|i| serde_json::json!({"id": i, "n": "abcdefgh"}))
+        .collect();
+    let json = serde_json::to_vec(&rows).unwrap();
+    assert!(json.len() >= faucet_core::http::BLOCKING_DECODE_BYTES);
+    let jsonl: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    assert!(jsonl.len() >= faucet_core::http::BLOCKING_DECODE_BYTES);
+    Mock::given(method("GET"))
+        .and(path("/big.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(json.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/big.jsonl"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(jsonl))
+        .mount(&server)
+        .await;
+    let mut broken = json;
+    broken.truncate(faucet_core::http::BLOCKING_DECODE_BYTES + 3);
+    Mock::given(method("GET"))
+        .and(path("/broken.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(broken.clone()))
+        .mount(&server)
+        .await;
+
+    let got = RestStream::new(cfg(&server, "/big.json"))
+        .unwrap()
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(got, rows);
+
+    let mut c = cfg(&server, "/big.jsonl");
+    c.response_format = ResponseFormat::Jsonl;
+    let got = RestStream::new(c).unwrap().fetch_all().await.unwrap();
+    assert_eq!(got, rows);
+
+    let inline = faucet_core::fidelity::from_slice(&broken).unwrap_err().to_string();
+    let err = RestStream::new(cfg(&server, "/broken.json"))
+        .unwrap()
+        .fetch_all()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&inline), "{err} vs {inline}");
+}

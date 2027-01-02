@@ -1504,6 +1504,52 @@ where
     Ok(parsed?)
 }
 
+/// Run `decode` over a response body; a body of [`BLOCKING_DECODE_BYTES`] or
+/// more runs on a blocking thread so it does not hold an async worker
+/// (API-CONN-L5). Below the threshold `decode` runs inline, so one function
+/// gives one result either way. See [`offload_blocking`] for what the blocking
+/// run carries and how it fails.
+pub async fn decode_blocking<T, F>(bytes: Vec<u8>, decode: F) -> Result<T, FaucetError>
+where
+    T: Send + 'static,
+    F: FnOnce(&[u8]) -> Result<T, FaucetError> + Send + 'static,
+{
+    if bytes.len() < BLOCKING_DECODE_BYTES {
+        return decode(&bytes);
+    }
+    offload_blocking(move || decode(&bytes)).await
+}
+
+/// Run a CPU-bound `work` on a blocking thread and await it in place (so page
+/// order is untouched). The blocking run carries the caller's
+/// [`NonFiniteCounter`](crate::fidelity::NonFiniteCounter) and tracing span; a
+/// panic inside `work` is re-raised in the caller (the pipeline's panic
+/// isolation reports it as before) and a cancelled worker is
+/// [`FaucetError::Cancelled`]. A future dropped while the worker runs leaves
+/// it to finish on the blocking pool, holding only what `work` owns. The
+/// caller decides when a body is large enough to be worth it
+/// ([`BLOCKING_DECODE_BYTES`]).
+pub async fn offload_blocking<T, F>(work: F) -> Result<T, FaucetError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FaucetError> + Send + 'static,
+{
+    let counter = crate::fidelity::NonFiniteCounter::current();
+    let span = tracing::Span::current();
+    let joined = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        crate::fidelity::propagate(&counter, work)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(FaucetError::Cancelled {
+            operation: "decode".into(),
+        }),
+    }
+}
+
 /// Read a whole response body under `limit` (as [`read_body_limited`]) and
 /// decode it as JSON ([`decode_json`]) — the one bounded entry point for a
 /// connector holding a raw `reqwest` response.
@@ -1600,6 +1646,52 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(large.0, here);
+    }
+
+    /// API-CONN-L5: `decode_blocking` runs inline below the threshold and on a
+    /// blocking thread above it, counts non-finite values into the caller's
+    /// counter, and re-raises a worker panic.
+    #[tokio::test]
+    async fn decode_blocking_offloads_large_bodies_and_keeps_the_run_context() {
+        let here = std::thread::current().id();
+        let on = |b: Vec<u8>| decode_blocking(b, |_| Ok(std::thread::current().id()));
+        assert_eq!(on(vec![b'x'; 10]).await.unwrap(), here);
+        assert_ne!(on(vec![b'x'; BLOCKING_DECODE_BYTES]).await.unwrap(), here);
+
+        let counter = crate::fidelity::NonFiniteCounter::new();
+        let before = counter.count();
+        counter
+            .scope(async {
+                decode_blocking(vec![b'x'; BLOCKING_DECODE_BYTES], |_| {
+                    crate::fidelity::record_non_finite();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(counter.count(), before + 1);
+
+        // The closure's own error comes back unchanged.
+        let err = decode_blocking::<(), _>(vec![b'x'; BLOCKING_DECODE_BYTES], |_| {
+            Err(FaucetError::Source("nope".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Source(m) if m == "nope"));
+
+        // A worker panic is a panic in the caller, with its payload.
+        let task = tokio::spawn(decode_blocking::<(), _>(
+            vec![b'x'; BLOCKING_DECODE_BYTES],
+            |_| panic!("decoder exploded"),
+        ));
+        let join = task.await.unwrap_err();
+        assert!(join.is_panic());
+        let payload = join.into_panic();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("decoder exploded")
+        );
     }
 
     #[tokio::test]

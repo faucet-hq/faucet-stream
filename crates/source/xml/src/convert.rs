@@ -279,7 +279,59 @@ pub fn extract_at_path(value: &Value, path: &str) -> Vec<Value> {
     }
 }
 
-/// [`extract_at_path`] where each segment matches its element exactly or, when
+/// [`extract_at_path`] over a document the caller owns: the records move out
+/// of it instead of being cloned (API-CONN-L19). Same records, same order.
+pub fn extract_at_path_owned(value: Value, path: &str) -> Vec<Value> {
+    let mut current = value;
+    for seg in path.split('.') {
+        current = match current {
+            Value::Object(mut map) => match map.remove(seg) {
+                Some(v) => v,
+                None => return vec![],
+            },
+            _ => return vec![],
+        };
+    }
+    match current {
+        Value::Array(arr) => arr,
+        other => vec![other],
+    }
+}
+
+/// [`extract_at_path_by_local`] over a document the caller owns. Each segment
+/// is resolved with the same lookup (exact key, else the first key of that
+/// local name), then the value at that key is taken out.
+pub fn extract_at_path_by_local_owned(value: Value, path: &str) -> Vec<Value> {
+    let mut current = value;
+    for seg in path.split('.') {
+        let Some(key) = child_key_exact_or_local(&current, seg).map(str::to_owned) else {
+            return vec![];
+        };
+        current = match current {
+            Value::Object(mut map) => match map.remove(&key) {
+                Some(v) => v,
+                None => return vec![],
+            },
+            _ => return vec![],
+        };
+    }
+    match current {
+        Value::Array(arr) => arr,
+        other => vec![other],
+    }
+}
+
+/// The key [`child_exact_or_local`] would pick.
+fn child_key_exact_or_local<'a>(value: &'a Value, seg: &str) -> Option<&'a str> {
+    let map = value.as_object()?;
+    if let Some((k, _)) = map.get_key_value(seg) {
+        return Some(k.as_str());
+    }
+    let local = local_name(seg);
+    map.keys().find(|k| local_name(k) == local).map(String::as_str)
+}
+
+/// [`extract_at_path_by_local`] where each segment matches its element exactly or, when
 /// no key matches exactly, by local name — so `Envelope.Body.GetUsersResponse`
 /// finds `soap:Envelope.soap:Body.ns1:GetUsersResponse` (#789 API-08).
 pub fn extract_at_path_by_local(value: &Value, path: &str) -> Vec<Value> {
@@ -331,6 +383,56 @@ pub fn extract_soap_records(
         )));
     }
     Ok(extract_at_path_by_local(body, path))
+}
+
+/// [`extract_soap_records`] over a document the caller owns.
+pub fn extract_soap_records_owned(
+    doc: Value,
+    path: &str,
+    relative_to_body: bool,
+) -> Result<Vec<Value>, faucet_core::FaucetError> {
+    if !relative_to_body {
+        return Ok(extract_at_path_by_local_owned(doc, path));
+    }
+    // The checks run on the borrowed document exactly as in the borrowing
+    // form; only the final extraction moves.
+    let body_key = {
+        let env_key = child_key_by_local(&doc, "Envelope");
+        let env = env_key.and_then(|k| doc.get(k));
+        let body_key = env.and_then(|e| child_key_by_local(e, "Body"));
+        match (env_key, body_key) {
+            (Some(e), Some(b)) => Some((e.to_owned(), b.to_owned())),
+            _ => None,
+        }
+    };
+    let Some((env_key, body_key)) = body_key else {
+        return Err(faucet_core::FaucetError::Source(
+            "xml: the SOAP response has no Envelope/Body element".into(),
+        ));
+    };
+    let first = path.split('.').next().unwrap_or(path);
+    let mut doc = doc;
+    let body = doc
+        .get_mut(env_key.as_str())
+        .and_then(|e| e.get_mut(body_key.as_str()))
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    if child_key_exact_or_local(&body, first).is_none() {
+        return Err(faucet_core::FaucetError::Source(format!(
+            "xml: the SOAP body has no `{first}` element (records_element_path `{path}`); \
+             check the response element name"
+        )));
+    }
+    Ok(extract_at_path_by_local_owned(body, path))
+}
+
+/// The key of the first child of `value` with the given local name.
+fn child_key_by_local<'a>(value: &'a Value, local: &str) -> Option<&'a str> {
+    value
+        .as_object()?
+        .keys()
+        .find(|k| local_name(k) == local)
+        .map(String::as_str)
 }
 
 /// The local name of an element key — the part after the last `:`, so a
@@ -402,6 +504,52 @@ pub fn detect_soap_fault(doc: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// API-CONN-L19: the owned extractors return what the borrowing ones do,
+    /// for exact and prefixed keys, arrays, scalars, missing paths, SOAP
+    /// envelopes in both path modes and the error cases.
+    #[test]
+    fn owned_extractors_equal_the_borrowing_ones() {
+        let docs = [
+            r#"<a><b><c>1</c><c>2</c></b></a>"#,
+            r#"<soap:Envelope xmlns:soap="x"><soap:Body><ns1:R xmlns:ns1="y"><item><id>1</id></item><item><id>2</id></item></ns1:R></soap:Body></soap:Envelope>"#,
+            r#"<Envelope><Body><R><item>one</item></R></Body></Envelope>"#,
+            r#"<Envelope><Body><Fault><faultstring>boom</faultstring></Fault></Body></Envelope>"#,
+            r#"<root><x:a xmlns:x="z"><v>1</v></x:a><a><v>2</v></a></root>"#,
+            r#"<e/>"#,
+        ];
+        let paths = [
+            "a", "a.b", "a.b.c", "a.b.c.d", "root.a", "root.a.v", "Envelope.Body.R",
+            "Envelope.Body.R.item", "R", "R.item", "Envelope.Body.Fault", "nope", "e",
+        ];
+        for xml in docs {
+            let doc = xml_to_json(xml).unwrap();
+            for path in paths {
+                assert_eq!(
+                    extract_at_path_owned(doc.clone(), path),
+                    extract_at_path(&doc, path),
+                    "{xml} {path}"
+                );
+                assert_eq!(
+                    extract_at_path_by_local_owned(doc.clone(), path),
+                    extract_at_path_by_local(&doc, path),
+                    "{xml} {path}"
+                );
+                for relative in [false, true] {
+                    let old = extract_soap_records(&doc, path, relative);
+                    let new = extract_soap_records_owned(doc.clone(), path, relative);
+                    match (old, new) {
+                        (Ok(a), Ok(b)) => assert_eq!(a, b, "{xml} {path} {relative}"),
+                        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                        (a, b) => panic!("{xml} {path} {relative}: {a:?} vs {b:?}"),
+                    }
+                }
+            }
+        }
+        // A non-object document.
+        let scalar = serde_json::json!("text");
+        assert_eq!(extract_at_path_owned(scalar.clone(), "a"), extract_at_path(&scalar, "a"));
+    }
 
     #[test]
     fn a_truncated_document_is_an_error_not_a_short_page() {

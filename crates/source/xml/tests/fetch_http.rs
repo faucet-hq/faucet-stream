@@ -610,3 +610,40 @@ async fn opaque_and_repeated_header_values_are_sent_as_configured() {
     let records = XmlStream::new(config).fetch_all().await.unwrap();
     assert_eq!(records.len(), 1);
 }
+
+/// API-CONN-L5: a page past the 1 MiB offload threshold yields the records of
+/// a small one, and a truncated large page fails with the inline error.
+#[tokio::test]
+async fn a_large_page_is_parsed_off_the_worker_with_the_same_records_and_errors() {
+    let n = faucet_core::http::BLOCKING_DECODE_BYTES / 25;
+    let big = items_doc(0, n);
+    assert!(big.len() >= faucet_core::http::BLOCKING_DECODE_BYTES);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/big.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(big.clone()))
+        .mount(&server)
+        .await;
+    let cut = &big[..big.len() - 20];
+    Mock::given(method("GET"))
+        .and(path("/cut.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(cut.to_owned()))
+        .mount(&server)
+        .await;
+
+    let config = XmlStreamConfig::new(server.uri(), "/big.xml").records_element_path("root.item");
+    let records = XmlStream::new(config).fetch_all().await.unwrap();
+    assert_eq!(records.len(), n);
+    assert_eq!(records[n - 1]["id"], (n - 1).to_string());
+
+    let inline = faucet_source_xml::convert::stream_extract_checked(
+        cut,
+        Some("root.item"),
+        |_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    let config = XmlStreamConfig::new(server.uri(), "/cut.xml").records_element_path("root.item");
+    let err = XmlStream::new(config).fetch_all().await.unwrap_err().to_string();
+    assert!(err.contains(&inline), "{err} vs {inline}");
+}
