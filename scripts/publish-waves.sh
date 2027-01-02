@@ -30,6 +30,35 @@ SLEEP="${SLEEP:-sleep}"
 PUBLISHED_ANY=0
 failed=()
 
+# custom_selection CSV ORDERED_ALL
+#
+# The crates a `scope=custom` release names: the comma-separated list with
+# whitespace trimmed and empty entries dropped, each checked against the
+# publishable workspace crates (ORDERED_ALL, space-separated), printed on one
+# line in the order given. An empty list or a name that is not publishable fails
+# with a message before anything is bumped or published (#1190 DIST-L19).
+custom_selection() {
+  local csv="$1" ordered_all="$2" name
+  local names=() out=()
+  IFS=',' read -ra names <<< "$csv"
+  for name in "${names[@]}"; do
+    name="${name// /}"
+    [ -z "$name" ] && continue
+    case " $ordered_all " in
+      *" $name "*) out+=("$name") ;;
+      *)
+        echo "error: '$name' is not a publishable workspace crate" >&2
+        return 1
+        ;;
+    esac
+  done
+  if [ ${#out[@]} -eq 0 ]; then
+    echo "error: scope=custom needs at least one crate name in custom_crates" >&2
+    return 1
+  fi
+  echo "${out[*]}"
+}
+
 # crates.io's sparse index serves one newline-delimited-JSON file per crate
 # under a name-length-derived prefix.
 index_path() {

@@ -155,5 +155,34 @@ echo "FAILED=${{failed[*]}}"
         self.assertNotIn("publish_one()", text)
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class CustomSelectionTest(unittest.TestCase):
+    """DIST-L19: `scope=custom` is validated against the publishable crates."""
+
+    def select(self, csv, ordered="faucet-core faucet-stream faucet-sink-x"):
+        script = f'source "{SCRIPT}"\ncustom_selection "$1" "$2"'
+        result = subprocess.run([BASH, "-c", script, "_", csv, ordered], capture_output=True, text=True)
+        return result.returncode, result.stdout.strip(), result.stderr
+
+    def test_trims_drops_empties_and_keeps_the_given_order(self):
+        code, out, _ = self.select(" faucet-stream , ,faucet-core,")
+        self.assertEqual((code, out), (0, "faucet-stream faucet-core"))
+
+    def test_an_empty_list_fails_before_anything_is_bumped(self):
+        for csv in ("", " , ,"):
+            code, out, err = self.select(csv)
+            self.assertEqual(code, 1)
+            self.assertIn("at least one crate name", err)
+
+    def test_a_name_that_is_not_publishable_is_named(self):
+        code, _, err = self.select("faucet-core,nope")
+        self.assertEqual(code, 1)
+        self.assertIn("'nope' is not a publishable workspace crate", err)
+        # A prefix of a real name is not the name.
+        code, _, _ = self.select("faucet")
+        self.assertEqual(code, 1)
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -262,6 +262,8 @@ jobs:
     # build-only dispatch on a release tag ref has no digests to merge (#1168 R180).
     if: (github.event_name == 'release' && startsWith(github.ref_name, 'faucet-cli-v')) || (github.event_name == 'workflow_dispatch' && inputs.push)
     runs-on: ubuntu-latest
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 20
     # One publish per profile at a time. The group is per profile because a
     # job-level group is per matrix instance: a constant group would keep one
     # profile, queue one and cancel two. It only narrows a seconds-wide window;
@@ -387,6 +389,8 @@ jobs:
       && (needs.merge.result == 'success' || needs.merge.result == 'skipped')
       && (github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && startsWith(github.ref_name, 'faucet-cli-v')))
     runs-on: ubuntu-latest
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 20
     permissions:
       contents: write   # upload the release asset
       packages: write   # push the OCI chart

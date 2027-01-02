@@ -41,19 +41,41 @@ jobs:
   release-gate:
     name: Detect a release commit
     runs-on: ubuntu-latest
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 10
     outputs:
       release: ${{ steps.detect.outputs.release }}
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
+      # The commit's file list decides (see below), so the repository is needed.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - id: detect
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           subject="${MESSAGE%%$'\n'*}"
-          if [[ "$subject" =~ ^chore(\([^\)]*\))?:\ release || "$subject" =~ ^chore\(release\): ]]; then
-            echo "release=true" >> "$GITHUB_OUTPUT"
+          # A release commit is `chore: release ...` / `chore(scope): release ...`
+          # (release-plz's own subject) that also touches a changelog: a commit
+          # that only starts alike (`chore: release-plz config tweak`) must not
+          # start the release lane (#1190 DIST-L18).
+          if [[ "$subject" =~ ^chore(\([^\)]*\))?:\ release(\ |$) ]]; then
+            if git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA" | grep -q 'CHANGELOG\.md$'; then
+              echo "release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::'$subject' looks like a release commit but touches no CHANGELOG.md; the release lane is skipped"
+              echo "release=false" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "$subject" =~ ^chore.*release ]]; then
+            # A near miss is loud, never silent: a real release must not be
+            # skipped because its subject drifted (#1190 DIST-L18).
+            echo "::warning::'$subject' mentions a release but is not 'chore: release ...'; the release lane is skipped"
+            echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
@@ -61,6 +83,8 @@ jobs:
   release-plz-pr:
     name: Open / update release PR
     runs-on: ubuntu-latest
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 60
     # Run AFTER release-plz-release so the per-crate tags it creates already
     # exist before this job evaluates. Without this, a release-PR merge fires
     # both jobs in parallel and this one can observe a just-bumped manifest
@@ -108,6 +132,11 @@ jobs:
         with:
           command: release-pr
           config: release-plz.toml
+          # The release-plz binary the action installs. Its default is a range
+          # (`0.5.0` resolves to the newest 0.5.x), so an unreviewed release
+          # would run here with the publish token in reach: pin it, and move it
+          # deliberately (#1190 DIST-L3). 0.5.1 is what the range resolved to.
+          version: "0.5.1"
         env:
           # Use `RELEASE_PLZ_TOKEN` (a PAT or GitHub App token with
           # `contents: write` + `pull-requests: write`) when set, falling back
@@ -159,6 +188,8 @@ jobs:
     needs: release-gate
     if: needs.release-gate.outputs.release == 'true'
     runs-on: ubuntu-latest
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 150
     environment: release
     permissions:
       contents: write
@@ -227,6 +258,7 @@ jobs:
         with:
           command: release
           config: release-plz.toml
+          version: "0.5.1" # pinned, see the release-pr step above (#1190 DIST-L3)
         env:
           # Prefer the RELEASE_PLZ_TOKEN PAT when configured: refs (per-crate
           # tags) pushed with the default GITHUB_TOKEN do NOT trigger other

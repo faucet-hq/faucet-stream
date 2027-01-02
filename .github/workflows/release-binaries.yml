@@ -79,6 +79,8 @@ jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 30
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ !github.event.pull_request && (inputs.tag || github.ref_name) || '' }}
@@ -184,6 +186,8 @@ jobs:
       # - N "local" tasks that build each platform's binaries and platform-specific installers
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 90
     env:
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
     steps:
@@ -293,6 +297,8 @@ jobs:
       - plan
       - build-local-artifacts
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 90
     env:
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
     steps:
@@ -387,6 +393,8 @@ jobs:
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 30
     outputs:
       val: ${{ steps.host.outputs.manifest }}
       hashes: ${{ steps.hashes.outputs.hashes }}
@@ -521,6 +529,8 @@ jobs:
       - host
     if: ${{ always() && needs.host.result == 'success' }}
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 90
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -541,15 +551,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: # zizmor: ignore[cache-poisoning]
           key: connector-export
-      - name: Export and upload connectors.json
+      # Two steps so no dependency build script or proc macro sees a token:
+      # the build runs with none in its environment, and only the upload, which
+      # runs a checked-in script and `gh`, gets `GH_TOKEN` (#1190 DIST-L13).
+      - name: Build and export connectors.json
+        run: |
+          cargo build -p faucet-cli --no-default-features --features full
+          ./target/debug/faucet conformance --export --require-all > connectors.json
+      - name: Upload connectors.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPLACE_ASSETS: ${{ inputs.replace_assets && 'true' || 'false' }}
           TAG: ${{ needs.plan.outputs.tag }}
-        run: |
-          cargo build -p faucet-cli --no-default-features --features full
-          ./target/debug/faucet conformance --export --require-all > connectors.json
-          scripts/upload-release-assets.sh connectors.json
+        run: scripts/upload-release-assets.sh connectors.json
       # notify-site fires minutes after the release burst, long before this
       # job finishes, so that rebuild still reads the previous feed. Rebuild
       # the site again now that the feed is attached.
@@ -571,6 +585,8 @@ jobs:
       - plan
       - host
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 30
     environment: release
     env:
       PLAN: ${{ needs.plan.outputs.val }}
@@ -636,6 +652,8 @@ jobs:
     # "host" however must run to completion, no skipping allowed!
     if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') }}
     runs-on: "ubuntu-22.04"
+    # Above the longest recent green run; a hung job fails instead of holding the lane (#1190 DIST-L17).
+    timeout-minutes: 30
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
