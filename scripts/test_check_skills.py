@@ -14,6 +14,29 @@ cs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cs)
 
 
+class Validate(unittest.TestCase):
+    def run_validate(self, returncode, out="", err=""):
+        import subprocess
+        from types import SimpleNamespace
+        from unittest import mock
+
+        done = subprocess.CompletedProcess([], returncode, stdout=out, stderr=err)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d, "c.yaml")
+            cfg.write_text("version: 1\n")
+            with mock.patch.object(cs.subprocess, "run", return_value=done):
+                return cs.validate(SimpleNamespace(path="faucet"), cfg)
+
+    def test_success_is_none(self):
+        self.assertIsNone(self.run_validate(0))
+
+    def test_a_non_zero_exit_with_no_output_is_still_a_failure(self):
+        self.assertEqual(self.run_validate(2), "exit 2 with no output")
+
+    def test_the_last_line_of_stderr_is_the_message(self):
+        self.assertEqual(self.run_validate(1, err="a\nb\n"), "b")
+
+
 class Blocks(unittest.TestCase):
     def test_document_kind(self):
         self.assertEqual(cs.document_kind("# c\nversion: 1\npipeline: {}"), "pipeline")

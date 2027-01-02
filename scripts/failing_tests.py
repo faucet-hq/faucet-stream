@@ -16,22 +16,31 @@ from pathlib import Path
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # A downloaded GitHub job log prefixes each line with its timestamp.
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
-RUNNING = re.compile(r"^\s*Running (\S+) \((?:[^)]*/)?([^/)]+)\)\s*$")
-FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$")
-BLOCK = re.compile(r"^---- (\S+) stdout ----$")
+RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+)(?: \(([^)]*)\))?\s*$")
+DOCTESTS = re.compile(r"^\s*Doc-tests (\S+)\s*$")
+FAILED = re.compile(r"^test (.+?) \.\.\. FAILED$")
+SHOULD_PANIC = " - should panic"
+RESULT = re.compile(r"^test result:")
+BLOCK = re.compile(r"^---- (.+?) stdout ----$")
 PANIC = re.compile(r"panicked at ([^:\s]+:\d+:\d+):\s*$")
 RERUN = re.compile(r"to rerun pass `([^`]+)`")
 TARGETS_FAILED = re.compile(r"^error: \d+ targets? failed:$")
 TARGET_LINE = re.compile(r"^\s+`([^`]+)`$")
 CRASH = re.compile(r"process didn't exit successfully: `?(\S+?)[` ].*\((signal: [^)]*|exit status: \d+)\)")
-BUILD_ERROR = re.compile(r"^error(\[E\d+\])?: (?!test failed|\d+ targets? failed)(.+)$")
+BUILD_ERROR = re.compile(
+    r"^error(\[E\d+\])?: (?!test failed|\d+ targets? failed|could not compile)(.+)$"
+)
+COULD_NOT_COMPILE = re.compile(r"^error: could not compile ")
 BUILD_LOC = re.compile(r"^\s*--> (\S+:\d+:\d+)$")
 
 
-def binary_of(running_path, exe):
-    """`tests/integration.rs` + `integration-ab12` -> `integration (tests/integration.rs)`."""
-    name = re.sub(r"-[0-9a-f]{8,}$", "", exe)
-    return f"{name} ({running_path})"
+def binary_of(source, exe_path):
+    """`tests/integration.rs` + `target/debug/deps/integration-ab12` ->
+    `integration (tests/integration.rs)`; a `unittests` line names the crate's
+    binary through the parenthesised path, and has no other source path."""
+    exe = (exe_path or "").rsplit("/", 1)[-1]
+    name = re.sub(r"-[0-9a-f]{8,}$", "", exe) or source
+    return f"{name} ({source})"
 
 
 def parse(text):
@@ -40,25 +49,41 @@ def parse(text):
     tests, targets, crashes, build = [], [], [], []
     current = None
     reasons = {}
+    in_block = False
     for i, line in enumerate(lines):
         m = RUNNING.match(line)
         if m:
             current = binary_of(m.group(1), m.group(2))
+            in_block = False
+            continue
+        m = DOCTESTS.match(line)
+        if m:
+            current = f"doctests ({m.group(1)})"
+            in_block = False
             continue
         m = FAILED.match(line)
         if m:
-            tests.append({"test": m.group(1), "binary": current, "reason": ""})
+            name = m.group(1)
+            if name.endswith(SHOULD_PANIC):
+                name = name[: -len(SHOULD_PANIC)]
+            tests.append({"test": name, "binary": current, "reason": ""})
             continue
         m = BLOCK.match(line)
         if m:
+            in_block = True
             for j in range(i + 1, min(i + 40, len(lines))):
                 p = PANIC.search(lines[j])
                 if p:
                     detail = lines[j + 1].strip() if j + 1 < len(lines) else ""
-                    reasons[m.group(1)] = f"{p.group(1)}: {detail}"[:300]
+                    reasons[(current, m.group(1))] = f"{p.group(1)}: {detail}"[:300]
                     break
                 if BLOCK.match(lines[j]) or lines[j] == "failures:":
                     break
+            continue
+        if line == "failures:" or RESULT.match(line):
+            in_block = False
+        if in_block:
+            # Test output: an `error:` line here is not a build error.
             continue
         m = RERUN.search(line)
         if m and m.group(1) not in targets:
@@ -87,8 +112,14 @@ def parse(text):
             entry = f"{loc}: {m.group(2)}" if loc else m.group(2)
             if entry not in build:
                 build.append(entry)
+    if not build:
+        # The closing line is only worth reporting when nothing above named
+        # the error (a linker failure, for one).
+        for line in lines:
+            if COULD_NOT_COMPILE.match(line) and line[7:] not in build:
+                build.append(line[7:])
     for t in tests:
-        t["reason"] = reasons.get(t["test"], "")
+        t["reason"] = reasons.get((t["binary"], t["test"]), "")
     return {"tests": tests, "targets": targets, "crashes": crashes, "build": build}
 
 

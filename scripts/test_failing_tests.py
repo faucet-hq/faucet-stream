@@ -91,7 +91,8 @@ class Parse(unittest.TestCase):
         )
         f = tf.parse(log)
         self.assertEqual(f["build"][0], "crates/core/src/lib.rs:10:5: mismatched types")
-        self.assertIn("could not compile `faucet-core` (lib) due to 1 previous error", f["build"])
+        # The closing summary line is noise when a real error was named (#1190 G-DIST-L6).
+        self.assertNotIn("could not compile `faucet-core` (lib) due to 1 previous error", f["build"])
         self.assertEqual(f["crashes"], ["/t/deps/x-0123456789abcdef (signal: 11, SIGSEGV)"])
 
     def test_a_downloaded_job_log_with_timestamps_parses(self):
@@ -123,6 +124,72 @@ class Main(unittest.TestCase):
 
     def test_a_pipe_in_a_panic_message_does_not_break_the_table(self):
         self.assertEqual(tf.cell("a|b\nc"), "a\\|b c")
+
+
+UNIT_LOG = """\
+     Running unittests src/lib.rs (target/debug/deps/faucet_core-0123456789abcdef)
+
+running 2 tests
+test a::should_fail - should panic ... FAILED
+test b::plain ... FAILED
+
+failures:
+
+---- b::plain stdout ----
+
+thread 'b::plain' (1) panicked at src/b.rs:9:5:
+boom
+error: usage: this is test output, not a build error
+
+failures:
+    a::should_fail
+    b::plain
+
+test result: FAILED. 0 passed; 2 failed
+   Doc-tests faucet_core
+
+running 1 test
+test src/lib.rs - documented (line 12) ... FAILED
+
+failures:
+
+---- src/lib.rs - documented (line 12) stdout ----
+error[E0425]: cannot find value `x` in this scope
+ --> src/lib.rs:13:1
+
+failures:
+    src/lib.rs - documented (line 12)
+
+test result: FAILED. 0 passed; 1 failed
+"""
+
+
+class UnitAndDoctests(unittest.TestCase):
+    def test_unittests_should_panic_doctests_and_test_output(self):
+        r = tf.parse(UNIT_LOG)
+        names = {(t["test"], t["binary"]) for t in r["tests"]}
+        self.assertIn(("a::should_fail", "faucet_core (src/lib.rs)"), names)
+        self.assertIn(("b::plain", "faucet_core (src/lib.rs)"), names)
+        self.assertIn(("src/lib.rs - documented (line 12)", "doctests (faucet_core)"), names)
+        plain = next(t for t in r["tests"] if t["test"] == "b::plain")
+        self.assertIn("src/b.rs:9:5", plain["reason"])
+        self.assertEqual(r["build"], [])
+
+    def test_could_not_compile_is_kept_when_nothing_else_names_the_error(self):
+        f = tf.parse("error: could not compile `x` (lib) due to 1 previous error\n")
+        self.assertEqual(f["build"], ["could not compile `x` (lib) due to 1 previous error"])
+
+    def test_same_test_name_in_two_binaries_keeps_its_own_reason(self):
+        log = (
+            "     Running tests/a.rs (target/debug/deps/a-0123456789abcdef)\n"
+            "test t ... FAILED\n---- t stdout ----\n"
+            "thread 't' panicked at a.rs:1:1:\nfrom a\n\nfailures:\n"
+            "     Running tests/b.rs (target/debug/deps/b-0123456789abcdef)\n"
+            "test t ... FAILED\n---- t stdout ----\n"
+            "thread 't' panicked at b.rs:2:2:\nfrom b\n\nfailures:\n"
+        )
+        r = tf.parse(log)
+        self.assertEqual([t["reason"] for t in r["tests"]], ["a.rs:1:1: from a", "b.rs:2:2: from b"])
 
 
 if __name__ == "__main__":

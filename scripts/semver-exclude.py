@@ -9,8 +9,10 @@ crate can never stay unguarded because someone forgot to prune the list.
     scripts/semver-exclude.py --default-features   # the ZIP_BLOCKED_EXCEL set
 """
 import json
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -60,15 +62,40 @@ def index_path(name: str) -> str:
     return f"{n[:2]}/{n[2:4]}/{n}"
 
 
-def published(name: str) -> bool:
+ATTEMPTS = 4
+
+
+def published(name: str, sleep=time.sleep) -> bool:
+    """Whether crates.io has a release of `name`. A 404 is "no"; a transient
+    failure (5xx, timeout, connection) is retried with backoff and then raised,
+    never read as "not published" (that would silently unguard a crate)."""
     url = f"https://index.crates.io/{index_path(name)}"
-    try:
-        with urllib.request.urlopen(url, timeout=30) as r:
-            return any(line.strip() for line in r.read().decode().splitlines())
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        raise
+    for attempt in range(ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                return any(line.strip() for line in r.read().decode().splitlines())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            if e.code < 500 and e.code != 429:
+                raise
+            error = e
+        except (urllib.error.URLError, OSError) as e:
+            error = e
+        if attempt == ATTEMPTS - 1:
+            raise error
+        sleep(2**attempt)
+    raise AssertionError("unreachable")
+
+
+def unpublished(names: list[str], lookup=published) -> list[str]:
+    """The names with no release, in the order given (the lookups run
+    concurrently; the output order does not depend on which finishes first)."""
+    if not names:
+        return []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(lookup, names))
+    return [n for n, ok in zip(names, results) if not ok]
 
 
 def main() -> int:
@@ -79,12 +106,12 @@ def main() -> int:
         subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     )
     exclude = list(ALWAYS) + ZIP_BLOCKED_EXCEL + ZIP_BLOCKED_DUCKDB
-    for pkg in meta["packages"]:
-        name = pkg["name"]
-        if name in exclude or pkg.get("publish") == []:
-            continue
-        if not published(name):
-            exclude.append(name)
+    candidates = [
+        pkg["name"]
+        for pkg in meta["packages"]
+        if pkg["name"] not in exclude and pkg.get("publish") != []
+    ]
+    exclude += unpublished(candidates)
     print(",".join(exclude))
     return 0
 

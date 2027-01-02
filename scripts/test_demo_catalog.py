@@ -11,6 +11,23 @@ HERE = Path(__file__).parent
 _spec = importlib.util.spec_from_file_location("demo_catalog", HERE / "demo_catalog.py")
 dc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dc)
+REAL_REQUEST = dc.request
+
+
+class RealRequest(unittest.TestCase):
+    def test_a_non_json_error_body_and_a_dead_server_are_statuses_not_crashes(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        dc.BASE = "http://127.0.0.1:1"
+        html = urllib.error.HTTPError("u", 502, "bad", {}, io.BytesIO(b"<html>bad gateway"))
+        with mock.patch.object(dc.urllib.request, "urlopen", side_effect=html):
+            status, body = REAL_REQUEST("GET", "/x")
+        self.assertEqual(status, 502)
+        self.assertIn("bad gateway", body["error"])
+        with mock.patch.object(dc.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+            self.assertEqual(REAL_REQUEST("GET", "/x")[0], 0)
 
 
 class FakeServer(unittest.TestCase):
