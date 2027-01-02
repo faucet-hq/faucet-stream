@@ -1273,6 +1273,30 @@ pub(crate) fn run_blocking<T>(heavy: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Whether the caller runs on a multi-thread tokio runtime, where
+/// [`run_in_place`] hands the worker's other tasks off before blocking.
+///
+/// `false` on a current-thread runtime and outside any runtime: there a
+/// blocking call would stall the only thread, so a caller that would block
+/// keeps its own off-thread route (e.g. `spawn_blocking` with owned data).
+pub fn in_place_blocking_available() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+/// Run blocking work that only borrows its inputs without pinning a runtime
+/// worker (`tokio::task::block_in_place`): the worker hands its other tasks
+/// off first, so the work needs no `'static` data and no clone to satisfy
+/// `spawn_blocking`.
+///
+/// Only call it when [`in_place_blocking_available`] is `true`; on any other
+/// runtime flavour the work runs inline and blocks the calling thread. The
+/// work runs to completion before this returns: no `.await` point inside, so a
+/// cancelled caller can never observe it half done.
+pub fn run_in_place<T>(f: impl FnOnce() -> T) -> T {
+    run_blocking(true, f)
+}
+
 tokio::task_local! {
     static PAGE_JOB_CANCEL: crate::CancellationToken;
 }
@@ -3175,5 +3199,24 @@ mod tests {
         let compiled = spec.compile().unwrap();
         assert!(format!("{compiled:?}").contains("CompiledUnpivot"));
         let _ = compiled.clone();
+    }
+
+    #[test]
+    fn in_place_blocking_is_unavailable_outside_a_runtime() {
+        assert!(!in_place_blocking_available());
+        assert_eq!(run_in_place(|| 3), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn in_place_blocking_is_unavailable_on_a_current_thread_runtime() {
+        assert!(!in_place_blocking_available());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_place_blocking_runs_borrowing_work_on_a_multi_thread_runtime() {
+        assert!(in_place_blocking_available());
+        let data = vec![1, 2, 3];
+        let sum = run_in_place(|| data.iter().sum::<i32>());
+        assert_eq!(sum, 6);
     }
 }

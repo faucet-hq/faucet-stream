@@ -259,6 +259,18 @@ impl CsvDriver {
         }
 
         let config = Arc::clone(&self.config);
+        if faucet_core::stage::in_place_blocking_available() {
+            // Multi-thread runtime: write the borrowed page in place (FILES-L7).
+            // No await inside, so the state cannot be observed half written.
+            let mut state = state;
+            return faucet_core::stage::run_in_place(|| {
+                run_locked(&mut state, "write", |state| {
+                    write_csv_blocking(&config, state, records)
+                })
+            });
+        }
+        // Current-thread runtime or none: blocking in place would stall its
+        // only thread, so the page is copied for a blocking thread.
         let records = records.to_vec();
         run_blocking(state, "write", move |state| {
             write_csv_blocking(&config, state, &records)
@@ -290,17 +302,25 @@ async fn run_blocking<T: Send + 'static>(
     operation: &'static str,
     work: impl FnOnce(&mut CsvState) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, FaucetError> {
-    tokio::task::spawn_blocking(move || {
-        state.poisoned = Some(format!("CSV {operation} ended without a known outcome"));
-        let result = work(&mut state);
-        state.poisoned = match &result {
-            Err(Failure::Lost(message)) => Some(message.clone()),
-            _ => None,
-        };
-        result.map_err(Failure::into_error)
-    })
+    tokio::task::spawn_blocking(move || run_locked(&mut state, operation, work))
     .await
     .map_err(|e| FaucetError::Sink(format!("CSV {operation} task failed: {e}")))?
+}
+
+/// One blocking operation on the locked state, poisoned for its duration so a
+/// run that ends without a known outcome is never treated as clean.
+fn run_locked<T>(
+    state: &mut CsvState,
+    operation: &'static str,
+    work: impl FnOnce(&mut CsvState) -> Result<T, Failure>,
+) -> Result<T, FaucetError> {
+    state.poisoned = Some(format!("CSV {operation} ended without a known outcome"));
+    let result = work(state);
+    state.poisoned = match &result {
+        Err(Failure::Lost(message)) => Some(message.clone()),
+        _ => None,
+    };
+    result.map_err(Failure::into_error)
 }
 
 fn finish_writer(
@@ -1700,5 +1720,76 @@ mod tests {
             assert!(outs[0].pre_existing);
             assert_eq!(outs[0].replaced, replaced, "append = {append}");
         }
+    }
+
+    fn pages() -> Vec<Vec<Value>> {
+        vec![
+            (0..40)
+                .map(|i| json!({"id": i, "name": format!("n,{i}"), "x": null}))
+                .collect(),
+            (40..70)
+                .map(|i| json!({"name": "later", "id": i, "extra": "dropped"}))
+                .collect(),
+            vec![json!({"id": 70})],
+        ]
+    }
+
+    /// The previous route, kept as the oracle: copy the page, write it on a
+    /// blocking thread.
+    async fn write_cloned(sink: &CsvSink, records: &[Value]) {
+        let state = Arc::clone(&sink.d().state).lock_owned().await;
+        let config = Arc::clone(&sink.d().config);
+        let records = records.to_vec();
+        run_blocking(state, "write", move |state| {
+            write_csv_blocking(&config, state, &records)
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn run_both_routes() -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.csv"), dir.path().join("b.csv"));
+        let borrowed = CsvSink::new(CsvSinkConfig::new(a.to_str().unwrap()));
+        let cloned = CsvSink::new(CsvSinkConfig::new(b.to_str().unwrap()));
+        for page in pages() {
+            assert_eq!(borrowed.write_batch(&page).await.unwrap(), page.len());
+            write_cloned(&cloned, &page).await;
+        }
+        borrowed.flush().await.unwrap();
+        cloned.flush().await.unwrap();
+        (std::fs::read(a).unwrap(), std::fs::read(b).unwrap())
+    }
+
+    /// FILES-L7: on a multi-thread runtime the page is written in place
+    /// (borrowed); the file equals the clone + `spawn_blocking` route's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_borrowed_route_writes_the_same_bytes_on_a_multi_thread_runtime() {
+        assert!(faucet_core::stage::in_place_blocking_available());
+        let (borrowed, cloned) = run_both_routes().await;
+        assert!(!borrowed.is_empty());
+        assert_eq!(borrowed, cloned);
+        assert!(borrowed.starts_with(b"id,name,x\n"));
+    }
+
+    /// FILES-L7: a current-thread runtime keeps the copy + `spawn_blocking`
+    /// route (no in-place blocking there); same bytes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_current_thread_runtime_keeps_the_cloned_route_with_the_same_bytes() {
+        assert!(!faucet_core::stage::in_place_blocking_available());
+        let (borrowed, cloned) = run_both_routes().await;
+        assert_eq!(borrowed, cloned);
+    }
+
+    /// A failed in-place write poisons the sink exactly like the detached one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_place_write_that_loses_rows_poisons_the_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("plain-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("out.csv");
+        let sink = CsvSink::new(CsvSinkConfig::new(path.to_str().unwrap()));
+        assert!(sink.write_batch(&[json!({"a": 1})]).await.is_err());
+        assert!(sink.write_batch(&[json!({"a": 1})]).await.is_err());
     }
 }
