@@ -120,17 +120,18 @@ pub(crate) fn encode_payload(record: &Value, format: ValueFormat) -> Result<Vec<
 }
 
 /// Pull a message-attribute map out of `attributes_field` (a JSON object of
-/// scalars). Returns the attributes and the payload record with that field
-/// removed. Absent field → empty attributes + the record unchanged.
-fn extract_attributes<'a>(
-    record: &'a Value,
+/// scalars). Returns the attributes and whether the field was present, in which
+/// case the payload is the record without that field. Absent field → empty
+/// attributes + the record unchanged.
+fn split_attributes(
+    record: &Value,
     attributes_field: Option<&str>,
-) -> Result<(HashMap<String, String>, std::borrow::Cow<'a, Value>), FaucetError> {
+) -> Result<(HashMap<String, String>, bool), FaucetError> {
     let Some(field) = attributes_field else {
-        return Ok((HashMap::new(), std::borrow::Cow::Borrowed(record)));
+        return Ok((HashMap::new(), false));
     };
     let Some(raw) = record.get(field) else {
-        return Ok((HashMap::new(), std::borrow::Cow::Borrowed(record)));
+        return Ok((HashMap::new(), false));
     };
     let obj = raw.as_object().ok_or_else(|| {
         FaucetError::Sink(format!(
@@ -142,9 +143,56 @@ fn extract_attributes<'a>(
     for (k, v) in obj {
         attributes.insert(k.clone(), scalar_to_string(v, &format!("attribute '{k}'"))?);
     }
-    // Strip the attributes field from the payload.
+    Ok((attributes, true))
+}
+
+/// The record's top-level object without one key, serialized in place (the same
+/// bytes as cloning the record and removing the key, without the deep copy).
+struct StripField<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    skip: &'a str,
+}
+
+impl serde::Serialize for StripField<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(Some(self.map.len().saturating_sub(1)))?;
+        for (k, v) in self.map {
+            if k != self.skip {
+                out.serialize_entry(k, v)?;
+            }
+        }
+        out.end()
+    }
+}
+
+/// Payload bytes of `record` with `field` removed, per the value format.
+fn encode_stripped(
+    record: &Value,
+    field: &str,
+    format: ValueFormat,
+) -> Result<Vec<u8>, FaucetError> {
+    match (format, record.as_object()) {
+        (ValueFormat::Json, Some(map)) => serde_json::to_vec(&StripField { map, skip: field })
+            .map_err(|e| FaucetError::Sink(format!("pubsub: record serialization failed: {e}"))),
+        // The string and bytes formats refuse an object record with the same
+        // error whether or not a field was removed.
+        _ => encode_payload(record, format),
+    }
+}
+
+/// [`split_attributes`] with the stripped payload materialised (tests).
+#[cfg(test)]
+fn extract_attributes<'a>(
+    record: &'a Value,
+    attributes_field: Option<&str>,
+) -> Result<(HashMap<String, String>, std::borrow::Cow<'a, Value>), FaucetError> {
+    let (attributes, strip) = split_attributes(record, attributes_field)?;
+    if !strip {
+        return Ok((attributes, std::borrow::Cow::Borrowed(record)));
+    }
     let mut stripped = record.clone();
-    if let Some(map) = stripped.as_object_mut() {
+    if let (Some(map), Some(field)) = (stripped.as_object_mut(), attributes_field) {
         map.remove(field);
     }
     Ok((attributes, std::borrow::Cow::Owned(stripped)))
@@ -159,8 +207,11 @@ pub(crate) fn prepare(
     attributes_field: Option<&str>,
 ) -> Result<Prepared, FaucetError> {
     let ordering = derive_ordering_key(record, ordering_key)?.unwrap_or_default();
-    let (attributes, payload) = extract_attributes(record, attributes_field)?;
-    let data = encode_payload(payload.as_ref(), value_format)?;
+    let (attributes, strip) = split_attributes(record, attributes_field)?;
+    let data = match (strip, attributes_field) {
+        (true, Some(field)) => encode_stripped(record, field, value_format)?,
+        _ => encode_payload(record, value_format)?,
+    };
     let p = Prepared {
         data,
         attributes,
@@ -372,6 +423,31 @@ mod tests {
         // The field is removed from the payload.
         assert!(payload.get("__attributes").is_none());
         assert_eq!(payload["a"], 1);
+    }
+
+    #[test]
+    fn the_stripped_serializer_matches_clone_and_remove() {
+        let records = [
+            json!({"a": 1, "__attributes": {"k": "v"}, "z": {"n": [1, 2.5, null, "é"]}}),
+            json!({"__attributes": {}}),
+            json!({"b": "x", "__attributes": {"k": 1}, "a": true}),
+        ];
+        for r in records {
+            let (_, strip) = split_attributes(&r, Some("__attributes")).unwrap();
+            assert!(strip);
+            let mut cloned = r.clone();
+            cloned.as_object_mut().unwrap().remove("__attributes");
+            assert_eq!(
+                encode_stripped(&r, "__attributes", ValueFormat::Json).unwrap(),
+                serde_json::to_vec(&cloned).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_format_still_refuses_an_object_after_stripping() {
+        let r = json!({"a": 1, "__attributes": {"k": "v"}});
+        assert!(encode_stripped(&r, "__attributes", ValueFormat::String).is_err());
     }
 
     #[test]
