@@ -50,39 +50,56 @@ pub async fn handle(
     // read arbitrary server files via a `csv` source (#456 C4).
     let can_execute_config = actor.role.grants(Permission::Doctor);
 
-    let auth = match crate::auth_catalog::build_auth_catalog(None) {
-        Ok(a) => a,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to build auth catalog: {e}"),
-            )
-                .into_response();
-        }
-    };
-    // The server's run-history backend doubles as the pipeline-template registry
-    // (#444), so an agent on `/mcp` sees the same templates the `/v1/templates`
-    // endpoints and `faucet template` do.
-    let ctx = crate::mcp::McpContext::new(auth, can_mutate)
-        .with_config_execution(can_execute_config)
-        .with_template_admin(actor.role.grants(Permission::TemplateAdmin))
-        .with_submitted_origin(state.caller_origin())
-        .with_approval_required(state.require_approval().to_vec());
-    let ctx = ctx.with_server(crate::mcp::ChangeProposer {
-        state: state.clone(),
-        actor: actor.clone(),
-    });
-    #[cfg(feature = "templates")]
-    let ctx = ctx.with_templates(state.history());
-    // Change requests (#703): an agent that may submit a run may propose one.
-    let ctx = if actor.role.grants(Permission::ChangeRequest) {
-        ctx.with_changes(crate::mcp::ChangeProposer {
+    // The context a caller sees (its tools depend on its permissions), and the
+    // same context with every permission, which names every tool this server
+    // has: a refused call to a real tool is still audited by its name.
+    let build_ctx = |mutate: bool, execute: bool, template_admin: bool, changes: bool| {
+        let auth = crate::auth_catalog::build_auth_catalog(None)
+            .map_err(|e| format!("failed to build auth catalog: {e}"))?;
+        // The server's run-history backend doubles as the pipeline-template
+        // registry (#444), so an agent on `/mcp` sees the same templates the
+        // `/v1/templates` endpoints and `faucet template` do.
+        let ctx = crate::mcp::McpContext::new(auth, mutate)
+            .with_config_execution(execute)
+            .with_template_admin(template_admin)
+            .with_submitted_origin(state.caller_origin())
+            .with_approval_required(state.require_approval().to_vec());
+        let ctx = ctx.with_server(crate::mcp::ChangeProposer {
             state: state.clone(),
             actor: actor.clone(),
+        });
+        #[cfg(feature = "templates")]
+        let ctx = ctx.with_templates(state.history());
+        // Change requests (#703): an agent that may submit a run may propose
+        // one.
+        Ok::<_, String>(if changes {
+            ctx.with_changes(crate::mcp::ChangeProposer {
+                state: state.clone(),
+                actor: actor.clone(),
+            })
+        } else {
+            ctx
         })
-    } else {
-        ctx
     };
+    let ctx = match build_ctx(
+        can_mutate,
+        can_execute_config,
+        actor.role.grants(Permission::TemplateAdmin),
+        actor.role.grants(Permission::ChangeRequest),
+    ) {
+        Ok(c) => c,
+        Err(message) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+        }
+    };
+    let known_tools: std::collections::HashSet<&'static str> =
+        match build_ctx(true, true, true, true) {
+            Ok(full) => crate::mcp::tools::tool_defs(&full)
+                .iter()
+                .map(|d| d.name)
+                .collect(),
+            Err(_) => Default::default(),
+        };
     // The call and its audit row run in one spawned task, so a client that
     // disconnects mid-call (axum drops this future) cannot cancel the run the
     // tool already started, or lose the record of it.
@@ -124,11 +141,9 @@ pub async fn handle(
             .and_then(|name| name.as_str())
             .filter(|_| request.method == "tools/call")
             .map(str::to_string);
-        let advertised = tool.as_ref().is_some_and(|name| {
-            crate::mcp::tools::tool_defs(&ctx)
-                .iter()
-                .any(|d| d.name == name)
-        });
+        let advertised = tool
+            .as_deref()
+            .is_some_and(|name| known_tools.contains(name));
         let response = crate::mcp::dispatch(&ctx, request).await;
         // The outcome is what the response says: a tool error or a JSON-RPC
         // error is a failure, whichever way it was produced.
