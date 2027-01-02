@@ -26,6 +26,10 @@ use sqlx::Row;
 
 const MAX_PG_PARAMS: usize = 65535;
 
+/// The journal column marking rows written with a UTC clock (`NULL`: a row
+/// journaled before the marker, whose clock zone is unknown).
+const CLOCK_BASIS_COLUMN: &str = "utc_basis";
+
 fn journal_sql() -> JournalSql {
     Postgres
         .journal_sql()
@@ -86,14 +90,32 @@ impl PostgresDriver {
         )
         .await
         .map_err(|e| sink_err("create journal", e))?;
+        self.ensure_utc_default(conn).await;
         Ok(())
     }
 
+    /// Whether the journal carries the clock-basis marker column.
+    async fn journal_has_basis(&self, conn: &mut sqlx::PgConnection) -> Result<bool, FaucetError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = $1::regclass \
+             AND attname = $2 AND NOT attisdropped)",
+        )
+        .bind(self.journal_ref())
+        .bind(CLOCK_BASIS_COLUMN)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| sink_err("probe the journal's clock marker", e))
+    }
+
     /// A journal created by an earlier release stamps `recorded_at` in the
-    /// session's zone; switch its default to UTC once. The default is read
-    /// first and the `ALTER` runs only when it is needed, under a short
+    /// session's zone. Switch its default to UTC once, and add the
+    /// [`CLOCK_BASIS_COLUMN`] marker (default `TRUE`, `NULL` for every row
+    /// already there) so the conflict check knows which rows carry a clock of
+    /// unknown zone and never orders them by time against newer rows. The
+    /// probes come first and each `ALTER` runs only when needed, under a short
     /// `lock_timeout`; a failure (no privilege, a busy table) is logged and the
-    /// run goes on with the old default (CORE-DATA-L14).
+    /// run goes on: without the marker the conflict check counts every other
+    /// run that journaled a key (CORE-DATA-L14).
     async fn ensure_utc_default(&self, conn: &mut sqlx::PgConnection) {
         let current: Result<Option<String>, _> = sqlx::query_scalar(
             "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
@@ -103,7 +125,7 @@ impl PostgresDriver {
         .bind(self.journal_ref())
         .fetch_optional(&mut *conn)
         .await;
-        let needs = match current {
+        let needs_utc = match current {
             Ok(Some(default)) => !default.to_ascii_uppercase().contains("UTC"),
             Ok(None) => false,
             Err(e) => {
@@ -111,35 +133,55 @@ impl PostgresDriver {
                 false
             }
         };
-        if !needs {
+        let needs_marker = !self.journal_has_basis(&mut *conn).await.unwrap_or(true);
+        if !needs_utc && !needs_marker {
             return;
         }
-        let alter = format!(
-            "ALTER TABLE {} ALTER COLUMN recorded_at SET DEFAULT (now() AT TIME ZONE 'UTC')",
-            self.journal_ref()
-        );
+        let journal = self.journal_ref();
+        let mut alters = Vec::new();
+        // Old rows stay NULL: the marker is added without a default first.
+        if needs_marker {
+            alters.push(format!(
+                "ALTER TABLE {journal} ADD COLUMN IF NOT EXISTS {CLOCK_BASIS_COLUMN} BOOLEAN"
+            ));
+            alters.push(format!(
+                "ALTER TABLE {journal} ALTER COLUMN {CLOCK_BASIS_COLUMN} SET DEFAULT TRUE"
+            ));
+        }
+        if needs_utc {
+            alters.push(format!(
+                "ALTER TABLE {journal} ALTER COLUMN recorded_at SET DEFAULT \
+                 (now() AT TIME ZONE 'UTC')"
+            ));
+        }
         let done = async {
             sqlx::query("SET lock_timeout = '3s'")
                 .execute(&mut *conn)
                 .await?;
-            let r = sqlx::query(&alter).execute(&mut *conn).await;
+            let mut r = Ok(());
+            for alter in &alters {
+                if let Err(e) = sqlx::query(alter).execute(&mut *conn).await {
+                    r = Err(e);
+                    break;
+                }
+            }
             sqlx::query("RESET lock_timeout")
                 .execute(&mut *conn)
                 .await?;
-            r.map(|_| ())
+            r
         }
         .await;
         match done {
             Ok(()) => tracing::warn!(
-                "the rollback journal now stamps UTC; entries journaled before this release \
-                 carry the writing session's zone, so the conflict check of an upsert rollback \
-                 is approximate across runs from before and after the upgrade when that zone \
-                 was not UTC (use `--force` only after checking the listed conflicts)"
+                "the rollback journal now stamps UTC and marks its clock basis; entries journaled \
+                 before this release carry the writing session's zone, so an upsert rollback \
+                 treats a key they share with another run as a conflict (blocked unless \
+                 `--force`) instead of ordering them by time"
             ),
             Err(e) => tracing::warn!(
                 error = %e,
-                "could not switch the rollback journal's clock default to UTC; \
-                 new entries keep the session's time zone"
+                "could not switch the rollback journal's clock to UTC; an upsert rollback treats \
+                 every key another run journaled as a conflict until it can"
             ),
         }
     }
@@ -295,7 +337,16 @@ impl PostgresDriver {
         if restorable.is_empty() {
             return Ok(0);
         }
-        let select = journal_sql().later_matching_keys().replace(
+        // Rows journaled before the clock switched to UTC carry an unknown
+        // zone: they are ordered by the marker column, never by the clock. A
+        // journal without the marker (its ALTER was refused) cannot order any
+        // run by time, so any other run that touched a key counts.
+        let by = if self.journal_has_basis(&mut *conn).await? {
+            faucet_core::rollback::LaterKeys::ClockOrUnknownBasis(CLOCK_BASIS_COLUMN)
+        } else {
+            faucet_core::rollback::LaterKeys::AnyRun
+        };
+        let select = journal_sql().later_matching_keys_by(by).replace(
             &quote_ident(faucet_core::rollback::RUN_JOURNAL_TABLE),
             &self.journal_ref(),
         );

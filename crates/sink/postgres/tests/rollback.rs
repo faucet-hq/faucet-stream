@@ -683,8 +683,9 @@ async fn an_old_journal_switches_its_clock_default_to_utc_and_keeps_old_stamps()
     let default_of = |url: String| async move {
         let pool = sqlx::PgPool::connect(&url).await.expect("pool");
         let d: String = sqlx::query_scalar(
-            "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef \
-             WHERE adrelid = '_faucet_run_journal'::regclass",
+            "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
+             JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+             WHERE d.adrelid = '_faucet_run_journal'::regclass AND a.attname = 'recorded_at'",
         )
         .fetch_one(&pool)
         .await
@@ -720,4 +721,59 @@ async fn an_old_journal_switches_its_clock_default_to_utc_and_keeps_old_stamps()
     // A second write finds the default already switched and leaves it alone.
     sink.write_batch(&[user(3, "c", "r2")]).await.unwrap();
     assert!(default_of(url).await.to_uppercase().contains("UTC"));
+}
+
+/// A journal row written before the clock switched to UTC carries a session-
+/// zone stamp that can be hours ahead of a newer UTC one. The conflict check
+/// must not order them by time: a later run's delete of a key the older run
+/// journaled still blocks the rollback (a false block is acceptable, a missed
+/// conflict is not).
+#[tokio::test]
+async fn a_pre_switch_journal_row_never_hides_a_later_runs_conflict() {
+    let (_c, url) = start_postgres().await;
+    exec(&url, CREATE_USERS).await;
+    exec(
+        &url,
+        "ALTER DATABASE postgres SET TIMEZONE TO 'Pacific/Kiritimati'",
+    )
+    .await;
+    exec(&url, "INSERT INTO users VALUES (1, 'old-1', 'r0')").await;
+    let sink = PostgresSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[user(1, "new-1", "r1")]).await.unwrap();
+    // Become the earlier release's journal: no marker column, the session-zone
+    // default, and r1's row stamped in the session zone (14 hours ahead).
+    exec(
+        &url,
+        "ALTER TABLE _faucet_run_journal DROP COLUMN utc_basis",
+    )
+    .await;
+    exec(
+        &url,
+        "ALTER TABLE _faucet_run_journal ALTER COLUMN recorded_at SET DEFAULT now()",
+    )
+    .await;
+    exec(
+        &url,
+        "UPDATE _faucet_run_journal SET recorded_at = now() AT TIME ZONE 'Pacific/Kiritimati'",
+    )
+    .await;
+    // This release's run r2 deletes key 1: its row is stamped in UTC, which is
+    // numerically earlier than r1's.
+    let r2 = PostgresSink::new(upsert_config(&url, "r2")).await.unwrap();
+    r2.write_batch(&[json!({"id": 1, "__op": "d"})])
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &url,
+            "SELECT count(*) FROM _faucet_run_journal WHERE utc_basis IS NULL"
+        )
+        .await,
+        1,
+        "the older run's row is marked as of unknown clock"
+    );
+    let mut later = opts(RollbackMode::Upsert);
+    later.later_runs = true;
+    let out = sink.rollback_run("r1", &later).await.unwrap();
+    assert_eq!((out.conflicts, out.applied), (1, false), "{out:?}");
 }
