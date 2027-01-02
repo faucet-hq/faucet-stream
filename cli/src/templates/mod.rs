@@ -66,8 +66,8 @@ pub use store::{
     deprecation_warning, launch, launch_expecting, list_with_state, local_actor, materialize,
     materialize_for_run, materialize_for_run_selected, materialize_pair, materialize_pair_overlaid,
     parse_body, preview_register, promote, register, register_staged, register_tested,
-    resolve_store_url, resolve_version, rollback, run_gate, set_deprecated, set_version_deprecated,
-    template_state,
+    resolve_in_state, resolve_store_url, resolve_version, rollback, run_gate, set_deprecated,
+    set_version_deprecated, template_state,
 };
 
 use crate::error::{CliError, CliResult};

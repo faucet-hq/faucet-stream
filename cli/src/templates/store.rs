@@ -857,10 +857,24 @@ pub async fn resolve_version(
     if let VersionSelector::Pinned(n) = selector {
         return Ok(n);
     }
+    let state = template_state(store, id).await?;
+    resolve_in_state(id, selector, &state)
+}
+
+/// [`resolve_version`] over a [`TemplateState`] the caller already read, so a
+/// tool that also needs the state (deprecation, launches, `is_stable`) reads
+/// it once instead of once per question (#1190 MCP-L18).
+pub fn resolve_in_state(
+    id: &str,
+    selector: VersionSelector,
+    state: &TemplateState,
+) -> CliResult<u32> {
+    if let VersionSelector::Pinned(n) = selector {
+        return Ok(n);
+    }
     let channel = selector
         .channel()
         .expect("non-pinned selector names a channel");
-    let state = template_state(store, id).await?;
     if state.versions.is_empty() {
         return Err(CliError::UnknownPipelineTemplate {
             id: id.to_string(),
@@ -869,7 +883,7 @@ pub async fn resolve_version(
     }
     state
         .derived(channel)
-        .ok_or_else(|| unresolved_channel(id, channel, &state))
+        .ok_or_else(|| unresolved_channel(id, channel, state))
 }
 
 /// The error for a selector that names a channel with nothing behind it. Phrased

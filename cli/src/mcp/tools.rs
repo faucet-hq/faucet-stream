@@ -14,6 +14,22 @@ use serde_json::{Value, json};
 /// client must never trigger a full extract of a large source.
 const PREVIEW_MAX: usize = 100;
 
+/// Config-executing tool calls (`validate_config`, `preview`, a `run_pipeline`
+/// dry run, `test_template`) each build connectors and may connect to a
+/// backend; at most this many run at once. A caller over the limit waits for a
+/// permit, it is never refused (#1190 MCP-L8).
+const CONFIG_TOOL_CONCURRENCY: usize = 4;
+static CONFIG_TOOLS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(CONFIG_TOOL_CONCURRENCY);
+
+/// Wait for one of the config-tool slots. The semaphore is never closed.
+async fn config_tool_slot() -> tokio::sync::SemaphorePermit<'static> {
+    CONFIG_TOOLS
+        .acquire()
+        .await
+        .expect("the config-tool semaphore is never closed")
+}
+
 /// Build the advertised tool list for `tools/list`, honoring the mutation gate.
 pub fn tool_defs(ctx: &McpContext) -> Vec<ToolDef> {
     let mut defs = vec![
@@ -314,6 +330,7 @@ pub async fn call_tool(ctx: &McpContext, name: &str, args: &Value) -> Value {
             if !ctx.allow_config_execution {
                 Err(CONFIG_EXEC_GATE.to_string())
             } else {
+                let _slot = config_tool_slot().await;
                 validate_config(ctx, args).await
             }
         }
@@ -321,6 +338,7 @@ pub async fn call_tool(ctx: &McpContext, name: &str, args: &Value) -> Value {
             if !ctx.allow_config_execution {
                 Err(CONFIG_EXEC_GATE.to_string())
             } else {
+                let _slot = config_tool_slot().await;
                 preview(ctx, args).await
             }
         }
@@ -404,6 +422,7 @@ pub async fn call_tool(ctx: &McpContext, name: &str, args: &Value) -> Value {
             } else if !ctx.allow_template_admin {
                 Err(TEMPLATE_ADMIN_GATE.to_string())
             } else {
+                let _slot = config_tool_slot().await;
                 test_template(ctx, args).await
             }
         }
@@ -596,7 +615,7 @@ fn tier_of(kind: &str, is_source: bool) -> &'static str {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    *map.entry((kind.to_string(), is_source))
+    map.entry((kind.to_string(), is_source))
         .or_insert_with(|| crate::conformance::tier_for(kind, is_source).as_str())
 }
 
@@ -692,7 +711,7 @@ fn scaffold_config(args: &Value) -> Result<String, String> {
 /// `screen` (a caller-supplied config on a server) re-screens the document
 /// after binding, since a param default can name a subprocess connector or a
 /// protected secret that the raw document only holds as `${param.*}`.
-fn parse_config_with(
+async fn parse_config_with(
     text: &str,
     mode: crate::params::BindMode,
     screen: Option<crate::serve::load::BodyOrigin>,
@@ -708,6 +727,15 @@ fn parse_config_with(
     if screen.is_some_and(crate::serve::load::BodyOrigin::confines_sql) {
         crate::serve::load::confine_sql(&mut cfg);
     }
+    // A trusted client's config resolves `${vault:}` / `${aws-sm:}` /
+    // `${gcp-sm:}` / `${azure-kv:}` as `faucet validate` does, so validate and
+    // preview see the values a run would. A caller's config keeps them refused
+    // by the screen above (#1190 MCP-L13).
+    if screen.is_none() {
+        crate::secrets::resolve_secrets(&mut cfg)
+            .await
+            .map_err(|e| crate::secrets::registry::redact_message(&e.to_string()))?;
+    }
     Ok(cfg)
 }
 
@@ -716,11 +744,14 @@ fn parse_config_with(
 fn screen_paths(
     ctx: &McpContext,
     cfg: &PipelineConfig,
-    nodes: &[crate::expand::ExpandedNode],
+    nodes: &mut [crate::expand::ExpandedNode],
 ) -> Result<(), String> {
     match ctx.submitted {
-        Some(origin) => crate::serve::load::refuse_server_paths(cfg, nodes, origin)
-            .map_err(|e| e.api_error().error.message),
+        Some(origin) => {
+            let refs = crate::serve::references::installed().for_origin(origin, None);
+            crate::serve::load::screen_expanded(cfg, nodes, origin, &refs)
+                .map_err(|e| e.api_error().error.message)
+        }
         None => Ok(()),
     }
 }
@@ -738,17 +769,17 @@ fn screen_config(ctx: &McpContext, text: &str) -> Result<(), String> {
 
 /// Read-only introspection: a config whose required params arrive later still
 /// validates, against type-shaped placeholders.
-fn parse_config(ctx: &McpContext, text: &str) -> Result<PipelineConfig, String> {
-    parse_config_with(text, crate::params::BindMode::Placeholder, ctx.submitted)
+async fn parse_config(ctx: &McpContext, text: &str) -> Result<PipelineConfig, String> {
+    parse_config_with(text, crate::params::BindMode::Placeholder, ctx.submitted).await
 }
 
 async fn validate_config(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let text = str_arg(args, "config")?;
     screen_config(ctx, text)?;
-    let cfg = parse_config(ctx, text)?;
+    let cfg = parse_config(ctx, text).await?;
 
     if crate::topology::is_topology(&cfg) {
-        screen_paths(ctx, &cfg, &[])?;
+        screen_paths(ctx, &cfg, &mut [])?;
         // Offline: building the connectors would connect and create files (#844).
         let topo = crate::topology::validate_topology(&cfg)
             .await
@@ -761,8 +792,8 @@ async fn validate_config(ctx: &McpContext, args: &Value) -> Result<String, Strin
         })));
     }
 
-    let nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
-    screen_paths(ctx, &cfg, &nodes)?;
+    let mut nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
+    screen_paths(ctx, &cfg, &mut nodes)?;
     // Compile every row's transform chain, as `faucet validate` does: a
     // known transform with bad arguments must not pass (#1168 R271).
     crate::commands::validate::check_transforms(&nodes).map_err(|e| e.to_string())?;
@@ -811,7 +842,7 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
         .unwrap_or(10);
 
     screen_config(ctx, text)?;
-    let cfg = parse_config(ctx, text)?;
+    let cfg = parse_config(ctx, text).await?;
     // The config's own `auth:` catalog, so a connector naming a provider by
     // `auth: { ref }` previews as it runs; a caller's providers meet the
     // caller reference policy first (#1168 R269).
@@ -832,20 +863,14 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
         None => &ctx.auth,
     };
     if crate::topology::is_topology(&cfg) {
-        screen_paths(ctx, &cfg, &[])?;
+        screen_paths(ctx, &cfg, &mut [])?;
         return crate::topology::preview_to_string(&cfg, auth, limit)
             .await
             .map_err(|e| e.to_string());
     }
 
     let mut nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
-    screen_paths(ctx, &cfg, &nodes)?;
-    if ctx
-        .submitted
-        .is_some_and(crate::serve::load::BodyOrigin::confines_sql)
-    {
-        crate::serve::load::confine_sql_nodes(&mut nodes);
-    }
+    screen_paths(ctx, &cfg, &mut nodes)?;
     // The rows a `selection` picks (a dry run's), not the matrix's first.
     if let Some(sel) = selection_arg(args)? {
         nodes = sel
@@ -883,15 +908,85 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
         .map_err(|e| e.to_string())?;
     #[cfg(not(feature = "masking"))]
     let records = sample.records;
+    let mut budget = crate::preview_sample::MAX_PREVIEW_BYTES;
+    let (records, omitted) = crate::preview_sample::cap_records(records, &mut budget);
     let mut doc = json!({
         "row": first_root.id,
         "count": records.len(),
         "records": records,
     });
+    if omitted > 0 {
+        doc["truncated"] = Value::Bool(true);
+        doc["omitted_records"] = json!(omitted);
+    }
     if sample.timed_out {
         doc["timed_out"] = Value::Bool(true);
     }
     Ok(pretty(&doc))
+}
+
+/// Refuse a config that writes to stdout while stdout carries the protocol
+/// (#1190 MCP-M3, platforms that cannot move fd 1): a `stdout` sink on any
+/// row, the DLQ, or a topology sink node.
+async fn refuse_stdout_sinks(ctx: &McpContext, text: &str) -> Result<(), String> {
+    let cfg = parse_config(ctx, text).await?;
+    let dlq_stdout = cfg
+        .pipeline
+        .dlq
+        .as_ref()
+        .is_some_and(|d| d.sink.kind == "stdout");
+    let sink_stdout = if crate::topology::is_topology(&cfg) {
+        crate::topology::sink_node_kinds(&cfg)
+            .iter()
+            .any(|k| k == "stdout")
+    } else {
+        crate::expand::expand(&cfg)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|n| {
+                n.sink.kind == "stdout" || n.dlq.as_ref().is_some_and(|d| d.sink.kind == "stdout")
+            })
+    };
+    if dlq_stdout || sink_stdout {
+        return Err(
+            "this MCP server's stdout carries the JSON-RPC protocol on this platform, \
+                    so a config whose sink or dead-letter sink is `stdout` is refused; \
+                    write to a file or another sink instead"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The rows a `selection` picks must exist and be runnable together, exactly
+/// as a real run checks them (a dry run applies the same gate).
+async fn check_selection(
+    ctx: &McpContext,
+    args: &Value,
+    selection: Option<&crate::select::SelectionRequest>,
+) -> Result<(), String> {
+    let Some(sel) = selection else {
+        return Ok(());
+    };
+    let text = str_arg(args, "config")?;
+    let cfg = parse_config(ctx, text).await?;
+    if crate::topology::is_topology(&cfg) {
+        return Err(crate::select::TOPOLOGY_REFUSAL.to_string());
+    }
+    let nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
+    let own_auth;
+    let auth = match &cfg.auth {
+        Some(_) => {
+            own_auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())
+                .map_err(|e| e.to_string())?;
+            &own_auth
+        }
+        None => &ctx.auth,
+    };
+    sel.apply_resolved(&cfg, nodes, auth)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The optional `depends_on` argument (#960).
@@ -921,13 +1016,33 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
     let dry_run = super::args::flag(args, "dry_run")?;
 
     if dry_run {
-        let mut report = validate_config(ctx, args).await?;
+        // A dry run checks what a real run would run: the `depends_on`
+        // rewrite and the row selection are applied first, and either one
+        // failing is a tool error, not a skipped preview (#1190 MCP-L4).
+        let deps = depends_on_arg(args)?.filter(|d| !d.is_empty());
+        let rewritten = match &deps {
+            Some(d) => d.apply_to_text(text, false).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let _slot = config_tool_slot().await;
+        let mut dry = args.clone();
+        if let (Some(t), Some(obj)) = (rewritten, dry.as_object_mut()) {
+            obj.insert("config".into(), Value::String(t));
+        }
+        let mut report = validate_config(ctx, &dry).await?;
+        check_selection(ctx, &dry, selection.as_ref()).await?;
         report.push_str("\n\n-- preview --\n");
-        report.push_str(
-            &preview(ctx, args)
-                .await
-                .unwrap_or_else(|e| format!("preview skipped: {e}")),
-        );
+        // A preview that cannot connect is a finding, reported structurally
+        // and redacted (it can quote a URL or a driver message), not prose.
+        match preview(ctx, &dry).await {
+            Ok(sample) => report.push_str(&sample),
+            Err(e) => report.push_str(&pretty(&json!({
+                "preview": {
+                    "status": "failed",
+                    "error": crate::secrets::registry::redact_message(&e),
+                }
+            }))),
+        }
         return Ok(report);
     }
 
@@ -975,9 +1090,13 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
         None => None,
     };
     let text = rewritten.as_deref().unwrap_or(text);
-    let summary = crate::run_from_yaml_str_selected(text, selection.as_ref())
-        .await
-        .map_err(|e| e.to_string())?;
+    if ctx.protect_stdout {
+        refuse_stdout_sinks(ctx, text).await?;
+    }
+    let summary =
+        crate::run_from_yaml_str_cancellable(text, selection.as_ref(), super::call_cancel())
+            .await
+            .map_err(|e| e.to_string())?;
     let failed = summary.failure_count();
     let total: usize = summary.invocations.iter().map(|i| i.records_written).sum();
     let doc = json!({
@@ -1165,7 +1284,11 @@ async fn resolved_version_arg(
 async fn get_template(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let store = template_store(ctx)?;
     let id = str_arg(args, "id")?;
-    let version = resolved_version_arg(store, id, args).await?;
+    let state = crate::templates::template_state(store, id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = crate::templates::resolve_in_state(id, version_arg(args)?, &state)
+        .map_err(|e| e.to_string())?;
     let mut record = store
         .template_get(id, Some(version))
         .await
@@ -1178,9 +1301,6 @@ async fn get_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
     }
     let launches = store
         .template_launches(id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let state = crate::templates::template_state(store, id)
         .await
         .map_err(|e| e.to_string())?;
     Ok(pretty(&json!({
@@ -1206,6 +1326,26 @@ fn tags_arg(args: &Value) -> Result<Vec<crate::serve::history::templates::Versio
                 .and_then(|s| VersionChannel::parse(s).map_err(|e| e.to_string()))
         })
         .collect()
+}
+
+/// Write the audit row the HTTP handler writes for the same action, when the
+/// tool runs on a server transport (the stdio transport has no audit log).
+#[cfg(feature = "templates")]
+async fn audit_template(ctx: &McpContext, action: &str, target: String, outcome: &str) {
+    if let Some(server) = &ctx.server {
+        crate::serve::audit::write_target(&server.state, &server.actor, action, target, outcome)
+            .await;
+    }
+}
+
+/// `refused` for a version the test gate turned away, `error` for the rest.
+#[cfg(feature = "templates")]
+fn template_outcome(e: &crate::error::CliError) -> &'static str {
+    if matches!(e, crate::error::CliError::VersionNotPassing { .. }) {
+        "refused"
+    } else {
+        "error"
+    }
 }
 
 #[cfg(feature = "templates")]
@@ -1251,10 +1391,37 @@ async fn register_template(ctx: &McpContext, args: &Value) -> Result<String, Str
         .await;
     }
     if let Some(e) = registered.after.take() {
+        // A refused test run, channel or launch after the version was stored
+        // is audited under that step's action, as `POST /v1/templates` does.
+        let outcome = if matches!(e, crate::error::CliError::VersionNotPassing { .. }) {
+            "refused"
+        } else {
+            "error"
+        };
+        let stage = registered
+            .after_stage
+            .unwrap_or(crate::templates::RegistrationStage::Channel);
+        audit_template(
+            ctx,
+            stage.audit_action(),
+            format!(
+                "template:{}@{}",
+                registered.record.id, registered.record.version
+            ),
+            outcome,
+        )
+        .await;
         return Err(e.to_string());
     }
+    let mut summary = registered.record.summary();
+    if let Some(server) = &ctx.server {
+        summary.warnings.extend(
+            crate::serve::handlers::templates::register_warnings(&server.state, &registered.record)
+                .await,
+        );
+    }
     Ok(pretty(&json!({
-        "registered": registered.record.summary(),
+        "registered": summary,
         "tests": registered.tests,
         "tests_inherited_from": registered.tests_inherited_from,
         "companions_retested": registered.companions_retested,
@@ -1276,6 +1443,13 @@ async fn test_template(ctx: &McpContext, args: &Value) -> Result<String, String>
     let result = crate::templates::bundle::test_version(store, id, version, Some(&actor_name(ctx)))
         .await
         .map_err(|e| e.to_string())?;
+    audit_template(
+        ctx,
+        "template.test",
+        format!("template:{id}@{version}"),
+        if result.passed { "ok" } else { "failed" },
+    )
+    .await;
     Ok(pretty(&json!(result)))
 }
 
@@ -1288,9 +1462,28 @@ async fn launch_template(ctx: &McpContext, args: &Value) -> Result<String, Strin
         None | Some(Value::Null) => VersionSelector::newest(),
         Some(_) => version_arg(args)?,
     };
-    let outcome = crate::templates::launch(store, id, target, Some(&actor_name(ctx)))
-        .await
-        .map_err(|e| e.to_string())?;
+    let outcome = match crate::templates::launch(store, id, target, Some(&actor_name(ctx))).await {
+        Ok(o) => o,
+        Err(e) => {
+            if let crate::error::CliError::VersionNotPassing { version, .. } = &e {
+                audit_template(
+                    ctx,
+                    "template.launch",
+                    format!("template:{id}@{version}"),
+                    template_outcome(&e),
+                )
+                .await;
+            }
+            return Err(e.to_string());
+        }
+    };
+    audit_template(
+        ctx,
+        "template.launch",
+        format!("template:{id}@{}", outcome.version),
+        "ok",
+    )
+    .await;
     Ok(pretty(&json!({
         "id": id,
         "version": outcome.version,
@@ -1305,9 +1498,28 @@ async fn launch_template(ctx: &McpContext, args: &Value) -> Result<String, Strin
 async fn rollback_template(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let store = template_store(ctx)?;
     let id = str_arg(args, "id")?;
-    let outcome = crate::templates::rollback(store, id, Some(&actor_name(ctx)))
-        .await
-        .map_err(|e| e.to_string())?;
+    let outcome = match crate::templates::rollback(store, id, Some(&actor_name(ctx))).await {
+        Ok(o) => o,
+        Err(e) => {
+            if let crate::error::CliError::VersionNotPassing { version, .. } = &e {
+                audit_template(
+                    ctx,
+                    "template.rollback",
+                    format!("template:{id}@{version}"),
+                    template_outcome(&e),
+                )
+                .await;
+            }
+            return Err(e.to_string());
+        }
+    };
+    audit_template(
+        ctx,
+        "template.rollback",
+        format!("template:{id}@{}", outcome.version),
+        "ok",
+    )
+    .await;
     Ok(pretty(&json!({
         "id": id,
         "version": outcome.version,
@@ -1328,6 +1540,17 @@ async fn deprecate_template(ctx: &McpContext, args: &Value) -> Result<String, St
     let status = crate::templates::set_deprecated(store, id, reason, Some(&actor_name(ctx)), !undo)
         .await
         .map_err(|e| e.to_string())?;
+    audit_template(
+        ctx,
+        if undo {
+            "template.undeprecate"
+        } else {
+            "template.deprecate"
+        },
+        format!("template:{id}"),
+        "ok",
+    )
+    .await;
     Ok(pretty(&json!({ "id": id, "status": status.as_str() })))
 }
 
@@ -1383,13 +1606,12 @@ async fn list_template_rows(ctx: &McpContext, args: &Value) -> Result<String, St
 async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let store = template_store(ctx)?;
     let id = str_arg(args, "id")?;
-    let version = resolved_version_arg(store, id, args).await?;
-    let deprecated = crate::templates::deprecation_warning(
-        &crate::templates::template_state(store, id)
-            .await
-            .map_err(|e| e.to_string())?,
-        version,
-    );
+    let state = crate::templates::template_state(store, id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = crate::templates::resolve_in_state(id, version_arg(args)?, &state)
+        .map_err(|e| e.to_string())?;
+    let deprecated = crate::templates::deprecation_warning(&state, version);
     let dry_run = super::args::flag(args, "dry_run")?;
     let supplied: crate::params::SuppliedParams = super::args::opt_object(args, "params")?
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -1478,7 +1700,8 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
     if dry_run {
         // Validate the materialized config without touching a sink, and never
         // echo the body — a secret param value would be in it.
-        let cfg = parse_config_with(&materialized.body, crate::params::BindMode::Strict, None)?;
+        let cfg =
+            parse_config_with(&materialized.body, crate::params::BindMode::Strict, None).await?;
         // On a server, a dry run loads the body exactly as the run would: the
         // caller's param values meet the caller reference policy, and a
         // tenant's connections and `${tenant.*}` values are bound, so a
@@ -1539,10 +1762,13 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
 
     // The materialized body is JSON, which `run_from_yaml_str` parses (YAML is a
     // JSON superset) and takes through the ordinary run path.
-    let summary =
-        crate::run_from_yaml_str_selected(&materialized.body, materialized.selection.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+    let summary = crate::run_from_yaml_str_cancellable(
+        &materialized.body,
+        materialized.selection.as_ref(),
+        super::call_cancel(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let failed = summary.failure_count();
     let total: usize = summary.invocations.iter().map(|i| i.records_written).sum();
     let doc = json!({
@@ -2234,6 +2460,176 @@ mod tests {
         assert_eq!(out["isError"], false);
         let text = out["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("-- preview --"));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_with_a_selection_that_matches_nothing_is_a_tool_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = call_tool(
+            &ctx(true),
+            "run_pipeline",
+            &json!({
+                "config": csv_config(dir.path()),
+                "dry_run": true,
+                "selection": { "select": ["no-such-row"] },
+            }),
+        )
+        .await;
+        assert_eq!(out["isError"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_that_cannot_reach_its_source_reports_the_preview_structurally() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = csv_config(dir.path()).replace(
+            &dir.path().join("in.csv").display().to_string(),
+            &dir.path().join("absent.csv").display().to_string(),
+        );
+        let out = call_tool(
+            &ctx(true),
+            "run_pipeline",
+            &json!({ "config": config, "dry_run": true }),
+        )
+        .await;
+        assert_eq!(out["isError"], false, "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap();
+        let preview: Value =
+            serde_json::from_str(text.split("-- preview --\n").nth(1).unwrap()).unwrap();
+        assert_eq!(preview["preview"]["status"], "failed", "{text}");
+        assert!(preview["preview"]["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_applies_the_depends_on_rewrite_a_real_run_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = call_tool(
+            &ctx(true),
+            "run_pipeline",
+            &json!({
+                "config": csv_config(dir.path()),
+                "dry_run": true,
+                "depends_on": { "edges": [["t", "nope"]] },
+            }),
+        )
+        .await;
+        // Whatever the rewrite decides, it decides it as a real run would:
+        // the dry run does not return a skipped-preview text for it.
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("preview skipped"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_run_is_refused_where_stdout_carries_the_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = csv_config(dir.path()).replace("type: jsonl", "type: stdout");
+        let protected = ctx(true).with_protected_stdout(true);
+        let out = call_tool(&protected, "run_pipeline", &json!({ "config": config })).await;
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(
+            out["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("stdout"),
+            "{out}"
+        );
+        // A file sink is fine, and so is the same config when stdout is free.
+        let ok = call_tool(
+            &protected,
+            "run_pipeline",
+            &json!({ "config": csv_config(dir.path()) }),
+        )
+        .await;
+        assert_eq!(ok["isError"], false, "{ok}");
+        let dlq = csv_config(dir.path()).replace(
+            "\n  sink:",
+            "\n  dlq:\n    sink: { type: stdout, config: {} }\n  sink:",
+        );
+        let out = call_tool(&protected, "run_pipeline", &json!({ "config": dlq })).await;
+        assert_eq!(out["isError"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_topology_with_a_stdout_sink_node_is_refused_where_stdout_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = topology_config(dir.path()).replace("type: jsonl", "type: stdout");
+        let protected = ctx(true).with_protected_stdout(true);
+        let out = call_tool(&protected, "run_pipeline", &json!({ "config": config })).await;
+        assert_eq!(out["isError"], true, "{out}");
+    }
+
+    #[test]
+    fn preview_records_are_capped_by_serialized_size() {
+        let records: Vec<Value> = (0..10)
+            .map(|i| json!({ "i": i, "pad": "x".repeat(100) }))
+            .collect();
+        let one = serde_json::to_string(&records[0]).unwrap().len();
+        let mut budget = one * 3 + 1;
+        let (kept, omitted) = crate::preview_sample::cap_records(records.clone(), &mut budget);
+        assert_eq!((kept.len(), omitted), (3, 7));
+        assert_eq!(kept, records[..3].to_vec());
+        let mut plenty = usize::MAX;
+        assert_eq!(
+            crate::preview_sample::cap_records(records, &mut plenty).1,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_topology_preview_samples_a_bounded_number_of_sources_and_lists_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("in.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let mut sources = String::new();
+        let mut nodes = String::new();
+        for i in 0..10 {
+            sources.push_str(&format!(
+                "    s{i}: {{ type: csv, config: {{ path: {} }} }}\n",
+                csv.display()
+            ));
+            nodes.push_str(&format!("    src{i}: {{ kind: source, ref: s{i} }}\n"));
+        }
+        let config = format!(
+            "version: 1\nname: t\npipeline:\n  sources:\n{sources}  sinks:\n    o: {{ type: jsonl, config: {{ path: {} }} }}\n  nodes:\n{nodes}    w: {{ kind: sink, ref: o }}\n  edges:\n    - {{ from: src0, to: w }}\n",
+            dir.path().join("out.jsonl").display()
+        );
+        let out = call_tool(&ctx(false), "preview", &json!({ "config": config })).await;
+        assert_eq!(out["isError"], false, "{out}");
+        let doc: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            doc["sources"].as_array().unwrap().len(),
+            crate::topology::MCP_PREVIEW_MAX_SOURCES
+        );
+        assert_eq!(doc["skipped"].as_array().unwrap().len(), 2, "{doc}");
+    }
+
+    #[tokio::test]
+    async fn a_topology_preview_that_outlives_its_deadline_fails_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            PipelineConfig::from_text(&topology_config(dir.path()), std::path::Path::new("t.yaml"))
+                .unwrap();
+        let auth = crate::auth_catalog::build_auth_catalog(None).unwrap();
+        let err = crate::topology::preview_bounded(&cfg, &auth, 5, std::time::Duration::ZERO)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not finish"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn more_config_tools_than_slots_all_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = csv_config(dir.path());
+        let calls =
+            (0..(CONFIG_TOOL_CONCURRENCY * 3)).map(|_| {
+                let config = config.clone();
+                async move {
+                    call_tool(&ctx(false), "validate_config", &json!({ "config": config })).await
+                }
+            });
+        for out in futures::future::join_all(calls).await {
+            assert_eq!(out["isError"], false, "{out}");
+        }
     }
 
     #[tokio::test]

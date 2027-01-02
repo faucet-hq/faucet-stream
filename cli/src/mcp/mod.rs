@@ -74,6 +74,11 @@ pub struct McpContext {
     /// gate, server policy, default config, run queue, run record) instead of
     /// running in the request task. `None` on the stdio transport.
     pub server: Option<ChangeProposer>,
+    /// Whether the process's stdout carries the JSON-RPC frames and cannot be
+    /// taken away from a run: on a platform where `faucet mcp` cannot point
+    /// fd 1 at stderr, a config whose sink, DLQ or topology sink is `stdout`
+    /// would interleave rows with frames, so `run_pipeline` refuses it.
+    pub protect_stdout: bool,
 }
 
 /// What the MCP `propose_*` tools need to file a change request (#703).
@@ -107,7 +112,14 @@ impl McpContext {
             submitted: None,
             approval_required: Vec::new(),
             server: None,
+            protect_stdout: false,
         }
+    }
+
+    /// Refuse local runs that write to stdout (the protocol stream).
+    pub fn with_protected_stdout(mut self, protect: bool) -> Self {
+        self.protect_stdout = protect;
+        self
     }
 
     /// Submit runs through this server as this caller (the HTTP transport).
@@ -245,65 +257,261 @@ pub(crate) async fn dispatch(ctx: &McpContext, req: JsonRpcRequest) -> Option<Va
 
 const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
 
+/// Requests a stdio session handles at once; the next request waits for a slot
+/// (it is never dropped).
+const MAX_IN_FLIGHT: usize = 8;
+
+/// How long a closed stdin waits for the requests still running before the
+/// session returns.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+tokio::task_local! {
+    /// The cancellation token of the `tools/call` being handled: cancelled by
+    /// `notifications/cancelled` for its request id, or by the process token.
+    /// A tool that can stop at a safe point (`run_pipeline`) reads it.
+    pub(crate) static CALL_CANCEL: tokio_util::sync::CancellationToken;
+}
+
+/// The token of the current tool call, when one is being handled.
+pub(crate) fn call_cancel() -> Option<tokio_util::sync::CancellationToken> {
+    CALL_CANCEL.try_with(Clone::clone).ok()
+}
+
 /// Drive an MCP session over any byte streams: read newline-delimited JSON-RPC
 /// from `reader`, write each response (one JSON object per line) to `writer`.
 /// Blank lines are skipped; notifications produce no output. Returns when the
-/// reader hits EOF. The `faucet mcp` stdio command wraps stdin/stdout with
-/// this; tests drive it with in-memory buffers. A message over 1 MiB ends the
-/// session with an invalid-data error; a line that is not UTF-8 is answered
-/// with a parse error and the session continues.
-pub async fn serve_stdio<R, W>(
+/// reader hits EOF and the requests still running have answered. The `faucet
+/// mcp` stdio command wraps stdin/stdout with this; tests drive it with
+/// in-memory buffers. A message over 1 MiB ends the session with an
+/// invalid-data error; a line that is not UTF-8 is answered with a parse error
+/// and the session continues.
+pub async fn serve_stdio<R, W>(ctx: &McpContext, reader: R, writer: &mut W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    serve_stdio_with(
+        ctx,
+        reader,
+        writer,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+/// One line read from the client.
+enum Frame {
+    Line,
+    Eof,
+}
+
+/// Read up to the next newline into `frame`. Cancel-safe: bytes read before a
+/// cancellation stay in `frame`, and the next call carries on from there.
+async fn read_frame<R>(reader: &mut R, frame: &mut Vec<u8>) -> std::io::Result<Frame>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let max_frame = (MAX_STDIO_MESSAGE_BYTES + 2) as u64;
+    let remaining = max_frame.saturating_sub(frame.len() as u64);
+    let read = (&mut *reader)
+        .take(remaining)
+        .read_until(b'\n', frame)
+        .await?;
+    if read == 0 && frame.is_empty() {
+        return Ok(Frame::Eof);
+    }
+    Ok(Frame::Line)
+}
+
+/// [`serve_stdio`] with a process cancellation token (SIGINT / SIGTERM).
+///
+/// Requests are handled concurrently, at most [`MAX_IN_FLIGHT`] at a time, so
+/// a long `run_pipeline` does not stop a `ping` or `tools/list` from being
+/// answered; every frame is written by this one task, so responses never
+/// interleave (they may arrive out of order, which JSON-RPC allows: the id
+/// correlates). `notifications/cancelled` cancels that request's token; the
+/// process token cancels all of them. A cancelled run stops at a page boundary
+/// and flushes (#1190 MCP-L7, L12).
+pub async fn serve_stdio_with<R, W>(
     ctx: &McpContext,
-    mut reader: R,
+    reader: R,
     writer: &mut W,
+    process: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    serve_stdio_inner(ctx, reader, writer, process, CANCEL_GRACE).await
+}
+
+/// How long a cancelled request gets to stop at a safe point and flush before
+/// it is dropped and answered with a cancellation error.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn serve_stdio_inner<R, W>(
+    ctx: &McpContext,
+    mut reader: R,
+    writer: &mut W,
+    process: tokio_util::sync::CancellationToken,
+    grace: std::time::Duration,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use futures::StreamExt;
+    use futures::stream::FuturesUnordered;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    async fn send<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        line: &[u8],
+    ) -> std::io::Result<()> {
+        writer.write_all(line).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await
+    }
+
+    // Request id -> (registration number, token). A reused id replaces the
+    // older registration; the older request keeps its own token and leaves the
+    // newer entry alone when it finishes.
+    type Tokens = Arc<Mutex<HashMap<String, (u64, tokio_util::sync::CancellationToken)>>>;
+    let tokens: Tokens = Arc::default();
+    let mut registrations = 0u64;
+
+    let mut inflight = FuturesUnordered::new();
     let mut frame = Vec::new();
-    loop {
-        frame.clear();
-        let max_frame = (MAX_STDIO_MESSAGE_BYTES + 2) as u64;
-        if (&mut reader)
-            .take(max_frame)
-            .read_until(b'\n', &mut frame)
-            .await?
-            == 0
-        {
-            return Ok(());
+    let mut open = true;
+    while open {
+        let may_read = inflight.len() < MAX_IN_FLIGHT;
+        tokio::select! {
+            biased;
+            Some(response) = inflight.next(), if !inflight.is_empty() => {
+                let response: Option<String> = response;
+                if let Some(response) = response {
+                    send(writer, response.as_bytes()).await?;
+                }
+            }
+            _ = process.cancelled() => {
+                open = false;
+            }
+            read = read_frame(&mut reader, &mut frame), if may_read => {
+                if matches!(read?, Frame::Eof) {
+                    open = false;
+                    continue;
+                }
+                let message = frame
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| frame.strip_suffix(b"\n"))
+                    .unwrap_or(&frame)
+                    .to_vec();
+                frame.clear();
+                if message.len() > MAX_STDIO_MESSAGE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "MCP stdio message exceeds 1 MiB",
+                    ));
+                }
+                // A line that is not UTF-8 is a bad request, not the end of
+                // the session: answer a JSON-RPC parse error and read on.
+                let Ok(line) = std::str::from_utf8(&message) else {
+                    send(
+                        writer,
+                        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error: invalid UTF-8"}}"#,
+                    )
+                    .await?;
+                    continue;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let request = match parse_message(trimmed) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        send(writer, render(error).as_bytes()).await?;
+                        continue;
+                    }
+                };
+                if request.method == "notifications/cancelled" {
+                    let wanted = request.params.get("requestId").map(Value::to_string);
+                    if let Some((_, token)) = wanted.and_then(|id| {
+                        tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+                    }) {
+                        token.cancel();
+                    }
+                    continue;
+                }
+                let key = request.id.as_ref().map(Value::to_string);
+                let token = process.child_token();
+                registrations += 1;
+                let number = registrations;
+                if let Some(key) = &key {
+                    tokens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key.clone(), (number, token.clone()));
+                }
+                let tokens = Arc::clone(&tokens);
+                let id = request.id.clone();
+                inflight.push(async move {
+                    let stop = token.clone();
+                    let response = CALL_CANCEL
+                        .scope(token, async move {
+                            let work = dispatch(ctx, request);
+                            tokio::pin!(work);
+                            let reply = tokio::select! {
+                                reply = &mut work => reply,
+                                () = stop.cancelled() => {
+                                    // Stopping at a page boundary and flushing
+                                    // gets `grace`; a request stuck in a
+                                    // backend call is dropped after it.
+                                    match tokio::time::timeout(grace, &mut work).await {
+                                        Ok(reply) => reply,
+                                        Err(_) => Some(error(
+                                            id.unwrap_or(Value::Null),
+                                            REQUEST_CANCELLED,
+                                            "request cancelled",
+                                        )),
+                                    }
+                                }
+                            };
+                            reply.map(render)
+                        })
+                        .await;
+                    if let Some(key) = key {
+                        let mut map = tokens.lock().unwrap_or_else(|e| e.into_inner());
+                        if map.get(&key).is_some_and(|(n, _)| *n == number) {
+                            map.remove(&key);
+                        }
+                    }
+                    response
+                });
+            }
         }
-        let message = frame
-            .strip_suffix(b"\r\n")
-            .or_else(|| frame.strip_suffix(b"\n"))
-            .unwrap_or(&frame);
-        if message.len() > MAX_STDIO_MESSAGE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "MCP stdio message exceeds 1 MiB",
-            ));
+    }
+    // Stdin closed (or the process is stopping): the requests still running
+    // answer before the session returns, for a bounded time.
+    let drain = async {
+        while let Some(response) = inflight.next().await {
+            let response: Option<String> = response;
+            if let Some(response) = response {
+                send(writer, response.as_bytes()).await?;
+            }
         }
-        // A line that is not UTF-8 is a bad request, not the end of the
-        // session: answer a JSON-RPC parse error and read the next line.
-        let Ok(line) = std::str::from_utf8(message) else {
-            writer
-                .write_all(
-                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error: invalid UTF-8"}}"#,
-                )
-                .await?;
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
-            continue;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(response) = handle_message(ctx, trimmed).await {
-            writer.write_all(response.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    };
+    match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            for (_, token) in tokens.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                token.cancel();
+            }
+            Ok(())
         }
     }
 }
@@ -545,5 +753,164 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["error"]["code"], -32700);
         assert_eq!(lines[1]["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_process_ends_a_session_that_is_waiting_for_input() {
+        use tokio::io::AsyncWriteExt;
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, _write) = tokio::io::split(server);
+        let process = tokio_util::sync::CancellationToken::new();
+        let stop = process.clone();
+        let mut output = Vec::new();
+        let ctx = ctx();
+        let session = serve_stdio_with(&ctx, tokio::io::BufReader::new(read), &mut output, process);
+        let mut client = client;
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let driver = async {
+            tokio::task::yield_now().await;
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(session, driver);
+        result.unwrap();
+        // stdin never closed: the session ended because the process token fired.
+        assert!(
+            String::from_utf8(output).unwrap().lines().count() <= 1,
+            "at most the ping answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_over_the_in_flight_limit_wait_and_all_answer() {
+        let mut input = String::new();
+        for id in 0..(MAX_IN_FLIGHT * 3) {
+            input.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n"
+            ));
+        }
+        // A cancellation for a request that is not running, and one with no
+        // requestId, are ignored.
+        input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":999}}\n");
+        input.push_str(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}\n",
+        );
+        let mut output = Vec::new();
+        serve_stdio(&ctx(), input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        let mut ids: Vec<i64> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["id"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..(MAX_IN_FLIGHT * 3) as i64).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_sees_its_own_cancellation_token() {
+        assert!(call_cancel().is_none(), "no token outside a call");
+        let token = tokio_util::sync::CancellationToken::new();
+        let seen = CALL_CANCEL
+            .scope(token.clone(), async { call_cancel().unwrap() })
+            .await;
+        token.cancel();
+        assert!(seen.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_stops_its_run_and_the_other_requests_keep_answering() {
+        cancel_round_trip(std::time::Duration::from_millis(300)).await;
+    }
+
+    /// With no grace the run is dropped at once and the request is answered
+    /// with a cancellation error (or its result, if it had already stopped).
+    #[tokio::test]
+    async fn a_cancelled_request_that_does_not_stop_in_its_grace_is_answered_anyway() {
+        cancel_round_trip(std::time::Duration::ZERO).await;
+    }
+
+    async fn cancel_round_trip(grace: std::time::Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A backend that accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "version: 1\nname: slow\npipeline:\n  source: {{ type: rest, config: {{ base_url: 'http://{addr}', path: /x, records_path: '$.items[*]' }} }}\n  sink: {{ type: jsonl, config: {{ path: {} }} }}\n",
+            dir.path().join("out.jsonl").display()
+        );
+        let call = json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "run_pipeline", "arguments": { "config": config } }
+        });
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (read, mut write) = tokio::io::split(server);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let ctx = McpContext::new(crate::auth_catalog::build_auth_catalog(None).unwrap(), true);
+        let process = tokio_util::sync::CancellationToken::new();
+        let session = serve_stdio_inner(
+            &ctx,
+            tokio::io::BufReader::new(read),
+            &mut write,
+            process,
+            grace,
+        );
+        let client_side = async {
+            client_write
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .unwrap();
+            // A ping is answered while the run is stuck on its backend.
+            client_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}\n")
+                .await
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            while !seen.ends_with(b"\n") {
+                let n = client_read.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let first: Value = serde_json::from_slice(&seen).unwrap();
+            assert_eq!(first["id"], 6, "ping answers before the stuck run: {first}");
+            client_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":5}}\n")
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            loop {
+                let n = client_read.read(&mut buf).await.unwrap();
+                rest.extend_from_slice(&buf[..n]);
+                if rest.ends_with(b"\n") {
+                    break;
+                }
+            }
+            let second: Value = serde_json::from_slice(&rest).unwrap();
+            assert_eq!(second["id"], 5, "{second}");
+            // Both halves must go for the server side to see end of input.
+            drop(client_write);
+            drop(client_read);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(session, client_side)
+        })
+        .await
+        .expect("the cancelled run stopped");
+        result.unwrap();
+        hold.abort();
     }
 }

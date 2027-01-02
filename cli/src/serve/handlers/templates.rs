@@ -213,11 +213,35 @@ pub async fn register_template(
         return Err(refused_after_register(&state, &actor, &record, stage, e).await);
     }
     let mut summary = record.summary();
+    summary
+        .warnings
+        .extend(register_warnings(&state, &record).await);
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisterResponse {
+            summary,
+            tests: registered.tests,
+            tests_inherited_from: registered.tests_inherited_from,
+            companions_retested: registered.companions_retested,
+        }),
+    ))
+}
+
+/// The warnings a registration carries: a pipeline that would violate the
+/// server policy, a sink chosen by a caller, host-identity connectors behind
+/// caller params. Shared by `POST /v1/templates` and the MCP `register_template`
+/// tool so both answer the same (#1190 MCP-L1/L15).
+pub(crate) async fn register_warnings(
+    state: &ServerState,
+    record: &crate::serve::history::templates::TemplateRecord,
+) -> Vec<String> {
+    #[cfg_attr(not(feature = "policy"), allow(unused_mut))]
+    let mut warnings: Vec<String> = Vec::new();
     // Data-flow policy (#702): a registered pipeline that would violate the
     // server policy is warned about — it may be composed with a compliant sink
     // later — and refused at trigger time by the submit gate.
     #[cfg(feature = "policy")]
-    if let Ok(layer) = crate::serve::policies::server_layer(&state).await
+    if let Ok(layer) = crate::serve::policies::server_layer(state).await
         && let Some(policy) = layer.spec
         && record.kind == crate::hub::TemplateKind::Pipeline
     {
@@ -237,7 +261,7 @@ pub async fn register_template(
         {
             for v in report.all_violations() {
                 tracing::warn!(template = %record.id, "policy: {v}");
-                summary.warnings.push(format!("policy: {v}"));
+                warnings.push(format!("policy: {v}"));
             }
         }
     }
@@ -253,23 +277,15 @@ pub async fn register_template(
             .unwrap_or_default()
         {
             tracing::warn!(template = %record.id, "{warning}");
-            summary.warnings.push(warning);
+            warnings.push(warning);
         }
     }
     // Caller params reaching the server identity are refused at trigger time.
-    if let Some(warning) = host_identity_warning(&state, &record) {
+    if let Some(warning) = host_identity_warning(state, record) {
         tracing::warn!(template = %record.id, "{warning}");
-        summary.warnings.push(warning);
+        warnings.push(warning);
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(RegisterResponse {
-            summary,
-            tests: registered.tests,
-            tests_inherited_from: registered.tests_inherited_from,
-            companions_retested: registered.companions_retested,
-        }),
-    ))
+    warnings
 }
 
 /// The warning for a registered pipeline template whose connectors use the

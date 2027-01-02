@@ -17,6 +17,8 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
+/// A request the client cancelled and that did not stop within its grace.
+pub const REQUEST_CANCELLED: i64 = -32800;
 
 /// An incoming JSON-RPC request or notification.
 ///

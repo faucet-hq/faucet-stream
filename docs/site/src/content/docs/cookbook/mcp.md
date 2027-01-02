@@ -132,6 +132,36 @@ redacted from any tool output.
 - **Under `faucet mcp` (stdio, unix) stdout belongs to the protocol.** Anything
   else that writes to stdout, such as a `stdout` sink, goes to stderr, so it can
   never interleave with a frame.
+- **Where stdout cannot be redirected (non-unix builds)** `run_pipeline`
+  refuses a config whose sink, dead-letter sink or topology sink node is
+  `stdout`, with a tool error saying why.
+- **stdio requests run concurrently** (up to 8 at once; the next waits for a
+  slot), so a long `run_pipeline` does not block `ping` or `tools/list`.
+  Responses can therefore arrive out of order: correlate them by `id`. A
+  `notifications/cancelled` with the `requestId` (or SIGINT / SIGTERM for the
+  whole session) stops a running pipeline at its next page boundary and flushes
+  its sink; a request that has not stopped within 10 seconds is answered with a
+  `-32800` error. Closing stdin lets the running requests finish (up to 30
+  seconds) before the server exits.
+- **Config-executing tools queue.** At most 4 of `validate_config`, `preview`,
+  a `run_pipeline` dry run and `test_template` run at once in one server; the
+  rest wait. `preview` returns at most 256 KiB of records (`truncated` and
+  `omitted_records` say what was cut); a topology preview samples at most 8
+  source nodes (the rest are listed in `skipped`), 4 at a time, within 60
+  seconds.
+- **A dry run is a real run's check.** `run_pipeline {dry_run: true}` applies
+  `depends_on` and `selection` as the run would, and a failing one is a tool
+  error. A preview that cannot reach its source is reported as
+  `{"preview": {"status": "failed", "error": ...}}` (redacted), not as text.
+- **On a trusted client** (stdio with `--allow-mutations`, or an operator / admin
+  over HTTP) `validate_config` and `preview` resolve `${vault:}` / `${aws-sm:}` /
+  `${gcp-sm:}` / `${azure-kv:}` references as `faucet validate` does; a caller's
+  config keeps them refused. On the HTTP transport a caller's config meets the
+  same screens as `POST /v1/runs` (server pinning, listeners, memory bounds).
+- **Template tools write the same audit rows as the HTTP routes**
+  (`template.register`, `.launch` and `.rollback` including refused ones,
+  `.deprecate`, `.undeprecate`, `.test`), and `register_template` returns the
+  same `warnings`.
 - **Failed runs say why.** A failed `run_pipeline` / `run_template` result lists
   each failed invocation (`id`, redacted `error`, `error_kind`) and counts
   `skipped` rows apart from `ok` ones.

@@ -15,7 +15,7 @@
 
 use crate::cli::McpArgs;
 use crate::error::CliResult;
-use crate::mcp::{McpContext, serve_stdio};
+use crate::mcp::{McpContext, serve_stdio_with};
 use tokio::io::BufReader;
 
 pub async fn run(args: McpArgs) -> CliResult<()> {
@@ -28,7 +28,10 @@ pub async fn run(args: McpArgs) -> CliResult<()> {
     // works for configs passed to preview/validate/run_pipeline.
     let auth = crate::auth_catalog::build_auth_catalog(None)?;
     #[cfg_attr(not(feature = "templates"), allow(unused_mut))]
-    let mut ctx = stdio_context(auth, args.allow_mutations);
+    let mut ctx = stdio_context(auth, args.allow_mutations)
+        // Where fd 1 cannot be pointed at stderr (no unix), stdout carries
+        // the frames, so a run may not write to it.
+        .with_protected_stdout(cfg!(not(unix)));
 
     // Pipeline-template registry (#444): opt-in over stdio, since there is no
     // `--history` backend to inherit. Without it the template tools are not
@@ -48,7 +51,23 @@ pub async fn run(args: McpArgs) -> CliResult<()> {
     );
 
     let mut stdout = protect_protocol_stream()?;
-    serve_stdio(&ctx, BufReader::new(tokio::io::stdin()), &mut stdout).await?;
+    // SIGINT / SIGTERM stop the requests still running at a safe point (a run
+    // flushes its sink) and end the session once they answer.
+    let process = tokio_util::sync::CancellationToken::new();
+    let stopper = process.clone();
+    let signals = tokio::spawn(async move {
+        crate::signals::wait_for_termination().await;
+        stopper.cancel();
+    });
+    let served = serve_stdio_with(
+        &ctx,
+        BufReader::new(tokio::io::stdin()),
+        &mut stdout,
+        process,
+    )
+    .await;
+    signals.abort();
+    served?;
 
     tracing::info!("faucet mcp stdio server stopped (stdin closed)");
     Ok(())
