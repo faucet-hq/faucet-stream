@@ -1069,6 +1069,17 @@ pub struct LaunchOutcome {
     pub tests: Option<crate::template_tests::VersionStatus>,
 }
 
+/// Delete a template (`version: None`) or one version. The one place a
+/// deletion is made, so every caller (HTTP, CLI, change requests) marks the
+/// registry changed and the list caches rebuild at once (E-C-6).
+pub async fn delete(
+    store: &TemplateStore,
+    id: &str,
+    version: Option<u32>,
+) -> Result<usize, crate::serve::history::HistoryError> {
+    crate::templates::touched(store.template_delete(id, version).await)
+}
+
 /// **Launch** a version: make it `stable`, so unpinned callers start using it.
 ///
 /// Only a `passing` version may be launched (#856) — its `tests:` bundle ran
@@ -2800,6 +2811,17 @@ pipeline:
                 .unwrap_err(),
             CliError::UnknownPipelineTemplate { .. }
         ));
+    }
+
+    /// The store function marks the registry changed, so every caller's list
+    /// cache rebuilds at once (E-C-6).
+    #[tokio::test]
+    async fn delete_marks_the_registry_changed() {
+        let s = store();
+        register(&s, req(PARAMETERIZED)).await.unwrap();
+        let before = crate::templates::generation();
+        assert_eq!(delete(&s, "tenant-sync", None).await.unwrap(), 1);
+        assert!(crate::templates::generation() > before);
     }
 
     #[tokio::test]

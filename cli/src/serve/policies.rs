@@ -670,7 +670,7 @@ pub struct DiffLine {
 
 /// Most LCS table cells a [`line_diff`] allocates; a bigger middle falls back
 /// to one removed block and one added block.
-pub const MAX_DIFF_CELLS: usize = 4_000_000;
+pub const MAX_DIFF_CELLS: usize = 1_000_000;
 
 /// A line diff of `before` → `after`: the common prefix and suffix are kept,
 /// the middle uses a longest common subsequence while it fits in
@@ -699,13 +699,15 @@ pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
         out.extend(ma.iter().map(|t| line('-', t)));
         out.extend(mb.iter().map(|t| line('+', t)));
     } else {
-        let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+        // One flat table of `u32` (at most 4 MB under the cell cap).
+        let w = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * w];
         for i in (0..n).rev() {
             for j in (0..m).rev() {
-                lcs[i][j] = if ma[i] == mb[j] {
-                    lcs[i + 1][j + 1] + 1
+                lcs[i * w + j] = if ma[i] == mb[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
                 } else {
-                    lcs[i + 1][j].max(lcs[i][j + 1])
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
                 };
             }
         }
@@ -715,7 +717,7 @@ pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
                 out.push(line(' ', ma[i]));
                 i += 1;
                 j += 1;
-            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
                 out.push(line('-', ma[i]));
                 i += 1;
             } else {
@@ -1461,29 +1463,43 @@ pub async fn columns_seen(state: &ServerState, spec: &PolicySpec) -> BTreeMap<St
     #[cfg(feature = "catalog")]
     {
         let since = Utc::now() - chrono::Duration::days(30);
-        let Ok(page) = state
-            .history()
-            .catalog_list_datasets(&crate::serve::history::catalog::CatalogListFilter {
-                limit: 1000,
-                ..Default::default()
-            })
-            .await
-        else {
-            return out;
-        };
+        // Newest first: page until the datasets are older than the window
+        // (bounded at `PAGES` pages, so a huge catalog cannot stall a poll),
+        // rather than silently reading only the first 1,000 (E-P-14).
+        const PAGE: usize = 500;
+        const PAGES: usize = 20;
         let mut counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
-        for ds in page.datasets.iter().filter(|d| d.last_seen >= since) {
-            let Some(schema) = &ds.current_schema else {
-                continue;
+        let mut cursor: Option<String> = None;
+        for _ in 0..PAGES {
+            let Ok(page) = state
+                .history()
+                .catalog_list_datasets(&crate::serve::history::catalog::CatalogListFilter {
+                    limit: PAGE,
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                })
+                .await
+            else {
+                return out;
             };
-            let mut paths = Vec::new();
-            schema_paths(schema, "", &mut paths);
-            for p in paths {
-                for label in compiled.labels_for_name(&p) {
-                    let e = counts.entry(label).or_default();
-                    e.0 += 1;
-                    e.1.insert(ds.id.clone());
+            let past_window = page.datasets.last().is_some_and(|d| d.last_seen < since);
+            for ds in page.datasets.iter().filter(|d| d.last_seen >= since) {
+                let Some(schema) = &ds.current_schema else {
+                    continue;
+                };
+                let mut paths = Vec::new();
+                schema_paths(schema, "", &mut paths);
+                for p in paths {
+                    for label in compiled.labels_for_name(&p) {
+                        let e = counts.entry(label).or_default();
+                        e.0 += 1;
+                        e.1.insert(ds.id.clone());
+                    }
                 }
+            }
+            cursor = page.next_cursor;
+            if past_window || cursor.is_none() {
+                break;
             }
         }
         for (label, (columns, datasets)) in counts {
@@ -1523,8 +1539,10 @@ pub async fn sink_attributes(state: &ServerState) -> Value {
     #[cfg(feature = "templates")]
     {
         let store = state.history();
-        if let Ok(summaries) = crate::templates::list_with_state(&store).await {
-            for t in summaries {
+        // The shared, cached list (a display read), not a fresh assembly of
+        // every template's state (E-P-14).
+        if let Ok(summaries) = crate::serve::handlers::templates::cached_list(state).await {
+            for t in summaries.iter() {
                 let Some(v) = t.state.as_ref().and_then(|s| s.stable.or(s.newest)) else {
                     continue;
                 };

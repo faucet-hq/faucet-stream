@@ -94,6 +94,14 @@ pub struct TenantView {
     pub notifications_error: Option<String>,
 }
 
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Mark the tenant list changed: a tenant or connection write made through
+/// this process rebuilds the cached list at once.
+fn touched() {
+    WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 async fn view(state: &ServerState, mut tenant: TenantRecord) -> Result<TenantView, ServeError> {
     let (plain, notifications_error) = match tenants::open_notifications(&state.tenants(), &tenant)
     {
@@ -186,12 +194,14 @@ pub async fn create_tenant(
     tenants::seal_notifications(&state.tenants(), &mut rec, body.notifications)?;
     // Insert only when the id is free: a concurrent create must not be
     // overwritten (#1168 R263).
+    touched();
     if !history.tenant_insert(&rec).await.map_err(store_err)? {
         return Err(ServeError::Conflict(format!(
             "tenant '{}' already exists",
             rec.id
         )));
     }
+    touched();
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &rec.id),
@@ -207,7 +217,27 @@ pub async fn create_tenant(
 pub async fn list_tenants(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
-) -> Result<Json<Vec<TenantView>>, ServeError> {
+) -> Result<Json<Value>, ServeError> {
+    // Each tenant's view costs a few reads, and the console polls this every
+    // 15 s per open tab: the composed list is kept for a few seconds per
+    // scope and rebuilt at once by a write made through this process (a
+    // display read; E-P-1).
+    let scope = actor.tenant.clone().unwrap_or_else(|| "*".into());
+    let views = state
+        .caches()
+        .tenant_views
+        .get_within(
+            scope,
+            WRITES.load(std::sync::atomic::Ordering::SeqCst),
+            crate::serve::read_cache::BUILD_LIMIT,
+            || ServeError::Unavailable("the tenants could not be read in time".into()),
+            || tenant_views(&state, &actor),
+        )
+        .await?;
+    Ok(Json(views.as_ref().clone()))
+}
+
+async fn tenant_views(state: &ServerState, actor: &AuthContext) -> Result<Value, ServeError> {
     use futures::StreamExt;
     let visible: Vec<TenantRecord> = state
         .history()
@@ -226,7 +256,8 @@ pub async fn list_tenants(
         .buffered(8)
         .collect()
         .await;
-    Ok(Json(views.into_iter().collect::<Result<Vec<_>, _>>()?))
+    let views = views.into_iter().collect::<Result<Vec<_>, _>>()?;
+    serde_json::to_value(views).map_err(|e| ServeError::Internal(format!("tenant list: {e}")))
 }
 
 pub async fn get_tenant(
@@ -255,6 +286,17 @@ pub struct PatchTenant {
 }
 
 pub async fn patch_tenant(
+    state: State<ServerState>,
+    actor: Extension<AuthContext>,
+    tenant: Path<String>,
+    body: Json<PatchTenant>,
+) -> Result<Json<TenantView>, ServeError> {
+    let out = patch_tenant_inner(state, actor, tenant, body).await;
+    touched();
+    out
+}
+
+async fn patch_tenant_inner(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
     Path(tenant): Path<String>,
@@ -332,7 +374,9 @@ pub async fn delete_tenant(
     Extension(actor): Extension<AuthContext>,
     Path(tenant): Path<String>,
 ) -> Result<Json<tenants::DeleteReport>, ServeError> {
+    touched();
     let report = tenants::delete_tenant(&state, &tenant).await?;
+    touched();
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &tenant),
@@ -473,6 +517,8 @@ async fn store_connection(
         name,
         tenants::secrets::collect_secret_values(&provider),
     );
+    tenants::secrets::release_when_idle(state, tenant);
+    touched();
     tenants::metrics::request_connection_gauge_refresh(state);
     crate::serve::audit::write_target(
         state,
@@ -549,6 +595,8 @@ pub async fn delete_connection(
         return Err(ServeError::NotFound);
     }
     tenants::secrets::clear_connection(&tenant, &name);
+    tenants::secrets::release_when_idle(&state, &tenant);
+    touched();
     tenants::metrics::request_connection_gauge_refresh(&state);
     crate::serve::audit::write_target(
         &state,

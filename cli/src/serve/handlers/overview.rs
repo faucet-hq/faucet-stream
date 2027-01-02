@@ -208,7 +208,7 @@ pub struct UnhealthyTrigger {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FailingTemplate {
     pub id: String,
     pub version: u32,
@@ -463,7 +463,20 @@ async fn attention(state: &ServerState, actor: &AuthContext, tenant: Option<&str
     }
     #[cfg(feature = "templates")]
     {
-        out.failing_templates = soft("failing_templates", failing_templates(state).await);
+        // Read once per 10 s for every open Overview, rebuilt at once by a
+        // registry write (a display value; E-P-2).
+        let cached = state
+            .caches()
+            .failing_templates
+            .get_within(
+                crate::templates::generation(),
+                crate::serve::read_cache::BUILD_LIMIT,
+                || ServeError::Unavailable("the template tests could not be read in time".into()),
+                || failing_templates(state),
+            )
+            .await
+            .map(|g| g.as_ref().clone());
+        out.failing_templates = soft("failing_templates", cached);
     }
     #[cfg(feature = "tenants")]
     {
@@ -472,9 +485,13 @@ async fn attention(state: &ServerState, actor: &AuthContext, tenant: Option<&str
         let cached = state
             .caches()
             .reauth
-            .get(tenant.unwrap_or("*").to_string(), 0, || {
-                reauth_connections(state, tenant)
-            })
+            .get_within(
+                tenant.unwrap_or("*").to_string(),
+                0,
+                crate::serve::read_cache::BUILD_LIMIT,
+                || ServeError::Unavailable("the connections could not be read in time".into()),
+                || reauth_connections(state, tenant),
+            )
             .await
             .map(|g| g.as_ref().clone());
         out.connections_needing_reauth = soft("connections_needing_reauth", cached);

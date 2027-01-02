@@ -29,6 +29,11 @@ pub async fn nav_counts(
     Query(q): Query<NavQuery>,
 ) -> Result<Json<Value>, ServeError> {
     let tenant = actor.tenant_filter(q.tenant)?;
+    // An id no tenant can have never reaches the cache key: a made-up
+    // `?tenant=` value must not be able to crowd real pollers out of it.
+    if let Some(t) = tenant.as_deref() {
+        crate::serve::history::tenants::validate_tenant_id(t).map_err(ServeError::BadConfig)?;
+    }
     let key = format!(
         "{}|{:?}|{}",
         tenant.as_deref().unwrap_or("*"),
@@ -38,9 +43,13 @@ pub async fn nav_counts(
     let counts = state
         .caches()
         .nav_counts
-        .get(key, 0, || async {
-            Ok::<_, ServeError>(compute(&state, &actor, tenant.as_deref()).await)
-        })
+        .get_within(
+            key,
+            0,
+            crate::serve::read_cache::BUILD_LIMIT,
+            || ServeError::Unavailable("the counts could not be read in time".into()),
+            || async { Ok::<_, ServeError>(compute(&state, &actor, tenant.as_deref()).await) },
+        )
         .await?;
     Ok(Json(counts.as_ref().clone()))
 }

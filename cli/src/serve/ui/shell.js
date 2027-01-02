@@ -159,6 +159,7 @@ function setBadge(key, n, { hot = false } = {}) {
 let badgeTimer = null;
 let badgeAt = 0;
 let badgeBusy = false;
+let badgeDirty = false;
 /** Sidebar counts: active runs, pending changes, schedules, feeds, datasets,
  *  templates, tenants. One `GET /v1/nav/counts`; a count the server leaves
  *  `null` (not allowed, not built in, failed) hides its badge. Nothing is asked
@@ -166,7 +167,10 @@ let badgeBusy = false;
 export function refreshBadges(force = false) {
   if (document.visibilityState !== "visible") return;
   if (!force && Date.now() - badgeAt < 5000) return;
-  if (badgeBusy) return;
+  // A forced refresh (a tenant switch) that arrives while a read is in
+  // flight runs once more when it ends, so the old tenant's counts do not
+  // stay for a poll interval.
+  if (badgeBusy) { if (force) badgeDirty = true; return; }
   badgeAt = Date.now();
   clearTimeout(badgeTimer);
   badgeBusy = true;
@@ -186,6 +190,7 @@ export function refreshBadges(force = false) {
     .finally(() => {
       badgeBusy = false;
       badgeTimer = setTimeout(() => refreshBadges(true), 30000);
+      if (badgeDirty) { badgeDirty = false; refreshBadges(true); }
     });
 }
 document.addEventListener("visibilitychange", () => refreshBadges());

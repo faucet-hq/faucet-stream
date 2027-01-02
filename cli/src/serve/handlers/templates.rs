@@ -448,8 +448,26 @@ async fn list_launches(
     state: &ServerState,
     limit: Option<usize>,
 ) -> Result<Json<Value>, ServeError> {
-    use futures::StreamExt;
     let limit = limit.unwrap_or(LAUNCHES_DEFAULT).clamp(1, LAUNCHES_MAX);
+    // One launch-log read per launched template, so the composed answer is
+    // kept for a few seconds per limit and rebuilt at once by a registry
+    // write made through this process (a display read; E-P-3).
+    let rows = state
+        .caches()
+        .launches
+        .get_within(
+            limit,
+            crate::templates::generation(),
+            crate::serve::read_cache::BUILD_LIMIT,
+            || ServeError::Unavailable("the launches could not be read in time".into()),
+            || launches_newest(state, limit),
+        )
+        .await?;
+    Ok(Json(rows.as_ref().clone()))
+}
+
+async fn launches_newest(state: &ServerState, limit: usize) -> Result<Value, ServeError> {
+    use futures::StreamExt;
     let all = cached_list(state).await?;
     let store = store(state);
     let ids: Vec<String> = all
@@ -488,7 +506,7 @@ async fn list_launches(
             .then_with(|| a.id.cmp(&b.id))
     });
     rows.truncate(limit);
-    Ok(Json(serde_json::json!({ "launches": rows })))
+    Ok(serde_json::json!({ "launches": rows }))
 }
 
 /// `GET /v1/templates` → 200. Latest version of each registered template,
@@ -546,37 +564,18 @@ pub async fn template_matrix(State(state): State<ServerState>) -> Result<Json<Va
             (t.id.clone(), t.kind, version)
         })
         .collect();
-    let records: Vec<Result<Option<TemplateRecord>, ServeError>> =
-        futures::stream::iter(hub.clone())
-            .map(|(id, _, version)| {
-                let store = store.clone();
-                async move {
-                    store
-                        .template_get(&id, Some(version))
-                        .await
-                        .map_err(ServeError::from)
-                }
-            })
-            .buffered(8)
-            .collect()
-            .await;
-    let mut inputs = Vec::new();
-    for ((id, kind, _), rec) in hub.iter().zip(records) {
-        if let Some(rec) = rec? {
-            inputs.push((id.clone(), *kind, rec));
-        }
-    }
-    // The key is a digest of every input, so a hit is valid by construction:
-    // any version, body or launch change changes it, and no TTL decides.
+    // The key is the (id, kind, version) of every input. A stored version's
+    // body never changes and its number is never reassigned (the registry keeps
+    // a high-water mark), so a hit is valid by construction, and the bodies
+    // are read only on a miss (E-P-9). Any new, launched or deleted version
+    // changes the key; no TTL decides.
     let key = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        for (id, kind, rec) in &inputs {
+        for (id, kind, version) in &hub {
             h.update(id.as_bytes());
             h.update([0]);
-            h.update(format!("{kind:?}:{}", rec.version).as_bytes());
-            h.update([0]);
-            h.update(rec.body.as_bytes());
+            h.update(format!("{kind:?}:{version}").as_bytes());
             h.update([1]);
         }
         format!("{:x}", h.finalize())
@@ -585,6 +584,26 @@ pub async fn template_matrix(State(state): State<ServerState>) -> Result<Json<Va
         .caches()
         .matrix
         .get(key, 0, || async move {
+            let records: Vec<Result<Option<TemplateRecord>, ServeError>> =
+                futures::stream::iter(hub.clone())
+                    .map(|(id, _, version)| {
+                        let store = store.clone();
+                        async move {
+                            store
+                                .template_get(&id, Some(version))
+                                .await
+                                .map_err(ServeError::from)
+                        }
+                    })
+                    .buffered(8)
+                    .collect()
+                    .await;
+            let mut inputs = Vec::new();
+            for ((id, kind, _), rec) in hub.iter().zip(records) {
+                if let Some(rec) = rec? {
+                    inputs.push((id.clone(), *kind, rec));
+                }
+            }
             tokio::task::spawn_blocking(move || compose_matrix(inputs))
                 .await
                 .map_err(|e| ServeError::Internal(format!("matrix composition failed: {e}")))?
@@ -1085,8 +1104,7 @@ pub async fn delete_template(
             approval_gate(&state, &[delete])?;
         }
     }
-    let removed = s
-        .template_delete(&id, target)
+    let removed = crate::templates::store::delete(&s, &id, target)
         .await
         .map_err(ServeError::from)?;
     if removed == 0 {

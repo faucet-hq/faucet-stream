@@ -524,8 +524,7 @@ async fn delete(args: TemplateDeleteArgs) -> CliResult<()> {
                 .await?,
         ),
     };
-    let removed = store
-        .template_delete(&args.id, pinned)
+    let removed = crate::templates::store::delete(&store, &args.id, pinned)
         .await
         .map_err(|e| CliError::Internal(format!("template registry write: {e}")))?;
     if removed == 0 {
